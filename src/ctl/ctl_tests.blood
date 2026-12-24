@@ -1,0 +1,362 @@
+namespace prana.ctl
+
+fn write_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn populate_dmi(root: str, vendor: str, product: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = join_root(root, "sys/class/dmi/id")
+    std.sys.Fs.make_dir_all(dir)?
+    write_mem("$dir/sys_vendor", "$vendor\n")?
+    write_mem("$dir/product_name", "$product\n")?
+    write_mem("$dir/product_family", "Yoga Pro 9 16IMH9\n")?
+    write_mem("$dir/board_name", "LNVNB161216\n")?
+    write_mem("$dir/bios_version", "NKCN32WW\n")?
+    write_mem("$dir/bios_date", "06/13/2025\n")?
+    write_mem("$dir/ec_firmware_release", "1.29\n")?
+}
+
+fn populate_yoga_ctl_sysfs(root: str, cpu_count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    populate_dmi(root, "LENOVO", "83DN")?
+
+    let ideapad = join_root(root, ideapad_dir_rel())
+    std.sys.Fs.make_dir_all(ideapad)?
+    write_mem("$ideapad/conservation_mode", "0\n")?
+    write_mem("$ideapad/camera_power", "1\n")?
+    write_mem("$ideapad/fn_lock", "0\n")?
+    write_mem("$ideapad/usb_charging", "1\n")?
+
+    let acpi_dir = join_root(root, "sys/firmware/acpi")
+    std.sys.Fs.make_dir_all(acpi_dir)?
+    write_mem("$acpi_dir/platform_profile", "performance\n")?
+    write_mem("$acpi_dir/platform_profile_choices", "low-power balanced performance\n")?
+
+    let kbd_dir = join_root(root, "sys/class/leds/platform::kbd_backlight")
+    std.sys.Fs.make_dir_all(kbd_dir)?
+    write_mem("$kbd_dir/brightness", "0\n")?
+    write_mem("$kbd_dir/max_brightness", "2\n")?
+
+    let cpu_dir = join_root(root, cpu_dir_rel())
+    let i: u64 = 0
+    while i < cpu_count {
+        let cdir = "$cpu_dir/cpu$i/cpufreq"
+        std.sys.Fs.make_dir_all(cdir)?
+        write_mem("$cdir/energy_performance_preference", "performance\n")?
+        if i == 0u64 {
+            write_mem(
+                "$cdir/energy_performance_available_preferences",
+                "default performance balance_performance balance_power power \n",
+            )?
+        }
+        i = i + 1u64
+    }
+    // Non-matching entries under /sys/devices/system/cpu should be ignored.
+    std.sys.Fs.make_dir_all("$cpu_dir/cpufreq")?
+    std.sys.Fs.make_dir_all("$cpu_dir/cpuidle")?
+    std.sys.Fs.make_dir_all("$cpu_dir/cpu_misc")?
+}
+
+layer SysfsWriteSemantics(): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+layer DenyWriteOpen(prefix: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == std.sys.OpenHow.WriteOnly && path.starts_with(prefix) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+layer IgnoreWriteAll(target_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let _ = target_path
+        let _ = fd
+        let _ = bytes
+    }
+    ..
+}
+
+test "probe_status_at reads all knobs, 22 CPUs in numeric order, and choices" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/mock", 22u64)?
+        let r = probe_status_at("/mock")
+        assert r.is_target_model
+        assert r.dmi_vendor == "LENOVO"
+        assert r.dmi_product_name == "83DN"
+        assert r.conservation_mode == Option.Some(false)
+        assert r.camera_power == Option.Some(true)
+        assert r.fn_lock == Option.Some(false)
+        assert r.usb_charging == Option.Some(true)
+        assert r.platform_profile == Option.Some("performance")
+        assert r.profile_choices == ["low-power", "balanced", "performance"]
+        assert r.cpu_count == 22u64
+        assert r.epp_summary == "performance"
+        assert r.epp_values.len() == 22u64
+        assert r.epp_values[0].cpu == 0u64
+        assert r.epp_values[2].cpu == 2u64
+        assert r.epp_values[9].cpu == 9u64
+        assert r.epp_values[10].cpu == 10u64
+        assert r.epp_values[21].cpu == 21u64
+        assert r.epp_choices == ["default", "performance", "balance_performance", "balance_power", "power"]
+        assert r.kbd_brightness == Option.Some(0u64)
+        assert r.kbd_max_brightness == Option.Some(2u64)
+        assert r.knobs.len() == 7u64
+        for k in r.knobs {
+            assert k.writable
+            assert !k.needs_root
+        }
+
+        let encoded = std.json.encode<CtlStatusReport>(r)
+        let decoded = std.json.decode<CtlStatusReport>(encoded)?
+        assert decoded == r
+
+        let txt = prana.ctl.format.format_status_text(r)
+        assert txt.contains("prana ctl status")
+        assert txt.contains("22 CPUs")
+        assert txt.contains("writable")
+    }
+}
+
+test "probe_status_at reports mixed EPP and needs_root without mutating" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/", 12u64)?
+        write_mem("/sys/devices/system/cpu/cpu10/cpufreq/energy_performance_preference", "power\n")?
+
+        provide { DenyWriteOpen("/sys/") } {
+            let r = probe_status()
+            assert r.cpu_count == 12u64
+            assert r.epp_summary == "mixed"
+            assert r.epp_values[9].value == "performance"
+            assert r.epp_values[10].value == "power"
+            for k in r.knobs {
+                assert !k.writable
+                assert k.needs_root
+            }
+            assert prana.sysfs.read_trimmed("/sys/devices/system/cpu/cpu10/cpufreq/energy_performance_preference")? == "power"
+            assert prana.sysfs.read_trimmed("/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+        }
+    }
+}
+
+test "ideapad_acpi boolean knobs support dry_run, write, and read-back verification" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+
+        let dry = set_conservation(BoolCtlReq { root: "/m", value: true, dry_run: true, force: false })?
+        assert dry.dry_run
+        assert !dry.verified
+        assert dry.previous == Option.Some("0")
+        assert dry.requested == "1"
+        assert dry.actual == Option.None
+        assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+
+        let r1 = set_conservation(BoolCtlReq { root: "/m", value: true, dry_run: false, force: false })?
+        assert !r1.dry_run
+        assert r1.verified
+        assert r1.actual == Option.Some("1")
+        assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+
+        let r2 = set_camera(BoolCtlReq { root: "/m", value: false, dry_run: false, force: false })?
+        assert r2.verified
+        assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power")? == "0"
+
+        let r3 = set_fn_lock(BoolCtlReq { root: "/m", value: true, dry_run: false, force: false })?
+        assert r3.verified
+        assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")? == "1"
+
+        let r4 = set_usb_charging(BoolCtlReq { root: "/m", value: false, dry_run: false, force: false })?
+        assert r4.verified
+        assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging")? == "0"
+
+        let txt = prana.ctl.format.format_action_text(r1)
+        assert txt.contains("conservation_mode (applied)")
+        assert txt.contains("verified")
+    }
+}
+
+test "set_profile validates choices, supports dry_run, and writes with read-back" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        provide { SysfsWriteSemantics() } {
+            let dry = set_profile(StrCtlReq { root: "/m", value: "low-power", dry_run: true, force: false })?
+            assert dry.dry_run
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "performance"
+
+            let ok = set_profile(StrCtlReq { root: "/m", value: "balanced", dry_run: false, force: false })?
+            assert ok.verified
+            assert ok.actual == Option.Some("balanced")
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+
+            let err = try {
+                let _ = set_profile(StrCtlReq { root: "/m", value: "turbo-max", dry_run: false, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert err == CtlError.InvalidValue {
+                knob: "platform_profile",
+                value: "turbo-max",
+                allowed: "low-power balanced performance",
+            }
+        }
+    }
+}
+
+test "set_epp updates all 22 CPUs in numeric order and validates names and 0..=255" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 22u64)?
+        provide { SysfsWriteSemantics() } {
+            let dry = set_epp(StrCtlReq { root: "/m", value: "balance_power", dry_run: true, force: false })?
+            assert dry.dry_run
+            assert dry.cpus_updated == 0u64
+            assert dry.target_paths.len() == 22u64
+            assert dry.target_paths[0].ends_with("/cpu0/cpufreq/energy_performance_preference")
+            assert dry.target_paths[9].ends_with("/cpu9/cpufreq/energy_performance_preference")
+            assert dry.target_paths[10].ends_with("/cpu10/cpufreq/energy_performance_preference")
+            assert dry.target_paths[21].ends_with("/cpu21/cpufreq/energy_performance_preference")
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu21/cpufreq/energy_performance_preference")? == "performance"
+
+            let ok = set_epp(StrCtlReq { root: "/m", value: "balance_performance", dry_run: false, force: false })?
+            assert ok.verified
+            assert ok.cpus_updated == 22u64
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "balance_performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu10/cpufreq/energy_performance_preference")? == "balance_performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu21/cpufreq/energy_performance_preference")? == "balance_performance"
+
+            let num0 = set_epp(StrCtlReq { root: "/m", value: "0", dry_run: false, force: false })?
+            assert num0.verified
+            assert num0.cpus_updated == 22u64
+            let num255 = set_epp(StrCtlReq { root: "/m", value: "255", dry_run: false, force: false })?
+            assert num255.verified
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu15/cpufreq/energy_performance_preference")? == "255"
+
+            let bad_num = try {
+                let _ = set_epp(StrCtlReq { root: "/m", value: "256", dry_run: false, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert bad_num == CtlError.InvalidValue {
+                knob: "cpu_epp",
+                value: "256",
+                allowed: "default performance balance_performance balance_power power or 0..=255",
+            }
+
+            let bad_name = try {
+                let _ = set_epp(StrCtlReq { root: "/m", value: "eco_boost", dry_run: false, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert bad_name == CtlError.InvalidValue {
+                knob: "cpu_epp",
+                value: "eco_boost",
+                allowed: "default performance balance_performance balance_power power or 0..=255",
+            }
+
+            let act_txt = prana.ctl.format.format_action_text(ok)
+            assert act_txt.contains("22 updated")
+        }
+    }
+}
+
+test "set_kbd_backlight enforces 0..=max_brightness and supports dry_run" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+
+        let dry = set_kbd_backlight(U64CtlReq { root: "/m", value: 2u64, dry_run: true, force: false })?
+        assert dry.dry_run
+        assert prana.sysfs.read_trimmed("/m/sys/class/leds/platform::kbd_backlight/brightness")? == "0"
+
+        let ok = set_kbd_backlight(U64CtlReq { root: "/m", value: 2u64, dry_run: false, force: false })?
+        assert ok.verified
+        assert ok.actual == Option.Some("2")
+        assert prana.sysfs.read_trimmed("/m/sys/class/leds/platform::kbd_backlight/brightness")? == "2"
+
+        let over = try {
+            let _ = set_kbd_backlight(U64CtlReq { root: "/m", value: 3u64, dry_run: false, force: false })?
+            CtlError.NoCpusFound { path: "" }
+        } catch {
+            e => e
+        }
+        assert over == CtlError.OutOfRange {
+            knob: "kbd_backlight",
+            value: 3u64,
+            max: 2u64,
+        }
+    }
+}
+
+test "writes map Denied to NeedsRoot, detect VerifyMismatch, and guard non-target models" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+
+        provide { DenyWriteOpen("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/") } {
+            let err = try {
+                let _ = set_conservation(BoolCtlReq { root: "/m", value: true, dry_run: false, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert err == CtlError.NeedsRoot {
+                path: "/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode",
+            }
+        }
+
+        provide { IgnoreWriteAll("/m/sys/firmware/acpi/platform_profile") } {
+            let err = try {
+                let _ = set_profile(StrCtlReq { root: "/m", value: "low-power", dry_run: false, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert err == CtlError.VerifyMismatch {
+                path: "/m/sys/firmware/acpi/platform_profile",
+                expected: "low-power",
+                actual: "performance",
+            }
+        }
+
+        populate_dmi("/other", "Framework", "Laptop 13")?
+        let other_ideapad = "/other/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"
+        std.sys.Fs.make_dir_all(other_ideapad)?
+        write_mem("$other_ideapad/conservation_mode", "0\n")?
+
+        let refused = try {
+            let _ = set_conservation(BoolCtlReq { root: "/other", value: true, dry_run: false, force: false })?
+            CtlError.NoCpusFound { path: "" }
+        } catch {
+            e => e
+        }
+        assert refused == CtlError.NotTargetModel { vendor: "Framework", product: "Laptop 13" }
+
+        let forced = set_conservation(BoolCtlReq { root: "/other", value: true, dry_run: false, force: true })?
+        assert forced.verified
+        assert prana.sysfs.read_trimmed("$other_ideapad/conservation_mode")? == "1"
+    }
+}
+
+test "udev_rules_text is strictly scoped to the seven managed sysfs paths" {
+    let rules = udev_rules_text()
+    assert rules.contains("/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")
+    assert rules.contains("/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power")
+    assert rules.contains("/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")
+    assert rules.contains("/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging")
+    assert rules.contains("/sys/firmware/acpi/platform_profile")
+    assert rules.contains("/sys/class/leds/platform::kbd_backlight/brightness")
+    assert rules.contains("/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference")
+    assert rules.contains("chgrp wheel")
+    assert rules.contains("chmod 0664")
+    // Must not grant access to unrelated sysfs controls or efivars.
+    assert !rules.contains("efivars")
+    assert !rules.contains("power/control")
+    assert !rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fan_mode")
+    assert !rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/class/leds/platform::kbd_backlight/trigger")
+}
