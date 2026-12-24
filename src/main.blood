@@ -18,8 +18,279 @@ fn encode_pretty<T: std.Json>(value: T) -> str {
     "$pretty\n"
 }
 
-fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    provide { prana.fw.transport.CurlTransport, prana.fw.inspect.BsdtarExtractor } {
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn parse_bool_state(raw: str) -> Option<bool> {
+    match to_ascii_lower(raw.trim()) {
+        "on" => .Some(true),
+        "1" => .Some(true),
+        "true" => .Some(true),
+        "off" => .Some(false),
+        "0" => .Some(false),
+        "false" => .Some(false),
+        _ => .None,
+    }
+}
+
+fn resolve_fw_out_dir(raw: str) -> Option<str> needs { std.sys.Env } {
+    let trimmed = raw.trim()
+    if !trimmed.is_empty() {
+        return .Some(trimmed)
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return .Some(std.path.join_in(std.path.PathFlavor.Posix, xt, "prana/fw"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return .Some(std.path.join_in(std.path.PathFlavor.Posix, ht, ".cache/prana/fw"))
+        }
+    }
+    .None
+}
+
+fn eprint_ctl_error(knob: str, err: prana.ctl.CtlError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("prana ctl $knob: ${err.describe()}")
+    1u8
+}
+
+fn eprint_stage_error(sub: str, err: prana.fw.stage.StageError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("prana fw $sub: ${err.describe()}")
+    1u8
+}
+
+fn emit_ctl_action(report: prana.ctl.CtlActionReport, json: bool) -> u8 needs { std.sys.Stdio } {
+    let out = if json {
+        encode_pretty<prana.ctl.CtlActionReport>(report)
+    } else {
+        prana.ctl.format.format_action_text(report)
+    }
+    write_stdout(out)
+}
+
+struct BoolCtlDispatch {
+    knob: str,
+    state: str,
+    sysroot: str,
+    dry_run: bool,
+    force: bool,
+    json: bool,
+}
+
+fn run_bool_ctl(d: BoolCtlDispatch) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let value = match parse_bool_state(d.state) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("prana ctl ${d.knob}: invalid state '${d.state}' (expected on|off|1|0|true|false)")
+            return 2u8
+        }
+    }
+    let req = prana.ctl.BoolCtlReq {
+        root: d.sysroot.clone(),
+        value,
+        dry_run: d.dry_run,
+        force: d.force,
+    }
+    let report = try {
+        match d.knob {
+            "conservation" => prana.ctl.set_conservation(req)?,
+            "camera" => prana.ctl.set_camera(req)?,
+            "fn-lock" => prana.ctl.set_fn_lock(req)?,
+            _ => prana.ctl.set_usb_charging(req)?,
+        }
+    } catch {
+        prana.ctl.CtlError.NotTargetModel { vendor, product } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NotTargetModel { vendor, product })
+        }
+        prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
+        }
+        prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.OutOfRange { knob, value: v, max })
+        }
+        prana.ctl.CtlError.Missing { path } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Missing { path })
+        }
+        prana.ctl.CtlError.NeedsRoot { path } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NeedsRoot { path })
+        }
+        prana.ctl.CtlError.Malformed { path, detail } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Malformed { path, detail })
+        }
+        prana.ctl.CtlError.Io { path, detail } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Io { path, detail })
+        }
+        prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
+        }
+        prana.ctl.CtlError.NoCpusFound { path } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NoCpusFound { path })
+        }
+    }
+    emit_ctl_action(report, d.json)
+}
+
+struct StrCtlDispatch {
+    knob: str,
+    value: str,
+    sysroot: str,
+    dry_run: bool,
+    force: bool,
+    json: bool,
+}
+
+fn run_str_ctl(d: StrCtlDispatch) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let req = prana.ctl.StrCtlReq {
+        root: d.sysroot.clone(),
+        value: d.value.clone(),
+        dry_run: d.dry_run,
+        force: d.force,
+    }
+    let report = try {
+        match d.knob {
+            "profile" => prana.ctl.set_profile(req)?,
+            _ => prana.ctl.set_epp(req)?,
+        }
+    } catch {
+        prana.ctl.CtlError.NotTargetModel { vendor, product } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NotTargetModel { vendor, product })
+        }
+        prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
+        }
+        prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.OutOfRange { knob, value: v, max })
+        }
+        prana.ctl.CtlError.Missing { path } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Missing { path })
+        }
+        prana.ctl.CtlError.NeedsRoot { path } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NeedsRoot { path })
+        }
+        prana.ctl.CtlError.Malformed { path, detail } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Malformed { path, detail })
+        }
+        prana.ctl.CtlError.Io { path, detail } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Io { path, detail })
+        }
+        prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
+        }
+        prana.ctl.CtlError.NoCpusFound { path } => {
+            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NoCpusFound { path })
+        }
+    }
+    emit_ctl_action(report, d.json)
+}
+
+fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match ctl_cmd {
+        .Status { json, sysroot } => {
+            let report = prana.ctl.probe_status_at(sysroot)
+            let out = if json {
+                encode_pretty<prana.ctl.CtlStatusReport>(report)
+            } else {
+                prana.ctl.format.format_status_text(report)
+            }
+            write_stdout(out)
+        }
+        .Conservation { state, dry_run, force, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch { knob: "conservation", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        }
+        .Camera { state, dry_run, force, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch { knob: "camera", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        }
+        .FnLock { state, dry_run, force, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch { knob: "fn-lock", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        }
+        .UsbCharging { state, dry_run, force, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch { knob: "usb-charging", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        }
+        .Profile { value, dry_run, force, json, sysroot } => {
+            run_str_ctl(StrCtlDispatch { knob: "profile", value: value.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        }
+        .Epp { value, dry_run, force, json, sysroot } => {
+            run_str_ctl(StrCtlDispatch { knob: "epp", value: value.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        }
+        .Kbd { level, dry_run, force, json, sysroot } => {
+            let req = prana.ctl.U64CtlReq {
+                root: sysroot.clone(),
+                value: level,
+                dry_run,
+                force,
+            }
+            let report = try {
+                prana.ctl.set_kbd_backlight(req)?
+            } catch {
+                prana.ctl.CtlError.NotTargetModel { vendor, product } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.NotTargetModel { vendor, product })
+                }
+                prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
+                }
+                prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.OutOfRange { knob, value: v, max })
+                }
+                prana.ctl.CtlError.Missing { path } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.Missing { path })
+                }
+                prana.ctl.CtlError.NeedsRoot { path } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.NeedsRoot { path })
+                }
+                prana.ctl.CtlError.Malformed { path, detail } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.Malformed { path, detail })
+                }
+                prana.ctl.CtlError.Io { path, detail } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.Io { path, detail })
+                }
+                prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
+                }
+                prana.ctl.CtlError.NoCpusFound { path } => {
+                    return eprint_ctl_error("kbd", prana.ctl.CtlError.NoCpusFound { path })
+                }
+            }
+            emit_ctl_action(report, json)
+        }
+        .UdevRules => write_stdout(prana.ctl.udev_rules_text()),
+    }
+}
+
+fn dispatch_gpu(gpu_cmd: prana.cli.GpuCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match gpu_cmd {
+        .Clients { json, sysroot } => {
+            let report = prana.hw.gpu_clients.probe_at(sysroot)
+            let out = if json {
+                encode_pretty<prana.hw.gpu_clients.GpuClientsReport>(report)
+            } else {
+                prana.ctl.format.format_gpu_clients_text(report)
+            }
+            write_stdout(out)
+        }
+    }
+}
+
+fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    provide {
+        prana.fw.transport.CurlTransport,
+        prana.fw.inspect.BsdtarExtractor,
+        prana.fw.stage.LiveEspHost,
+    } {
         match fw_cmd {
             .Check { json, sysroot } => {
                 let dmi = prana.hw.dmi.probe_at(sysroot)
@@ -139,11 +410,143 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                     0u8
                 }
             }
+            .Download { out: raw_out, json, sysroot } => {
+                let out_dir = match resolve_fw_out_dir(raw_out) {
+                    .Some(d) => d,
+                    .None => {
+                        std.sys.Stdio.eprintln("prana fw download: neither XDG_CACHE_HOME nor HOME is set; pass --out DIR")
+                        return 1u8
+                    }
+                }
+                let dmi = prana.hw.dmi.probe_at(sysroot)
+                let model = if dmi.product_name.is_empty() { "83DN" } else { dmi.product_name }
+                let report = try {
+                    prana.fw.download.download_bios_package(prana.fw.download.DownloadRequest {
+                        model_id: model,
+                        current_bios: dmi.bios_version,
+                        out_dir,
+                    })?
+                } catch {
+                    prana.fw.transport.TransportError.InvalidUrl { url, detail } => {
+                        let te = prana.fw.transport.TransportError.InvalidUrl { url, detail }
+                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
+                        return 1u8
+                    }
+                    prana.fw.transport.TransportError.CommandFailed { program, detail } => {
+                        let te = prana.fw.transport.TransportError.CommandFailed { program, detail }
+                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
+                        return 1u8
+                    }
+                    prana.fw.transport.TransportError.ChecksumMismatch { expected, actual } => {
+                        let te = prana.fw.transport.TransportError.ChecksumMismatch { expected, actual }
+                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
+                        return 1u8
+                    }
+                    prana.fw.transport.TransportError.Io { detail } => {
+                        let te = prana.fw.transport.TransportError.Io { detail }
+                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
+                        return 1u8
+                    }
+                    prana.fw.catalog.CatalogError.Parse { detail } => {
+                        let ce = prana.fw.catalog.CatalogError.Parse { detail }
+                        std.sys.Stdio.eprintln("prana fw download: ${ce.describe()}")
+                        return 1u8
+                    }
+                    prana.fw.catalog.CatalogError.NotFound { detail } => {
+                        let ce = prana.fw.catalog.CatalogError.NotFound { detail }
+                        std.sys.Stdio.eprintln("prana fw download: ${ce.describe()}")
+                        return 1u8
+                    }
+                }
+                let out = if json {
+                    encode_pretty<prana.fw.download.DownloadReport>(report)
+                } else {
+                    prana.fw.format.format_download_text(report)
+                }
+                write_stdout(out)
+            }
+            .Stage { path, apply, esp, json, sysroot } => {
+                let report = try {
+                    prana.fw.stage.stage_firmware(prana.fw.stage.StageRequest {
+                        path: path.clone(),
+                        sysroot: sysroot.clone(),
+                        esp_dir: esp.clone(),
+                        apply,
+                    })?
+                } catch {
+                    prana.fw.stage.StageError.NeedsRoot { path: ep, detail } => {
+                        return eprint_stage_error("stage", prana.fw.stage.StageError.NeedsRoot { path: ep, detail })
+                    }
+                    prana.fw.stage.StageError.CommandFailed { program, detail } => {
+                        return eprint_stage_error("stage", prana.fw.stage.StageError.CommandFailed { program, detail })
+                    }
+                    prana.fw.stage.StageError.InvalidState { detail } => {
+                        return eprint_stage_error("stage", prana.fw.stage.StageError.InvalidState { detail })
+                    }
+                    prana.fw.stage.StageError.VerifyFailed { detail } => {
+                        return eprint_stage_error("stage", prana.fw.stage.StageError.VerifyFailed { detail })
+                    }
+                    prana.fw.stage.StageError.Io { detail } => {
+                        return eprint_stage_error("stage", prana.fw.stage.StageError.Io { detail })
+                    }
+                }
+                let out = if json {
+                    encode_pretty<prana.fw.stage.StageReport>(report)
+                } else {
+                    prana.fw.format.format_stage_text(report)
+                }
+                let io_rc = write_stdout(out)
+                if io_rc != 0u8 {
+                    io_rc
+                } else if report.verdict == "dry_run_ready" || report.verdict == "staged" {
+                    0u8
+                } else {
+                    1u8
+                }
+            }
+            .Unstage { apply, esp, json, sysroot } => {
+                let report = try {
+                    prana.fw.stage.unstage_firmware(prana.fw.stage.UnstageRequest {
+                        sysroot: sysroot.clone(),
+                        esp_dir: esp.clone(),
+                        apply,
+                    })?
+                } catch {
+                    prana.fw.stage.StageError.NeedsRoot { path: ep, detail } => {
+                        return eprint_stage_error("unstage", prana.fw.stage.StageError.NeedsRoot { path: ep, detail })
+                    }
+                    prana.fw.stage.StageError.CommandFailed { program, detail } => {
+                        return eprint_stage_error("unstage", prana.fw.stage.StageError.CommandFailed { program, detail })
+                    }
+                    prana.fw.stage.StageError.InvalidState { detail } => {
+                        return eprint_stage_error("unstage", prana.fw.stage.StageError.InvalidState { detail })
+                    }
+                    prana.fw.stage.StageError.VerifyFailed { detail } => {
+                        return eprint_stage_error("unstage", prana.fw.stage.StageError.VerifyFailed { detail })
+                    }
+                    prana.fw.stage.StageError.Io { detail } => {
+                        return eprint_stage_error("unstage", prana.fw.stage.StageError.Io { detail })
+                    }
+                }
+                let out = if json {
+                    encode_pretty<prana.fw.stage.UnstageReport>(report)
+                } else {
+                    prana.fw.format.format_unstage_text(report)
+                }
+                let io_rc = write_stdout(out)
+                if io_rc != 0u8 {
+                    io_rc
+                } else if report.verdict == "dry_run_ready" || report.verdict == "unstaged" || report.verdict == "nothing_staged" {
+                    0u8
+                } else {
+                    1u8
+                }
+            }
         }
     }
 }
 
-fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     match cmd {
         .Doctor { json, sysroot } => {
             let report = prana.doctor.probe_at(sysroot)
@@ -178,6 +581,8 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             }
         }
         .Fw(fw_cmd) => dispatch_fw(fw_cmd),
+        .Ctl(ctl_cmd) => dispatch_ctl(ctl_cmd),
+        .Gpu(gpu_cmd) => dispatch_gpu(gpu_cmd),
     }
 }
 
