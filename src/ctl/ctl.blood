@@ -1,0 +1,829 @@
+namespace prana.ctl
+
+fn ideapad_dir_rel() -> str { "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00" }
+fn platform_profile_rel() -> str { "sys/firmware/acpi/platform_profile" }
+fn platform_profile_choices_rel() -> str { "sys/firmware/acpi/platform_profile_choices" }
+fn kbd_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/brightness" }
+fn kbd_max_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/max_brightness" }
+fn cpu_dir_rel() -> str { "sys/devices/system/cpu" }
+fn epp_choices_rel() -> str { "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences" }
+
+fn join_root(root: str, rel: str) -> str {
+    let base = if root.is_empty() { "/" } else { root }
+    std.path.join_in(std.path.PathFlavor.Posix, base, rel)
+}
+
+/// Request payload for boolean `ideapad_acpi` write controls.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BoolCtlReq {
+    root: str,
+    value: bool,
+    dry_run: bool,
+    force: bool,
+}
+
+/// Request payload for string-valued controls (`platform_profile`, `cpu_epp`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct StrCtlReq {
+    root: str,
+    value: str,
+    dry_run: bool,
+    force: bool,
+}
+
+/// Request payload for unsigned integer controls (`kbd_backlight`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct U64CtlReq {
+    root: str,
+    value: u64,
+    dry_run: bool,
+    force: bool,
+}
+
+/// Typed error for hardware control validation, guards, and sysfs writes.
+@derive(std.Eq, std.Show)
+pub enum CtlError {
+    NotTargetModel { vendor: str, product: str },
+    InvalidValue { knob: str, value: str, allowed: str },
+    OutOfRange { knob: str, value: u64, max: u64 },
+    Missing { path: str },
+    NeedsRoot { path: str },
+    Malformed { path: str, detail: str },
+    Io { path: str, detail: str },
+    VerifyMismatch { path: str, expected: str, actual: str },
+    NoCpusFound { path: str },
+}
+
+/// Formats a `CtlError` into a human-readable message.
+pub fn CtlError.describe(err: CtlError) -> str {
+    match err {
+        .NotTargetModel { vendor, product } => {
+            "refusing write on non-target model '$vendor / $product' (expected LENOVO / 83DN; pass --force to override)"
+        }
+        .InvalidValue { knob, value, allowed } => {
+            "invalid value '$value' for $knob (allowed: $allowed)"
+        }
+        .OutOfRange { knob, value, max } => {
+            "value $value out of range for $knob (expected 0..=$max)"
+        }
+        .Missing { path } => "missing: $path",
+        .NeedsRoot { path } => "needs root: $path",
+        .Malformed { path, detail } => "malformed $path: $detail",
+        .Io { path, detail } => "io error $path: $detail",
+        .VerifyMismatch { path, expected, actual } => {
+            "read-back mismatch at $path: expected '$expected', got '$actual'"
+        }
+        .NoCpusFound { path } => "no cpufreq energy_performance_preference entries found under $path",
+    }
+}
+
+fn map_sysfs_error(err: prana.sysfs.SysfsError) -> CtlError {
+    match err {
+        .Missing { path } => CtlError.Missing { path: path.clone() },
+        .NeedsRoot { path } => CtlError.NeedsRoot { path: path.clone() },
+        .Malformed { path, detail } => CtlError.Malformed { path: path.clone(), detail: detail.clone() },
+        .Io { path, detail } => CtlError.Io { path: path.clone(), detail: detail.clone() },
+    }
+}
+
+/// Read-only status and write-access summary for a single control knob.
+@derive(std.Eq, std.Show, std.Json)
+pub struct KnobStatus {
+    name: str,
+    path: str,
+    value: Option<str>,
+    status: str,
+    writable: bool,
+    needs_root: bool,
+}
+
+/// Per-CPU `energy_performance_preference` reading.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CpuEppValue {
+    cpu: u64,
+    value: str,
+}
+
+/// Combined read-only snapshot of all Yoga Pro 9 16IMH9 hardware control knobs.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CtlStatusReport {
+    is_target_model: bool,
+    dmi_vendor: str,
+    dmi_product_name: str,
+    conservation_mode: Option<bool>,
+    camera_power: Option<bool>,
+    fn_lock: Option<bool>,
+    usb_charging: Option<bool>,
+    platform_profile: Option<str>,
+    profile_choices: Vec<str>,
+    cpu_count: u64,
+    epp_summary: str,
+    epp_values: Vec<CpuEppValue>,
+    epp_choices: Vec<str>,
+    kbd_brightness: Option<u64>,
+    kbd_max_brightness: Option<u64>,
+    knobs: Vec<KnobStatus>,
+}
+
+/// Result of a single hardware control write (or `--dry-run` preview).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CtlActionReport {
+    knob: str,
+    path: str,
+    previous: Option<str>,
+    requested: str,
+    actual: Option<str>,
+    dry_run: bool,
+    verified: bool,
+    cpus_updated: u64,
+    target_paths: Vec<str>,
+    note: str,
+}
+
+@derive(Copy)
+struct WriteAccess {
+    writable: bool,
+    needs_root: bool,
+}
+
+fn check_write_access(path: str) -> WriteAccess needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+        std.sys.Fs.close_quiet(move fd)
+        WriteAccess { writable: true, needs_root: false }
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .Denied => WriteAccess { writable: false, needs_root: true },
+            .NotFound
+            | .Exists
+            | .NotDir
+            | .IsDir
+            | .Invalid
+            | .Other { .. }
+            | .NotEmpty
+            | .TimedOut
+            | .BrokenPipe
+            | .UnexpectedEof
+            | .WouldBlock => WriteAccess { writable: false, needs_root: false },
+        },
+    }
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && is_ascii_ws(text.byte(i)) {
+            i = i + 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(text.byte(i)) {
+            i = i + 1
+        }
+        if i > start {
+            out.push(text[start..i].clone())
+        }
+    }
+    out
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn parse_cpu_index(name: str) -> Option<u64> {
+    if !name.starts_with("cpu") || name.len() <= 3u64 {
+        return Option.None
+    }
+    let suffix = name[3u64..name.len()]
+    if !is_ascii_digits(suffix) {
+        return Option.None
+    }
+    try {
+        Option.Some(std.num.parse_u64(suffix)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+struct CpuEppTarget {
+    cpu: u64,
+    path: str,
+}
+
+fn cmp_cpu_target(a: CpuEppTarget, b: CpuEppTarget) -> std.Ordering {
+    if a.cpu < b.cpu {
+        std.Ordering.Less
+    } else if a.cpu > b.cpu {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn discover_cpu_epp_targets(root: str) -> Vec<CpuEppTarget> needs { std.sys.Fs } fails { CtlError } {
+    let cpu_dir = join_root(root, cpu_dir_rel())
+    let entries = try {
+        prana.sysfs.list_dir(cpu_dir)?
+    } catch {
+        e => fail map_sysfs_error(e),
+    }
+    let targets: Vec<CpuEppTarget> = []
+    for entry in entries {
+        match parse_cpu_index(entry.name) {
+            .Some(idx) => {
+                let epp_path = std.path.join_in(
+                    std.path.PathFlavor.Posix,
+                    std.path.join_in(std.path.PathFlavor.Posix, cpu_dir, entry.name),
+                    "cpufreq/energy_performance_preference",
+                )
+                let include = try {
+                    prana.sysfs.exists(epp_path)?
+                } catch {
+                    prana.sysfs.SysfsError.NeedsRoot { .. } => true,
+                    prana.sysfs.SysfsError.Missing { .. } => false,
+                    e => fail map_sysfs_error(e),
+                }
+                if include {
+                    targets.push(CpuEppTarget { cpu: idx, path: epp_path })
+                }
+            }
+            .None => {}
+        }
+    }
+    targets.sort_by(cmp_cpu_target)
+    targets
+}
+
+fn read_opt_trimmed(path: str) -> (Option<str>, str, bool) needs { std.sys.Fs } {
+    try {
+        (Option.Some(prana.sysfs.read_trimmed(path)?), "ok", false)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => (Option.None, "missing", false),
+        prana.sysfs.SysfsError.NeedsRoot { .. } => (Option.None, "needs_root", true),
+        prana.sysfs.SysfsError.Malformed { .. } => (Option.None, "malformed", false),
+        prana.sysfs.SysfsError.Io { .. } => (Option.None, "error", false),
+    }
+}
+
+fn read_opt_choices(path: str) -> Vec<str> needs { std.sys.Fs } {
+    try {
+        split_ws(prana.sysfs.read_trimmed(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => [],
+    }
+}
+
+fn parse_opt_bool_01(val: Option<str>) -> Option<bool> {
+    match val {
+        .Some(s) => match s {
+            "0" => Option.Some(false),
+            "1" => Option.Some(true),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn parse_opt_u64(val: Option<str>) -> Option<u64> {
+    match val {
+        .Some(s) => {
+            if !is_ascii_digits(s) {
+                return Option.None
+            }
+            try {
+                Option.Some(std.num.parse_u64(s)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+fn probe_bool_knob(root: str, name: str, attr: str, mut knobs: Vec<KnobStatus>) -> Option<bool> needs { std.sys.Fs } {
+    let path = join_root(root, "${ideapad_dir_rel()}/$attr")
+    let (val, read_status, read_needs_root) = read_opt_trimmed(path)
+    let access = if read_status == "missing" {
+        WriteAccess { writable: false, needs_root: false }
+    } else {
+        check_write_access(path)
+    }
+    let parsed = parse_opt_bool_01(val)
+    let status = if read_status == "ok" && parsed.is_none() { "malformed" } else { read_status }
+    knobs.push(KnobStatus {
+        name: name.clone(),
+        path,
+        value: val,
+        status,
+        writable: access.writable,
+        needs_root: read_needs_root || access.needs_root,
+    })
+    parsed
+}
+
+/// Probes all control knobs under `root` read-only (never writes or truncates).
+pub fn probe_status_at(root: str) -> CtlStatusReport needs { std.sys.Fs } {
+    let dmi = prana.hw.dmi.probe_at(root)
+    let knobs: Vec<KnobStatus> = []
+
+    let conservation_mode = probe_bool_knob(root, "conservation_mode", "conservation_mode", mut knobs)
+    let camera_power = probe_bool_knob(root, "camera_power", "camera_power", mut knobs)
+    let fn_lock = probe_bool_knob(root, "fn_lock", "fn_lock", mut knobs)
+    let usb_charging = probe_bool_knob(root, "usb_charging", "usb_charging", mut knobs)
+
+    let profile_path = join_root(root, platform_profile_rel())
+    let (platform_profile, prof_status, prof_read_root) = read_opt_trimmed(profile_path)
+    let prof_access = if prof_status == "missing" {
+        WriteAccess { writable: false, needs_root: false }
+    } else {
+        check_write_access(profile_path)
+    }
+    let profile_choices = read_opt_choices(join_root(root, platform_profile_choices_rel()))
+    knobs.push(KnobStatus {
+        name: "platform_profile",
+        path: profile_path,
+        value: platform_profile.clone(),
+        status: prof_status,
+        writable: prof_access.writable,
+        needs_root: prof_read_root || prof_access.needs_root,
+    })
+
+    let kbd_path = join_root(root, kbd_brightness_rel())
+    let (kbd_raw, kbd_status_raw, kbd_read_root) = read_opt_trimmed(kbd_path)
+    let kbd_brightness = parse_opt_u64(kbd_raw)
+    let kbd_status = if kbd_status_raw == "ok" && kbd_brightness.is_none() { "malformed" } else { kbd_status_raw.clone() }
+    let kbd_access = if kbd_status_raw == "missing" {
+        WriteAccess { writable: false, needs_root: false }
+    } else {
+        check_write_access(kbd_path)
+    }
+    let (kbd_max_raw, _, _) = read_opt_trimmed(join_root(root, kbd_max_brightness_rel()))
+    let kbd_max_brightness = parse_opt_u64(kbd_max_raw)
+    knobs.push(KnobStatus {
+        name: "kbd_backlight",
+        path: kbd_path,
+        value: kbd_raw,
+        status: kbd_status,
+        writable: kbd_access.writable,
+        needs_root: kbd_read_root || kbd_access.needs_root,
+    })
+
+    let cpu_dir = join_root(root, cpu_dir_rel())
+    let epp_choices = read_opt_choices(join_root(root, epp_choices_rel()))
+    let epp_values: Vec<CpuEppValue> = []
+    let cpu_count: u64 = 0
+    let epp_all_writable = true
+    let epp_any_needs_root = false
+    let epp_any_error = false
+    let epp_summary = "missing"
+    let epp_first = ""
+    let epp_mixed = false
+
+    let targets: Vec<CpuEppTarget> = try {
+        discover_cpu_epp_targets(root)?
+    } catch {
+        CtlError.NeedsRoot { .. } => {
+            epp_any_needs_root = true
+            []
+        }
+        CtlError.Missing { .. } => [],
+        CtlError.NotTargetModel { .. }
+        | CtlError.InvalidValue { .. }
+        | CtlError.OutOfRange { .. }
+        | CtlError.Malformed { .. }
+        | CtlError.Io { .. }
+        | CtlError.VerifyMismatch { .. }
+        | CtlError.NoCpusFound { .. } => {
+            epp_any_error = true
+            []
+        }
+    }
+
+    if !targets.is_empty() {
+        for t in targets {
+            cpu_count = cpu_count + 1
+            let (val_opt, st, r_root) = read_opt_trimmed(t.path)
+            let acc = if st == "missing" {
+                WriteAccess { writable: false, needs_root: false }
+            } else {
+                check_write_access(t.path)
+            }
+            if !acc.writable {
+                epp_all_writable = false
+            }
+            if r_root || acc.needs_root {
+                epp_any_needs_root = true
+            }
+            if st != "ok" && st != "needs_root" {
+                epp_any_error = true
+            }
+            match val_opt {
+                .Some(v) => {
+                    if epp_values.is_empty() {
+                        epp_first = v.clone()
+                    } else if v != epp_first {
+                        epp_mixed = true
+                    }
+                    epp_values.push(CpuEppValue { cpu: t.cpu, value: v })
+                }
+                .None => {}
+            }
+        }
+        epp_summary = if epp_values.is_empty() {
+            if epp_any_needs_root {
+                "needs_root"
+            } else if epp_any_error {
+                "error"
+            } else {
+                "missing"
+            }
+        } else if epp_mixed {
+            "mixed"
+        } else {
+            epp_first.clone()
+        }
+    } else if epp_any_needs_root {
+        epp_summary = "needs_root"
+        epp_all_writable = false
+    } else if epp_any_error {
+        epp_summary = "error"
+        epp_all_writable = false
+    } else {
+        epp_all_writable = false
+    }
+
+    let epp_status = if !epp_values.is_empty() {
+        "ok"
+    } else if epp_any_needs_root {
+        "needs_root"
+    } else if epp_any_error {
+        "error"
+    } else {
+        "missing"
+    }
+    let epp_val_opt: Option<str> = if epp_values.is_empty() { Option.None } else { Option.Some(epp_summary.clone()) }
+    knobs.push(KnobStatus {
+        name: "cpu_epp",
+        path: "$cpu_dir/cpu*/cpufreq/energy_performance_preference",
+        value: epp_val_opt,
+        status: epp_status,
+        writable: cpu_count > 0 && epp_all_writable,
+        needs_root: epp_any_needs_root,
+    })
+
+    CtlStatusReport {
+        is_target_model: dmi.is_target_model,
+        dmi_vendor: dmi.sys_vendor,
+        dmi_product_name: dmi.product_name,
+        conservation_mode,
+        camera_power,
+        fn_lock,
+        usb_charging,
+        platform_profile,
+        profile_choices,
+        cpu_count,
+        epp_summary,
+        epp_values,
+        epp_choices,
+        kbd_brightness,
+        kbd_max_brightness,
+        knobs,
+    }
+}
+
+/// Probes all control knobs on the live system (`/`).
+pub fn probe_status() -> CtlStatusReport needs { std.sys.Fs } {
+    probe_status_at("/")
+}
+
+fn ensure_target_model(root: str, force: bool) needs { std.sys.Fs } fails { CtlError } {
+    if force {
+        return
+    }
+    let dmi = prana.hw.dmi.probe_at(root)
+    if !dmi.is_target_model {
+        fail CtlError.NotTargetModel {
+            vendor: dmi.sys_vendor,
+            product: dmi.product_name,
+        }
+    }
+}
+
+fn read_sysfs_for_ctl(path: str) -> str needs { std.sys.Fs } fails { CtlError } {
+    try {
+        prana.sysfs.read_trimmed(path)?
+    } catch {
+        e => fail map_sysfs_error(e),
+    }
+}
+
+fn write_sysfs_for_ctl(path: str, value: str) needs { std.sys.Fs } fails { CtlError } {
+    try {
+        prana.sysfs.write_sysfs(path, value)?
+    } catch {
+        e => fail map_sysfs_error(e),
+    }
+}
+
+fn set_bool_knob(req: BoolCtlReq, knob: str, attr: str) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    ensure_target_model(req.root, req.force)?
+    let path = join_root(req.root, "${ideapad_dir_rel()}/$attr")
+    let previous = read_sysfs_for_ctl(path)?
+    let requested = if req.value { "1" } else { "0" }
+    let target_paths: Vec<str> = [path.clone()]
+    if req.dry_run {
+        return CtlActionReport {
+            knob: knob.clone(),
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.None,
+            dry_run: true,
+            verified: false,
+            cpus_updated: 0,
+            target_paths,
+            note: "dry run: would write '$requested'",
+        }
+    }
+    write_sysfs_for_ctl(path, requested)?
+    let actual = read_sysfs_for_ctl(path)?
+    if actual != requested {
+        fail CtlError.VerifyMismatch {
+            path,
+            expected: requested,
+            actual,
+        }
+    }
+    CtlActionReport {
+        knob: knob.clone(),
+        path,
+        previous: Option.Some(previous),
+        requested,
+        actual: Option.Some(actual),
+        dry_run: false,
+        verified: true,
+        cpus_updated: 0,
+        target_paths,
+        note: "updated and verified",
+    }
+}
+
+/// Enables or disables battery conservation mode (`VPC2004:00/conservation_mode`).
+pub fn set_conservation(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    set_bool_knob(req, "conservation_mode", "conservation_mode")?
+}
+
+/// Enables or disables camera power (`VPC2004:00/camera_power`).
+pub fn set_camera(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    set_bool_knob(req, "camera_power", "camera_power")?
+}
+
+/// Enables or disables Fn-lock (`VPC2004:00/fn_lock`).
+pub fn set_fn_lock(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    set_bool_knob(req, "fn_lock", "fn_lock")?
+}
+
+/// Enables or disables always-on USB charging (`VPC2004:00/usb_charging`).
+pub fn set_usb_charging(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    set_bool_knob(req, "usb_charging", "usb_charging")?
+}
+
+/// Sets `/sys/firmware/acpi/platform_profile` after validating against `platform_profile_choices`.
+pub fn set_profile(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    ensure_target_model(req.root, req.force)?
+    let choices_path = join_root(req.root, platform_profile_choices_rel())
+    let choices_raw = read_sysfs_for_ctl(choices_path)?
+    let choices = split_ws(choices_raw)
+    let wanted = req.value.trim()
+    if wanted.is_empty() || !choices.contains(wanted) {
+        fail CtlError.InvalidValue {
+            knob: "platform_profile",
+            value: wanted,
+            allowed: std.text.join(choices, " "),
+        }
+    }
+    let path = join_root(req.root, platform_profile_rel())
+    let previous = read_sysfs_for_ctl(path)?
+    let target_paths: Vec<str> = [path.clone()]
+    if req.dry_run {
+        return CtlActionReport {
+            knob: "platform_profile",
+            path,
+            previous: Option.Some(previous),
+            requested: wanted,
+            actual: Option.None,
+            dry_run: true,
+            verified: false,
+            cpus_updated: 0,
+            target_paths,
+            note: "dry run: would write '$wanted'",
+        }
+    }
+    write_sysfs_for_ctl(path, wanted)?
+    let actual = read_sysfs_for_ctl(path)?
+    if actual != wanted {
+        fail CtlError.VerifyMismatch {
+            path,
+            expected: wanted,
+            actual,
+        }
+    }
+    CtlActionReport {
+        knob: "platform_profile",
+        path,
+        previous: Option.Some(previous),
+        requested: wanted,
+        actual: Option.Some(actual),
+        dry_run: false,
+        verified: true,
+        cpus_updated: 0,
+        target_paths,
+        note: "updated and verified",
+    }
+}
+
+fn is_valid_epp_numeric(s: str) -> bool {
+    if !is_ascii_digits(s) {
+        return false
+    }
+    try {
+        std.num.parse_u64(s)? <= 255u64
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false,
+    }
+}
+
+/// Sets `energy_performance_preference` on all `cpu[0-9]*` policies sorted numerically.
+/// Accepts either a value listed in `cpu0/cpufreq/energy_performance_available_preferences`
+/// or a decimal integer in `0..=255`.
+pub fn set_epp(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    ensure_target_model(req.root, req.force)?
+    let cpu_dir = join_root(req.root, cpu_dir_rel())
+    let targets = discover_cpu_epp_targets(req.root)?
+    if targets.is_empty() {
+        fail CtlError.NoCpusFound { path: cpu_dir }
+    }
+
+    let wanted = req.value.trim()
+    let numeric_ok = is_valid_epp_numeric(wanted)
+    let choices: Vec<str> = if numeric_ok {
+        read_opt_choices(join_root(req.root, epp_choices_rel()))
+    } else {
+        let raw = read_sysfs_for_ctl(join_root(req.root, epp_choices_rel()))?
+        split_ws(raw)
+    }
+    if !numeric_ok && (wanted.is_empty() || !choices.contains(wanted)) {
+        let allowed_list = std.text.join(choices, " ")
+        fail CtlError.InvalidValue {
+            knob: "cpu_epp",
+            value: wanted,
+            allowed: "$allowed_list or 0..=255",
+        }
+    }
+
+    let target_paths: Vec<str> = []
+    let prev_first = ""
+    let prev_mixed = false
+    for t in targets {
+        target_paths.push(t.path.clone())
+        let cur = read_sysfs_for_ctl(t.path)?
+        if prev_first.is_empty() {
+            prev_first = cur
+        } else if cur != prev_first {
+            prev_mixed = true
+        }
+    }
+    let previous = if prev_mixed { "mixed" } else { prev_first }
+    let summary_path = "$cpu_dir/cpu*/cpufreq/energy_performance_preference"
+
+    if req.dry_run {
+        return CtlActionReport {
+            knob: "cpu_epp",
+            path: summary_path,
+            previous: Option.Some(previous),
+            requested: wanted,
+            actual: Option.None,
+            dry_run: true,
+            verified: false,
+            cpus_updated: 0,
+            target_paths,
+            note: "dry run: would write '$wanted' to ${targets.len()} CPUs",
+        }
+    }
+
+    let updated: u64 = 0
+    for t in targets {
+        write_sysfs_for_ctl(t.path, wanted)?
+        let actual = read_sysfs_for_ctl(t.path)?
+        if actual != wanted {
+            fail CtlError.VerifyMismatch {
+                path: t.path.clone(),
+                expected: wanted.clone(),
+                actual,
+            }
+        }
+        updated = updated + 1
+    }
+
+    CtlActionReport {
+        knob: "cpu_epp",
+        path: summary_path,
+        previous: Option.Some(previous),
+        requested: wanted.clone(),
+        actual: Option.Some(wanted),
+        dry_run: false,
+        verified: true,
+        cpus_updated: updated,
+        target_paths,
+        note: "updated and verified $updated CPUs",
+    }
+}
+
+/// Sets keyboard backlight brightness (`0..=max_brightness`).
+pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    ensure_target_model(req.root, req.force)?
+    let max_path = join_root(req.root, kbd_max_brightness_rel())
+    let max_b = try {
+        prana.sysfs.read_u64(max_path)?
+    } catch {
+        e => fail map_sysfs_error(e),
+    }
+    if req.value > max_b {
+        fail CtlError.OutOfRange {
+            knob: "kbd_backlight",
+            value: req.value,
+            max: max_b,
+        }
+    }
+    let path = join_root(req.root, kbd_brightness_rel())
+    let previous = read_sysfs_for_ctl(path)?
+    let requested = "${req.value}"
+    let target_paths: Vec<str> = [path.clone()]
+    if req.dry_run {
+        return CtlActionReport {
+            knob: "kbd_backlight",
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.None,
+            dry_run: true,
+            verified: false,
+            cpus_updated: 0,
+            target_paths,
+            note: "dry run: would write '$requested' (max $max_b)",
+        }
+    }
+    write_sysfs_for_ctl(path, requested)?
+    let actual_u64 = try {
+        prana.sysfs.read_u64(path)?
+    } catch {
+        e => fail map_sysfs_error(e),
+    }
+    let actual = "$actual_u64"
+    if actual_u64 != req.value {
+        fail CtlError.VerifyMismatch {
+            path,
+            expected: requested,
+            actual,
+        }
+    }
+    CtlActionReport {
+        knob: "kbd_backlight",
+        path,
+        previous: Option.Some(previous),
+        requested,
+        actual: Option.Some(actual),
+        dry_run: false,
+        verified: true,
+        cpus_updated: 0,
+        target_paths,
+        note: "updated and verified",
+    }
+}
+
+/// Emits the minimal `90-prana-yoga-83dn.rules` file granting group `wheel`
+/// mode `0664` ONLY on the Yoga Pro 9 16IMH9 sysfs attributes managed by `prana`.
+/// Uses `chgrp`/`chmod` because udev `GROUP=`/`MODE=` only affect `/dev` nodes.
+pub fn udev_rules_text() -> str {
+    "# /etc/udev/rules.d/90-prana-yoga-83dn.rules\n# Minimal privilege boundary for prana on Lenovo Yoga Pro 9 16IMH9 (LENOVO / 83DN).\n# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\nACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"VPC2004:00\", DRIVER==\"ideapad_acpi\", RUN+=\"/usr/bin/chgrp wheel /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\", RUN+=\"/usr/bin/chmod 0664 /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\"\n\n# ACPI platform profile\nACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"ideapad-laptop\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\nACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"platform::kbd_backlight\", TEST==\"/sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chgrp wheel /sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chmod 0664 /sys/class/leds/platform::kbd_backlight/brightness\"\n\n# CPU energy_performance_preference (all cpu[0-9]* policies)\nACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n"
+}
