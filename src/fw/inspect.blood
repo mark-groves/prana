@@ -43,6 +43,11 @@ pub struct PreflightCheck {
     hint: str,
 }
 
+/// Loaded firmware image paired with its read-only inspection report.
+pub struct LoadedFirmware {
+    report: InspectReport,
+    payload_bytes: Vec<u8>,
+}
 /// Unified read-only inspection report for `.exe` (7z-SFX), `.cab`, `.fd`, or `.cap` firmware files.
 @derive(std.Eq, std.Show, std.Json)
 pub struct InspectReport {
@@ -496,6 +501,7 @@ fn eval_capsule_checks(
 fn eval_insyde_checks(
     fd: prana.fw.insyde.InsydeFdInfo,
     dmi: prana.hw.dmi.DmiReport,
+    esrt: prana.hw.esrt.EsrtReport,
     mut checks: Vec<PreflightCheck>,
 ) {
     if fd.has_authenticode_table {
@@ -559,11 +565,110 @@ fn eval_insyde_checks(
         }
     }
 
+    if fd.bvdt is .Some(bv) {
+        match (bv.esrt_fw_class, bv.esrt_fw_version) {
+            (.Some(fw_class), .Some(cand_ver)) => {
+                let esrt_denied = esrt.status == "needs_root"
+                    || (esrt.entry_count > 0u64 && esrt.readable_count == 0u64 && esrt.needs_root_count > 0u64)
+                if esrt_denied {
+                    add_check(mut checks, CheckSpec {
+                        severity: "needs_root",
+                        name: "esrt_match",
+                        detail: "ESRT entries require root to match Insyde $$ESRT fw_class $fw_class",
+                        hint: "Run with sudo to match $$ESRT fw_class and fw_version against ESRT",
+                    })
+                } else if esrt.status == "missing" || esrt.status == "error" {
+                    add_check(mut checks, CheckSpec {
+                        severity: "fail",
+                        name: "esrt_match",
+                        detail: "ESRT table unavailable (status=${esrt.status})",
+                        hint: "Cannot validate Insyde $$ESRT fw_class without ESRT",
+                    })
+                } else {
+                    match find_esrt_by_guid(esrt, fw_class) {
+                        .Some(entry) => {
+                            add_check(mut checks, CheckSpec {
+                                severity: "ok",
+                                name: "esrt_match",
+                                detail: "Insyde $$ESRT fw_class $fw_class matches ESRT ${entry.name}",
+                            })
+                            match entry.fw_version {
+                                .Some(cur) => {
+                                    let cand_u64 = cand_ver.to_u64()
+                                    if cand_u64 <= cur {
+                                        add_check(mut checks, CheckSpec {
+                                            severity: "fail",
+                                            name: "esrt_version",
+                                            detail: "Insyde $$ESRT fw_version $cand_u64 is not newer than ESRT $cur (${entry.name})",
+                                            hint: "Refusing same-version or downgrade image",
+                                        })
+                                    } else if entry.lowest_supported_fw_version is .Some(lsv) {
+                                        if cand_u64 < lsv {
+                                            add_check(mut checks, CheckSpec {
+                                                severity: "fail",
+                                                name: "esrt_version",
+                                                detail: "Insyde $$ESRT fw_version $cand_u64 is below lowest_supported_fw_version $lsv (${entry.name})",
+                                            })
+                                        } else {
+                                            add_check(mut checks, CheckSpec {
+                                                severity: "ok",
+                                                name: "esrt_version",
+                                                detail: "ESRT ${entry.name} ($fw_class) upgrade $cur -> $cand_u64 (>= min $lsv)",
+                                            })
+                                        }
+                                    } else {
+                                        add_check(mut checks, CheckSpec {
+                                            severity: "ok",
+                                            name: "esrt_version",
+                                            detail: "ESRT ${entry.name} ($fw_class) upgrade $cur -> $cand_u64",
+                                        })
+                                    }
+                                }
+                                .None => {
+                                    if entry.status == "needs_root" {
+                                        add_check(mut checks, CheckSpec {
+                                            severity: "needs_root",
+                                            name: "esrt_version",
+                                            detail: "ESRT entry ${entry.name} ($fw_class) requires root to read fw_version",
+                                        })
+                                    } else {
+                                        add_check(mut checks, CheckSpec {
+                                            severity: "fail",
+                                            name: "esrt_version",
+                                            detail: "ESRT entry ${entry.name} ($fw_class) is missing fw_version",
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            if esrt.needs_root_count > 0u64 {
+                                add_check(mut checks, CheckSpec {
+                                    severity: "needs_root",
+                                    name: "esrt_match",
+                                    detail: "Some ESRT entries require root; cannot confirm absence of $fw_class",
+                                })
+                            } else {
+                                add_check(mut checks, CheckSpec {
+                                    severity: "fail",
+                                    name: "esrt_match",
+                                    detail: "No ESRT entry matches Insyde $$ESRT fw_class $fw_class",
+                                    hint: "Do not stage firmware for an unmatched firmware class GUID",
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     add_check(mut checks, CheckSpec {
         severity: "warn",
         name: "staging_format",
-        detail: "Insyde isFlashApp PE image is not a raw EFI_CAPSULE_HEADER",
-        hint: "Run 'sudo prana esrt' so we can verify the SystemFirmware fw_class GUID before designing capsule wrapping/staging",
+        detail: "Insyde isFlashApp PE image requires EFI_CAPSULE_HEADER wrapping for Capsule-on-Disk",
+        hint: "prana fw stage wraps this image automatically after ESRT fw_class and version match",
     })
 }
 
@@ -664,8 +769,8 @@ fn compute_verdict(checks: Vec<PreflightCheck>) -> str {
 }
 
 /// Inspects a local firmware file (`.exe` 7z-SFX, `.cab`, `.fd`, or `.cap`) read-only
-/// against the system snapshot under `sysroot`.
-pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
+/// against the system snapshot under `sysroot` and returns both the report and extracted payload bytes.
+pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
     std.sys.Fs,
     prana.fw.transport.Transport,
     ArchiveExtractor,
@@ -686,6 +791,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
         }
     }
     let raw = prana.sysfs.read_bytes(path)?
+    let raw_len = raw.len()
     let sha256 = prana.fw.transport.Transport.sha256_file(path)?
     let root = if sysroot.is_empty() { "/" } else { sysroot }
 
@@ -695,6 +801,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
     let uefi_capsule: Option<prana.fw.capsule.UefiCapsuleInfo> = .None
     let insyde_fd: Option<prana.fw.insyde.InsydeFdInfo> = .None
     let platform_ini: Option<prana.fw.insyde.PlatformIniSummary> = .None
+    let payload_bytes: Vec<u8> = []
 
     let bytes = raw.view_of()
     let is_cab = bytes.len() >= 4u64
@@ -717,6 +824,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
                 detected_format = "cab_uefi_capsule"
                 container_note = "CAB member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
                 uefi_capsule = .Some(parsed)
+                payload_bytes = move cap_m.bytes
             }
             .None => match find_member_by_ext(members, ".fd") {
                 .Some(fd_m) => {
@@ -728,6 +836,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
                     detected_format = "cab_insyde_fd"
                     container_note = "CAB member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
                     insyde_fd = .Some(parsed)
+                    payload_bytes = move fd_m.bytes
                 }
                 .None => fail ArchiveError.ExtractFailed { detail: "CAB archive contains no .cap or .fd member" },
             },
@@ -749,6 +858,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
                         detected_format = "sfx7z_uefi_capsule"
                         container_note = "7z-SFX member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
                         uefi_capsule = .Some(parsed)
+                        payload_bytes = move cap_m.bytes
                     }
                     .None => match find_member_by_ext(members, ".fd") {
                         .Some(fd_m) => {
@@ -760,6 +870,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
                             detected_format = "sfx7z_insyde_fd"
                             container_note = "7z-SFX member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
                             insyde_fd = .Some(parsed)
+                            payload_bytes = move fd_m.bytes
                         }
                         .None => fail ArchiveError.ExtractFailed { detail: "7z-SFX archive contains no .cap or .fd member" },
                     },
@@ -774,6 +885,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
                 detected_format = "insyde_fd"
                 container_note = "Direct Insyde PE32+ SecureFlash image"
                 insyde_fd = .Some(parsed)
+                payload_bytes = move raw
             }
         }
     } else {
@@ -785,6 +897,7 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
         detected_format = "uefi_capsule"
         container_note = "Direct UEFI capsule file"
         uefi_capsule = .Some(parsed)
+        payload_bytes = move raw
     }
 
     let dmi = prana.hw.dmi.probe_at(root)
@@ -798,22 +911,39 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
         eval_capsule_checks(cap, esrt, mut preflight)
     }
     if insyde_fd is .Some(fd) {
-        eval_insyde_checks(fd, dmi, mut preflight)
+        eval_insyde_checks(fd, dmi, esrt, mut preflight)
     }
     eval_efivars_and_power(efivars, power, platform_ini, mut preflight)
     let verdict = compute_verdict(preflight)
 
-    InspectReport {
-        path: path.clone(),
-        file_size: raw.len(),
-        sha256,
-        detected_format,
-        container_note,
-        sfx_7z,
-        uefi_capsule,
-        insyde_fd,
-        platform_ini,
-        preflight,
-        verdict,
+    LoadedFirmware {
+        report: InspectReport {
+            path: path.clone(),
+            file_size: raw_len,
+            sha256,
+            detected_format,
+            container_note,
+            sfx_7z,
+            uefi_capsule,
+            insyde_fd,
+            platform_ini,
+            preflight,
+            verdict,
+        },
+        payload_bytes,
     }
+}
+
+/// Inspects a local firmware file (`.exe` 7z-SFX, `.cab`, `.fd`, or `.cap`) read-only
+/// against the system snapshot under `sysroot`.
+pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    ArchiveExtractor,
+} fails {
+    prana.sysfs.SysfsError,
+    prana.fw.transport.TransportError,
+    ArchiveError,
+} {
+    inspect_and_load_file(path, sysroot)?.report
 }

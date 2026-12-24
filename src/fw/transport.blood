@@ -3,6 +3,7 @@ namespace prana.fw.transport
 pub const LENOVO_DOWNLOAD_PREFIX: str = "https://download.lenovo.com/"
 pub const MAX_TEXT_DOWNLOAD_BYTES: u64 = 2097152u64
 pub const CURL_TIMEOUT_NS: u64 = 25000000000u64
+pub const FILE_CURL_TIMEOUT_NS: u64 = 125000000000u64
 pub const HASH_TIMEOUT_NS: u64 = 30000000000u64
 
 /// Typed error for firmware transport and external SHA-256 verification.
@@ -116,11 +117,20 @@ pub struct VerifiedFetch {
     expected_sha256: str,
 }
 
+/// Request parameters for verified binary file download into `dest_path`.
+pub struct VerifiedDownload {
+    url: str,
+    dest_path: str,
+    expected_sha256: str,
+    max_bytes: u64,
+}
+
 /// Capability service for HTTPS fetches and host-tool SHA-256 hashing.
 /// Keeps unaudited Blood TLS and crypto completely out of firmware code paths.
 pub service Transport {
     fn fetch_text(url: str) -> str fails { TransportError };
     fn fetch_verified_text(req: VerifiedFetch) -> str fails { TransportError };
+    fn download_verified_file(req: VerifiedDownload) -> u64 fails { TransportError };
     fn sha256_file(path: str) -> str fails { TransportError };
 }
 
@@ -169,6 +179,38 @@ fn make_curl_args(url: str, out_file: Option<str>) -> Vec<str> {
     args
 }
 
+fn make_file_curl_args(req: VerifiedDownload, out_file: str) -> Vec<str> {
+    [
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        "${req.max_bytes}",
+        "-fsSL",
+        "-o",
+        out_file.clone(),
+        "--",
+        req.url.clone(),
+    ]
+}
+
+fn run_sha256sum(path: str) -> str needs { std.sys.Process } fails { TransportError } {
+    let cmd = std.sys.command("sha256sum")
+    cmd.args = ["--", path.clone()]
+    cmd.timeout_ns = HASH_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail TransportError.CommandFailed { program: "sha256sum", detail: e.path.clone() },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => parse_sha256sum_output(out.stdout)?,
+        _ => fail format_exit_failure("sha256sum", out),
+    }
+}
+
 /// Live `Transport` implementation backed by host `curl` and `sha256sum`.
 pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
     fn fetch_text(url: str) -> str fails { TransportError } {
@@ -188,18 +230,7 @@ pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
     }
 
     fn sha256_file(path: str) -> str fails { TransportError } {
-        let cmd = std.sys.command("sha256sum")
-        cmd.args = ["--", path.clone()]
-        cmd.timeout_ns = HASH_TIMEOUT_NS
-        let out = try {
-            std.sys.Process.run_status(cmd)?
-        } catch {
-            e => fail TransportError.CommandFailed { program: "sha256sum", detail: e.path.clone() },
-        }
-        match out.status {
-            .Code { code } if code == 0u8 && !out.timed_out => parse_sha256sum_output(out.stdout)?,
-            _ => fail format_exit_failure("sha256sum", out),
-        }
+        run_sha256sum(path)?
     }
 
     fn fetch_verified_text(req: VerifiedFetch) -> str fails { TransportError } {
@@ -234,18 +265,7 @@ pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
             .Code { code } if code == 0u8 && !out.timed_out => {}
             _ => fail format_exit_failure("curl", out),
         }
-        let hash_cmd = std.sys.command("sha256sum")
-        hash_cmd.args = ["--", tmp_file.clone()]
-        hash_cmd.timeout_ns = HASH_TIMEOUT_NS
-        let hash_out = try {
-            std.sys.Process.run_status(hash_cmd)?
-        } catch {
-            e => fail TransportError.CommandFailed { program: "sha256sum", detail: e.path.clone() },
-        }
-        let actual = match hash_out.status {
-            .Code { code } if code == 0u8 && !hash_out.timed_out => parse_sha256sum_output(hash_out.stdout)?,
-            _ => fail format_exit_failure("sha256sum", hash_out),
-        }
+        let actual = run_sha256sum(tmp_file)?
         if actual != expected {
             fail TransportError.ChecksumMismatch { expected, actual }
         }
@@ -255,5 +275,107 @@ pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
             std.sys.IoError { path, .. } => fail TransportError.Io { detail: "read $path" },
             std.Malformed { at } => fail TransportError.Io { detail: "invalid UTF-8 at byte $at" },
         }
+    }
+
+    fn download_verified_file(req: VerifiedDownload) -> u64 fails { TransportError } {
+        validate_lenovo_url(req.url)?
+        let expected = normalize_sha256_hex(req.expected_sha256)?
+        if req.dest_path.trim().is_empty() {
+            fail TransportError.Io { detail: "destination path must not be empty" }
+        }
+        if req.max_bytes == 0u64 {
+            fail TransportError.Io { detail: "max_bytes must be > 0" }
+        }
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent_in(std.path.PathFlavor.Posix, req.dest_path)?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        match parent_opt {
+            .Some(parent) if !parent.is_empty() && parent != "." => {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    e => fail TransportError.Io { detail: "create dir ${e.path}" },
+                }
+            }
+            _ => {}
+        }
+
+        let exists = try {
+            std.sys.Fs.exists(req.dest_path)?
+        } catch {
+            e => fail TransportError.Io { detail: "stat ${e.path}" },
+        }
+        if exists {
+            let st = try {
+                std.sys.Fs.stat(req.dest_path)?
+            } catch {
+                e => fail TransportError.Io { detail: "stat ${e.path}" },
+            }
+            if st.kind != std.sys.FileKind.File {
+                fail TransportError.Io { detail: "destination is not a regular file: ${req.dest_path}" }
+            }
+            if st.len <= req.max_bytes {
+                let existing_hash = run_sha256sum(req.dest_path)?
+                if existing_hash == expected {
+                    return st.len
+                }
+            }
+        }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-dl")
+        let tmp_name = ".prana-tmp-$pid-$nonce"
+        let tmp_path = match parent_opt {
+            .Some(parent) if !parent.is_empty() && parent != "." => {
+                std.path.join_in(std.path.PathFlavor.Posix, parent, tmp_name)
+            }
+            _ => tmp_name,
+        }
+        let committed = false
+        defer {
+            if !committed {
+                let removed = try {
+                    std.sys.Fs.remove(tmp_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = removed
+            }
+        }
+
+        let cmd = std.sys.command("curl")
+        cmd.args = make_file_curl_args(req, tmp_path)
+        cmd.timeout_ns = FILE_CURL_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {}
+            _ => fail format_exit_failure("curl", out),
+        }
+
+        let dl_stat = try {
+            std.sys.Fs.stat(tmp_path)?
+        } catch {
+            e => fail TransportError.Io { detail: "stat temp file ${e.path}" },
+        }
+        if dl_stat.len > req.max_bytes {
+            fail TransportError.Io { detail: "downloaded ${dl_stat.len} bytes exceeding max_bytes ${req.max_bytes}" }
+        }
+        let actual = run_sha256sum(tmp_path)?
+        if actual != expected {
+            fail TransportError.ChecksumMismatch { expected, actual }
+        }
+        try {
+            std.sys.Fs.rename(tmp_path, req.dest_path)?
+        } catch {
+            e => fail TransportError.Io { detail: "rename temp file to ${req.dest_path} (${e.path})" },
+        }
+        committed = true
+        dl_stat.len
     }
 }
