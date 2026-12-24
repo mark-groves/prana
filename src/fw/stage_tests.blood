@@ -305,3 +305,161 @@ test "stage_firmware blocks on low ESP space, offline AC, low battery, and repor
         assert find_gate(root_req.checks, "esp_space") is .Some(prana.fw.inspect.PreflightCheck { severity: "needs_root", .. })
     }
 }
+
+fn make_fmp_cap_fixture(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fails { prana.sysfs.SysfsError } {
+    let fmp_g = prana.hw.esrt.EfiGuid.parse(prana.fw.capsule.FMP_CAPSULE_GUID)?
+    let type_g = prana.hw.esrt.EfiGuid.parse(type_guid_str)?
+    let pkcs7_g = prana.hw.esrt.EfiGuid.parse(prana.fw.capsule.PKCS7_CERT_GUID)?
+
+    let img = std.bytes.Writer.new()
+    img.push_u64_le(1u64)
+    img.push_u32_le(24u32)
+    img.push_u16_le(prana.fw.capsule.WIN_CERT_REVISION_2)
+    img.push_u16_le(prana.fw.capsule.WIN_CERT_TYPE_EFI_GUID)
+    img.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(pkcs7_g).view_of())
+    img.push_u32_le(prana.fw.capsule.MSS1_SIGNATURE)
+    img.push_u32_le(16u32)
+    img.push_u32_le(fw_ver)
+    img.push_u32_le(lsv)
+    let img_vec = img.into_vec()
+
+    let fmp = std.bytes.Writer.new()
+    fmp.push_u32_le(1u32)
+    fmp.push_u16_le(0u16)
+    fmp.push_u16_le(1u16)
+    fmp.push_u64_le(16u64)
+    fmp.push_u32_le(2u32)
+    fmp.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(type_g).view_of())
+    fmp.push_u8(1u8)
+    fmp.push_u8(0u8)
+    fmp.push_u8(0u8)
+    fmp.push_u8(0u8)
+    fmp.push_u32_le(img_vec.len().to_u32())
+    fmp.push_u32_le(0u32)
+    fmp.push_u64_le(0u64)
+    fmp.push_bytes(img_vec.view_of())
+    let fmp_vec = fmp.into_vec()
+
+    let total = 28u64 + fmp_vec.len()
+    let cap = std.bytes.Writer.with_capacity(total)
+    cap.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fmp_g).view_of())
+    cap.push_u32_le(28u32)
+    cap.push_u32_le(0x00050000u32)
+    cap.push_u32_le(total.to_u32())
+    cap.push_bytes(fmp_vec.view_of())
+    cap.into_vec()
+}
+
+test "stage_firmware accepts and stages valid signed FMP capsules" {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        let cap_bytes = make_fmp_cap_fixture(SYS_FW_GUID, 0x72055035u32, 0x52430000u32)?
+        let cap_len = cap_bytes.len()
+        std.sys.Fs.write("/dl/update.cap", cap_bytes)?
+
+        let dry = stage_firmware(StageRequest {
+            path: "/dl/update.cap",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: false,
+        })?
+        assert dry.verdict == "dry_run_ready"
+        assert find_gate(dry.checks, "esrt_match") is .Some(prana.fw.inspect.PreflightCheck { severity: "ok", .. })
+        assert find_gate(dry.checks, "version") is .Some(prana.fw.inspect.PreflightCheck { severity: "ok", .. })
+        assert dry.capsule_size == .Some(cap_len)
+
+        let live = stage_firmware(StageRequest {
+            path: "/dl/update.cap",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: true,
+        })?
+        assert live.verdict == "staged"
+        assert live.staged
+        assert live.armed
+        assert std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+    }
+}
+
+layer DenyEsrtVerFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with("/esrt/entries/entry3/fw_version") {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "stage_firmware reports needs_root when ESRT entry version requires root and matches uppercase GUIDs" {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry3/fw_class", "BE248459-CAF2-4B09-AF02-69B6A49974C1\n")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        let cap_bytes = make_fmp_cap_fixture(SYS_FW_GUID, 0x72055035u32, 0x52430000u32)?
+        std.sys.Fs.write("/dl/update.cap", cap_bytes)?
+
+        let dry_upper = stage_firmware(StageRequest {
+            path: "/dl/update.cap",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: false,
+        })?
+        assert dry_upper.verdict == "dry_run_ready"
+
+        provide { DenyEsrtVerFs } {
+            let root_all = stage_firmware(StageRequest {
+                path: "/dl/update.cap",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: false,
+            })?
+            assert root_all.verdict == "needs_root"
+            assert find_gate(root_all.checks, "esrt_match") is .Some(prana.fw.inspect.PreflightCheck { severity: "needs_root", .. })
+
+            // Add a second fully readable entry so esrt_match runs and hits the partial needs_root branch on entry3.fw_version.
+            write_mem("/sys/sys/firmware/efi/esrt/fw_resource_count", "2\n")?
+            write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/fw_class", "993bd1ce-03d4-7747-8565-7ebb67b714fe\n")?
+            write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/fw_type", "2\n")?
+            write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/fw_version", "1912950834\n")?
+            write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/lowest_supported_fw_version", "1380122624\n")?
+            write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/capsule_flags", "0x0\n")?
+            write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/last_attempt_version", "1912950834\n")?
+            write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/last_attempt_status", "0\n")?
+
+            let root_res = stage_firmware(StageRequest {
+                path: "/dl/update.cap",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: false,
+            })?
+            assert root_res.verdict == "needs_root"
+            assert find_gate(root_res.checks, "esrt_match") is .Some(prana.fw.inspect.PreflightCheck { severity: "ok", .. })
+            assert find_gate(root_res.checks, "esrt_version") is .Some(prana.fw.inspect.PreflightCheck { severity: "needs_root", .. })
+        }
+    }
+}
+
+test "stage_firmware fails closed on unhardened warnings and missing ESRT version" {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        let cap_bytes = make_fmp_cap_fixture(SYS_FW_GUID, 0x72055035u32, 0x52430000u32)?
+        std.sys.Fs.write("/dl/update.cap", cap_bytes)?
+        std.sys.Fs.remove("/sys/sys/firmware/efi/esrt/entries/entry3/fw_version")?
+        let blocked = stage_firmware(StageRequest {
+            path: "/dl/update.cap",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: false,
+        })?
+        assert blocked.verdict == "blocked"
+        assert compute_stage_verdict([
+            prana.fw.inspect.PreflightCheck { severity: "warn", name: "extra", detail: "unexpected", hint: "" },
+        ], false) == "blocked"
+    }
+}

@@ -249,11 +249,25 @@ fn count_checks_named(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -
     n
 }
 
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
 fn find_esrt_entry(esrt: prana.hw.esrt.EsrtReport, guid: str) -> Option<prana.hw.esrt.EsrtEntry> {
-    let target = guid.trim()
+    let target = to_ascii_lower(guid.trim())
     for e in esrt.entries {
         if e.fw_class is .Some(g) {
-            if g == target {
+            if to_ascii_lower(g.trim()) == target {
                 return .Some(e.clone())
             }
         }
@@ -327,14 +341,30 @@ fn hex_u32(v: u32) -> str {
     b.into_str_lossy()
 }
 
+fn write_new_durable(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { StageError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+}
+
 fn compute_stage_verdict(checks: Vec<prana.fw.inspect.PreflightCheck>, apply: bool) -> str {
     let has_root = false
     for c in checks {
         if c.severity == "fail" {
             return "blocked"
-        }
-        if c.severity == "needs_root" {
+        } else if c.severity == "needs_root" {
             has_root = true
+        } else if c.severity != "ok" {
+            return "blocked"
         }
     }
     if has_root {
@@ -562,7 +592,8 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
             target_path = .Some(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, "prana-$canon.cap"))
         }
         let esrt_match_sev = find_check_sev(checks, "esrt_match")
-        if esrt_match_sev != .Some("needs_root") {
+        let esrt_ver_sev = find_check_sev(checks, "esrt_version")
+        if esrt_match_sev != .Some("needs_root") && esrt_ver_sev != .Some("needs_root") {
             if !cap.is_fmp_capsule {
                 push_gate(mut checks, GateSpec {
                     severity: "fail",
@@ -824,7 +855,8 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
     }
 
     let cap_len = capsule_bytes.len()
-    let tmp_path = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, ".prana-$fc.tmp")
+    let (pid, nonce) = std.sys.Fs.temp_seed("prana-cap")
+    let tmp_path = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, ".prana-$fc-$pid-$nonce.tmp")
     let renamed = false
     defer {
         if !renamed {
@@ -837,11 +869,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
             let _ = removed
         }
     }
-    try {
-        std.sys.Fs.write(tmp_path, capsule_bytes)?
-    } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-    }
+    write_new_durable(tmp_path, capsule_bytes.view_of())?
     let tmp_stat = try {
         std.sys.Fs.stat(tmp_path)?
     } catch {
@@ -863,6 +891,11 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
         e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
     }
     renamed = true
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
 
     let final_stat = try {
         std.sys.Fs.stat(tp)?
