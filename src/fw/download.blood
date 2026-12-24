@@ -1,0 +1,161 @@
+namespace prana.fw.download
+
+pub const MAX_INSTALLER_DOWNLOAD_BYTES: u64 = 67108864u64
+
+/// Request parameters for downloading and SHA-256-verifying a Lenovo BIOS package.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DownloadRequest {
+    model_id: str,
+    current_bios: str,
+    out_dir: str,
+}
+
+/// One downloaded and SHA-256-verified package artifact on disk.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DownloadedFile {
+    role: str,
+    name: str,
+    url: str,
+    dest_path: str,
+    sha256: str,
+    size_bytes: u64,
+    sha256_verified: bool,
+}
+
+/// Result of downloading and verifying Lenovo's latest BIOS package files.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DownloadReport {
+    model_id: str,
+    current_bios: str,
+    version: str,
+    release_date: str,
+    update_status: str,
+    current_eligible: bool,
+    out_dir: str,
+    files: Vec<DownloadedFile>,
+    notes: Vec<str>,
+}
+
+struct DownloadTarget {
+    role: str,
+    target_dir: str,
+    fref: prana.fw.catalog.PackageFileRef,
+}
+
+fn is_safe_path_component(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 || b <= 31u8 || b == 127u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn download_one(t: DownloadTarget) -> DownloadedFile needs { prana.fw.transport.Transport } fails {
+    prana.fw.transport.TransportError,
+    prana.fw.catalog.CatalogError,
+} {
+    let name = t.fref.name.trim()
+    if !is_safe_path_component(name) {
+        fail prana.fw.catalog.CatalogError.Parse {
+            detail: "unsafe ${t.role} filename '$name' in descriptor",
+        }
+    }
+    if t.fref.sha256.trim().is_empty() {
+        fail prana.fw.catalog.CatalogError.Parse {
+            detail: "${t.role} entry '$name' is missing SHA-256 checksum",
+        }
+    }
+    let expected = prana.fw.transport.normalize_sha256_hex(t.fref.sha256)?
+    if t.fref.size_bytes > MAX_INSTALLER_DOWNLOAD_BYTES {
+        fail prana.fw.transport.TransportError.Io {
+            detail: "${t.role} '$name' size ${t.fref.size_bytes} exceeds limit $MAX_INSTALLER_DOWNLOAD_BYTES",
+        }
+    }
+    let max_bytes = if t.fref.size_bytes > 0u64 {
+        t.fref.size_bytes
+    } else if t.role == "readme" {
+        prana.fw.transport.MAX_TEXT_DOWNLOAD_BYTES
+    } else {
+        MAX_INSTALLER_DOWNLOAD_BYTES
+    }
+    let dest_path = std.path.join_in(std.path.PathFlavor.Posix, t.target_dir, name)
+    let actual_size = prana.fw.transport.Transport.download_verified_file(prana.fw.transport.VerifiedDownload {
+        url: t.fref.url.clone(),
+        dest_path: dest_path.clone(),
+        expected_sha256: expected.clone(),
+        max_bytes,
+    })?
+    DownloadedFile {
+        role: t.role.clone(),
+        name,
+        url: t.fref.url.clone(),
+        dest_path,
+        sha256: expected,
+        size_bytes: actual_size,
+        sha256_verified: true,
+    }
+}
+
+/// Checks Lenovo's catalog for `req.model_id` and downloads both installer and readme
+/// into `<req.out_dir>/<version>/`, verifying SHA-256 digests against the descriptor XML.
+pub fn download_bios_package(req: DownloadRequest) -> DownloadReport needs { prana.fw.transport.Transport } fails {
+    prana.fw.transport.TransportError,
+    prana.fw.catalog.CatalogError,
+} {
+    let base_out = req.out_dir.trim()
+    if base_out.is_empty() {
+        fail prana.fw.transport.TransportError.Io { detail: "download output directory must not be empty" }
+    }
+    let check = prana.fw.catalog.check_83dn_catalog(req.model_id, req.current_bios)?
+    let version = check.latest.version.trim()
+    if !is_safe_path_component(version) {
+        fail prana.fw.catalog.CatalogError.Parse {
+            detail: "unsafe package version '$version' in descriptor",
+        }
+    }
+    let inst = match check.latest.installer {
+        .Some(f) => f,
+        .None => fail prana.fw.catalog.CatalogError.NotFound {
+            detail: "BIOS package $version descriptor is missing installer entry",
+        },
+    }
+    let target_dir = std.path.join_in(std.path.PathFlavor.Posix, base_out, version)
+    let files: Vec<DownloadedFile> = []
+    files.push(download_one(DownloadTarget {
+        role: "installer",
+        target_dir: target_dir.clone(),
+        fref: inst,
+    })?)
+    if check.latest.readme is .Some(rd) {
+        files.push(download_one(DownloadTarget {
+            role: "readme",
+            target_dir: target_dir.clone(),
+            fref: rd,
+        })?)
+    }
+    let notes: Vec<str> = []
+    for n in check.notes {
+        notes.push(n.clone())
+    }
+    notes.push("downloaded and SHA-256 verified into $target_dir")
+
+    DownloadReport {
+        model_id: check.model_id,
+        current_bios: check.current_bios,
+        version,
+        release_date: check.latest.release_date,
+        update_status: check.update_status,
+        current_eligible: check.current_eligible,
+        out_dir: target_dir,
+        files,
+        notes,
+    }
+}

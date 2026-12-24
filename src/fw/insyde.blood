@@ -42,6 +42,8 @@ pub struct BvdtInfo {
     bios_version: str,
     product_name: str,
     build_version: str,
+    esrt_fw_version: Option<u32> = .None,
+    esrt_fw_class: Option<str> = .None,
 }
 
 /// Summary of an Insyde `isFlashApp` PE32+ UEFI Application (e.g., `WinNKCN35WW.fd`).
@@ -272,8 +274,50 @@ fn subsystem_label(sub: u16) -> str {
     }
 }
 
+pub const MAX_BVDT_SCAN_BYTES: u64 = 65536u64
+
+fn parse_esrt_in_bvdt(bytes: [u8], pos: u64) -> (Option<u32>, Option<str>) {
+    let body_start = pos + 5u64
+    if body_start >= bytes.len() {
+        return (.None, .None)
+    }
+    let avail = bytes.len() - body_start
+    let scan_len = if avail < MAX_BVDT_SCAN_BYTES { avail } else { MAX_BVDT_SCAN_BYTES }
+    let scan_end = body_start + scan_len
+    let end_sig = std.bytes.of_str("$$ENDOFBVDT")
+    let bvdt_end = match find_bytes_bounded(bytes, end_sig.view_of(), body_start, scan_end) {
+        .Some(p) => p,
+        .None => return (.None, .None),
+    }
+    let esrt_sig = std.bytes.of_str("$$ESRT")
+    let esrt_pos = match find_bytes_bounded(bytes, esrt_sig.view_of(), body_start, bvdt_end) {
+        .Some(p) => p,
+        .None => return (.None, .None),
+    }
+    // "$ESRT" (5 bytes) + fw_version (u32le, 4 bytes) + EfiGuid (16 bytes) = 25 bytes.
+    if bvdt_end - esrt_pos < 25u64 {
+        return (.None, .None)
+    }
+    let fw_ver = read_u32_le_opt(bytes, esrt_pos + 5u64)
+    let guid_str: Option<str> = try {
+        let g = prana.hw.esrt.EfiGuid.from_bytes_le(bytes[(esrt_pos + 9u64)..(esrt_pos + 25u64)])?
+        .Some(prana.hw.esrt.EfiGuid.format(g))
+    } catch {
+        prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Io { .. } => .None,
+    }
+    match (fw_ver, guid_str) {
+        (.Some(v), .Some(g)) => (.Some(v), .Some(g)),
+        _ => (.None, .None),
+    }
+}
+
 fn parse_bvdt_at(bytes: [u8], pos: u64) -> BvdtInfo {
     let max_end = if bytes.len() - pos < 256u64 { bytes.len() } else { pos + 256u64 }
+    let esrt_sig = std.bytes.of_str("$$ESRT")
+    let end_sig = std.bytes.of_str("$$ENDOFBVDT")
     let fields: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let i = pos + 5u64
@@ -283,6 +327,9 @@ fn parse_bvdt_at(bytes: [u8], pos: u64) -> BvdtInfo {
             break
         }
         if b == 36u8 {
+            if matches_bytes_at(bytes, i, esrt_sig.view_of()) || matches_bytes_at(bytes, i, end_sig.view_of()) {
+                break
+            }
             if !cur.is_empty() {
                 fields.push(cur.into_str_lossy().trim())
                 cur = std.bytes.Bytes.new()
@@ -298,11 +345,14 @@ fn parse_bvdt_at(bytes: [u8], pos: u64) -> BvdtInfo {
     let bios_version = if fields.len() >= 1u64 { fields[0u64].clone() } else { "" }
     let product_name = if fields.len() >= 2u64 { fields[1u64].clone() } else { "" }
     let build_version = if fields.len() >= 3u64 { fields[2u64].clone() } else { "" }
+    let (esrt_fw_version, esrt_fw_class) = parse_esrt_in_bvdt(bytes, pos)
     BvdtInfo {
         offset: pos,
         bios_version,
         product_name,
         build_version,
+        esrt_fw_version,
+        esrt_fw_class,
     }
 }
 
@@ -342,6 +392,11 @@ pub fn parse_insyde_fd(bytes: [u8]) -> InsydeFdInfo fails { InsydeError } {
     if pe.opt_magic != 0x020bu16 {
         fail InsydeError.InvalidFormat { detail: "expected PE32+ optional header (0x20b)" }
     }
+    if pe.opt_size < 70u64 {
+        fail InsydeError.InvalidFormat {
+            detail: "PE32+ optional header too small (${pe.opt_size} bytes) for subsystem field",
+        }
+    }
     let subsystem = match read_u16_le_opt(bytes, pe.opt_off + 68u64) {
         .Some(v) => v,
         .None => fail InsydeError.InvalidFormat { detail: "missing PE subsystem" },
@@ -350,14 +405,17 @@ pub fn parse_insyde_fd(bytes: [u8]) -> InsydeFdInfo fails { InsydeError } {
     let cert_size: u32 = 0u32
     let has_authenticode_table = false
     if pe.opt_size >= 152u64 {
-        let dir4 = pe.opt_off + 112u64 + 32u64
-        cert_off = read_u32_le_opt(bytes, dir4) ?? 0u32
-        cert_size = read_u32_le_opt(bytes, dir4 + 4u64) ?? 0u32
-        if cert_off > 0u32
-            && cert_size > 0u32
-            && cert_off.to_u64() <= bytes.len()
-            && cert_size.to_u64() <= bytes.len() - cert_off.to_u64() {
-            has_authenticode_table = true
+        let num_rva_and_sizes = read_u32_le_opt(bytes, pe.opt_off + 108u64) ?? 0u32
+        if num_rva_and_sizes > 4u32 {
+            let dir4 = pe.opt_off + 112u64 + 32u64
+            cert_off = read_u32_le_opt(bytes, dir4) ?? 0u32
+            cert_size = read_u32_le_opt(bytes, dir4 + 4u64) ?? 0u32
+            if cert_off > 0u32
+                && cert_size > 0u32
+                && cert_off.to_u64() <= bytes.len()
+                && cert_size.to_u64() <= bytes.len() - cert_off.to_u64() {
+                has_authenticode_table = true
+            }
         }
     }
 
