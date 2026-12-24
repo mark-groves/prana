@@ -1,5 +1,7 @@
 # prana
 
+[![CI](https://github.com/mark-groves/prana/actions/workflows/ci.yml/badge.svg)](https://github.com/mark-groves/prana/actions/workflows/ci.yml)
+
 Standalone read-only hardware companion and diagnostics CLI for the **Lenovo Yoga Pro 9 16IMH9** (`LENOVO` / `83DN`) running Omarchy Linux. Written in pure safe **Blood** (zero `unsafe`, zero Arch package dependencies, zero unaudited Blood TLS/crypto).
 
 ## Toolchain & Updates
@@ -44,3 +46,7 @@ Exit codes: `0` for `ok`/`warn`/`needs_root`, `1` for `fail`/`blocked` or I/O er
 - **Phase 2A (done, read-only):** `prana.hw.efivars` Capsule-on-Disk probe, `curl`+`sha256sum` Lenovo `83DN` catalog checker (`prana fw check`), pure-Blood UEFI capsule & Insyde SecureFlash `.fd`/7z-SFX parser (`bsdtar`), and read-only preflight inspector (`prana fw inspect`). See [docs/phase2-no-arch-pkgs.md](docs/phase2-no-arch-pkgs.md).
 - **Phase 2B (planned):** Explicit opt-in staging after `sudo ./prana esrt` confirms the SystemFirmware `fw_class` GUID.
 - **Phase 3 (planned):** Explicit opt-in sysfs tuning controls (`conservation_mode`, `platform_profile`, EPP, keyboard backlight) via `prana.sysfs.write_sysfs`.
+
+## License
+
+[MIT](LICENSE) — Copyright (c) 2026 Mark Groves.
