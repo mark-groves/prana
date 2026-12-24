@@ -1,0 +1,1104 @@
+namespace prana.fw.stage
+
+pub const ESP_SAFETY_MARGIN_BYTES: u64 = 67108864u64
+pub const DEFAULT_EFI_VAR_ATTR: u32 = 0x07u32
+pub const DEFAULT_CAPSULE_FLAGS: u32 = 0x00050000u32
+pub const HOST_CMD_TIMEOUT_NS: u64 = 15000000000u64
+
+/// Typed error for ESP staging, efivar arming, and unstaging.
+@derive(std.Eq, std.Show)
+pub enum StageError {
+    NeedsRoot { path: str, detail: str },
+    CommandFailed { program: str, detail: str },
+    InvalidState { detail: str },
+    VerifyFailed { detail: str },
+    Io { detail: str },
+}
+
+pub fn StageError.describe(err: StageError) -> str {
+    match err {
+        .NeedsRoot { path, detail } => "needs root ($path): $detail",
+        .CommandFailed { program, detail } => "$program failed: $detail",
+        .InvalidState { detail } => "invalid staging state: $detail",
+        .VerifyFailed { detail } => "verification failed: $detail",
+        .Io { detail } => "staging I/O error: $detail",
+    }
+}
+
+/// Testable capability service for ESP free-space queries and efivar immutable-bit clearing.
+pub service EspHost {
+    fn free_bytes(path: str) -> u64 fails { StageError };
+    fn clear_immutable(path: str) -> () fails { StageError };
+}
+
+/// Request parameters for staging a verified firmware capsule onto the ESP.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StageRequest {
+    path: str,
+    sysroot: str,
+    esp_dir: str,
+    apply: bool,
+}
+
+/// Outcome of a dry-run or applied firmware staging operation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StageReport {
+    source_path: str,
+    detected_format: str,
+    apply: bool,
+    fw_class: Option<str>,
+    target_path: Option<str>,
+    capsule_size: Option<u64>,
+    capsule_flags: Option<u32>,
+    capsule_sha256: Option<str>,
+    esp_free_bytes: Option<u64>,
+    esp_required_bytes: Option<u64>,
+    os_indications_attr: Option<u32>,
+    os_indications_before: Option<u64>,
+    os_indications_after: Option<u64>,
+    staged: bool,
+    armed: bool,
+    checks: Vec<prana.fw.inspect.PreflightCheck>,
+    notes: Vec<str>,
+    verdict: str,
+}
+
+/// Request parameters for removing staged `prana-*.cap` files and disarming `OsIndications`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UnstageRequest {
+    sysroot: str,
+    esp_dir: str,
+    apply: bool,
+}
+
+/// Outcome of a dry-run or applied firmware unstage operation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UnstageReport {
+    esp_dir: str,
+    apply: bool,
+    found_files: Vec<str>,
+    removed_files: Vec<str>,
+    os_indications_attr: Option<u32>,
+    os_indications_before: Option<u64>,
+    os_indications_after: Option<u64>,
+    os_indications_cleared: bool,
+    notes: Vec<str>,
+    verdict: str,
+}
+
+fn is_permission_msg(msg: str) -> bool {
+    msg.contains("Permission denied") || msg.contains("Operation not permitted")
+}
+
+fn map_cmd_failure(program: str, path: str, out: std.sys.Output) -> StageError {
+    if out.timed_out {
+        return StageError.CommandFailed { program: program.clone(), detail: "timed out" }
+    }
+    let err_txt = out.stderr.trim()
+    if is_permission_msg(err_txt) {
+        return StageError.NeedsRoot { path: path.clone(), detail: err_txt }
+    }
+    match out.status {
+        .Code { code } => {
+            if err_txt.is_empty() {
+                StageError.CommandFailed { program: program.clone(), detail: "exit $code" }
+            } else {
+                StageError.CommandFailed { program: program.clone(), detail: "exit $code: $err_txt" }
+            }
+        }
+        .Signal { number } => StageError.CommandFailed { program: program.clone(), detail: "killed by signal $number" },
+        .Unknown => StageError.CommandFailed { program: program.clone(), detail: "unknown exit status" },
+    }
+}
+
+/// Parses available byte count from the last non-empty line of `df -B1 --output=avail -- <path>`.
+pub fn parse_df_avail_bytes(stdout: str) -> u64 fails { StageError } {
+    let last = ""
+    let lines = stdout.lines()
+    for raw in lines {
+        let t = raw.trim()
+        if !t.is_empty() {
+            last = t
+        }
+    }
+    if last.is_empty() {
+        fail StageError.CommandFailed { program: "df", detail: "empty df output" }
+    }
+    try {
+        std.num.parse_u64(last)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail StageError.CommandFailed { program: "df", detail: "could not parse avail bytes '$last'" }
+        }
+    }
+}
+
+/// Returns whether the attribute column of `lsattr -d -- <path>` contains the immutable `'i'` flag.
+pub fn lsattr_is_immutable(stdout: str) -> bool fails { StageError } {
+    let line = ""
+    let lines = stdout.lines()
+    for raw in lines {
+        let t = raw.trim()
+        if !t.is_empty() {
+            line = t
+            break
+        }
+    }
+    if line.is_empty() {
+        fail StageError.CommandFailed { program: "lsattr", detail: "empty lsattr output" }
+    }
+    let col_end: u64 = 0
+    while col_end < line.len() {
+        let b = line.byte(col_end)
+        if b == 32u8 || b == 9u8 {
+            break
+        }
+        col_end += 1
+    }
+    let attrs = line[0u64..col_end]
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs.byte(i) == 105u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Live `EspHost` backed by host `df`, `lsattr`, and `chattr`.
+pub layer LiveEspHost: EspHost needs { std.sys.Process } {
+    fn free_bytes(path: str) -> u64 fails { StageError } {
+        let cmd = std.sys.command("df")
+        cmd.args = ["-B1", "--output=avail", "--", path.clone()]
+        cmd.timeout_ns = HOST_CMD_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail StageError.CommandFailed { program: "df", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => parse_df_avail_bytes(out.stdout)?,
+            _ => fail map_cmd_failure("df", path, out),
+        }
+    }
+
+    fn clear_immutable(path: str) -> () fails { StageError } {
+        let ls_cmd = std.sys.command("lsattr")
+        ls_cmd.args = ["-d", "--", path.clone()]
+        ls_cmd.timeout_ns = HOST_CMD_TIMEOUT_NS
+        let ls_out = try {
+            std.sys.Process.run_status(ls_cmd)?
+        } catch {
+            e => fail StageError.CommandFailed { program: "lsattr", detail: e.path.clone() },
+        }
+        match ls_out.status {
+            .Code { code } if code == 0u8 && !ls_out.timed_out => {}
+            _ => fail map_cmd_failure("lsattr", path, ls_out),
+        }
+        if !lsattr_is_immutable(ls_out.stdout)? {
+            return ()
+        }
+        let ch_cmd = std.sys.command("chattr")
+        ch_cmd.args = ["-i", "--", path.clone()]
+        ch_cmd.timeout_ns = HOST_CMD_TIMEOUT_NS
+        let ch_out = try {
+            std.sys.Process.run_status(ch_cmd)?
+        } catch {
+            e => fail StageError.CommandFailed { program: "chattr", detail: e.path.clone() },
+        }
+        match ch_out.status {
+            .Code { code } if code == 0u8 && !ch_out.timed_out => ()
+            _ => fail map_cmd_failure("chattr", path, ch_out),
+        }
+    }
+}
+
+struct GateSpec {
+    severity: str,
+    name: str,
+    detail: str,
+    hint: str = "",
+}
+
+fn push_gate(mut checks: Vec<prana.fw.inspect.PreflightCheck>, spec: GateSpec) {
+    checks.push(prana.fw.inspect.PreflightCheck {
+        severity: spec.severity.clone(),
+        name: spec.name.clone(),
+        detail: spec.detail.clone(),
+        hint: spec.hint.clone(),
+    })
+}
+
+fn find_check_sev(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> Option<str> {
+    for c in checks {
+        if c.name == name {
+            return .Some(c.severity.clone())
+        }
+    }
+    .None
+}
+
+fn count_checks_named(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> u64 {
+    let n: u64 = 0
+    for c in checks {
+        if c.name == name {
+            n += 1
+        }
+    }
+    n
+}
+
+fn find_esrt_entry(esrt: prana.hw.esrt.EsrtReport, guid: str) -> Option<prana.hw.esrt.EsrtEntry> {
+    let target = guid.trim()
+    for e in esrt.entries {
+        if e.fw_class is .Some(g) {
+            if g == target {
+                return .Some(e.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn parse_os_indications_raw(path: str, raw: [u8]) -> (u32, u64) fails { StageError } {
+    if raw.len() != 12u64 {
+        fail StageError.InvalidState {
+            detail: "expected 12-byte OsIndications efivar at $path, got ${raw.len()} bytes",
+        }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let attr = match r.u32_le() {
+        .Some(v) => v,
+        .None => fail StageError.InvalidState { detail: "truncated OsIndications attr at $path" },
+    }
+    let val = match r.u64_le() {
+        .Some(v) => v,
+        .None => fail StageError.InvalidState { detail: "truncated OsIndications value at $path" },
+    }
+    (attr, val)
+}
+
+fn encode_efivar_12(attr: u32, val: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(12u64)
+    w.push_u32_le(attr)
+    w.push_u64_le(val)
+    w.into_vec()
+}
+
+fn map_sysfs_err(err: prana.sysfs.SysfsError) -> StageError {
+    match err {
+        .NeedsRoot { path } => StageError.NeedsRoot { path: path.clone(), detail: "permission denied" },
+        other => StageError.Io { detail: other.describe() },
+    }
+}
+
+fn efivar_os_indications_path(root: str) -> str {
+    let dir = std.path.join_in(std.path.PathFlavor.Posix, root, "sys/firmware/efi/efivars")
+    std.path.join_in(
+        std.path.PathFlavor.Posix,
+        dir,
+        "OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}",
+    )
+}
+
+fn write_efivar_12(path: str, buf: [u8], existed: bool) -> () needs { std.sys.Fs, EspHost } fails { StageError } {
+    if existed {
+        EspHost.clear_immutable(path)?
+    }
+    let how = if existed { std.sys.OpenHow.WriteOnly } else { std.sys.OpenHow.CreateNew }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, buf)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+}
+
+fn hex_u32(v: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("0x")
+    b.push_hex(v.to_u64(), 8u64, std.enc.Case.Lower)
+    b.into_str_lossy()
+}
+
+fn compute_stage_verdict(checks: Vec<prana.fw.inspect.PreflightCheck>, apply: bool) -> str {
+    let has_root = false
+    for c in checks {
+        if c.severity == "fail" {
+            return "blocked"
+        }
+        if c.severity == "needs_root" {
+            has_root = true
+        }
+    }
+    if has_root {
+        "needs_root"
+    } else if apply {
+        "staged"
+    } else {
+        "dry_run_ready"
+    }
+}
+
+fn harden_inspect_checks(
+    src: Vec<prana.fw.inspect.PreflightCheck>,
+) -> Vec<prana.fw.inspect.PreflightCheck> {
+    let out: Vec<prana.fw.inspect.PreflightCheck> = []
+    for c in src {
+        let must_ok = c.name == "capsule_on_disk"
+            || c.name == "ac_power"
+            || c.name == "battery"
+            || c.name == "authenticode"
+            || c.name == "bvdt_target"
+            || c.name == "version"
+            || c.name == "fmp_auth"
+        if must_ok && c.severity == "warn" {
+            out.push(prana.fw.inspect.PreflightCheck {
+                severity: "fail",
+                name: c.name.clone(),
+                detail: c.detail.clone(),
+                hint: if c.hint.is_empty() {
+                    "Hard staging gate requires this check to pass"
+                } else {
+                    c.hint.clone()
+                },
+            })
+        } else {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Validates all hard safety gates, wraps Insyde `.fd` payloads in `EFI_CAPSULE_HEADER`,
+/// and (only when `req.apply == true`) writes `<esp_dir>/EFI/UpdateCapsule/prana-<fw_class>.cap`
+/// and arms `OsIndications` bit `0x04` with full read-back verification.
+pub fn stage_firmware(req: StageRequest) -> StageReport needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    prana.fw.inspect.ArchiveExtractor,
+    EspHost,
+} fails { StageError } {
+    let root = if req.sysroot.is_empty() { "/" } else { req.sysroot }
+    let esp = if req.esp_dir.is_empty() { "/boot" } else { req.esp_dir }
+
+    let loaded = try {
+        prana.fw.inspect.inspect_and_load_file(req.path, root)?
+    } catch {
+        prana.sysfs.SysfsError.NeedsRoot { path } => fail StageError.NeedsRoot { path, detail: "permission denied" },
+        prana.sysfs.SysfsError.Missing { path } => fail StageError.Io { detail: "missing: $path" },
+        prana.sysfs.SysfsError.Malformed { path, detail } => fail StageError.Io { detail: "malformed $path: $detail" },
+        prana.sysfs.SysfsError.Io { path, detail } => fail StageError.Io { detail: "io error $path: $detail" },
+        prana.fw.transport.TransportError.InvalidUrl { url, detail } => fail StageError.Io { detail: "invalid URL '$url': $detail" },
+        prana.fw.transport.TransportError.CommandFailed { program, detail } => fail StageError.CommandFailed { program, detail },
+        prana.fw.transport.TransportError.ChecksumMismatch { expected, actual } => fail StageError.VerifyFailed { detail: "SHA-256 mismatch (expected $expected, got $actual)" },
+        prana.fw.transport.TransportError.Io { detail } => fail StageError.Io { detail },
+        prana.fw.inspect.ArchiveError.Unsupported { detail } => fail StageError.Io { detail: "unsupported archive: $detail" },
+        prana.fw.inspect.ArchiveError.ExtractFailed { detail } => fail StageError.Io { detail: "archive extraction failed: $detail" },
+        prana.fw.inspect.ArchiveError.Io { detail } => fail StageError.Io { detail: "archive I/O error: $detail" },
+    }
+
+    let checks = harden_inspect_checks(loaded.report.preflight)
+    let notes: Vec<str> = []
+
+    if find_check_sev(checks, "model").is_none() {
+        push_gate(mut checks, GateSpec {
+            severity: "fail",
+            name: "model",
+            detail: "Missing DMI model verification check",
+        })
+    }
+    if find_check_sev(checks, "esrt_match").is_none() {
+        push_gate(mut checks, GateSpec {
+            severity: "fail",
+            name: "esrt_match",
+            detail: "Missing ESRT fw_class match check",
+            hint: "Image must match a live ESRT entry before staging",
+        })
+    }
+
+    let esrt = prana.hw.esrt.probe_at(root)
+    let fw_class: Option<str> = .None
+    let target_path: Option<str> = .None
+    let capsule_flags: Option<u32> = .None
+    let capsule_size: Option<u64> = .None
+    let capsule_bytes: Vec<u8> = []
+    let has_capsule_bytes = false
+
+    if loaded.report.insyde_fd is .Some(fd) {
+        let projected_size: Option<u64> = if loaded.payload_bytes.len() <= prana.fw.capsule.MAX_CAPSULE_PAYLOAD_BYTES {
+            .Some(28u64 + loaded.payload_bytes.len())
+        } else {
+            .None
+        }
+        capsule_size = projected_size
+        let esrt_match_sev = find_check_sev(checks, "esrt_match")
+        let esrt_ver_sev = find_check_sev(checks, "esrt_version")
+        if esrt_ver_sev.is_none() && esrt_match_sev != .Some("needs_root") {
+            push_gate(mut checks, GateSpec {
+                severity: "fail",
+                name: "esrt_version",
+                detail: "Insyde image lacks $$ESRT fw_class/fw_version required for strict version gating",
+            })
+        }
+        if fd.bvdt is .Some(bv) {
+            if bv.esrt_fw_class is .Some(fc) {
+                let parsed_guid: Option<prana.hw.esrt.EfiGuid> = try {
+                    .Some(prana.hw.esrt.EfiGuid.parse(fc)?)
+                } catch {
+                    err => {
+                        push_gate(mut checks, GateSpec {
+                            severity: "fail",
+                            name: "capsule_wrap",
+                            detail: "Invalid $$ESRT fw_class GUID '$fc': ${err.describe()}",
+                        })
+                        .None
+                    }
+                }
+                if parsed_guid is .Some(guid) {
+                    let canon = prana.hw.esrt.EfiGuid.format(guid)
+                    fw_class = .Some(canon.clone())
+                    let eff_flags: u32 = match find_esrt_entry(esrt, canon) {
+                        .Some(entry) => {
+                            let raw_f = entry.capsule_flags ?? 0u64
+                            if raw_f > 0xffffffffu64 {
+                                push_gate(mut checks, GateSpec {
+                                    severity: "fail",
+                                    name: "capsule_flags",
+                                    detail: "ESRT capsule_flags $raw_f exceeds u32 range",
+                                })
+                                DEFAULT_CAPSULE_FLAGS
+                            } else if raw_f == 0u64 {
+                                DEFAULT_CAPSULE_FLAGS
+                            } else {
+                                raw_f.to_u32()
+                            }
+                        }
+                        .None => DEFAULT_CAPSULE_FLAGS,
+                    }
+                    capsule_flags = .Some(eff_flags)
+                    let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
+                    target_path = .Some(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, "prana-$canon.cap"))
+                    let wrapped_res: Option<Vec<u8>> = try {
+                        .Some(prana.fw.capsule.wrap_capsule_header(guid, eff_flags, loaded.payload_bytes.view_of())?)
+                    } catch {
+                        err => {
+                            push_gate(mut checks, GateSpec {
+                                severity: "fail",
+                                name: "capsule_wrap",
+                                detail: err.describe(),
+                            })
+                            .None
+                        }
+                    }
+                    if wrapped_res is .Some(wbytes) {
+                        let roundtrip_ok = try {
+                            let _ = prana.fw.capsule.parse_uefi_capsule(wbytes.view_of())?
+                            true
+                        } catch {
+                            err => {
+                                push_gate(mut checks, GateSpec {
+                                    severity: "fail",
+                                    name: "capsule_wrap",
+                                    detail: "Wrapped capsule failed self-parse: ${err.describe()}",
+                                })
+                                false
+                            }
+                        }
+                        if roundtrip_ok {
+                            capsule_size = .Some(wbytes.len())
+                            capsule_bytes = move wbytes
+                            has_capsule_bytes = true
+                            // Replace the inspect staging_format warning once wrapping succeeds.
+                            let updated: Vec<prana.fw.inspect.PreflightCheck> = []
+                            for c in checks {
+                                if c.name == "staging_format" {
+                                    updated.push(prana.fw.inspect.PreflightCheck {
+                                        severity: "ok",
+                                        name: "staging_format",
+                                        detail: "Wrapped Insyde PE image in 28-byte EFI_CAPSULE_HEADER (guid=$canon, flags=${hex_u32(eff_flags)})",
+                                        hint: "",
+                                    })
+                                } else {
+                                    updated.push(c.clone())
+                                }
+                            }
+                            checks = updated
+                        }
+                    }
+                }
+            }
+        }
+    } else if loaded.report.uefi_capsule is .Some(cap) {
+        capsule_flags = .Some(cap.flags)
+        capsule_size = .Some(loaded.payload_bytes.len())
+        let raw_guid = if cap.is_fmp_capsule && !cap.payloads.is_empty() {
+            cap.payloads[0].image_type_guid.clone()
+        } else {
+            cap.capsule_guid.clone()
+        }
+        let parsed_guid: Option<prana.hw.esrt.EfiGuid> = try {
+            .Some(prana.hw.esrt.EfiGuid.parse(raw_guid)?)
+        } catch {
+            err => {
+                push_gate(mut checks, GateSpec {
+                    severity: "fail",
+                    name: "capsule_wrap",
+                    detail: "Invalid capsule GUID '$raw_guid': ${err.describe()}",
+                })
+                .None
+            }
+        }
+        if parsed_guid is .Some(guid) {
+            let canon = prana.hw.esrt.EfiGuid.format(guid)
+            fw_class = .Some(canon.clone())
+            let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
+            target_path = .Some(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, "prana-$canon.cap"))
+        }
+        let esrt_match_sev = find_check_sev(checks, "esrt_match")
+        if esrt_match_sev != .Some("needs_root") {
+            if !cap.is_fmp_capsule {
+                push_gate(mut checks, GateSpec {
+                    severity: "fail",
+                    name: "version",
+                    detail: "Direct non-FMP capsule lacks embedded fw_version for strict downgrade protection",
+                })
+            } else {
+                let missing_ver = false
+                for p in cap.payloads {
+                    if p.fmp_fw_version.is_none() {
+                        missing_ver = true
+                    }
+                }
+                if missing_ver || count_checks_named(checks, "version") < cap.payloads.len() {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "version",
+                        detail: "One or more FMP payloads lack strict MSS1 fw_version check against ESRT",
+                    })
+                }
+            }
+        }
+        capsule_bytes = move loaded.payload_bytes
+        has_capsule_bytes = true
+    } else {
+        push_gate(mut checks, GateSpec {
+            severity: "fail",
+            name: "staging_format",
+            detail: "Unsupported firmware format '${loaded.report.detected_format}'",
+        })
+    }
+
+    let esp_free_bytes: Option<u64> = .None
+    let esp_required_bytes: Option<u64> = match capsule_size {
+        .Some(sz) => {
+            if sz <= 0xffffffffffffffffu64 - ESP_SAFETY_MARGIN_BYTES {
+                .Some(sz + ESP_SAFETY_MARGIN_BYTES)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    try {
+        let avail = EspHost.free_bytes(esp)?
+        esp_free_bytes = .Some(avail)
+        match capsule_size {
+            .Some(sz) => {
+                if avail >= ESP_SAFETY_MARGIN_BYTES && avail - ESP_SAFETY_MARGIN_BYTES >= sz {
+                    let req_b = sz + ESP_SAFETY_MARGIN_BYTES
+                    push_gate(mut checks, GateSpec {
+                        severity: "ok",
+                        name: "esp_space",
+                        detail: "ESP '$esp' has $avail bytes free (>= $req_b bytes required incl. 64 MiB margin)",
+                    })
+                } else {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "esp_space",
+                        detail: "ESP '$esp' has only $avail bytes free (need capsule $sz + 64 MiB margin)",
+                        hint: "Free space on ESP before staging firmware",
+                    })
+                }
+            }
+            .None => {
+                push_gate(mut checks, GateSpec {
+                    severity: "fail",
+                    name: "esp_space",
+                    detail: "Cannot verify ESP space without valid capsule size",
+                })
+            }
+        }
+    } catch {
+        StageError.NeedsRoot { path, detail } => {
+            push_gate(mut checks, GateSpec {
+                severity: "needs_root",
+                name: "esp_space",
+                detail: "ESP '$path' requires root to inspect free space: $detail",
+                hint: "Run with sudo to check ESP free space",
+            })
+        }
+        err => {
+            push_gate(mut checks, GateSpec {
+                severity: "fail",
+                name: "esp_space",
+                detail: err.describe(),
+            })
+        }
+    }
+
+    let ind_path = efivar_os_indications_path(root)
+    let os_ind_existed = false
+    let os_ind_attr: Option<u32> = .None
+    let os_ind_before: Option<u64> = .None
+    let os_ind_after: Option<u64> = .None
+    let ind_exists_res: Option<bool> = try {
+        .Some(std.sys.Fs.exists(ind_path)?)
+    } catch {
+        e => {
+            match prana.sysfs.map_io_error(e) {
+                .NeedsRoot { path } => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "needs_root",
+                        name: "os_indications",
+                        detail: "OsIndications efivar requires root: $path",
+                        hint: "Run with sudo to inspect and arm OsIndications",
+                    })
+                }
+                other => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "os_indications",
+                        detail: other.describe(),
+                    })
+                }
+            }
+            .None
+        }
+    }
+    if ind_exists_res is .Some(exists) {
+        if exists {
+            try {
+                let raw = prana.sysfs.read_bytes(ind_path)?
+                let (attr, val) = parse_os_indications_raw(ind_path, raw.view_of())?
+                let next_val = val | prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED
+                os_ind_existed = true
+                os_ind_attr = .Some(attr)
+                os_ind_before = .Some(val)
+                os_ind_after = .Some(next_val)
+                push_gate(mut checks, GateSpec {
+                    severity: "ok",
+                    name: "os_indications",
+                    detail: "OsIndications ready (attr=$attr, before=$val, after=$next_val)",
+                })
+            } catch {
+                prana.sysfs.SysfsError.NeedsRoot { path } => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "needs_root",
+                        name: "os_indications",
+                        detail: "OsIndications efivar requires root: $path",
+                    })
+                }
+                prana.sysfs.SysfsError.Missing { path } => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "os_indications",
+                        detail: "OsIndications missing unexpectedly: $path",
+                    })
+                }
+                prana.sysfs.SysfsError.Malformed { path, detail } => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "os_indications",
+                        detail: "malformed $path: $detail",
+                    })
+                }
+                prana.sysfs.SysfsError.Io { path, detail } => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "os_indications",
+                        detail: "io error $path: $detail",
+                    })
+                }
+                e => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "os_indications",
+                        detail: e.describe(),
+                    })
+                }
+            }
+        } else {
+            let next_val = prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED
+            os_ind_existed = false
+            os_ind_attr = .Some(DEFAULT_EFI_VAR_ATTR)
+            os_ind_before = .Some(0u64)
+            os_ind_after = .Some(next_val)
+            push_gate(mut checks, GateSpec {
+                severity: "ok",
+                name: "os_indications",
+                detail: "OsIndications absent; would create with attr=$DEFAULT_EFI_VAR_ATTR, value=$next_val",
+            })
+        }
+    }
+
+    let pre_verdict = compute_stage_verdict(checks, false)
+    if pre_verdict != "dry_run_ready" {
+        return StageReport {
+            source_path: req.path.clone(),
+            detected_format: loaded.report.detected_format,
+            apply: req.apply,
+            fw_class,
+            target_path,
+            capsule_size,
+            capsule_flags,
+            capsule_sha256: .None,
+            esp_free_bytes,
+            esp_required_bytes,
+            os_indications_attr: os_ind_attr,
+            os_indications_before: os_ind_before,
+            os_indications_after: os_ind_after,
+            staged: false,
+            armed: false,
+            checks,
+            notes,
+            verdict: pre_verdict,
+        }
+    }
+
+    if !req.apply {
+        notes.push("dry-run only: no files written and OsIndications not modified (pass --apply to stage)")
+        return StageReport {
+            source_path: req.path.clone(),
+            detected_format: loaded.report.detected_format,
+            apply: false,
+            fw_class,
+            target_path,
+            capsule_size,
+            capsule_flags,
+            capsule_sha256: .None,
+            esp_free_bytes,
+            esp_required_bytes,
+            os_indications_attr: os_ind_attr,
+            os_indications_before: os_ind_before,
+            os_indications_after: os_ind_after,
+            staged: false,
+            armed: false,
+            checks,
+            notes,
+            verdict: "dry_run_ready",
+        }
+    }
+
+    if !has_capsule_bytes {
+        fail StageError.InvalidState { detail: "no capsule bytes prepared for staging" }
+    }
+    let fc = match fw_class {
+        .Some(v) => v,
+        .None => fail StageError.InvalidState { detail: "missing resolved fw_class GUID" },
+    }
+    let tp = match target_path {
+        .Some(v) => v,
+        .None => fail StageError.InvalidState { detail: "missing resolved capsule target path" },
+    }
+    let attr = match os_ind_attr {
+        .Some(v) => v,
+        .None => fail StageError.InvalidState { detail: "missing OsIndications attributes" },
+    }
+    let after_val = match os_ind_after {
+        .Some(v) => v,
+        .None => fail StageError.InvalidState { detail: "missing target OsIndications value" },
+    }
+
+    let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
+    try {
+        std.sys.Fs.make_dir_all(cap_dir)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+
+    let cap_len = capsule_bytes.len()
+    let tmp_path = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, ".prana-$fc.tmp")
+    let renamed = false
+    defer {
+        if !renamed {
+            let removed = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = removed
+        }
+    }
+    try {
+        std.sys.Fs.write(tmp_path, capsule_bytes)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+    let tmp_stat = try {
+        std.sys.Fs.stat(tmp_path)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+    if tmp_stat.len != cap_len {
+        fail StageError.VerifyFailed {
+            detail: "temp capsule size mismatch (expected $cap_len, got ${tmp_stat.len})",
+        }
+    }
+    let tmp_sha = try {
+        prana.fw.transport.Transport.sha256_file(tmp_path)?
+    } catch {
+        e => fail StageError.VerifyFailed { detail: "hash temp capsule failed: ${e.describe()}" },
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, tp)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+    renamed = true
+
+    let final_stat = try {
+        std.sys.Fs.stat(tp)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+    if final_stat.len != cap_len {
+        fail StageError.VerifyFailed {
+            detail: "staged capsule size mismatch (expected $cap_len, got ${final_stat.len})",
+        }
+    }
+    let final_sha = try {
+        prana.fw.transport.Transport.sha256_file(tp)?
+    } catch {
+        e => fail StageError.VerifyFailed { detail: "hash staged capsule failed: ${e.describe()}" },
+    }
+    if final_sha != tmp_sha {
+        fail StageError.VerifyFailed {
+            detail: "staged capsule SHA-256 changed after rename (expected $tmp_sha, got $final_sha)",
+        }
+    }
+
+    let efivar_buf = encode_efivar_12(attr, after_val)
+    write_efivar_12(ind_path, efivar_buf.view_of(), os_ind_existed)?
+
+    let rb_raw = try {
+        prana.sysfs.read_bytes(ind_path)?
+    } catch {
+        e => fail map_sysfs_err(e),
+    }
+    let (rb_attr, rb_val) = parse_os_indications_raw(ind_path, rb_raw.view_of())?
+    if rb_attr != attr || rb_val != after_val || (rb_val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) == 0u64 {
+        fail StageError.VerifyFailed {
+            detail: "OsIndications read-back mismatch (expected attr=$attr val=$after_val, got attr=$rb_attr val=$rb_val)",
+        }
+    }
+    notes.push("capsule written and SHA-256 verified at $tp; OsIndications bit 0x04 armed")
+
+    StageReport {
+        source_path: req.path.clone(),
+        detected_format: loaded.report.detected_format,
+        apply: true,
+        fw_class: .Some(fc),
+        target_path: .Some(tp),
+        capsule_size: .Some(cap_len),
+        capsule_flags,
+        capsule_sha256: .Some(final_sha),
+        esp_free_bytes,
+        esp_required_bytes,
+        os_indications_attr: .Some(rb_attr),
+        os_indications_before: os_ind_before,
+        os_indications_after: .Some(rb_val),
+        staged: true,
+        armed: true,
+        checks,
+        notes,
+        verdict: "staged",
+    }
+}
+
+/// Finds staged `prana-*.cap` files under `<esp_dir>/EFI/UpdateCapsule` and checks
+/// `OsIndications` bit `0x04`. When `req.apply == true`, removes those files and clears bit `0x04`
+/// with read-back verification.
+pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
+    std.sys.Fs,
+    EspHost,
+} fails { StageError } {
+    let root = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
+    let esp = if req.esp_dir.is_empty() { "/boot" } else { req.esp_dir.clone() }
+    let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
+    let ind_path = efivar_os_indications_path(root)
+    let notes: Vec<str> = []
+    let found_files: Vec<str> = []
+    let needs_root = false
+
+    try {
+        let entries = prana.sysfs.list_dir(cap_dir)?
+        for e in entries {
+            if e.name.starts_with("prana-") && e.name.ends_with(".cap") {
+                found_files.push(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, e.name))
+            }
+        }
+        std.sort.sort_by_key(mut found_files, |p| p.clone())
+    } catch {
+        prana.sysfs.SysfsError.Missing { path } => {
+            notes.push("capsule directory absent: $path")
+        }
+        prana.sysfs.SysfsError.NeedsRoot { path } => {
+            needs_root = true
+            notes.push("needs root to list $path")
+        }
+        other => fail map_sysfs_err(other),
+    }
+
+    let ind_existed = false
+    let ind_attr: Option<u32> = .None
+    let ind_before: Option<u64> = .None
+    let ind_after: Option<u64> = .None
+    let armed_before = false
+
+    let ind_exists_res: Option<bool> = try {
+        .Some(std.sys.Fs.exists(ind_path)?)
+    } catch {
+        e => {
+            match prana.sysfs.map_io_error(e) {
+                .NeedsRoot { path } => {
+                    needs_root = true
+                    notes.push("needs root to inspect $path")
+                }
+                other => fail map_sysfs_err(other),
+            }
+            .None
+        }
+    }
+    if ind_exists_res is .Some(true) {
+        try {
+            let raw = prana.sysfs.read_bytes(ind_path)?
+            let (attr, val) = parse_os_indications_raw(ind_path, raw.view_of())?
+            ind_existed = true
+            ind_attr = .Some(attr)
+            ind_before = .Some(val)
+            armed_before = (val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64
+            ind_after = .Some(val & 0xfffffffffffffffbu64)
+        } catch {
+            prana.sysfs.SysfsError.NeedsRoot { path } => {
+                needs_root = true
+                notes.push("needs root to read $path")
+            }
+            prana.sysfs.SysfsError.Missing { path } => {
+                fail StageError.Io { detail: "missing: $path" }
+            }
+            prana.sysfs.SysfsError.Malformed { path, detail } => {
+                fail StageError.Io { detail: "malformed $path: $detail" }
+            }
+            prana.sysfs.SysfsError.Io { path, detail } => {
+                fail StageError.Io { detail: "io error $path: $detail" }
+            }
+            e => fail e,
+        }
+    }
+
+    if needs_root {
+        return UnstageReport {
+            esp_dir: esp,
+            apply: req.apply,
+            found_files,
+            removed_files: [],
+            os_indications_attr: ind_attr,
+            os_indications_before: ind_before,
+            os_indications_after: ind_after,
+            os_indications_cleared: false,
+            notes,
+            verdict: "needs_root",
+        }
+    }
+
+    if found_files.is_empty() && !armed_before {
+        notes.push("no staged prana-*.cap files found and OsIndications bit 0x04 is not set")
+        return UnstageReport {
+            esp_dir: esp,
+            apply: req.apply,
+            found_files,
+            removed_files: [],
+            os_indications_attr: ind_attr,
+            os_indications_before: ind_before,
+            os_indications_after: ind_after,
+            os_indications_cleared: false,
+            notes,
+            verdict: "nothing_staged",
+        }
+    }
+
+    if !req.apply {
+        notes.push("dry-run only: no files removed and OsIndications not modified (pass --apply to unstage)")
+        return UnstageReport {
+            esp_dir: esp,
+            apply: false,
+            found_files,
+            removed_files: [],
+            os_indications_attr: ind_attr,
+            os_indications_before: ind_before,
+            os_indications_after: ind_after,
+            os_indications_cleared: false,
+            notes,
+            verdict: "dry_run_ready",
+        }
+    }
+
+    let removed_files: Vec<str> = []
+    for p in found_files {
+        try {
+            std.sys.Fs.remove(p)?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        removed_files.push(p.clone())
+    }
+
+    let cleared = false
+    if armed_before && ind_existed {
+        let attr = match ind_attr {
+            .Some(v) => v,
+            .None => fail StageError.InvalidState { detail: "missing OsIndications attr" },
+        }
+        let next_val = match ind_after {
+            .Some(v) => v,
+            .None => fail StageError.InvalidState { detail: "missing target OsIndications value" },
+        }
+        let buf = encode_efivar_12(attr, next_val)
+        write_efivar_12(ind_path, buf.view_of(), true)?
+        let rb_raw = try {
+            prana.sysfs.read_bytes(ind_path)?
+        } catch {
+            e => fail map_sysfs_err(e),
+        }
+        let (rb_attr, rb_val) = parse_os_indications_raw(ind_path, rb_raw.view_of())?
+        if rb_attr != attr || rb_val != next_val || (rb_val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64 {
+            fail StageError.VerifyFailed {
+                detail: "OsIndications clear read-back mismatch (expected attr=$attr val=$next_val, got attr=$rb_attr val=$rb_val)",
+            }
+        }
+        ind_after = .Some(rb_val)
+        cleared = true
+    }
+
+    notes.push("unstaged ${removed_files.len()} capsule file(s); os_indications_cleared=$cleared")
+    UnstageReport {
+        esp_dir: esp,
+        apply: true,
+        found_files,
+        removed_files,
+        os_indications_attr: ind_attr,
+        os_indications_before: ind_before,
+        os_indications_after: ind_after,
+        os_indications_cleared: cleared,
+        notes,
+        verdict: "unstaged",
+    }
+}
