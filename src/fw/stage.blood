@@ -191,28 +191,13 @@ fn is_esp_fstype(fstype: str) -> bool {
     ft == "vfat" || ft == "fat" || ft == "fat32" || ft == "msdos"
 }
 
-/// Parses `TARGET`, `FSTYPE`, and `SOURCE` from `findmnt -n -r -o TARGET,FSTYPE,SOURCE --target <path>`.
-pub fn parse_findmnt_line(stdout: str) -> (str, str, str) fails { StageError } {
-    let line = ""
-    let count: u64 = 0
-    let lines = stdout.lines()
-    for raw in lines {
-        let t = raw.trim()
-        if !t.is_empty() {
-            count += 1
-            if count == 1u64 {
-                line = t
-            }
-        }
-    }
-    if count != 1u64 {
-        let detail = if count == 0u64 {
-            "empty findmnt output"
-        } else {
-            "expected 1 findmnt line, got $count"
-        }
-        fail StageError.CommandFailed { program: "findmnt", detail }
-    }
+struct FindmntEntry {
+    target: str,
+    fstype: str,
+    source: str,
+}
+
+fn parse_findmnt_fields(line: str) -> FindmntEntry fails { StageError } {
     let fields: Vec<str> = []
     let i: u64 = 0
     while i < line.len() {
@@ -233,7 +218,45 @@ pub fn parse_findmnt_line(stdout: str) -> (str, str, str) fails { StageError } {
             detail: "expected 3 fields (TARGET FSTYPE SOURCE), got ${fields.len()} in '$line'",
         }
     }
-    (fields[0].clone(), fields[1].clone(), fields[2].clone())
+    FindmntEntry {
+        target: fields[0].clone(),
+        fstype: fields[1].clone(),
+        source: fields[2].clone(),
+    }
+}
+
+/// Parses `TARGET`, `FSTYPE`, and `SOURCE` from `findmnt -n -r -o TARGET,FSTYPE,SOURCE --target <path>`.
+/// When systemd stacks an `autofs` mount beneath the real filesystem, selects the single non-`autofs` entry.
+pub fn parse_findmnt_line(stdout: str) -> (str, str, str) fails { StageError } {
+    let entries: Vec<FindmntEntry> = []
+    let lines = stdout.lines()
+    for raw in lines {
+        let t = raw.trim()
+        if !t.is_empty() {
+            entries.push(parse_findmnt_fields(t)?)
+        }
+    }
+    if entries.is_empty() {
+        fail StageError.CommandFailed { program: "findmnt", detail: "empty findmnt output" }
+    }
+    if entries.len() == 1u64 {
+        let e = entries[0].clone()
+        return (e.target, e.fstype, e.source)
+    }
+    let non_autofs: Vec<FindmntEntry> = []
+    for e in entries {
+        if to_ascii_lower(e.fstype) != "autofs" {
+            non_autofs.push(e.clone())
+        }
+    }
+    if non_autofs.len() != 1u64 {
+        fail StageError.CommandFailed {
+            program: "findmnt",
+            detail: "expected 1 non-autofs findmnt entry, got ${non_autofs.len()}",
+        }
+    }
+    let chosen = non_autofs[0].clone()
+    (chosen.target, chosen.fstype, chosen.source)
 }
 
 /// Parses the trimmed lowercase GPT partition type GUID from `lsblk -dn -o PARTTYPE -- <source>`.
@@ -289,7 +312,8 @@ pub layer LiveEspHost: EspHost needs { std.sys.Process, std.sys.Fs } {
             _ => fail map_cmd_failure("findmnt", resolved, fm_out),
         }
         let (target, fstype, source) = parse_findmnt_line(fm_out.stdout)?
-        if normalize_mount_path(target) != normalize_mount_path(resolved) {
+        let canon_target = normalize_mount_path(resolved)
+        if normalize_mount_path(target) != canon_target {
             fail StageError.InvalidState {
                 detail: "ESP path '$resolved' is not a mount point (resides on '$target')",
             }
@@ -323,7 +347,7 @@ pub layer LiveEspHost: EspHost needs { std.sys.Process, std.sys.Fs } {
             }
         }
         EspMountInfo {
-            mount_target: target,
+            mount_target: canon_target,
             fstype,
             source,
             parttype,
@@ -399,6 +423,15 @@ fn find_check_sev(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> Op
         }
     }
     .None
+}
+
+fn any_check_needs_root(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> bool {
+    for c in checks {
+        if c.name == name && c.severity == "needs_root" {
+            return true
+        }
+    }
+    false
 }
 
 fn count_checks_named(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> u64 {
@@ -578,7 +611,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
     EspHost,
 } fails { StageError } {
     let root = if req.sysroot.is_empty() { "/" } else { req.sysroot }
-    let esp = if req.esp_dir.is_empty() { "/boot" } else { req.esp_dir }
+    let esp = if req.esp_dir.is_empty() { "/boot" } else { req.esp_dir.clone() }
 
     let loaded = try {
         prana.fw.inspect.inspect_and_load_file(req.path, root)?
@@ -616,6 +649,32 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
     }
 
     let esrt = prana.hw.esrt.probe_at(root)
+    try {
+        let mount = EspHost.verify_esp_mount(esp)?
+        esp = mount.mount_target.clone()
+        push_gate(mut checks, GateSpec {
+            severity: "ok",
+            name: "esp_mount",
+            detail: "ESP '${mount.mount_target}' is mounted ${mount.fstype} on ${mount.source} (GPT ESP ${mount.parttype})",
+        })
+    } catch {
+        StageError.NeedsRoot { path, detail } => {
+            push_gate(mut checks, GateSpec {
+                severity: "needs_root",
+                name: "esp_mount",
+                detail: "ESP '$path' requires root to verify mount: $detail",
+                hint: "Run with sudo to verify ESP mount metadata",
+            })
+        }
+        err => {
+            push_gate(mut checks, GateSpec {
+                severity: "fail",
+                name: "esp_mount",
+                detail: err.describe(),
+                hint: "Mount the EFI System Partition at /boot or pass --esp pointing to the mounted ESP",
+            })
+        }
+    }
     let fw_class: Option<str> = .None
     let target_path: Option<str> = .None
     let capsule_flags: Option<u32> = .None
@@ -630,9 +689,8 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
             .None
         }
         capsule_size = projected_size
-        let esrt_match_sev = find_check_sev(checks, "esrt_match")
         let esrt_ver_sev = find_check_sev(checks, "esrt_version")
-        if esrt_ver_sev.is_none() && esrt_match_sev != .Some("needs_root") {
+        if esrt_ver_sev.is_none() && !any_check_needs_root(checks, "esrt_match") {
             push_gate(mut checks, GateSpec {
                 severity: "fail",
                 name: "esrt_version",
@@ -753,9 +811,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
             let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
             target_path = .Some(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, "prana-$canon.cap"))
         }
-        let esrt_match_sev = find_check_sev(checks, "esrt_match")
-        let esrt_ver_sev = find_check_sev(checks, "esrt_version")
-        if esrt_match_sev != .Some("needs_root") && esrt_ver_sev != .Some("needs_root") {
+        if !any_check_needs_root(checks, "esrt_match") && !any_check_needs_root(checks, "esrt_version") {
             if !cap.is_fmp_capsule {
                 push_gate(mut checks, GateSpec {
                     severity: "fail",
@@ -798,31 +854,6 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
             }
         }
         .None => .None,
-    }
-    try {
-        let mount = EspHost.verify_esp_mount(esp)?
-        push_gate(mut checks, GateSpec {
-            severity: "ok",
-            name: "esp_mount",
-            detail: "ESP '${mount.mount_target}' is mounted ${mount.fstype} on ${mount.source} (GPT ESP ${mount.parttype})",
-        })
-    } catch {
-        StageError.NeedsRoot { path, detail } => {
-            push_gate(mut checks, GateSpec {
-                severity: "needs_root",
-                name: "esp_mount",
-                detail: "ESP '$path' requires root to verify mount: $detail",
-                hint: "Run with sudo to verify ESP mount metadata",
-            })
-        }
-        err => {
-            push_gate(mut checks, GateSpec {
-                severity: "fail",
-                name: "esp_mount",
-                detail: err.describe(),
-                hint: "Mount the EFI System Partition at /boot or pass --esp pointing to the mounted ESP",
-            })
-        }
     }
     try {
         let avail = EspHost.free_bytes(esp)?
@@ -1045,6 +1076,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
     let (pid, nonce) = std.sys.Fs.temp_seed("prana-cap")
     let tmp_path = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, ".prana-$fc-$pid-$nonce.tmp")
     let renamed = false
+    let armed_ok = false
     defer {
         if !renamed {
             let removed = try {
@@ -1054,6 +1086,22 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
                 std.sys.IoError { .. } => false,
             }
             let _ = removed
+        } else if !armed_ok {
+            let removed = try {
+                std.sys.Fs.remove(tp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if removed {
+                let synced = try {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = synced
+            }
         }
     }
     write_new_durable(tmp_path, capsule_bytes.view_of())?
@@ -1119,6 +1167,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
             detail: "OsIndications read-back mismatch (expected attr=$attr val=$after_val, got attr=$rb_attr val=$rb_val)",
         }
     }
+    armed_ok = true
     notes.push("capsule written and SHA-256 verified at $tp; OsIndications bit 0x04 armed")
 
     StageReport {
@@ -1126,7 +1175,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
         detected_format: loaded.report.detected_format,
         apply: true,
         fw_class: .Some(fc),
-        target_path: .Some(tp),
+        target_path: .Some(tp.clone()),
         capsule_size: .Some(cap_len),
         capsule_flags,
         capsule_sha256: .Some(final_sha),
@@ -1143,18 +1192,64 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
     }
 }
 
-/// Finds staged `prana-*.cap` files under `<esp_dir>/EFI/UpdateCapsule` and checks
-/// `OsIndications` bit `0x04`. When `req.apply == true`, removes those files and clears bit `0x04`
-/// with read-back verification only if no unrelated files remain in `EFI/UpdateCapsule`.
+fn is_prana_capsule_artifact(name: str) -> bool {
+    (name.starts_with("prana-") && name.ends_with(".cap"))
+        || (name.starts_with(".prana-") && name.ends_with(".tmp"))
+}
+
+/// Validates the ESP mount, finds staged `prana-*.cap` and leftover `.prana-*.tmp` artifacts
+/// under `<esp_dir>/EFI/UpdateCapsule`, and checks `OsIndications` bit `0x04`.
+/// When `req.apply == true`, removes those artifacts, syncs `EFI/UpdateCapsule`, and clears
+/// bit `0x04` with read-back verification only if no unrelated files remain.
 pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
     std.sys.Fs,
     EspHost,
 } fails { StageError } {
     let root = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
     let esp = if req.esp_dir.is_empty() { "/boot" } else { req.esp_dir.clone() }
+    let notes: Vec<str> = []
+
+    try {
+        let mount = EspHost.verify_esp_mount(esp)?
+        esp = mount.mount_target.clone()
+    } catch {
+        StageError.NeedsRoot { path, detail } => {
+            notes.push("ESP '$path' requires root to verify mount: $detail")
+            return UnstageReport {
+                esp_dir: esp,
+                apply: req.apply,
+                found_files: [],
+                other_files: [],
+                removed_files: [],
+                os_indications_attr: .None,
+                os_indications_before: .None,
+                os_indications_after: .None,
+                os_indications_cleared: false,
+                notes,
+                verdict: "needs_root",
+            }
+        }
+        err => {
+            notes.push(err.describe())
+            notes.push("Mount the EFI System Partition at /boot or pass --esp pointing to the mounted ESP")
+            return UnstageReport {
+                esp_dir: esp,
+                apply: req.apply,
+                found_files: [],
+                other_files: [],
+                removed_files: [],
+                os_indications_attr: .None,
+                os_indications_before: .None,
+                os_indications_after: .None,
+                os_indications_cleared: false,
+                notes,
+                verdict: "blocked",
+            }
+        }
+    }
+
     let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
     let ind_path = efivar_os_indications_path(root)
-    let notes: Vec<str> = []
     let found_files: Vec<str> = []
     let other_files: Vec<str> = []
     let needs_root = false
@@ -1163,7 +1258,7 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
         let entries = prana.sysfs.list_dir(cap_dir)?
         for e in entries {
             let full = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, e.name)
-            if e.name.starts_with("prana-") && e.name.ends_with(".cap") {
+            if is_prana_capsule_artifact(e.name) {
                 found_files.push(full)
             } else {
                 other_files.push(full)
@@ -1298,6 +1393,13 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
             e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
         }
         removed_files.push(p.clone())
+    }
+    if !removed_files.is_empty() {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
     }
 
     let cleared = false

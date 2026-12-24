@@ -45,7 +45,7 @@ sudo udevadm trigger --action=change --subsystem-match=leds --sysname-match='pla
 sudo udevadm trigger --action=change --subsystem-match=cpu
 ```
 
-Verify permissions (each listed file should show `-rw-rw-r-- root wheel`):
+Verify access (each listed knob under `Access:` should report `writable`):
 
 ```sh
 prana ctl status

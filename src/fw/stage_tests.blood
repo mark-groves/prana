@@ -108,6 +108,7 @@ fn make_insyde_fd_fixture(esrt_ver: u32, esrt_guid: str) -> Vec<u8> fails { pran
         j += 1
     }
     w.put_u16_le(opt_start + 68u64, 10u16)
+    w.put_u32_le(opt_start + 108u64, 16u32)
     let sec_off = w.len()
     let k: u64 = 0
     while k < 40u64 {
@@ -245,6 +246,15 @@ test "parse_findmnt_line and parse_lsblk_parttype parse real tool outputs" {
         other => fail other,
     }
     assert fm_multi
+
+    let (ta, fa, sa) = parse_findmnt_line("/boot autofs systemd-1\n/boot vfat /dev/nvme0n1p1\n")?
+    assert ta == "/boot"
+    assert fa == "vfat"
+    assert sa == "/dev/nvme0n1p1"
+    let (tl, fl, sl) = parse_findmnt_line("/boot autofs systemd-1\n")?
+    assert tl == "/boot"
+    assert fl == "autofs"
+    assert sl == "systemd-1"
 
     assert parse_lsblk_parttype("C12A7328-F81F-11D2-BA4B-00A0C93EC93B\n")? == EFI_SYSTEM_PARTITION_GUID
     let lb_empty = try {
@@ -580,5 +590,289 @@ test "stage_firmware fails closed on unhardened warnings and missing ESRT versio
         assert compute_stage_verdict([
             prana.fw.inspect.PreflightCheck { severity: "warn", name: "extra", detail: "unexpected", hint: "" },
         ], false) == "blocked"
+    }
+}
+
+layer CustomMountEspHost(mount_target: str, mount_needs_root: bool): EspHost {
+    fn verify_esp_mount(path: str) -> EspMountInfo fails { StageError } {
+        if mount_needs_root {
+            fail StageError.NeedsRoot { path: path.clone(), detail: "Permission denied" }
+        }
+        EspMountInfo {
+            mount_target: mount_target.clone(),
+            fstype: "vfat",
+            source: "/dev/nvme0n1p1",
+            parttype: EFI_SYSTEM_PARTITION_GUID,
+        }
+    }
+    fn free_bytes(path: str) -> u64 fails { StageError } {
+        let _ = path
+        906313728u64
+    }
+    fn clear_immutable(path: str) -> () fails { StageError } {
+        let _ = path
+        ()
+    }
+}
+
+layer MismatchStageTransport(): prana.fw.transport.Transport needs { std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { prana.fw.transport.TransportError } {
+        let _ = url
+        ""
+    }
+    fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.TransportError } {
+        let _ = req
+        ""
+    }
+    fn download_verified_file(req: prana.fw.transport.VerifiedDownload) -> u64 fails { prana.fw.transport.TransportError } {
+        let _ = req
+        0u64
+    }
+    fn sha256_file(path: str) -> str fails { prana.fw.transport.TransportError } {
+        if path.ends_with(".cap") {
+            return "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => fail prana.fw.transport.TransportError.Io { detail: e.path.clone() },
+        }
+        fnv_hex_64(data.view_of())
+    }
+}
+
+layer DenyOsIndWriteFs(): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == std.sys.OpenHow.WriteOnly && path.contains("OsIndications-") {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+fn make_fmp_payload_item(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fails { prana.sysfs.SysfsError } {
+    let type_g = prana.hw.esrt.EfiGuid.parse(type_guid_str)?
+    let pkcs7_g = prana.hw.esrt.EfiGuid.parse(prana.fw.capsule.PKCS7_CERT_GUID)?
+    let img = std.bytes.Writer.new()
+    img.push_u64_le(1u64)
+    img.push_u32_le(24u32)
+    img.push_u16_le(prana.fw.capsule.WIN_CERT_REVISION_2)
+    img.push_u16_le(prana.fw.capsule.WIN_CERT_TYPE_EFI_GUID)
+    img.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(pkcs7_g).view_of())
+    img.push_u32_le(prana.fw.capsule.MSS1_SIGNATURE)
+    img.push_u32_le(16u32)
+    img.push_u32_le(fw_ver)
+    img.push_u32_le(lsv)
+    let img_vec = img.into_vec()
+
+    let item = std.bytes.Writer.new()
+    item.push_u32_le(2u32)
+    item.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(type_g).view_of())
+    item.push_u8(1u8)
+    item.push_u8(0u8)
+    item.push_u8(0u8)
+    item.push_u8(0u8)
+    item.push_u32_le(img_vec.len().to_u32())
+    item.push_u32_le(0u32)
+    item.push_u64_le(0u64)
+    item.push_bytes(img_vec.view_of())
+    item.into_vec()
+}
+
+fn make_two_payload_fmp_cap(
+    guid0: str,
+    ver0: u32,
+    lsv0: u32,
+    guid1: str,
+    ver1: u32,
+    lsv1: u32,
+) -> Vec<u8> fails { prana.sysfs.SysfsError } {
+    let fmp_g = prana.hw.esrt.EfiGuid.parse(prana.fw.capsule.FMP_CAPSULE_GUID)?
+    let item0 = make_fmp_payload_item(guid0, ver0, lsv0)?
+    let item1 = make_fmp_payload_item(guid1, ver1, lsv1)?
+    let fmp = std.bytes.Writer.new()
+    fmp.push_u32_le(1u32)
+    fmp.push_u16_le(0u16)
+    fmp.push_u16_le(2u16)
+    fmp.push_u64_le(24u64)
+    fmp.push_u64_le(24u64 + item0.len())
+    fmp.push_bytes(item0.view_of())
+    fmp.push_bytes(item1.view_of())
+    let fmp_vec = fmp.into_vec()
+    let total = 28u64 + fmp_vec.len()
+    let cap = std.bytes.Writer.with_capacity(total)
+    cap.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fmp_g).view_of())
+    cap.push_u32_le(28u32)
+    cap.push_u32_le(0x00050000u32)
+    cap.push_u32_le(total.to_u32())
+    cap.push_bytes(fmp_vec.view_of())
+    cap.into_vec()
+}
+
+test "stage_firmware uses canonical mount_target returned by verify_esp_mount" {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, CustomMountEspHost("/boot", false) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/boot")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let live = stage_firmware(StageRequest {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/boot-link",
+            apply: true,
+        })?
+        assert live.verdict == "staged"
+        assert live.target_path == .Some("/boot/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")
+        assert std.sys.Fs.exists("/boot/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+        assert !std.sys.Fs.exists("/boot-link/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+    }
+}
+
+test "unstage_firmware blocks on invalid mount, reports needs_root, and cleans leftover tmp files" {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, false) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x05u64), "0x0")?
+        std.sys.Fs.make_dir_all("/wrong-esp")?
+        let blocked = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/wrong-esp", apply: true })?
+        assert blocked.verdict == "blocked"
+        assert !blocked.os_indications_cleared
+        let ind_raw = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        let r = std.bytes.Reader.new(ind_raw.view_of())
+        assert r.u32_le() == .Some(0x07u32)
+        assert r.u64_le() == .Some(0x05u64)
+    }
+
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, CustomMountEspHost("/esp", true) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x05u64), "0x0")?
+        std.sys.Fs.make_dir_all("/esp")?
+        let root_req = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: true })?
+        assert root_req.verdict == "needs_root"
+        assert !root_req.os_indications_cleared
+        let ind_raw = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        let r = std.bytes.Reader.new(ind_raw.view_of())
+        assert r.u32_le() == .Some(0x07u32)
+        assert r.u64_le() == .Some(0x05u64)
+    }
+
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x05u64), "0x0")?
+        std.sys.Fs.make_dir_all("/esp/EFI/UpdateCapsule")?
+        std.sys.Fs.write("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap", [1u8, 2u8])?
+        std.sys.Fs.write("/esp/EFI/UpdateCapsule/.prana-$SYS_FW_GUID-123-456.tmp", [3u8, 4u8])?
+        let cleaned = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: true })?
+        assert cleaned.verdict == "unstaged"
+        assert cleaned.os_indications_cleared
+        assert cleaned.other_files.is_empty()
+        assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+        assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/.prana-$SYS_FW_GUID-123-456.tmp")?
+        let ind_raw = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        let r = std.bytes.Reader.new(ind_raw.view_of())
+        assert r.u32_le() == .Some(0x07u32)
+        assert r.u64_le() == .Some(0x01u64)
+    }
+}
+
+test "stage_firmware rolls back capsule on post-rename hash mismatch and efivar write failure" {
+    provide { std.sys.MemFs, MismatchStageTransport(), MockExtractor, MockEspHost(906313728u64, false, true) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let failed = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            false
+        } catch {
+            StageError.VerifyFailed { .. } => true,
+            other => fail other,
+        }
+        assert failed
+        assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+    }
+
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        provide { DenyOsIndWriteFs() } {
+            let failed = try {
+                let _ = stage_firmware(StageRequest {
+                    path: "/dl/WinNKCN35WW.fd",
+                    sysroot: "/sys",
+                    esp_dir: "/esp",
+                    apply: true,
+                })?
+                false
+            } catch {
+                StageError.NeedsRoot { .. } => true,
+                other => fail other,
+            }
+            assert failed
+            assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+        }
+    }
+}
+
+test "stage_firmware reports needs_root for multi-payload FMP capsule with partial-root ESRT" {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
+        write_mem("/sys/sys/firmware/efi/esrt/fw_resource_count", "2\n")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/fw_class", "993bd1ce-03d4-7747-8565-7ebb67b714fe\n")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/fw_type", "2\n")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/fw_version", "1912950834\n")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/lowest_supported_fw_version", "1380122624\n")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/capsule_flags", "0x0\n")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/last_attempt_version", "1912950834\n")?
+        write_mem("/sys/sys/firmware/efi/esrt/entries/entry4/last_attempt_status", "0\n")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+
+        let cap_ver_root = make_two_payload_fmp_cap(
+            "993bd1ce-03d4-7747-8565-7ebb67b714fe",
+            0x72055035u32,
+            0x52430000u32,
+            SYS_FW_GUID,
+            0x72055035u32,
+            0x52430000u32,
+        )?
+        std.sys.Fs.write("/dl/two-ver.cap", cap_ver_root)?
+
+        let cap_match_root = make_two_payload_fmp_cap(
+            "993bd1ce-03d4-7747-8565-7ebb67b714fe",
+            0x72055035u32,
+            0x52430000u32,
+            "11111111-2222-3333-4444-555555555555",
+            0x72055035u32,
+            0x52430000u32,
+        )?
+        std.sys.Fs.write("/dl/two-match.cap", cap_match_root)?
+
+        provide { DenyEsrtVerFs } {
+            let r_ver = stage_firmware(StageRequest {
+                path: "/dl/two-ver.cap",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: false,
+            })?
+            assert r_ver.verdict == "needs_root"
+            assert any_check_needs_root(r_ver.checks, "esrt_version")
+
+            let r_match = stage_firmware(StageRequest {
+                path: "/dl/two-match.cap",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: false,
+            })?
+            assert r_match.verdict == "needs_root"
+            assert any_check_needs_root(r_match.checks, "esrt_match")
+        }
     }
 }

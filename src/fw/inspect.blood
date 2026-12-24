@@ -120,6 +120,45 @@ fn format_bsdtar_failure(out: std.sys.Output) -> ArchiveError {
     }
 }
 
+/// Parses the entry mode kind byte (e.g. `'-'`/`45u8` for regular files) and declared byte size
+/// from one line of `bsdtar -tvf <archive> --numeric-owner`.
+pub fn parse_bsdtar_tv_entry(line: str) -> (u8, u64) fails { ArchiveError } {
+    let t = line.trim()
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < t.len() {
+        while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) {
+            i += 1
+        }
+        let start = i
+        while i < t.len() && t.byte(i) != 32u8 && t.byte(i) != 9u8 {
+            i += 1
+        }
+        if i > start {
+            tokens.push(t[start..i].clone())
+        }
+    }
+    if tokens.len() < 5u64 {
+        fail ArchiveError.ExtractFailed {
+            detail: "malformed bsdtar -tvf entry '$t'",
+        }
+    }
+    let mode_kind = tokens[0].byte(0u64)
+    if mode_kind != 45u8 {
+        return (mode_kind, 0u64)
+    }
+    let size = try {
+        std.num.parse_u64(tokens[4])?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail ArchiveError.ExtractFailed {
+                detail: "invalid file size '${tokens[4]}' in bsdtar -tvf entry '$t'",
+            }
+        }
+    }
+    (mode_kind, size)
+}
+
 /// Live `ArchiveExtractor` backed by already-installed host `bsdtar` (`libarchive`).
 pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs } {
     fn extract_archive_bytes(archive_bytes: [u8], kind: str) -> Vec<ExtractedMember> fails { ArchiveError } {
@@ -176,6 +215,7 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs 
             _ => fail format_bsdtar_failure(list_out),
         }
         let listed_count: u64 = 0
+        let has_fw_member = false
         let lines = list_out.stdout.lines()
         for raw_line in lines {
             let line = raw_line.trim()
@@ -185,9 +225,52 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs 
             if !is_safe_archive_member_path(line) {
                 fail ArchiveError.ExtractFailed { detail: "unsafe archive member path '$line'" }
             }
+            has_fw_member = has_fw_member || is_firmware_member(line)
             listed_count += 1
             if listed_count > MAX_ARCHIVE_MEMBERS {
                 fail ArchiveError.ExtractFailed { detail: "archive exceeds $MAX_ARCHIVE_MEMBERS members" }
+            }
+        }
+        if !has_fw_member {
+            return []
+        }
+
+        // Check declared member and total sizes before unpacking to /tmp.
+        let tv_cmd = std.sys.command("bsdtar")
+        tv_cmd.args = ["-tvf", arc_path.clone(), "--numeric-owner"]
+        tv_cmd.timeout_ns = BSDTAR_TIMEOUT_NS
+        let tv_out = try {
+            std.sys.Process.run_status(tv_cmd)?
+        } catch {
+            e => fail ArchiveError.ExtractFailed { detail: "spawn bsdtar failed on ${e.path}" },
+        }
+        match tv_out.status {
+            .Code { code } if code == 0u8 && !tv_out.timed_out => {}
+            _ => fail format_bsdtar_failure(tv_out),
+        }
+        let tv_count: u64 = 0
+        let declared_total: u64 = 0
+        let tv_lines = tv_out.stdout.lines()
+        for raw_tv in tv_lines {
+            let tv_line = raw_tv.trim()
+            if tv_line.is_empty() {
+                continue
+            }
+            let (mode_kind, size) = parse_bsdtar_tv_entry(tv_line)?
+            tv_count += 1
+            if mode_kind == 45u8 {
+                if size > MAX_MEMBER_BYTES {
+                    fail ArchiveError.Io { detail: "archive member exceeds $MAX_MEMBER_BYTES bytes before extraction" }
+                }
+                if declared_total > MAX_ARCHIVE_TOTAL_BYTES - size {
+                    fail ArchiveError.Io { detail: "archive total size exceeds $MAX_ARCHIVE_TOTAL_BYTES bytes before extraction" }
+                }
+                declared_total += size
+            }
+        }
+        if tv_count != listed_count {
+            fail ArchiveError.ExtractFailed {
+                detail: "bsdtar entry count mismatch (-tf=$listed_count, -tvf=$tv_count)",
             }
         }
 

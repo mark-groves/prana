@@ -8,7 +8,7 @@ Standalone hardware companion, diagnostics, opt-in firmware staging, and sysfs c
 
 - **Blood compiler:** `v0.0.21` installed in `~/.blood/toolchains/v0.0.21`, symlinked at `~/.local/bin/blood -> ~/.blood/bin/blood`.
 - **Omarchy integration:** `~/.config/omarchy/hooks/post-update.d/blood-update` runs `"$BLOOD_BIN" update </dev/null` during `omarchy update`, skipping cleanly if absent and exiting `0` with a warning on offline/transient failure.
-- **Zero Arch packages:** `prana` intentionally never installs or invokes `pacman`/`yay`/`paru`/`fwupd`/`innoextract`/`cabextract` or modifies `/usr/share/omarchy/`. Phase 2 uses only already-installed `curl`, `sha256sum`, `bsdtar`, `df`, `lsattr`, and `chattr` behind testable Blood services.
+- **Zero Arch packages:** `prana` intentionally never installs or invokes `pacman`/`yay`/`paru`/`fwupd`/`innoextract`/`cabextract` or modifies `/usr/share/omarchy/`. Phase 2 uses only already-installed `curl`, `sha256sum`, `bsdtar`, `findmnt`, `lsblk`, `df`, `lsattr`, and `chattr` behind testable Blood services.
 
 ## Build, Test, Lint
 
