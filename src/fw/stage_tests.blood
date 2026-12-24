@@ -170,7 +170,20 @@ layer MockExtractor: prana.fw.inspect.ArchiveExtractor {
     }
 }
 
-layer MockEspHost(avail: u64, deny_free: bool): EspHost {
+layer MockEspHost(avail: u64, deny_free: bool, mount_ok: bool): EspHost {
+    fn verify_esp_mount(path: str) -> EspMountInfo fails { StageError } {
+        if !mount_ok {
+            fail StageError.InvalidState {
+                detail: "ESP '$path' is not a mounted EFI System Partition",
+            }
+        }
+        EspMountInfo {
+            mount_target: path.clone(),
+            fstype: "vfat",
+            source: "/dev/nvme0n1p1",
+            parttype: EFI_SYSTEM_PARTITION_GUID,
+        }
+    }
     fn free_bytes(path: str) -> u64 fails { StageError } {
         if deny_free {
             fail StageError.NeedsRoot { path: path.clone(), detail: "Permission denied" }
@@ -198,8 +211,62 @@ test "parse_df_avail_bytes and lsattr_is_immutable parse real tool outputs" {
     assert !lsattr_is_immutable("---------------------- /tmp/file_with_i_in_name\n")?
 }
 
+test "parse_findmnt_line and parse_lsblk_parttype parse real tool outputs" {
+    let (target, fstype, source) = parse_findmnt_line("/boot vfat /dev/nvme0n1p1\n")?
+    assert target == "/boot"
+    assert fstype == "vfat"
+    assert source == "/dev/nvme0n1p1"
+    let (t2, f2, s2) = parse_findmnt_line("/boot\tFAT32   /dev/sda1\n")?
+    assert t2 == "/boot"
+    assert f2 == "FAT32"
+    assert s2 == "/dev/sda1"
+
+    let fm_empty = try {
+        let _ = parse_findmnt_line("   \n")?
+        false
+    } catch {
+        StageError.CommandFailed { .. } => true,
+        other => fail other,
+    }
+    assert fm_empty
+    let fm_short = try {
+        let _ = parse_findmnt_line("/boot vfat\n")?
+        false
+    } catch {
+        StageError.CommandFailed { .. } => true,
+        other => fail other,
+    }
+    assert fm_short
+    let fm_multi = try {
+        let _ = parse_findmnt_line("/boot vfat /dev/nvme0n1p1\n/tmp tmpfs tmpfs\n")?
+        false
+    } catch {
+        StageError.CommandFailed { .. } => true,
+        other => fail other,
+    }
+    assert fm_multi
+
+    assert parse_lsblk_parttype("C12A7328-F81F-11D2-BA4B-00A0C93EC93B\n")? == EFI_SYSTEM_PARTITION_GUID
+    let lb_empty = try {
+        let _ = parse_lsblk_parttype("\n")?
+        false
+    } catch {
+        StageError.CommandFailed { .. } => true,
+        other => fail other,
+    }
+    assert lb_empty
+    let lb_multi = try {
+        let _ = parse_lsblk_parttype("$EFI_SYSTEM_PARTITION_GUID\n0fc63daf-8483-4772-8e79-3d69d8477de4\n")?
+        false
+    } catch {
+        StageError.CommandFailed { .. } => true,
+        other => fail other,
+    }
+    assert lb_multi
+}
+
 test "stage_firmware dry-run writes nothing and apply wraps, verifies, and arms OsIndications" {
-    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false) } {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
         seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
         std.sys.Fs.make_dir_all("/dl")?
         std.sys.Fs.make_dir_all("/esp")?
@@ -245,30 +312,82 @@ test "stage_firmware dry-run writes nothing and apply wraps, verifies, and arms 
         assert r.u32_le() == .Some(0x07u32)
         assert r.u64_le() == .Some(0x05u64)
 
-        // Add unrelated capsule to confirm unstage leaves it untouched.
+        // Add unrelated capsule to confirm unstage leaves it untouched and preserves OsIndications bit 0x04.
         std.sys.Fs.write("/esp/EFI/UpdateCapsule/vendor.cap", [1u8, 2u8, 3u8])?
         let u_dry = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: false })?
         assert u_dry.verdict == "dry_run_ready"
         assert u_dry.found_files == ["/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"]
+        assert u_dry.other_files == ["/esp/EFI/UpdateCapsule/vendor.cap"]
+        assert u_dry.os_indications_after == .Some(0x05u64)
         assert std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
 
         let u_live = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: true })?
         assert u_live.verdict == "unstaged"
-        assert u_live.os_indications_cleared
+        assert !u_live.os_indications_cleared
+        assert u_live.other_files == ["/esp/EFI/UpdateCapsule/vendor.cap"]
         assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
         assert std.sys.Fs.exists("/esp/EFI/UpdateCapsule/vendor.cap")?
-        let ind_after = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
-        let r2 = std.bytes.Reader.new(ind_after.view_of())
+        let ind_kept = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        let r2 = std.bytes.Reader.new(ind_kept.view_of())
         assert r2.u32_le() == .Some(0x07u32)
-        assert r2.u64_le() == .Some(0x01u64)
+        assert r2.u64_le() == .Some(0x05u64)
+
+        // Only vendor.cap remains with bit 0x04 still armed: leave both untouched.
+        let u_other = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: true })?
+        assert u_other.verdict == "nothing_staged"
+        assert !u_other.os_indications_cleared
+        assert u_other.other_files == ["/esp/EFI/UpdateCapsule/vendor.cap"]
+        assert std.sys.Fs.exists("/esp/EFI/UpdateCapsule/vendor.cap")?
+        let ind_other = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        let r3 = std.bytes.Reader.new(ind_other.view_of())
+        assert r3.u32_le() == .Some(0x07u32)
+        assert r3.u64_le() == .Some(0x05u64)
+
+        // Once vendor.cap is gone, unstaging a prana capsule clears bit 0x04 while keeping bit 0x01.
+        std.sys.Fs.remove("/esp/EFI/UpdateCapsule/vendor.cap")?
+        std.sys.Fs.write("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap", [4u8, 5u8, 6u8])?
+        let u_clean = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: true })?
+        assert u_clean.verdict == "unstaged"
+        assert u_clean.os_indications_cleared
+        assert u_clean.other_files.is_empty()
+        assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+        let ind_after = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        let r4 = std.bytes.Reader.new(ind_after.view_of())
+        assert r4.u32_le() == .Some(0x07u32)
+        assert r4.u64_le() == .Some(0x01u64)
 
         let u_none = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: true })?
         assert u_none.verdict == "nothing_staged"
     }
 }
 
+test "stage_firmware blocks when ESP mount validation fails" {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, false) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let blocked = stage_firmware(StageRequest {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: true,
+        })?
+        assert blocked.verdict == "blocked"
+        assert !blocked.staged
+        assert !blocked.armed
+        assert find_gate(blocked.checks, "esp_mount") is .Some(prana.fw.inspect.PreflightCheck { severity: "fail", .. })
+        assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
+        let ind_raw = std.sys.Fs.read("/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        let r = std.bytes.Reader.new(ind_raw.view_of())
+        assert r.u32_le() == .Some(0x07u32)
+        assert r.u64_le() == .Some(0x01u64)
+    }
+}
+
 test "stage_firmware blocks on low ESP space, offline AC, low battery, and reports needs_root" {
-    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(1024u64, false) } {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(1024u64, false, true) } {
         seed_stage_sysroot("/sys", "0", "20", .None, "0x0")?
         std.sys.Fs.make_dir_all("/dl")?
         std.sys.Fs.make_dir_all("/esp")?
@@ -289,7 +408,7 @@ test "stage_firmware blocks on low ESP space, offline AC, low battery, and repor
         assert !std.sys.Fs.exists("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap")?
     }
 
-    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(0u64, true) } {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(0u64, true, true) } {
         seed_stage_sysroot("/sys", "1", "80", .None, "0x0")?
         std.sys.Fs.make_dir_all("/dl")?
         std.sys.Fs.make_dir_all("/esp")?
@@ -351,7 +470,7 @@ fn make_fmp_cap_fixture(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fa
 }
 
 test "stage_firmware accepts and stages valid signed FMP capsules" {
-    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false) } {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
         seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
         std.sys.Fs.make_dir_all("/dl")?
         std.sys.Fs.make_dir_all("/esp")?
@@ -394,7 +513,7 @@ layer DenyEsrtVerFs: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "stage_firmware reports needs_root when ESRT entry version requires root and matches uppercase GUIDs" {
-    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false) } {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
         seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
         write_mem("/sys/sys/firmware/efi/esrt/entries/entry3/fw_class", "BE248459-CAF2-4B09-AF02-69B6A49974C1\n")?
         std.sys.Fs.make_dir_all("/dl")?
@@ -444,7 +563,7 @@ test "stage_firmware reports needs_root when ESRT entry version requires root an
 }
 
 test "stage_firmware fails closed on unhardened warnings and missing ESRT version" {
-    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false) } {
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
         seed_stage_sysroot("/sys", "1", "80", .Some(0x00u64), "0x0")?
         std.sys.Fs.make_dir_all("/dl")?
         std.sys.Fs.make_dir_all("/esp")?

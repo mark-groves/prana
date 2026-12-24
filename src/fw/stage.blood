@@ -4,6 +4,7 @@ pub const ESP_SAFETY_MARGIN_BYTES: u64 = 67108864u64
 pub const DEFAULT_EFI_VAR_ATTR: u32 = 0x07u32
 pub const DEFAULT_CAPSULE_FLAGS: u32 = 0x00050000u32
 pub const HOST_CMD_TIMEOUT_NS: u64 = 15000000000u64
+pub const EFI_SYSTEM_PARTITION_GUID: str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 
 /// Typed error for ESP staging, efivar arming, and unstaging.
 @derive(std.Eq, std.Show)
@@ -25,8 +26,18 @@ pub fn StageError.describe(err: StageError) -> str {
     }
 }
 
-/// Testable capability service for ESP free-space queries and efivar immutable-bit clearing.
+/// Verified mount metadata for the target EFI System Partition.
+@derive(std.Eq, std.Show)
+pub struct EspMountInfo {
+    mount_target: str,
+    fstype: str,
+    source: str,
+    parttype: str,
+}
+
+/// Testable capability service for ESP mount verification, free-space queries, and efivar immutable-bit clearing.
 pub service EspHost {
+    fn verify_esp_mount(path: str) -> EspMountInfo fails { StageError };
     fn free_bytes(path: str) -> u64 fails { StageError };
     fn clear_immutable(path: str) -> () fails { StageError };
 }
@@ -77,6 +88,7 @@ pub struct UnstageReport {
     esp_dir: str,
     apply: bool,
     found_files: Vec<str>,
+    other_files: Vec<str>,
     removed_files: Vec<str>,
     os_indications_attr: Option<u32>,
     os_indications_before: Option<u64>,
@@ -166,8 +178,158 @@ pub fn lsattr_is_immutable(stdout: str) -> bool fails { StageError } {
     false
 }
 
-/// Live `EspHost` backed by host `df`, `lsattr`, and `chattr`.
-pub layer LiveEspHost: EspHost needs { std.sys.Process } {
+fn normalize_mount_path(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == path.len() { path.clone() } else { path[0u64..end].clone() }
+}
+
+fn is_esp_fstype(fstype: str) -> bool {
+    let ft = to_ascii_lower(fstype)
+    ft == "vfat" || ft == "fat" || ft == "fat32" || ft == "msdos"
+}
+
+/// Parses `TARGET`, `FSTYPE`, and `SOURCE` from `findmnt -n -r -o TARGET,FSTYPE,SOURCE --target <path>`.
+pub fn parse_findmnt_line(stdout: str) -> (str, str, str) fails { StageError } {
+    let line = ""
+    let count: u64 = 0
+    let lines = stdout.lines()
+    for raw in lines {
+        let t = raw.trim()
+        if !t.is_empty() {
+            count += 1
+            if count == 1u64 {
+                line = t
+            }
+        }
+    }
+    if count != 1u64 {
+        let detail = if count == 0u64 {
+            "empty findmnt output"
+        } else {
+            "expected 1 findmnt line, got $count"
+        }
+        fail StageError.CommandFailed { program: "findmnt", detail }
+    }
+    let fields: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+            i += 1
+        }
+        let start = i
+        while i < line.len() && line.byte(i) != 32u8 && line.byte(i) != 9u8 {
+            i += 1
+        }
+        if i > start {
+            fields.push(line[start..i].clone())
+        }
+    }
+    if fields.len() != 3u64 {
+        fail StageError.CommandFailed {
+            program: "findmnt",
+            detail: "expected 3 fields (TARGET FSTYPE SOURCE), got ${fields.len()} in '$line'",
+        }
+    }
+    (fields[0].clone(), fields[1].clone(), fields[2].clone())
+}
+
+/// Parses the trimmed lowercase GPT partition type GUID from `lsblk -dn -o PARTTYPE -- <source>`.
+pub fn parse_lsblk_parttype(stdout: str) -> str fails { StageError } {
+    let line = ""
+    let count: u64 = 0
+    let lines = stdout.lines()
+    for raw in lines {
+        let t = raw.trim()
+        if !t.is_empty() {
+            count += 1
+            if count == 1u64 {
+                line = t
+            }
+        }
+    }
+    if count != 1u64 {
+        let detail = if count == 0u64 {
+            "empty lsblk PARTTYPE output"
+        } else {
+            "expected 1 lsblk line, got $count"
+        }
+        fail StageError.CommandFailed { program: "lsblk", detail }
+    }
+    to_ascii_lower(line)
+}
+
+/// Live `EspHost` backed by host `findmnt`, `lsblk`, `df`, `lsattr`, and `chattr`.
+pub layer LiveEspHost: EspHost needs { std.sys.Process, std.sys.Fs } {
+    fn verify_esp_mount(path: str) -> EspMountInfo fails { StageError } {
+        let resolved = try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            e => {
+                match prana.sysfs.map_io_error(e) {
+                    .NeedsRoot { path: err_path } => {
+                        fail StageError.NeedsRoot { path: err_path, detail: "cannot resolve ESP path" }
+                    }
+                    other => fail StageError.InvalidState { detail: other.describe() },
+                }
+            }
+        }
+        let fm_cmd = std.sys.command("findmnt")
+        fm_cmd.args = ["-n", "-r", "-o", "TARGET,FSTYPE,SOURCE", "--target", resolved.clone()]
+        fm_cmd.timeout_ns = HOST_CMD_TIMEOUT_NS
+        let fm_out = try {
+            std.sys.Process.run_status(fm_cmd)?
+        } catch {
+            e => fail StageError.CommandFailed { program: "findmnt", detail: e.path.clone() },
+        }
+        match fm_out.status {
+            .Code { code } if code == 0u8 && !fm_out.timed_out => {}
+            _ => fail map_cmd_failure("findmnt", resolved, fm_out),
+        }
+        let (target, fstype, source) = parse_findmnt_line(fm_out.stdout)?
+        if normalize_mount_path(target) != normalize_mount_path(resolved) {
+            fail StageError.InvalidState {
+                detail: "ESP path '$resolved' is not a mount point (resides on '$target')",
+            }
+        }
+        if !is_esp_fstype(fstype) {
+            fail StageError.InvalidState {
+                detail: "ESP '$resolved' has unsupported filesystem '$fstype' (expected vfat/fat/fat32/msdos)",
+            }
+        }
+        if !source.starts_with("/dev/") {
+            fail StageError.InvalidState {
+                detail: "ESP '$resolved' source '$source' is not a block device under /dev/",
+            }
+        }
+        let lb_cmd = std.sys.command("lsblk")
+        lb_cmd.args = ["-dn", "-o", "PARTTYPE", "--", source.clone()]
+        lb_cmd.timeout_ns = HOST_CMD_TIMEOUT_NS
+        let lb_out = try {
+            std.sys.Process.run_status(lb_cmd)?
+        } catch {
+            e => fail StageError.CommandFailed { program: "lsblk", detail: e.path.clone() },
+        }
+        match lb_out.status {
+            .Code { code } if code == 0u8 && !lb_out.timed_out => {}
+            _ => fail map_cmd_failure("lsblk", source, lb_out),
+        }
+        let parttype = parse_lsblk_parttype(lb_out.stdout)?
+        if parttype != EFI_SYSTEM_PARTITION_GUID {
+            fail StageError.InvalidState {
+                detail: "ESP '$resolved' ($source) has PARTTYPE '$parttype', expected '$EFI_SYSTEM_PARTITION_GUID'",
+            }
+        }
+        EspMountInfo {
+            mount_target: target,
+            fstype,
+            source,
+            parttype,
+        }
+    }
+
     fn free_bytes(path: str) -> u64 fails { StageError } {
         let cmd = std.sys.command("df")
         cmd.args = ["-B1", "--output=avail", "--", path.clone()]
@@ -638,6 +800,31 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
         .None => .None,
     }
     try {
+        let mount = EspHost.verify_esp_mount(esp)?
+        push_gate(mut checks, GateSpec {
+            severity: "ok",
+            name: "esp_mount",
+            detail: "ESP '${mount.mount_target}' is mounted ${mount.fstype} on ${mount.source} (GPT ESP ${mount.parttype})",
+        })
+    } catch {
+        StageError.NeedsRoot { path, detail } => {
+            push_gate(mut checks, GateSpec {
+                severity: "needs_root",
+                name: "esp_mount",
+                detail: "ESP '$path' requires root to verify mount: $detail",
+                hint: "Run with sudo to verify ESP mount metadata",
+            })
+        }
+        err => {
+            push_gate(mut checks, GateSpec {
+                severity: "fail",
+                name: "esp_mount",
+                detail: err.describe(),
+                hint: "Mount the EFI System Partition at /boot or pass --esp pointing to the mounted ESP",
+            })
+        }
+    }
+    try {
         let avail = EspHost.free_bytes(esp)?
         esp_free_bytes = .Some(avail)
         match capsule_size {
@@ -958,7 +1145,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
 
 /// Finds staged `prana-*.cap` files under `<esp_dir>/EFI/UpdateCapsule` and checks
 /// `OsIndications` bit `0x04`. When `req.apply == true`, removes those files and clears bit `0x04`
-/// with read-back verification.
+/// with read-back verification only if no unrelated files remain in `EFI/UpdateCapsule`.
 pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
     std.sys.Fs,
     EspHost,
@@ -969,16 +1156,21 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
     let ind_path = efivar_os_indications_path(root)
     let notes: Vec<str> = []
     let found_files: Vec<str> = []
+    let other_files: Vec<str> = []
     let needs_root = false
 
     try {
         let entries = prana.sysfs.list_dir(cap_dir)?
         for e in entries {
+            let full = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, e.name)
             if e.name.starts_with("prana-") && e.name.ends_with(".cap") {
-                found_files.push(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, e.name))
+                found_files.push(full)
+            } else {
+                other_files.push(full)
             }
         }
         std.sort.sort_by_key(mut found_files, |p| p.clone())
+        std.sort.sort_by_key(mut other_files, |p| p.clone())
     } catch {
         prana.sysfs.SysfsError.Missing { path } => {
             notes.push("capsule directory absent: $path")
@@ -1018,7 +1210,7 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
             ind_attr = .Some(attr)
             ind_before = .Some(val)
             armed_before = (val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64
-            ind_after = .Some(val & 0xfffffffffffffffbu64)
+            ind_after = .Some(val)
         } catch {
             prana.sysfs.SysfsError.NeedsRoot { path } => {
                 needs_root = true
@@ -1042,6 +1234,7 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
             esp_dir: esp,
             apply: req.apply,
             found_files,
+            other_files,
             removed_files: [],
             os_indications_attr: ind_attr,
             os_indications_before: ind_before,
@@ -1052,12 +1245,24 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
         }
     }
 
-    if found_files.is_empty() && !armed_before {
-        notes.push("no staged prana-*.cap files found and OsIndications bit 0x04 is not set")
+    let should_clear = armed_before && ind_existed && other_files.is_empty()
+    if should_clear {
+        if ind_before is .Some(val) {
+            ind_after = .Some(val & 0xfffffffffffffffbu64)
+        }
+    } else if armed_before && !other_files.is_empty() {
+        notes.push("preserving OsIndications bit 0x04 because ${other_files.len()} unrelated file(s) remain in EFI/UpdateCapsule")
+    }
+
+    if found_files.is_empty() && !should_clear {
+        if !armed_before {
+            notes.push("no staged prana-*.cap files found and OsIndications bit 0x04 is not set")
+        }
         return UnstageReport {
             esp_dir: esp,
             apply: req.apply,
             found_files,
+            other_files,
             removed_files: [],
             os_indications_attr: ind_attr,
             os_indications_before: ind_before,
@@ -1074,6 +1279,7 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
             esp_dir: esp,
             apply: false,
             found_files,
+            other_files,
             removed_files: [],
             os_indications_attr: ind_attr,
             os_indications_before: ind_before,
@@ -1095,7 +1301,7 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
     }
 
     let cleared = false
-    if armed_before && ind_existed {
+    if should_clear {
         let attr = match ind_attr {
             .Some(v) => v,
             .None => fail StageError.InvalidState { detail: "missing OsIndications attr" },
@@ -1126,6 +1332,7 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
         esp_dir: esp,
         apply: true,
         found_files,
+        other_files,
         removed_files,
         os_indications_attr: ind_attr,
         os_indications_before: ind_before,
