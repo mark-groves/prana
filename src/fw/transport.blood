@@ -1,0 +1,259 @@
+namespace prana.fw.transport
+
+pub const LENOVO_DOWNLOAD_PREFIX: str = "https://download.lenovo.com/"
+pub const MAX_TEXT_DOWNLOAD_BYTES: u64 = 2097152u64
+pub const CURL_TIMEOUT_NS: u64 = 25000000000u64
+pub const HASH_TIMEOUT_NS: u64 = 30000000000u64
+
+/// Typed error for firmware transport and external SHA-256 verification.
+@derive(std.Eq, std.Show)
+pub enum TransportError {
+    InvalidUrl { url: str, detail: str },
+    CommandFailed { program: str, detail: str },
+    ChecksumMismatch { expected: str, actual: str },
+    Io { detail: str },
+}
+
+pub fn TransportError.describe(err: TransportError) -> str {
+    match err {
+        .InvalidUrl { url, detail } => "invalid URL '$url': $detail",
+        .CommandFailed { program, detail } => "$program failed: $detail",
+        .ChecksumMismatch { expected, actual } => "SHA-256 mismatch (expected $expected, got $actual)",
+        .Io { detail } => "transport I/O error: $detail",
+    }
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Validates that `url` is an HTTPS URL under Lenovo's official download host with no traversal or control bytes.
+pub fn validate_lenovo_url(url: str) fails { TransportError } {
+    if !url.starts_with(LENOVO_DOWNLOAD_PREFIX) {
+        fail TransportError.InvalidUrl {
+            url: url.clone(),
+            detail: "must start with $LENOVO_DOWNLOAD_PREFIX",
+        }
+    }
+    if url.len() <= LENOVO_DOWNLOAD_PREFIX.len() {
+        fail TransportError.InvalidUrl {
+            url: url.clone(),
+            detail: "missing resource path",
+        }
+    }
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail TransportError.InvalidUrl {
+                url: url.clone(),
+                detail: "contains whitespace or control character at byte $i",
+            }
+        }
+        i += 1
+    }
+    let path_part = url[LENOVO_DOWNLOAD_PREFIX.len()..url.len()].clone()
+    let segs = path_part.split("/")
+    for seg in segs {
+        if seg == ".." {
+            fail TransportError.InvalidUrl {
+                url: url.clone(),
+                detail: "path traversal segment '..' rejected",
+            }
+        }
+    }
+}
+
+/// Normalizes a 64-character hex SHA-256 digest to lowercase.
+pub fn normalize_sha256_hex(text: str) -> str fails { TransportError } {
+    let trimmed = text.trim()
+    if trimmed.len() != 64u64 {
+        fail TransportError.CommandFailed {
+            program: "sha256sum",
+            detail: "expected 64 hex chars, got length ${trimmed.len()}",
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0
+    while i < 64u64 {
+        let b = trimmed.byte(i)
+        if std.enc.hex_nibble(b).is_none() {
+            fail TransportError.CommandFailed {
+                program: "sha256sum",
+                detail: "non-hex byte at offset $i in digest",
+            }
+        }
+        out.push_byte(ascii_lower(b))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Parses the leading 64-hex SHA-256 digest from `sha256sum` stdout.
+pub fn parse_sha256sum_output(stdout: str) -> str fails { TransportError } {
+    let trimmed = stdout.trim()
+    if trimmed.len() < 64u64 {
+        fail TransportError.CommandFailed {
+            program: "sha256sum",
+            detail: "truncated sha256sum output: '$trimmed'",
+        }
+    }
+    if trimmed.len() > 64u64 {
+        let sep = trimmed.byte(64u64)
+        if sep != 32u8 && sep != 9u8 {
+            fail TransportError.CommandFailed {
+                program: "sha256sum",
+                detail: "unexpected character after digest in sha256sum output",
+            }
+        }
+    }
+    normalize_sha256_hex(trimmed[0u64..64u64].clone())?
+}
+
+/// Request parameters for verified text download (avoids positional swappable strings).
+pub struct VerifiedFetch {
+    url: str,
+    expected_sha256: str,
+}
+
+/// Capability service for HTTPS fetches and host-tool SHA-256 hashing.
+/// Keeps unaudited Blood TLS and crypto completely out of firmware code paths.
+pub service Transport {
+    fn fetch_text(url: str) -> str fails { TransportError };
+    fn fetch_verified_text(req: VerifiedFetch) -> str fails { TransportError };
+    fn sha256_file(path: str) -> str fails { TransportError };
+}
+
+fn format_exit_failure(program: str, out: std.sys.Output) -> TransportError {
+    let err_txt = out.stderr.trim()
+    if out.timed_out {
+        return TransportError.CommandFailed { program: program.clone(), detail: "timed out" }
+    }
+    match out.status {
+        .Code { code } => {
+            if err_txt.is_empty() {
+                TransportError.CommandFailed { program: program.clone(), detail: "exited with code $code" }
+            } else {
+                TransportError.CommandFailed { program: program.clone(), detail: "exit $code: $err_txt" }
+            }
+        }
+        .Signal { number } => {
+            TransportError.CommandFailed { program: program.clone(), detail: "killed by signal $number" }
+        }
+        .Unknown => {
+            TransportError.CommandFailed { program: program.clone(), detail: "unknown exit status" }
+        }
+    }
+}
+
+fn make_curl_args(url: str, out_file: Option<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "20",
+        "--max-filesize",
+        "$MAX_TEXT_DOWNLOAD_BYTES",
+        "-fsSL",
+    ]
+    match out_file {
+        .Some(p) => {
+            args.push("-o")
+            args.push(p.clone())
+        }
+        .None => {}
+    }
+    args.push("--")
+    args.push(url.clone())
+    args
+}
+
+/// Live `Transport` implementation backed by host `curl` and `sha256sum`.
+pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { TransportError } {
+        validate_lenovo_url(url)?
+        let cmd = std.sys.command("curl")
+        cmd.args = make_curl_args(url, .None)
+        cmd.timeout_ns = CURL_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => out.stdout,
+            _ => fail format_exit_failure("curl", out),
+        }
+    }
+
+    fn sha256_file(path: str) -> str fails { TransportError } {
+        let cmd = std.sys.command("sha256sum")
+        cmd.args = ["--", path.clone()]
+        cmd.timeout_ns = HASH_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail TransportError.CommandFailed { program: "sha256sum", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => parse_sha256sum_output(out.stdout)?,
+            _ => fail format_exit_failure("sha256sum", out),
+        }
+    }
+
+    fn fetch_verified_text(req: VerifiedFetch) -> str fails { TransportError } {
+        validate_lenovo_url(req.url)?
+        let expected = normalize_sha256_hex(req.expected_sha256)?
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-fw")
+        let tmp_dir = "/tmp/prana-fw-$pid-$nonce"
+        try {
+            std.sys.Fs.create_dir_mode(tmp_dir, 448u32)?
+        } catch {
+            e => fail TransportError.Io { detail: "create temp dir ${e.path}" },
+        }
+        defer {
+            let removed = try {
+                std.sys.Fs.remove_tree(tmp_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = removed
+        }
+        let tmp_file = "$tmp_dir/payload.xml"
+        let cmd = std.sys.command("curl")
+        cmd.args = make_curl_args(req.url, .Some(tmp_file.clone()))
+        cmd.timeout_ns = CURL_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {}
+            _ => fail format_exit_failure("curl", out),
+        }
+        let hash_cmd = std.sys.command("sha256sum")
+        hash_cmd.args = ["--", tmp_file.clone()]
+        hash_cmd.timeout_ns = HASH_TIMEOUT_NS
+        let hash_out = try {
+            std.sys.Process.run_status(hash_cmd)?
+        } catch {
+            e => fail TransportError.CommandFailed { program: "sha256sum", detail: e.path.clone() },
+        }
+        let actual = match hash_out.status {
+            .Code { code } if code == 0u8 && !hash_out.timed_out => parse_sha256sum_output(hash_out.stdout)?,
+            _ => fail format_exit_failure("sha256sum", hash_out),
+        }
+        if actual != expected {
+            fail TransportError.ChecksumMismatch { expected, actual }
+        }
+        try {
+            std.sys.Fs.read_text(tmp_file)?
+        } catch {
+            std.sys.IoError { path, .. } => fail TransportError.Io { detail: "read $path" },
+            std.Malformed { at } => fail TransportError.Io { detail: "invalid UTF-8 at byte $at" },
+        }
+    }
+}

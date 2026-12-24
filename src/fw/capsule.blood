@@ -1,0 +1,291 @@
+namespace prana.fw.capsule
+
+pub const FMP_CAPSULE_GUID: str = "6dcbd5ed-e82d-4c44-bda1-7194199ad92a"
+pub const UX_CAPSULE_GUID: str = "3b8c8162-188c-46a4-aec9-be43f1d65697"
+pub const PKCS7_CERT_GUID: str = "4aafd29d-68df-49ee-8aa9-347d375665a7"
+
+pub const FLAG_PERSIST_ACROSS_RESET: u32 = 0x00010000u32
+pub const FLAG_POPULATE_SYSTEM_TABLE: u32 = 0x00020000u32
+pub const FLAG_INITIATE_RESET: u32 = 0x00040000u32
+
+pub const WIN_CERT_REVISION_2: u16 = 0x0200u16
+pub const WIN_CERT_TYPE_EFI_GUID: u16 = 0x0ef1u16
+pub const MSS1_SIGNATURE: u32 = 0x3153534du32
+
+/// Typed error for UEFI capsule and FMP payload parsing.
+@derive(std.Eq, std.Show)
+pub enum CapsuleError {
+    Truncated { detail: str },
+    InvalidHeader { detail: str },
+    InvalidFmp { detail: str },
+}
+
+pub fn CapsuleError.describe(err: CapsuleError) -> str {
+    match err {
+        .Truncated { detail } => "truncated capsule: $detail",
+        .InvalidHeader { detail } => "invalid capsule header: $detail",
+        .InvalidFmp { detail } => "invalid FMP payload: $detail",
+    }
+}
+
+/// Parsed FMP payload descriptor inside an FMP UEFI capsule.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FmpPayloadInfo {
+    index: u64,
+    header_version: u32,
+    image_type_guid: str,
+    image_index: u8,
+    image_size: u32,
+    vendor_code_size: u32,
+    hardware_instance: Option<u64>,
+    image_capsule_support: Option<u64>,
+    has_pkcs7_auth: bool,
+    auth_monotonic_count: Option<u64>,
+    fmp_fw_version: Option<u32>,
+    fmp_lowest_supported_version: Option<u32>,
+}
+
+/// Parsed `EFI_CAPSULE_HEADER` with optional nested FMP payloads.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UefiCapsuleInfo {
+    capsule_guid: str,
+    kind: str,
+    header_size: u32,
+    flags: u32,
+    persist_across_reset: bool,
+    populate_system_table: bool,
+    initiate_reset: bool,
+    capsule_image_size: u32,
+    file_size: u64,
+    trailing_bytes: u64,
+    is_fmp_capsule: bool,
+    embedded_driver_count: u16,
+    payloads: Vec<FmpPayloadInfo>,
+}
+
+fn read_u8_at(bytes: [u8], at: u64, detail: str) -> u8 fails { CapsuleError } {
+    if at >= bytes.len() {
+        fail CapsuleError.Truncated { detail: detail.clone() }
+    }
+    bytes[at]
+}
+
+fn read_u16_le_at(bytes: [u8], at: u64, detail: str) -> u16 fails { CapsuleError } {
+    if at > bytes.len() || bytes.len() - at < 2u64 {
+        fail CapsuleError.Truncated { detail: detail.clone() }
+    }
+    let r = std.bytes.Reader.new(bytes[at..(at + 2u64)])
+    match r.u16_le() {
+        .Some(v) => v,
+        .None => fail CapsuleError.Truncated { detail: detail.clone() },
+    }
+}
+
+fn read_u32_le_at(bytes: [u8], at: u64, detail: str) -> u32 fails { CapsuleError } {
+    if at > bytes.len() || bytes.len() - at < 4u64 {
+        fail CapsuleError.Truncated { detail: detail.clone() }
+    }
+    let r = std.bytes.Reader.new(bytes[at..(at + 4u64)])
+    match r.u32_le() {
+        .Some(v) => v,
+        .None => fail CapsuleError.Truncated { detail: detail.clone() },
+    }
+}
+
+fn read_u64_le_at(bytes: [u8], at: u64, detail: str) -> u64 fails { CapsuleError } {
+    if at > bytes.len() || bytes.len() - at < 8u64 {
+        fail CapsuleError.Truncated { detail: detail.clone() }
+    }
+    let r = std.bytes.Reader.new(bytes[at..(at + 8u64)])
+    match r.u64_le() {
+        .Some(v) => v,
+        .None => fail CapsuleError.Truncated { detail: detail.clone() },
+    }
+}
+
+fn read_guid_at(bytes: [u8], at: u64, detail: str) -> str fails { CapsuleError } {
+    if at > bytes.len() || bytes.len() - at < 16u64 {
+        fail CapsuleError.Truncated { detail: detail.clone() }
+    }
+    let g = try {
+        prana.hw.esrt.EfiGuid.from_bytes_le(bytes[at..(at + 16u64)])?
+    } catch {
+        prana.sysfs.SysfsError.Malformed { detail: msg, .. } => fail CapsuleError.InvalidHeader { detail: msg },
+        prana.sysfs.SysfsError.Missing { path: p } => fail CapsuleError.InvalidHeader { detail: "missing $p" },
+        prana.sysfs.SysfsError.NeedsRoot { path: p } => fail CapsuleError.InvalidHeader { detail: "needs root $p" },
+        prana.sysfs.SysfsError.Io { detail: msg, .. } => fail CapsuleError.InvalidHeader { detail: msg },
+    }
+    prana.hw.esrt.EfiGuid.format(g)
+}
+
+fn parse_fmp_payload(bytes: [u8], item_off: u64, img_limit: u64, idx: u64) -> FmpPayloadInfo fails { CapsuleError } {
+    if item_off > img_limit || img_limit - item_off < 32u64 {
+        fail CapsuleError.InvalidFmp { detail: "FMP payload #$idx header truncated at offset $item_off" }
+    }
+    let version = read_u32_le_at(bytes, item_off, "FMP payload version")?
+    if version < 1u32 || version > 3u32 {
+        fail CapsuleError.InvalidFmp { detail: "unsupported FMP payload header version $version" }
+    }
+    let hdr_len: u64 = if version == 1u32 {
+        32u64
+    } else if version == 2u32 {
+        40u64
+    } else {
+        48u64
+    }
+    if img_limit - item_off < hdr_len {
+        fail CapsuleError.InvalidFmp { detail: "FMP v$version payload #$idx header exceeds capsule image size" }
+    }
+
+    let image_type_guid = read_guid_at(bytes, item_off + 4u64, "FMP image type GUID")?
+    let image_index = read_u8_at(bytes, item_off + 20u64, "FMP image index")?
+    let image_size = read_u32_le_at(bytes, item_off + 24u64, "FMP image size")?
+    let vendor_code_size = read_u32_le_at(bytes, item_off + 28u64, "FMP vendor code size")?
+    let hardware_instance: Option<u64> = if version >= 2u32 {
+        .Some(read_u64_le_at(bytes, item_off + 32u64, "FMP hardware instance")?)
+    } else {
+        .None
+    }
+    let image_capsule_support: Option<u64> = if version >= 3u32 {
+        .Some(read_u64_le_at(bytes, item_off + 40u64, "FMP image capsule support")?)
+    } else {
+        .None
+    }
+
+    let img_start = item_off + hdr_len
+    let img_size_u64 = image_size.to_u64()
+    let vendor_u64 = vendor_code_size.to_u64()
+    if img_size_u64 > img_limit - img_start {
+        fail CapsuleError.InvalidFmp { detail: "FMP payload #$idx image_size $image_size exceeds capsule bounds" }
+    }
+    if vendor_u64 > (img_limit - img_start) - img_size_u64 {
+        fail CapsuleError.InvalidFmp { detail: "FMP payload #$idx vendor_code_size $vendor_code_size exceeds capsule bounds" }
+    }
+
+    let has_pkcs7_auth = false
+    let auth_monotonic_count: Option<u64> = .None
+    let fmp_fw_version: Option<u32> = .None
+    let fmp_lowest_supported_version: Option<u32> = .None
+
+    if img_size_u64 >= 32u64 {
+        let mono = read_u64_le_at(bytes, img_start, "auth monotonic count")?
+        let dw_len = read_u32_le_at(bytes, img_start + 8u64, "WIN_CERTIFICATE length")?
+        let rev = read_u16_le_at(bytes, img_start + 12u64, "WIN_CERTIFICATE revision")?
+        let cert_type = read_u16_le_at(bytes, img_start + 14u64, "WIN_CERTIFICATE type")?
+        let cert_guid = read_guid_at(bytes, img_start + 16u64, "WIN_CERTIFICATE GUID")?
+        let dw_len_u64 = dw_len.to_u64()
+        if rev == WIN_CERT_REVISION_2
+            && cert_type == WIN_CERT_TYPE_EFI_GUID
+            && cert_guid == PKCS7_CERT_GUID
+            && dw_len_u64 >= 24u64
+            && dw_len_u64 <= img_size_u64 - 8u64 {
+            has_pkcs7_auth = true
+            auth_monotonic_count = .Some(mono)
+            let payload_hdr_off = img_start + 8u64 + dw_len_u64
+            if img_start + img_size_u64 >= payload_hdr_off && (img_start + img_size_u64) - payload_hdr_off >= 16u64 {
+                let sig = read_u32_le_at(bytes, payload_hdr_off, "FMP payload header signature")?
+                let ph_size = read_u32_le_at(bytes, payload_hdr_off + 4u64, "FMP payload header size")?
+                if sig == MSS1_SIGNATURE && ph_size >= 16u32 && ph_size.to_u64() <= (img_start + img_size_u64) - payload_hdr_off {
+                    fmp_fw_version = .Some(read_u32_le_at(bytes, payload_hdr_off + 8u64, "FMP fw_version")?)
+                    fmp_lowest_supported_version = .Some(read_u32_le_at(bytes, payload_hdr_off + 12u64, "FMP lowest_supported_version")?)
+                }
+            }
+        }
+    }
+
+    FmpPayloadInfo {
+        index: idx,
+        header_version: version,
+        image_type_guid,
+        image_index,
+        image_size,
+        vendor_code_size,
+        hardware_instance,
+        image_capsule_support,
+        has_pkcs7_auth,
+        auth_monotonic_count,
+        fmp_fw_version,
+        fmp_lowest_supported_version,
+    }
+}
+
+/// Parses a raw UEFI Capsule (`EFI_CAPSULE_HEADER`) and optional FMP payload descriptors.
+/// Strictly checks all offsets and prevents integer overflow on untrusted inputs.
+pub fn parse_uefi_capsule(bytes: [u8]) -> UefiCapsuleInfo fails { CapsuleError } {
+    let file_size = bytes.len()
+    if file_size < 28u64 {
+        fail CapsuleError.Truncated { detail: "expected >=28 bytes for EFI_CAPSULE_HEADER, got $file_size" }
+    }
+    let capsule_guid = read_guid_at(bytes, 0u64, "capsule GUID")?
+    let header_size = read_u32_le_at(bytes, 16u64, "header_size")?
+    let flags = read_u32_le_at(bytes, 20u64, "flags")?
+    let capsule_image_size = read_u32_le_at(bytes, 24u64, "capsule_image_size")?
+
+    let hdr_u64 = header_size.to_u64()
+    let img_u64 = capsule_image_size.to_u64()
+    if hdr_u64 < 28u64 {
+        fail CapsuleError.InvalidHeader { detail: "header_size $header_size < 28" }
+    }
+    if img_u64 < hdr_u64 {
+        fail CapsuleError.InvalidHeader { detail: "capsule_image_size $capsule_image_size < header_size $header_size" }
+    }
+    if img_u64 > file_size {
+        fail CapsuleError.Truncated { detail: "capsule_image_size $capsule_image_size exceeds file size $file_size" }
+    }
+    let trailing_bytes = file_size - img_u64
+    let is_fmp_capsule = capsule_guid == FMP_CAPSULE_GUID
+    let kind = if is_fmp_capsule {
+        "fmp"
+    } else if capsule_guid == UX_CAPSULE_GUID {
+        "ux"
+    } else {
+        "direct"
+    }
+
+    let embedded_driver_count: u16 = 0u16
+    let payloads: Vec<FmpPayloadInfo> = []
+    if is_fmp_capsule {
+        let fmp_base = hdr_u64
+        if img_u64 - fmp_base < 8u64 {
+            fail CapsuleError.InvalidFmp { detail: "missing EFI_FIRMWARE_MANAGEMENT_CAPSULE_HEADER" }
+        }
+        let _fmp_ver = read_u32_le_at(bytes, fmp_base, "FMP header version")?
+        embedded_driver_count = read_u16_le_at(bytes, fmp_base + 4u64, "FMP embedded_driver_count")?
+        let payload_item_count = read_u16_le_at(bytes, fmp_base + 6u64, "FMP payload_item_count")?
+        let total_items = embedded_driver_count.to_u64() + payload_item_count.to_u64()
+        let avail_after_hdr = (img_u64 - fmp_base) - 8u64
+        if total_items > avail_after_hdr / 8u64 {
+            fail CapsuleError.InvalidFmp { detail: "FMP item offset table ($total_items entries) exceeds capsule bounds" }
+        }
+        let table_base = fmp_base + 8u64
+        let drv_count_u64 = embedded_driver_count.to_u64()
+        let p_idx: u64 = 0
+        while p_idx < payload_item_count.to_u64() {
+            let entry_pos = table_base + (drv_count_u64 + p_idx) * 8u64
+            let rel_off = read_u64_le_at(bytes, entry_pos, "FMP item offset")?
+            if rel_off > img_u64 - fmp_base {
+                fail CapsuleError.InvalidFmp { detail: "FMP payload #$p_idx offset $rel_off exceeds capsule bounds" }
+            }
+            let item_off = fmp_base + rel_off
+            let pinfo = parse_fmp_payload(bytes, item_off, img_u64, p_idx)?
+            payloads.push(pinfo)
+            p_idx += 1
+        }
+    }
+
+    UefiCapsuleInfo {
+        capsule_guid,
+        kind,
+        header_size,
+        flags,
+        persist_across_reset: (flags & FLAG_PERSIST_ACROSS_RESET) != 0u32,
+        populate_system_table: (flags & FLAG_POPULATE_SYSTEM_TABLE) != 0u32,
+        initiate_reset: (flags & FLAG_INITIATE_RESET) != 0u32,
+        capsule_image_size,
+        file_size,
+        trailing_bytes,
+        is_fmp_capsule,
+        embedded_driver_count,
+        payloads,
+    }
+}

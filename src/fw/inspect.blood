@@ -1,0 +1,819 @@
+namespace prana.fw.inspect
+
+pub const MAX_INPUT_BYTES: u64 = 67108864u64
+pub const MAX_MEMBER_BYTES: u64 = 50331648u64
+pub const MAX_ARCHIVE_MEMBERS: u64 = 64u64
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 134217728u64
+pub const BSDTAR_TIMEOUT_NS: u64 = 30000000000u64
+
+/// Typed error for archive extraction (`bsdtar` for `.cab` and 7-Zip SFX slices).
+@derive(std.Eq, std.Show)
+pub enum ArchiveError {
+    Unsupported { detail: str },
+    ExtractFailed { detail: str },
+    Io { detail: str },
+}
+
+pub fn ArchiveError.describe(err: ArchiveError) -> str {
+    match err {
+        .Unsupported { detail } => "unsupported archive: $detail",
+        .ExtractFailed { detail } => "archive extraction failed: $detail",
+        .Io { detail } => "archive I/O error: $detail",
+    }
+}
+
+/// One extracted archive member held in memory for read-only inspection.
+@derive(std.Eq, std.Show)
+pub struct ExtractedMember {
+    name: str,
+    bytes: Vec<u8>,
+}
+
+/// Testable capability service for extracting `.cab` and `.7z` archives using host `bsdtar`.
+pub service ArchiveExtractor {
+    fn extract_archive_bytes(archive_bytes: [u8], kind: str) -> Vec<ExtractedMember> fails { ArchiveError };
+}
+
+/// One read-only preflight safety check result.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PreflightCheck {
+    severity: str,
+    name: str,
+    detail: str,
+    hint: str,
+}
+
+/// Unified read-only inspection report for `.exe` (7z-SFX), `.cab`, `.fd`, or `.cap` firmware files.
+@derive(std.Eq, std.Show, std.Json)
+pub struct InspectReport {
+    path: str,
+    file_size: u64,
+    sha256: str,
+    detected_format: str,
+    container_note: str,
+    sfx_7z: Option<prana.fw.insyde.Sfx7zInfo>,
+    uefi_capsule: Option<prana.fw.capsule.UefiCapsuleInfo>,
+    insyde_fd: Option<prana.fw.insyde.InsydeFdInfo>,
+    platform_ini: Option<prana.fw.insyde.PlatformIniSummary>,
+    preflight: Vec<PreflightCheck>,
+    verdict: str,
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn is_safe_archive_member_path(raw: str) -> bool {
+    let norm = raw.trim().replace("\\", "/")
+    if norm.is_empty() || norm.starts_with("/") {
+        return false
+    }
+    let segs = norm.split("/")
+    for seg in segs {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+fn is_firmware_member(name: str) -> bool {
+    let lower = to_ascii_lower(name)
+    lower.ends_with(".cap")
+        || lower.ends_with(".fd")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".inf")
+        || lower.ends_with("/platform.ini")
+        || lower == "platform.ini"
+}
+
+fn format_bsdtar_failure(out: std.sys.Output) -> ArchiveError {
+    if out.timed_out {
+        return ArchiveError.ExtractFailed { detail: "bsdtar timed out" }
+    }
+    let err_txt = out.stderr.trim()
+    match out.status {
+        .Code { code } => {
+            if err_txt.is_empty() {
+                ArchiveError.ExtractFailed { detail: "bsdtar exited with code $code" }
+            } else {
+                ArchiveError.ExtractFailed { detail: "bsdtar exit $code: $err_txt" }
+            }
+        }
+        .Signal { number } => ArchiveError.ExtractFailed { detail: "bsdtar killed by signal $number" },
+        .Unknown => ArchiveError.ExtractFailed { detail: "bsdtar unknown exit status" },
+    }
+}
+
+/// Live `ArchiveExtractor` backed by already-installed host `bsdtar` (`libarchive`).
+pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs } {
+    fn extract_archive_bytes(archive_bytes: [u8], kind: str) -> Vec<ExtractedMember> fails { ArchiveError } {
+        let ext = match kind {
+            "7z" => "7z",
+            "cab" => "cab",
+            other => fail ArchiveError.Unsupported { detail: "unsupported archive kind '$other'" },
+        }
+        if archive_bytes.len() > MAX_INPUT_BYTES {
+            fail ArchiveError.Io { detail: "archive exceeds $MAX_INPUT_BYTES byte limit" }
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-ex")
+        let tmp_dir = "/tmp/prana-ex-$pid-$nonce"
+        let out_dir = "$tmp_dir/out"
+        try {
+            std.sys.Fs.create_dir_mode(tmp_dir, 448u32)?
+        } catch {
+            e => fail ArchiveError.Io { detail: "create temp dir ${e.path}" },
+        }
+        defer {
+            let removed = try {
+                std.sys.Fs.remove_tree(tmp_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = removed
+        }
+
+        let arc_path = "$tmp_dir/archive.$ext"
+        let owned_arc = Vec.with_capacity<u8>(archive_bytes.len())
+        let i: u64 = 0
+        while i < archive_bytes.len() {
+            owned_arc.push(archive_bytes[i])
+            i += 1
+        }
+        try {
+            std.sys.Fs.write(arc_path, owned_arc)?
+        } catch {
+            e => fail ArchiveError.Io { detail: "write temp archive ${e.path}" },
+        }
+
+        // First list members to reject path traversal and excessive entry counts.
+        let list_cmd = std.sys.command("bsdtar")
+        list_cmd.args = ["-tf", arc_path.clone()]
+        list_cmd.timeout_ns = BSDTAR_TIMEOUT_NS
+        let list_out = try {
+            std.sys.Process.run_status(list_cmd)?
+        } catch {
+            e => fail ArchiveError.ExtractFailed { detail: "spawn bsdtar failed on ${e.path}" },
+        }
+        match list_out.status {
+            .Code { code } if code == 0u8 && !list_out.timed_out => {}
+            _ => fail format_bsdtar_failure(list_out),
+        }
+        let listed_count: u64 = 0
+        let lines = list_out.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            if !is_safe_archive_member_path(line) {
+                fail ArchiveError.ExtractFailed { detail: "unsafe archive member path '$line'" }
+            }
+            listed_count += 1
+            if listed_count > MAX_ARCHIVE_MEMBERS {
+                fail ArchiveError.ExtractFailed { detail: "archive exceeds $MAX_ARCHIVE_MEMBERS members" }
+            }
+        }
+
+        try {
+            std.sys.Fs.create_dir_mode(out_dir, 448u32)?
+        } catch {
+            e => fail ArchiveError.Io { detail: "create extract dir ${e.path}" },
+        }
+        let ex_cmd = std.sys.command("bsdtar")
+        ex_cmd.args = ["-xf", arc_path, "-C", out_dir.clone()]
+        ex_cmd.timeout_ns = BSDTAR_TIMEOUT_NS
+        let ex_out = try {
+            std.sys.Process.run_status(ex_cmd)?
+        } catch {
+            e => fail ArchiveError.ExtractFailed { detail: "spawn bsdtar failed on ${e.path}" },
+        }
+        match ex_out.status {
+            .Code { code } if code == 0u8 && !ex_out.timed_out => {}
+            _ => fail format_bsdtar_failure(ex_out),
+        }
+
+        let members: Vec<ExtractedMember> = []
+        let total_read: u64 = 0
+        let stack: Vec<str> = [out_dir.clone()]
+        while !stack.is_empty() {
+            let cur_dir = try {
+                stack.pop()?
+            } catch {
+                std.NotFound {} => break,
+            }
+            let entries = try {
+                std.sys.Fs.list(cur_dir)?
+            } catch {
+                e => fail ArchiveError.Io { detail: "list ${e.path}" },
+            }
+            for e in entries {
+                let full = std.path.join_in(std.path.PathFlavor.Posix, cur_dir, e.name)
+                let st = try {
+                    std.sys.Fs.lstat(full)?
+                } catch {
+                    err => fail ArchiveError.Io { detail: "lstat ${err.path}" },
+                }
+                if st.kind == std.sys.FileKind.Dir {
+                    if stack.len() < 16u64 {
+                        stack.push(full)
+                    }
+                    continue
+                }
+                if st.kind != std.sys.FileKind.File {
+                    continue
+                }
+                if !is_firmware_member(e.name) {
+                    continue
+                }
+                if st.len > MAX_MEMBER_BYTES {
+                    fail ArchiveError.Io { detail: "member '${e.name}' exceeds $MAX_MEMBER_BYTES bytes" }
+                }
+                if total_read > MAX_ARCHIVE_TOTAL_BYTES - st.len {
+                    fail ArchiveError.Io { detail: "extracted members exceed $MAX_ARCHIVE_TOTAL_BYTES bytes" }
+                }
+                let data = try {
+                    std.sys.Fs.read(full)?
+                } catch {
+                    err => fail ArchiveError.Io { detail: "read ${err.path}" },
+                }
+                total_read += data.len()
+                members.push(ExtractedMember { name: e.name.clone(), bytes: data })
+            }
+        }
+        members
+    }
+}
+
+fn find_member_by_ext(members: Vec<ExtractedMember>, ext: str) -> Option<ExtractedMember> {
+    for m in members {
+        if to_ascii_lower(m.name).ends_with(ext) {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+fn find_platform_ini(members: Vec<ExtractedMember>) -> Option<prana.fw.insyde.PlatformIniSummary> {
+    for m in members {
+        let lower = to_ascii_lower(m.name)
+        if lower == "platform.ini" || lower.ends_with("/platform.ini") {
+            let b = std.bytes.Bytes.with_capacity(m.bytes.len())
+            b.push_bytes(m.bytes.view_of())
+            let txt = b.into_str_lossy()
+            return .Some(prana.fw.insyde.parse_platform_ini(txt))
+        }
+    }
+    .None
+}
+
+struct CheckSpec {
+    severity: str,
+    name: str,
+    detail: str,
+    hint: str = "",
+}
+
+fn add_check(mut checks: Vec<PreflightCheck>, spec: CheckSpec) {
+    checks.push(PreflightCheck {
+        severity: spec.severity.clone(),
+        name: spec.name.clone(),
+        detail: spec.detail.clone(),
+        hint: spec.hint.clone(),
+    })
+}
+
+fn find_esrt_by_guid(esrt: prana.hw.esrt.EsrtReport, guid: str) -> Option<prana.hw.esrt.EsrtEntry> {
+    let target = to_ascii_lower(guid)
+    for e in esrt.entries {
+        if e.fw_class is .Some(g) {
+            if to_ascii_lower(g) == target {
+                return .Some(e.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn eval_model_checks(
+    dmi: prana.hw.dmi.DmiReport,
+    insyde_fd: Option<prana.fw.insyde.InsydeFdInfo>,
+    mut checks: Vec<PreflightCheck>,
+) {
+    if dmi.is_target_model {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "model",
+            detail: "DMI matches LENOVO / 83DN (BIOS ${dmi.bios_version})",
+        })
+    } else if dmi.status == "needs_root" {
+        add_check(mut checks, CheckSpec {
+            severity: "needs_root",
+            name: "model",
+            detail: "DMI identity requires root",
+            hint: "Run with sudo to verify LENOVO / 83DN identity",
+        })
+    } else if dmi.status == "missing" || dmi.status == "error" {
+        add_check(mut checks, CheckSpec {
+            severity: "fail",
+            name: "model",
+            detail: "DMI identity unreadable (status=${dmi.status})",
+            hint: "Verify /sys/class/dmi/id exposure before firmware operations",
+        })
+    } else {
+        add_check(mut checks, CheckSpec {
+            severity: "fail",
+            name: "model",
+            detail: "Non-target laptop model: ${dmi.sys_vendor} / ${dmi.product_name}",
+            hint: "Refusing 83DN firmware on a different machine model",
+        })
+    }
+
+    if insyde_fd is .Some(fd) {
+        if fd.bvdt is .Some(bv) {
+            let prod_lc = to_ascii_lower(bv.product_name)
+            let ver_lc = to_ascii_lower(bv.bios_version)
+            if prod_lc.contains("yoga pro 9 16imh9") && ver_lc.starts_with("nkcn") {
+                add_check(mut checks, CheckSpec {
+                    severity: "ok",
+                    name: "bvdt_target",
+                    detail: "Insyde BVDT matches '${bv.product_name}' (${bv.bios_version})",
+                })
+            } else {
+                add_check(mut checks, CheckSpec {
+                    severity: "fail",
+                    name: "bvdt_target",
+                    detail: "Insyde BVDT mismatch: product='${bv.product_name}', version='${bv.bios_version}'",
+                    hint: "Do not stage firmware meant for a different platform",
+                })
+            }
+        } else {
+            add_check(mut checks, CheckSpec {
+                severity: "warn",
+                name: "bvdt_target",
+                detail: "No $$BVDT metadata block found in Insyde PE image",
+                hint: "Verify package origin manually against Lenovo 83DN catalog",
+            })
+        }
+    }
+}
+
+fn eval_capsule_checks(
+    cap: prana.fw.capsule.UefiCapsuleInfo,
+    esrt: prana.hw.esrt.EsrtReport,
+    mut checks: Vec<PreflightCheck>,
+) {
+    let esrt_denied = esrt.status == "needs_root"
+        || (esrt.entry_count > 0u64 && esrt.readable_count == 0u64 && esrt.needs_root_count > 0u64)
+    if esrt_denied {
+        add_check(mut checks, CheckSpec {
+            severity: "needs_root",
+            name: "esrt_match",
+            detail: "ESRT entries require root to match capsule GUID",
+            hint: "Run 'sudo prana fw inspect <file>' to match capsule GUIDs against ESRT",
+        })
+        return
+    }
+    if esrt.status == "missing" || esrt.status == "error" {
+        add_check(mut checks, CheckSpec {
+            severity: "fail",
+            name: "esrt_match",
+            detail: "ESRT table unavailable (status=${esrt.status})",
+            hint: "Cannot validate capsule target GUID without ESRT",
+        })
+        return
+    }
+
+    if cap.is_fmp_capsule {
+        if cap.payloads.is_empty() {
+            add_check(mut checks, CheckSpec {
+                severity: "fail",
+                name: "fmp_payload",
+                detail: "FMP capsule contains zero payloads",
+            })
+            return
+        }
+        for p in cap.payloads {
+            if !p.has_pkcs7_auth {
+                add_check(mut checks, CheckSpec {
+                    severity: "warn",
+                    name: "fmp_auth",
+                    detail: "FMP payload #${p.index} lacks PKCS#7 WIN_CERTIFICATE_UEFI_GUID header",
+                    hint: "Verify vendor signing envelope before staging",
+                })
+            } else {
+                add_check(mut checks, CheckSpec {
+                    severity: "ok",
+                    name: "fmp_auth",
+                    detail: "FMP payload #${p.index} carries PKCS#7 auth envelope",
+                })
+            }
+            match find_esrt_by_guid(esrt, p.image_type_guid) {
+                .Some(entry) => {
+                    match (p.fmp_fw_version, entry.fw_version) {
+                        (.Some(cand), .Some(cur)) => {
+                            let cand_u64 = cand.to_u64()
+                            if cand_u64 <= cur {
+                                add_check(mut checks, CheckSpec {
+                                    severity: "fail",
+                                    name: "version",
+                                    detail: "FMP payload #${p.index} version $cand_u64 is not newer than ESRT $cur (${entry.name})",
+                                    hint: "Refusing same-version or downgrade capsule",
+                                })
+                            } else if entry.lowest_supported_fw_version is .Some(lsv) {
+                                if cand_u64 < lsv {
+                                    add_check(mut checks, CheckSpec {
+                                        severity: "fail",
+                                        name: "version",
+                                        detail: "FMP payload #${p.index} version $cand_u64 is below lowest_supported_fw_version $lsv",
+                                    })
+                                } else {
+                                    add_check(mut checks, CheckSpec {
+                                        severity: "ok",
+                                        name: "version",
+                                        detail: "ESRT ${entry.name} (${p.image_type_guid}) upgrade $cur -> $cand_u64 (>= min $lsv)",
+                                    })
+                                }
+                            } else {
+                                add_check(mut checks, CheckSpec {
+                                    severity: "ok",
+                                    name: "version",
+                                    detail: "ESRT ${entry.name} (${p.image_type_guid}) upgrade $cur -> $cand_u64",
+                                })
+                            }
+                        }
+                        _ => {
+                            add_check(mut checks, CheckSpec {
+                                severity: "ok",
+                                name: "esrt_match",
+                                detail: "Matched ESRT ${entry.name} (${p.image_type_guid}); MSS1 version header absent",
+                            })
+                        }
+                    }
+                }
+                .None => {
+                    add_check(mut checks, CheckSpec {
+                        severity: "fail",
+                        name: "esrt_match",
+                        detail: "No ESRT entry matches FMP image_type_guid ${p.image_type_guid}",
+                        hint: "Do not stage a capsule for an unmatched firmware class GUID",
+                    })
+                }
+            }
+        }
+    } else {
+        match find_esrt_by_guid(esrt, cap.capsule_guid) {
+            .Some(entry) => {
+                add_check(mut checks, CheckSpec {
+                    severity: "ok",
+                    name: "esrt_match",
+                    detail: "Direct capsule GUID matches ESRT ${entry.name} (${cap.capsule_guid})",
+                })
+            }
+            .None => {
+                add_check(mut checks, CheckSpec {
+                    severity: "fail",
+                    name: "esrt_match",
+                    detail: "No ESRT entry matches capsule GUID ${cap.capsule_guid}",
+                    hint: "Do not stage a capsule for an unmatched firmware class GUID",
+                })
+            }
+        }
+    }
+}
+
+fn eval_insyde_checks(
+    fd: prana.fw.insyde.InsydeFdInfo,
+    dmi: prana.hw.dmi.DmiReport,
+    mut checks: Vec<PreflightCheck>,
+) {
+    if fd.has_authenticode_table {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "authenticode",
+            detail: "PE Security Directory present (offset=${fd.authenticode_offset}, size=${fd.authenticode_size} bytes)",
+            hint: "Cryptographic chain validation is deferred; inspect source SHA-256 against Lenovo catalog",
+        })
+    } else {
+        add_check(mut checks, CheckSpec {
+            severity: "warn",
+            name: "authenticode",
+            detail: "PE image has no Authenticode Security Directory table",
+            hint: "Verify image origin before trusting it",
+        })
+    }
+
+    if fd.bios_img_has_fvh {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "bios_fvh",
+            detail: "Primary $$_IFLASH_BIOSIMG contains UEFI firmware volume header (_FVH)",
+        })
+    } else {
+        add_check(mut checks, CheckSpec {
+            severity: "fail",
+            name: "bios_fvh",
+            detail: "Missing _FVH firmware volume header in $$_IFLASH_BIOSIMG",
+            hint: "Image may be corrupted or an unsupported layout",
+        })
+    }
+
+    if fd.bvdt is .Some(bv) {
+        let cur_rev = prana.fw.catalog.parse_bios_revision(dmi.bios_version)
+        let cand_rev = prana.fw.catalog.parse_bios_revision(bv.bios_version)
+        match (cur_rev, cand_rev) {
+            (.Some(cur), .Some(cand)) => {
+                if cand > cur {
+                    add_check(mut checks, CheckSpec {
+                        severity: "ok",
+                        name: "version",
+                        detail: "BIOS upgrade ${dmi.bios_version} (rev $cur) -> ${bv.bios_version} (rev $cand)",
+                    })
+                } else {
+                    add_check(mut checks, CheckSpec {
+                        severity: "fail",
+                        name: "version",
+                        detail: "Candidate ${bv.bios_version} (rev $cand) is not newer than ${dmi.bios_version} (rev $cur)",
+                        hint: "Refusing same-version or downgrade BIOS image",
+                    })
+                }
+            }
+            _ => {
+                add_check(mut checks, CheckSpec {
+                    severity: "warn",
+                    name: "version",
+                    detail: "Could not compare BIOS versions '${dmi.bios_version}' vs '${bv.bios_version}'",
+                })
+            }
+        }
+    }
+
+    add_check(mut checks, CheckSpec {
+        severity: "warn",
+        name: "staging_format",
+        detail: "Insyde isFlashApp PE image is not a raw EFI_CAPSULE_HEADER",
+        hint: "Run 'sudo prana esrt' so we can verify the SystemFirmware fw_class GUID before designing capsule wrapping/staging",
+    })
+}
+
+fn eval_efivars_and_power(
+    efivars: prana.hw.efivars.EfivarsReport,
+    power: prana.hw.power.PowerReport,
+    platform_ini: Option<prana.fw.insyde.PlatformIniSummary>,
+    mut checks: Vec<PreflightCheck>,
+) {
+    if efivars.status == "ok" && efivars.file_capsule_delivery_supported && efivars.fmp_capsule_supported {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "capsule_on_disk",
+            detail: "Firmware advertises File Capsule Delivery (0x04) and FMP (0x08)",
+        })
+    } else if efivars.status == "needs_root" {
+        add_check(mut checks, CheckSpec {
+            severity: "needs_root",
+            name: "capsule_on_disk",
+            detail: "OsIndicationsSupported efivar requires root",
+            hint: "Run with sudo to verify Capsule-on-Disk support",
+        })
+    } else {
+        add_check(mut checks, CheckSpec {
+            severity: "warn",
+            name: "capsule_on_disk",
+            detail: "Capsule-on-Disk support unavailable or incomplete (status=${efivars.status})",
+        })
+    }
+
+    if power.adp0.online is .Some(true) {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "ac_power",
+            detail: "AC adapter online",
+        })
+    } else {
+        add_check(mut checks, CheckSpec {
+            severity: "warn",
+            name: "ac_power",
+            detail: "AC adapter offline or unknown",
+            hint: "Connect AC power before any future firmware staging",
+        })
+    }
+
+    let bound: u64 = match platform_ini {
+        .Some(ini) => ini.battery_bound_pct ?? 30u64,
+        .None => 30u64,
+    }
+    match power.bat0.capacity_pct {
+        .Some(pct) => {
+            if pct >= bound {
+                add_check(mut checks, CheckSpec {
+                    severity: "ok",
+                    name: "battery",
+                    detail: "Battery charge $pct% meets threshold >= $bound%",
+                })
+            } else {
+                add_check(mut checks, CheckSpec {
+                    severity: "warn",
+                    name: "battery",
+                    detail: "Battery charge $pct% is below threshold $bound%",
+                    hint: "Charge battery to >= $bound% before any future firmware staging",
+                })
+            }
+        }
+        .None => {
+            add_check(mut checks, CheckSpec {
+                severity: "warn",
+                name: "battery",
+                detail: "Battery capacity percentage unavailable",
+                hint: "Verify battery level >= $bound% before staging",
+            })
+        }
+    }
+}
+
+fn compute_verdict(checks: Vec<PreflightCheck>) -> str {
+    let has_root = false
+    let has_warn = false
+    for c in checks {
+        if c.severity == "fail" {
+            return "blocked"
+        }
+        if c.severity == "needs_root" {
+            has_root = true
+        } else if c.severity == "warn" {
+            has_warn = true
+        }
+    }
+    if has_root {
+        "needs_root"
+    } else if has_warn {
+        "warn"
+    } else {
+        "ok"
+    }
+}
+
+/// Inspects a local firmware file (`.exe` 7z-SFX, `.cab`, `.fd`, or `.cap`) read-only
+/// against the system snapshot under `sysroot`.
+pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    ArchiveExtractor,
+} fails {
+    prana.sysfs.SysfsError,
+    prana.fw.transport.TransportError,
+    ArchiveError,
+} {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail prana.sysfs.map_io_error(e),
+    }
+    if st.len > MAX_INPUT_BYTES {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: path.clone(),
+            detail: "input file size ${st.len} exceeds $MAX_INPUT_BYTES byte limit",
+        }
+    }
+    let raw = prana.sysfs.read_bytes(path)?
+    let sha256 = prana.fw.transport.Transport.sha256_file(path)?
+    let root = if sysroot.is_empty() { "/" } else { sysroot }
+
+    let detected_format = ""
+    let container_note = ""
+    let sfx_7z: Option<prana.fw.insyde.Sfx7zInfo> = .None
+    let uefi_capsule: Option<prana.fw.capsule.UefiCapsuleInfo> = .None
+    let insyde_fd: Option<prana.fw.insyde.InsydeFdInfo> = .None
+    let platform_ini: Option<prana.fw.insyde.PlatformIniSummary> = .None
+
+    let bytes = raw.view_of()
+    let is_cab = bytes.len() >= 4u64
+        && bytes[0u64] == 0x4du8
+        && bytes[1u64] == 0x53u8
+        && bytes[2u64] == 0x43u8
+        && bytes[3u64] == 0x46u8
+    let is_mz = bytes.len() >= 2u64 && bytes[0u64] == 0x4du8 && bytes[1u64] == 0x5au8
+
+    if is_cab {
+        let members = ArchiveExtractor.extract_archive_bytes(bytes, "cab")?
+        platform_ini = find_platform_ini(members)
+        match find_member_by_ext(members, ".cap") {
+            .Some(cap_m) => {
+                let parsed = try {
+                    prana.fw.capsule.parse_uefi_capsule(cap_m.bytes.view_of())?
+                } catch {
+                    e => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: e.describe() },
+                }
+                detected_format = "cab_uefi_capsule"
+                container_note = "CAB member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
+                uefi_capsule = .Some(parsed)
+            }
+            .None => match find_member_by_ext(members, ".fd") {
+                .Some(fd_m) => {
+                    let parsed = try {
+                        prana.fw.insyde.parse_insyde_fd(fd_m.bytes.view_of())?
+                    } catch {
+                        e => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: e.describe() },
+                    }
+                    detected_format = "cab_insyde_fd"
+                    container_note = "CAB member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
+                    insyde_fd = .Some(parsed)
+                }
+                .None => fail ArchiveError.ExtractFailed { detail: "CAB archive contains no .cap or .fd member" },
+            },
+        }
+    } else if is_mz {
+        match prana.fw.insyde.detect_7z_sfx(bytes) {
+            .Some(sfx) => {
+                let arc_slice = bytes[sfx.archive_offset..bytes.len()]
+                let members = ArchiveExtractor.extract_archive_bytes(arc_slice, "7z")?
+                platform_ini = find_platform_ini(members)
+                sfx_7z = .Some(sfx)
+                match find_member_by_ext(members, ".cap") {
+                    .Some(cap_m) => {
+                        let parsed = try {
+                            prana.fw.capsule.parse_uefi_capsule(cap_m.bytes.view_of())?
+                        } catch {
+                            e => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: e.describe() },
+                        }
+                        detected_format = "sfx7z_uefi_capsule"
+                        container_note = "7z-SFX member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
+                        uefi_capsule = .Some(parsed)
+                    }
+                    .None => match find_member_by_ext(members, ".fd") {
+                        .Some(fd_m) => {
+                            let parsed = try {
+                                prana.fw.insyde.parse_insyde_fd(fd_m.bytes.view_of())?
+                            } catch {
+                                e => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: e.describe() },
+                            }
+                            detected_format = "sfx7z_insyde_fd"
+                            container_note = "7z-SFX member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
+                            insyde_fd = .Some(parsed)
+                        }
+                        .None => fail ArchiveError.ExtractFailed { detail: "7z-SFX archive contains no .cap or .fd member" },
+                    },
+                }
+            }
+            .None => {
+                let parsed = try {
+                    prana.fw.insyde.parse_insyde_fd(bytes)?
+                } catch {
+                    e => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: e.describe() },
+                }
+                detected_format = "insyde_fd"
+                container_note = "Direct Insyde PE32+ SecureFlash image"
+                insyde_fd = .Some(parsed)
+            }
+        }
+    } else {
+        let parsed = try {
+            prana.fw.capsule.parse_uefi_capsule(bytes)?
+        } catch {
+            e => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: e.describe() },
+        }
+        detected_format = "uefi_capsule"
+        container_note = "Direct UEFI capsule file"
+        uefi_capsule = .Some(parsed)
+    }
+
+    let dmi = prana.hw.dmi.probe_at(root)
+    let esrt = prana.hw.esrt.probe_at(root)
+    let efivars = prana.hw.efivars.probe_at(root)
+    let power = prana.hw.power.probe_at(root)
+
+    let preflight: Vec<PreflightCheck> = []
+    eval_model_checks(dmi, insyde_fd, mut preflight)
+    if uefi_capsule is .Some(cap) {
+        eval_capsule_checks(cap, esrt, mut preflight)
+    }
+    if insyde_fd is .Some(fd) {
+        eval_insyde_checks(fd, dmi, mut preflight)
+    }
+    eval_efivars_and_power(efivars, power, platform_ini, mut preflight)
+    let verdict = compute_verdict(preflight)
+
+    InspectReport {
+        path: path.clone(),
+        file_size: raw.len(),
+        sha256,
+        detected_format,
+        container_note,
+        sfx_7z,
+        uefi_capsule,
+        insyde_fd,
+        platform_ini,
+        preflight,
+        verdict,
+    }
+}

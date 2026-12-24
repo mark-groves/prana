@@ -1,0 +1,149 @@
+namespace prana.fw.capsule
+
+fn make_direct_capsule(guid_str: str, header_size: u32, flags: u32, body_len: u64) -> Vec<u8> fails { prana.sysfs.SysfsError } {
+    let g = prana.hw.esrt.EfiGuid.parse(guid_str)?
+    let total = header_size.to_u64() + body_len
+    let w = std.bytes.Writer.with_capacity(total)
+    w.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(g).view_of())
+    w.push_u32_le(header_size)
+    w.push_u32_le(flags)
+    w.push_u32_le(total.to_u32())
+    let i: u64 = 28
+    while i < total {
+        w.push_u8(0xaau8)
+        i += 1
+    }
+    w.into_vec()
+}
+
+fn make_fmp_capsule(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fails { prana.sysfs.SysfsError } {
+    let fmp_g = prana.hw.esrt.EfiGuid.parse(FMP_CAPSULE_GUID)?
+    let type_g = prana.hw.esrt.EfiGuid.parse(type_guid_str)?
+    let pkcs7_g = prana.hw.esrt.EfiGuid.parse(PKCS7_CERT_GUID)?
+
+    // Build payload image: 8B monotonic + 28B WIN_CERT + 16B MSS1 + 4B dummy data = 56B.
+    let img = std.bytes.Writer.new()
+    img.push_u64_le(7u64)
+    img.push_u32_le(28u32)
+    img.push_u16_le(WIN_CERT_REVISION_2)
+    img.push_u16_le(WIN_CERT_TYPE_EFI_GUID)
+    img.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(pkcs7_g).view_of())
+    img.push_u32_le(0xdeadbeefu32)
+    // MSS1 header
+    img.push_u32_le(MSS1_SIGNATURE)
+    img.push_u32_le(16u32)
+    img.push_u32_le(fw_ver)
+    img.push_u32_le(lsv)
+    img.push_u32_le(0x01020304u32)
+    let img_vec = img.into_vec()
+
+    // FMP capsule header(8) + 1 offset(8) + v2 image header(40) + img_vec(56)
+    let fmp = std.bytes.Writer.new()
+    fmp.push_u32_le(1u32)
+    fmp.push_u16_le(0u16)
+    fmp.push_u16_le(1u16)
+    fmp.push_u64_le(16u64)
+    // v2 image header
+    fmp.push_u32_le(2u32)
+    fmp.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(type_g).view_of())
+    fmp.push_u8(1u8)
+    fmp.push_u8(0u8)
+    fmp.push_u8(0u8)
+    fmp.push_u8(0u8)
+    fmp.push_u32_le(img_vec.len().to_u32())
+    fmp.push_u32_le(0u32)
+    fmp.push_u64_le(0x42u64)
+    fmp.push_bytes(img_vec.view_of())
+    let fmp_vec = fmp.into_vec()
+
+    let cap_size = 28u64 + fmp_vec.len()
+    let cap = std.bytes.Writer.with_capacity(cap_size)
+    cap.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fmp_g).view_of())
+    cap.push_u32_le(28u32)
+    cap.push_u32_le(FLAG_PERSIST_ACROSS_RESET | FLAG_INITIATE_RESET)
+    cap.push_u32_le(cap_size.to_u32())
+    cap.push_bytes(fmp_vec.view_of())
+    cap.into_vec()
+}
+
+test "parse_uefi_capsule handles direct capsule and flags" {
+    let raw = make_direct_capsule("12345678-1234-5678-9abc-def012345678", 28u32, FLAG_PERSIST_ACROSS_RESET, 64u64)?
+    let info = parse_uefi_capsule(raw.view_of())?
+    assert info.capsule_guid == "12345678-1234-5678-9abc-def012345678"
+    assert info.kind == "direct"
+    assert !info.is_fmp_capsule
+    assert info.persist_across_reset
+    assert !info.populate_system_table
+    assert !info.initiate_reset
+    assert info.trailing_bytes == 0u64
+}
+
+test "parse_uefi_capsule parses FMP v2 payload with PKCS7 auth and MSS1 versions" {
+    let raw = make_fmp_capsule("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+    let info = parse_uefi_capsule(raw.view_of())?
+    assert info.is_fmp_capsule
+    assert info.kind == "fmp"
+    assert info.persist_across_reset
+    assert info.initiate_reset
+    assert info.payloads.len() == 1u64
+    let p = info.payloads[0]
+    assert p.header_version == 2u32
+    assert p.image_type_guid == "aaaaaaaa-bbbb-cccc-ddee-ff0011223344"
+    assert p.image_index == 1u8
+    assert p.hardware_instance == .Some(0x42u64)
+    assert p.has_pkcs7_auth
+    assert p.auth_monotonic_count == .Some(7u64)
+    assert p.fmp_fw_version == .Some(35u32)
+    assert p.fmp_lowest_supported_version == .Some(30u32)
+}
+
+test "parse_uefi_capsule rejects truncated and out-of-bounds headers" {
+    let tiny: Vec<u8> = [0u8, 1u8, 2u8]
+    let trunc = try { let _ = parse_uefi_capsule(tiny.view_of())?; false } catch { CapsuleError.Truncated { .. } => true, other => fail other }
+    assert trunc
+
+    let bad_hdr = make_direct_capsule("12345678-1234-5678-9abc-def012345678", 28u32, 0u32, 8u64)?
+    bad_hdr[16] = 16u8
+    let hdr_err = try { let _ = parse_uefi_capsule(bad_hdr.view_of())?; false } catch { CapsuleError.InvalidHeader { .. } => true, other => fail other }
+    assert hdr_err
+
+    // Oversized FMP item count must fail cleanly without overflow.
+    let fmp_g = prana.hw.esrt.EfiGuid.parse(FMP_CAPSULE_GUID)?
+    let bad_fmp = std.bytes.Writer.new()
+    bad_fmp.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fmp_g).view_of())
+    bad_fmp.push_u32_le(28u32)
+    bad_fmp.push_u32_le(0u32)
+    bad_fmp.push_u32_le(36u32)
+    bad_fmp.push_u32_le(1u32)
+    bad_fmp.push_u16_le(0xffffu16)
+    bad_fmp.push_u16_le(0xffffu16)
+    let fmp_bytes = bad_fmp.into_vec()
+    let fmp_err = try { let _ = parse_uefi_capsule(fmp_bytes.view_of())?; false } catch { CapsuleError.InvalidFmp { .. } => true, other => fail other }
+    assert fmp_err
+}
+
+test "parse_uefi_capsule never traps on arbitrary tape bytes" (seed: u64, mut t: std.Tape) {
+    let handled: u64 = 0
+    let trial: u64 = 0
+    while trial < 24u64 {
+        let len = t.uint_span(0u64, 128u64)
+        let buf: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            buf.push(t.uint_span(0u64, 255u64).to_u8())
+            i += 1
+        }
+        let ok = try {
+            let info = parse_uefi_capsule(buf.view_of())?
+            info.file_size == len
+        } catch {
+            CapsuleError.Truncated { .. }
+            | CapsuleError.InvalidHeader { .. }
+            | CapsuleError.InvalidFmp { .. } => true,
+        }
+        assert ok
+        handled += 1
+        trial += 1
+    }
+    assert handled == 24u64
+}

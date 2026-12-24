@@ -1,0 +1,136 @@
+namespace prana.hw.efivars
+
+fn make_u64_var(attr: u32, val: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(12u64)
+    w.push_u32_le(attr)
+    w.push_u64_le(val)
+    w.into_vec()
+}
+
+fn make_utf16_var(attr: u32, text: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(attr)
+    let units = std.utf16.utf8_to_utf16(text)
+    for u in units {
+        w.push_u16_le(u)
+    }
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+fn make_result_var(guid: prana.hw.esrt.EfiGuid, status: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(52u64)
+    w.push_u32_le(0x06u32)
+    w.push_u32_le(48u32)
+    w.push_u32_le(0u32)
+    let gb = prana.hw.esrt.EfiGuid.to_bytes_le(guid)
+    w.push_bytes(gb.view_of())
+    w.push_u16_le(2026u16)
+    w.push_u8(12u8)
+    w.push_u8(24u8)
+    w.push_u8(10u8)
+    w.push_u8(30u8)
+    w.push_u8(5u8)
+    w.push_u8(0u8)
+    w.push_u32_le(0u32)
+    w.push_u16_le(0u16)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+    w.push_u64_le(status)
+    w.into_vec()
+}
+
+test "efivars decodes live 0x7f support bits and unarmed OsIndications" {
+    provide { std.sys.MemFs } {
+        let dir = "/snap/sys/firmware/efi/efivars"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/OsIndicationsSupported-$EFI_GLOBAL_GUID", make_u64_var(0x06u32, 0x7fu64))?
+        std.sys.Fs.write("$dir/OsIndications-$EFI_GLOBAL_GUID", make_u64_var(0x07u32, 0x00u64))?
+
+        let r = probe_at("/snap")
+        assert r.status == "ok"
+        assert r.os_indications_supported_attr == .Some(0x06u32)
+        assert r.os_indications_supported == .Some(0x7fu64)
+        assert r.file_capsule_delivery_supported
+        assert r.fmp_capsule_supported
+        assert r.capsule_result_var_supported
+        assert !r.json_capsule_supported
+        assert r.os_indications_attr == .Some(0x07u32)
+        assert r.os_indications == .Some(0x00u64)
+        assert !r.capsule_delivery_armed
+        assert r.capsule_last.is_none()
+        assert r.capsule_results.is_empty()
+
+        let encoded = std.json.encode<EfivarsReport>(r)
+        let decoded = std.json.decode<EfivarsReport>(encoded)?
+        assert decoded == r
+    }
+}
+
+test "efivars decodes armed bit, CapsuleLast UTF-16LE, and CapsuleXXXX results sorted" {
+    provide { std.sys.MemFs } {
+        let dir = "/armed/sys/firmware/efi/efivars"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/OsIndicationsSupported-$EFI_GLOBAL_GUID", make_u64_var(0x06u32, 0x7fu64))?
+        std.sys.Fs.write("$dir/OsIndications-$EFI_GLOBAL_GUID", make_u64_var(0x07u32, 0x04u64))?
+        std.sys.Fs.write("$dir/CapsuleLast-$EFI_CAPSULE_REPORT_GUID", make_utf16_var(0x06u32, "Capsule0001"))?
+
+        let g0 = prana.hw.esrt.EfiGuid.parse("11111111-2222-3333-4455-66778899aabb")?
+        let g1 = prana.hw.esrt.EfiGuid.parse("aaaaaaaa-bbbb-cccc-ddee-ff0011223344")?
+        std.sys.Fs.write("$dir/Capsule0001-$EFI_CAPSULE_REPORT_GUID", make_result_var(g1, 0x800000000000001au64))?
+        std.sys.Fs.write("$dir/Capsule0000-$EFI_CAPSULE_REPORT_GUID", make_result_var(g0, 0u64))?
+        std.sys.Fs.write("$dir/CapsuleMax-$EFI_CAPSULE_REPORT_GUID", make_utf16_var(0x06u32, "CapsuleFFFF"))?
+
+        let r = probe_at("/armed")
+        assert r.status == "ok"
+        assert r.capsule_delivery_armed
+        assert r.capsule_last == .Some("Capsule0001")
+        assert r.capsule_results.len() == 2u64
+        assert r.capsule_results[0].name == "Capsule0000"
+        assert r.capsule_results[0].capsule_guid == "11111111-2222-3333-4455-66778899aabb"
+        assert r.capsule_results[0].processed_utc == "2026-12-24T10:30:05"
+        assert r.capsule_results[0].status_code == 0u64
+        assert r.capsule_results[0].status_label == "Success"
+
+        assert r.capsule_results[1].name == "Capsule0001"
+        assert r.capsule_results[1].capsule_guid == "aaaaaaaa-bbbb-cccc-ddee-ff0011223344"
+        assert r.capsule_results[1].status_code == 0x800000000000001au64
+        assert r.capsule_results[1].status_label == "SecurityViolation"
+    }
+}
+
+test "parse_capsule_result_var rejects truncated input and undersized total_size" {
+    let short_raw: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+    let short_err = try {
+        let _ = parse_capsule_result_var("Capsule0000", short_raw.view_of())?
+        false
+    } catch {
+        prana.sysfs.SysfsError.Malformed { .. } => true,
+        other => fail other,
+    }
+    assert short_err
+
+    let g = prana.hw.esrt.EfiGuid.parse("00000000-0000-0000-0000-000000000000")?
+    let bad = make_result_var(g, 0u64)
+    bad[4] = 16u8
+    bad[5] = 0u8
+    bad[6] = 0u8
+    bad[7] = 0u8
+    let sz_err = try {
+        let _ = parse_capsule_result_var("Capsule0000", bad.view_of())?
+        false
+    } catch {
+        prana.sysfs.SysfsError.Malformed { .. } => true,
+        other => fail other,
+    }
+    assert sz_err
+}
+
+test "efivars reports missing when directory is absent" {
+    provide { std.sys.MemFs } {
+        let r = probe_at("/empty")
+        assert r.status == "missing"
+        assert !r.file_capsule_delivery_supported
+        assert !r.capsule_delivery_armed
+    }
+}

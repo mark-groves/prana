@@ -1,0 +1,503 @@
+namespace prana.fw.insyde
+
+pub const MAX_SFX_OVERLAY_SCAN: u64 = 65536u64
+
+/// Typed error for Insyde SecureFlash `.fd` PE32+ parsing.
+@derive(std.Eq, std.Show)
+pub enum InsydeError {
+    NotPe { detail: str },
+    InvalidFormat { detail: str },
+}
+
+pub fn InsydeError.describe(err: InsydeError) -> str {
+    match err {
+        .NotPe { detail } => "not a PE image: $detail",
+        .InvalidFormat { detail } => "invalid Insyde image: $detail",
+    }
+}
+
+/// Detected 7-Zip self-extracting PE wrapper (used by Lenovo `nkcn35ww.exe`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct Sfx7zInfo {
+    pe_sections_end: u64,
+    config_offset: Option<u64>,
+    run_program: Option<str>,
+    archive_offset: u64,
+    archive_size: u64,
+}
+
+/// One `$_IFLASH_*` container chunk inside an Insyde SecureFlash `.fd` image.
+@derive(std.Eq, std.Show, std.Json)
+pub struct IflashChunk {
+    tag: str,
+    offset: u64,
+    total_size: u32,
+    data_size: u32,
+}
+
+/// Parsed Insyde `$BVDT` version/product metadata embedded inside the BIOS image.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BvdtInfo {
+    offset: u64,
+    bios_version: str,
+    product_name: str,
+    build_version: str,
+}
+
+/// Summary of an Insyde `isFlashApp` PE32+ UEFI Application (e.g., `WinNKCN35WW.fd`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct InsydeFdInfo {
+    file_size: u64,
+    machine: u16,
+    subsystem: u16,
+    subsystem_label: str,
+    has_authenticode_table: bool,
+    authenticode_offset: u32,
+    authenticode_size: u32,
+    bvdt: Option<BvdtInfo>,
+    iflash_chunks: Vec<IflashChunk>,
+    bios_img_has_fvh: bool,
+    has_raw_capsule_header: bool,
+}
+
+/// Safety-relevant fields parsed from Insyde `platform.ini`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlatformIniSummary {
+    ac_flag: Option<u64>,
+    battery_check: Option<bool>,
+    battery_bound_pct: Option<u64>,
+    via_esp: Option<u64>,
+    bios_version_check_flag: Option<u64>,
+}
+
+fn read_u16_le_opt(bytes: [u8], at: u64) -> Option<u16> {
+    if at > bytes.len() || bytes.len() - at < 2u64 {
+        return .None
+    }
+    let lo = bytes[at].to_u64()
+    let hi = bytes[at + 1u64].to_u64()
+    .Some(((hi << 8u64) | lo).to_u16())
+}
+
+fn read_u32_le_opt(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len() || bytes.len() - at < 4u64 {
+        return .None
+    }
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1u64].to_u64()
+    let b2 = bytes[at + 2u64].to_u64()
+    let b3 = bytes[at + 3u64].to_u64()
+    .Some((b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32())
+}
+
+fn matches_bytes_at(bytes: [u8], at: u64, pat: [u8]) -> bool {
+    if at > bytes.len() || bytes.len() - at < pat.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < pat.len() {
+        if bytes[at + i] != pat[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+struct PeHeaderInfo {
+    e_lfanew: u64,
+    machine: u16,
+    opt_off: u64,
+    opt_size: u64,
+    opt_magic: u16,
+    sections_end: u64,
+}
+
+fn parse_pe_header(bytes: [u8]) -> PeHeaderInfo fails { InsydeError } {
+    if bytes.len() < 0x40u64 {
+        fail InsydeError.NotPe { detail: "file shorter than DOS header" }
+    }
+    if bytes[0u64] != 0x4du8 || bytes[1u64] != 0x5au8 {
+        fail InsydeError.NotPe { detail: "missing MZ signature" }
+    }
+    let lfanew = match read_u32_le_opt(bytes, 0x3cu64) {
+        .Some(v) => v.to_u64(),
+        .None => fail InsydeError.NotPe { detail: "missing e_lfanew" },
+    }
+    if lfanew > bytes.len() || bytes.len() - lfanew < 24u64 {
+        fail InsydeError.NotPe { detail: "e_lfanew $lfanew out of bounds" }
+    }
+    if bytes[lfanew] != 0x50u8 || bytes[lfanew + 1u64] != 0x45u8 || bytes[lfanew + 2u64] != 0u8 || bytes[lfanew + 3u64] != 0u8 {
+        fail InsydeError.NotPe { detail: "missing PE\\0\\0 signature" }
+    }
+    let machine = match read_u16_le_opt(bytes, lfanew + 4u64) {
+        .Some(v) => v,
+        .None => fail InsydeError.NotPe { detail: "missing COFF machine" },
+    }
+    let num_sections = match read_u16_le_opt(bytes, lfanew + 6u64) {
+        .Some(v) => v.to_u64(),
+        .None => fail InsydeError.NotPe { detail: "missing section count" },
+    }
+    let opt_size = match read_u16_le_opt(bytes, lfanew + 20u64) {
+        .Some(v) => v.to_u64(),
+        .None => fail InsydeError.NotPe { detail: "missing optional header size" },
+    }
+    let opt_off = lfanew + 24u64
+    if opt_off > bytes.len() || bytes.len() - opt_off < opt_size || opt_size < 2u64 {
+        fail InsydeError.InvalidFormat { detail: "PE optional header out of bounds" }
+    }
+    let opt_magic = match read_u16_le_opt(bytes, opt_off) {
+        .Some(v) => v,
+        .None => fail InsydeError.InvalidFormat { detail: "missing PE optional header magic" },
+    }
+    let sec_off = opt_off + opt_size
+    if num_sections > (bytes.len() - sec_off) / 40u64 {
+        fail InsydeError.InvalidFormat { detail: "PE section table out of bounds" }
+    }
+    let max_end: u64 = sec_off + num_sections * 40u64
+    let i: u64 = 0
+    while i < num_sections {
+        let entry = sec_off + i * 40u64
+        let raw_size = match read_u32_le_opt(bytes, entry + 16u64) {
+            .Some(v) => v.to_u64(),
+            .None => fail InsydeError.InvalidFormat { detail: "truncated section raw_size" },
+        }
+        let raw_ptr = match read_u32_le_opt(bytes, entry + 20u64) {
+            .Some(v) => v.to_u64(),
+            .None => fail InsydeError.InvalidFormat { detail: "truncated section raw_ptr" },
+        }
+        if raw_ptr <= bytes.len() && raw_size <= bytes.len() - raw_ptr {
+            let end = raw_ptr + raw_size
+            if end > max_end {
+                max_end = end
+            }
+        }
+        i += 1
+    }
+    PeHeaderInfo {
+        e_lfanew: lfanew,
+        machine,
+        opt_off,
+        opt_size,
+        opt_magic,
+        sections_end: max_end,
+    }
+}
+
+fn find_bytes_bounded(bytes: [u8], pat: [u8], start: u64, limit_end: u64) -> Option<u64> {
+    if pat.is_empty() || start >= limit_end || limit_end > bytes.len() {
+        return .None
+    }
+    if limit_end - start < pat.len() {
+        return .None
+    }
+    let last = limit_end - pat.len()
+    let first = pat[0u64]
+    let i = start
+    while i <= last {
+        if bytes[i] == first && matches_bytes_at(bytes, i, pat) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn extract_run_program(cfg: str) -> Option<str> {
+    let key = "RunProgram=\""
+    let start = try {
+        cfg.find(key)?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    let val_start = start + key.len()
+    let end = try {
+        cfg.find_from("\"", val_start)?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    .Some(cfg[val_start..end].trim())
+}
+
+/// Detects a 7-Zip SFX archive appended after the PE sections (e.g. Lenovo `nkcn35ww.exe`).
+pub fn detect_7z_sfx(bytes: [u8]) -> Option<Sfx7zInfo> {
+    let pe = try {
+        parse_pe_header(bytes)?
+    } catch {
+        InsydeError.NotPe { .. } | InsydeError.InvalidFormat { .. } => return .None,
+    }
+    let overlay_start = pe.sections_end
+    if overlay_start >= bytes.len() {
+        return .None
+    }
+    let avail = bytes.len() - overlay_start
+    let scan_len = if avail < MAX_SFX_OVERLAY_SCAN { avail } else { MAX_SFX_OVERLAY_SCAN }
+    let scan_end = overlay_start + scan_len
+
+    let sig_7z: [u8; 6] = [0x37u8, 0x7au8, 0xbcu8, 0xafu8, 0x27u8, 0x1cu8]
+    let archive_offset = match find_bytes_bounded(bytes, sig_7z, overlay_start, scan_end) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+
+    let cfg_sig = std.bytes.of_str(";!@Install@!UTF-8!")
+    let config_offset = find_bytes_bounded(bytes, cfg_sig.view_of(), overlay_start, archive_offset)
+    let run_program: Option<str> = match config_offset {
+        .Some(cpos) => {
+            let cfg_slice = bytes[cpos..archive_offset]
+            let b = std.bytes.Bytes.with_capacity(cfg_slice.len())
+            b.push_bytes(cfg_slice)
+            let cfg_text = b.into_str_lossy()
+            extract_run_program(cfg_text)
+        }
+        .None => .None,
+    }
+
+    .Some(Sfx7zInfo {
+        pe_sections_end: overlay_start,
+        config_offset,
+        run_program,
+        archive_offset,
+        archive_size: bytes.len() - archive_offset,
+    })
+}
+
+fn subsystem_label(sub: u16) -> str {
+    match sub {
+        10u16 => "EFI_APPLICATION",
+        11u16 => "EFI_BOOT_SERVICE_DRIVER",
+        12u16 => "EFI_RUNTIME_DRIVER",
+        other => "Subsystem($other)",
+    }
+}
+
+fn parse_bvdt_at(bytes: [u8], pos: u64) -> BvdtInfo {
+    let max_end = if bytes.len() - pos < 256u64 { bytes.len() } else { pos + 256u64 }
+    let fields: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = pos + 5u64
+    while i < max_end && fields.len() < 4u64 {
+        let b = bytes[i]
+        if b == 0xffu8 {
+            break
+        }
+        if b == 36u8 {
+            if !cur.is_empty() {
+                fields.push(cur.into_str_lossy().trim())
+                cur = std.bytes.Bytes.new()
+            }
+        } else if b >= 32u8 && b <= 126u8 {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    if !cur.is_empty() && fields.len() < 4u64 {
+        fields.push(cur.into_str_lossy().trim())
+    }
+    let bios_version = if fields.len() >= 1u64 { fields[0u64].clone() } else { "" }
+    let product_name = if fields.len() >= 2u64 { fields[1u64].clone() } else { "" }
+    let build_version = if fields.len() >= 3u64 { fields[2u64].clone() } else { "" }
+    BvdtInfo {
+        offset: pos,
+        bios_version,
+        product_name,
+        build_version,
+    }
+}
+
+fn match_iflash_tag(bytes: [u8], at: u64) -> Option<str> {
+    if at > bytes.len() || bytes.len() - at < 24u64 {
+        return .None
+    }
+    // Fast-path filter on `$_IF` before comparing full 16-byte tags.
+    if bytes[at] != 36u8 || bytes[at + 1u64] != 95u8 || bytes[at + 2u64] != 73u8 || bytes[at + 3u64] != 70u8 {
+        return .None
+    }
+    if matches_bytes_at(bytes, at, std.bytes.of_str("$$_IFLASH_DRV_IMG").view_of()) {
+        return .Some("$$_IFLASH_DRV_IMG")
+    }
+    if matches_bytes_at(bytes, at, std.bytes.of_str("$$_IFLASH_BIOSIMG").view_of()) {
+        return .Some("$$_IFLASH_BIOSIMG")
+    }
+    if matches_bytes_at(bytes, at, std.bytes.of_str("$$_IFLASH_INI_IMG").view_of()) {
+        return .Some("$$_IFLASH_INI_IMG")
+    }
+    if matches_bytes_at(bytes, at, std.bytes.of_str("$$_IFLASH_BIOSCER").view_of()) {
+        return .Some("$$_IFLASH_BIOSCER")
+    }
+    if matches_bytes_at(bytes, at, std.bytes.of_str("$$_IFLASH_ME_IMG_").view_of()) {
+        return .Some("$$_IFLASH_ME_IMG_")
+    }
+    if matches_bytes_at(bytes, at, std.bytes.of_str("$$_IFLASH_OEM_ID_").view_of()) {
+        return .Some("$$_IFLASH_OEM_ID_")
+    }
+    .None
+}
+
+/// Parses an Insyde SecureFlash `isFlashApp` PE32+ image (`WinNKCN35WW.fd`).
+/// Uses direct indexed byte checks with zero per-byte allocation so 28 MB images scan quickly.
+pub fn parse_insyde_fd(bytes: [u8]) -> InsydeFdInfo fails { InsydeError } {
+    let pe = parse_pe_header(bytes)?
+    if pe.opt_magic != 0x020bu16 {
+        fail InsydeError.InvalidFormat { detail: "expected PE32+ optional header (0x20b)" }
+    }
+    let subsystem = match read_u16_le_opt(bytes, pe.opt_off + 68u64) {
+        .Some(v) => v,
+        .None => fail InsydeError.InvalidFormat { detail: "missing PE subsystem" },
+    }
+    let cert_off: u32 = 0u32
+    let cert_size: u32 = 0u32
+    let has_authenticode_table = false
+    if pe.opt_size >= 152u64 {
+        let dir4 = pe.opt_off + 112u64 + 32u64
+        cert_off = read_u32_le_opt(bytes, dir4) ?? 0u32
+        cert_size = read_u32_le_opt(bytes, dir4 + 4u64) ?? 0u32
+        if cert_off > 0u32
+            && cert_size > 0u32
+            && cert_off.to_u64() <= bytes.len()
+            && cert_size.to_u64() <= bytes.len() - cert_off.to_u64() {
+            has_authenticode_table = true
+        }
+    }
+
+    let bvdt: Option<BvdtInfo> = .None
+    let iflash_chunks: Vec<IflashChunk> = []
+    let bios_img_has_fvh = false
+    let fvh_sig: [u8; 4] = [0x5fu8, 0x46u8, 0x56u8, 0x48u8]
+    let len = bytes.len()
+    let i: u64 = 0
+    while i + 5u64 <= len {
+        if bytes[i] == 36u8 {
+            if bvdt.is_none()
+                && bytes[i + 1u64] == 66u8
+                && bytes[i + 2u64] == 86u8
+                && bytes[i + 3u64] == 68u8
+                && bytes[i + 4u64] == 84u8 {
+                let parsed = parse_bvdt_at(bytes, i)
+                if !parsed.bios_version.is_empty() {
+                    bvdt = .Some(parsed)
+                }
+            }
+            if iflash_chunks.len() < 64u64 {
+                match match_iflash_tag(bytes, i) {
+                    .Some(tag) => {
+                        let total_size = read_u32_le_opt(bytes, i + 16u64) ?? 0u32
+                        let data_size = read_u32_le_opt(bytes, i + 20u64) ?? 0u32
+                        if tag == "$$_IFLASH_BIOSIMG" && data_size >= 0x2cu32 {
+                            let payload_off = i + 24u64
+                            if payload_off <= len && len - payload_off >= 0x2cu64 {
+                                if matches_bytes_at(bytes, payload_off + 0x28u64, fvh_sig) {
+                                    bios_img_has_fvh = true
+                                }
+                            }
+                        }
+                        iflash_chunks.push(IflashChunk { tag, offset: i, total_size, data_size })
+                        i += 16u64
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+
+    InsydeFdInfo {
+        file_size: len,
+        machine: pe.machine,
+        subsystem,
+        subsystem_label: subsystem_label(subsystem),
+        has_authenticode_table,
+        authenticode_offset: cert_off,
+        authenticode_size: cert_size,
+        bvdt,
+        iflash_chunks,
+        bios_img_has_fvh,
+        has_raw_capsule_header: false,
+    }
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Extracts safety-relevant keys from Insyde `platform.ini`.
+pub fn parse_platform_ini(text: str) -> PlatformIniSummary {
+    let section = ""
+    let ac_flag: Option<u64> = .None
+    let battery_check: Option<bool> = .None
+    let battery_bound_pct: Option<u64> = .None
+    let via_esp: Option<u64> = .None
+    let bios_version_check_flag: Option<u64> = .None
+
+    let lines = text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            section = to_ascii_lower(line[1u64..(line.len() - 1u64)].trim())
+            continue
+        }
+        let eq = try {
+            line.find("=")?
+        } catch {
+            std.NotFound {} => continue,
+        }
+        let key = to_ascii_lower(line[0u64..eq].trim())
+        let val = line[(eq + 1u64)..line.len()].trim()
+        if section == "ac_adapter" {
+            if key == "flag" {
+                ac_flag = parse_u64_opt(val)
+            } else if key == "batterycheck" {
+                battery_check = match parse_u64_opt(val) {
+                    .Some(0u64) => .Some(false),
+                    .Some(_) => .Some(true),
+                    .None => .None,
+                }
+            } else if key == "batterybound" {
+                battery_bound_pct = parse_u64_opt(val)
+            }
+        } else if section == "secureupdate" {
+            if key == "viaesp" {
+                via_esp = parse_u64_opt(val)
+            }
+        } else if section == "bios_version_check" {
+            if key == "flag" {
+                bios_version_check_flag = parse_u64_opt(val)
+            }
+        }
+    }
+
+    PlatformIniSummary {
+        ac_flag,
+        battery_check,
+        battery_bound_pct,
+        via_esp,
+        bios_version_check_flag,
+    }
+}

@@ -1,0 +1,511 @@
+namespace prana.fw.catalog
+
+/// Typed error for Lenovo catalog and package descriptor XML parsing.
+@derive(std.Eq, std.Show)
+pub enum CatalogError {
+    Parse { detail: str },
+    NotFound { detail: str },
+}
+
+pub fn CatalogError.describe(err: CatalogError) -> str {
+    match err {
+        .Parse { detail } => "catalog parse error: $detail",
+        .NotFound { detail } => "catalog lookup error: $detail",
+    }
+}
+
+/// One `<package>` entry from Lenovo's `<MODEL>_Win11.xml` catalog.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CatalogEntry {
+    category: str,
+    location: str,
+    sha256: str,
+}
+
+/// File reference inside a Lenovo BIOS package descriptor XML.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PackageFileRef {
+    name: str,
+    url: str,
+    sha256: str,
+    size_bytes: u64,
+}
+
+/// Parsed BIOS/UEFI descriptor XML (e.g. `nkcn35ww_2_.xml`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct BiosPackageDescriptor {
+    id: str,
+    name: str,
+    version: str,
+    title: str,
+    vendor: str,
+    release_date: str,
+    disk_space_needed: u64,
+    bios_dependencies: Vec<str>,
+    installer: Option<PackageFileRef>,
+    readme: Option<PackageFileRef>,
+    has_xmldsig: bool,
+    xmldsig_subject: Option<str>,
+}
+
+/// Result of comparing Lenovo's official catalog against the live machine BIOS.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CatalogCheckReport {
+    model_id: str,
+    catalog_url: str,
+    current_bios: str,
+    total_packages: u64,
+    bios_descriptor_url: str,
+    bios_descriptor_sha256: str,
+    bios_descriptor_sha256_verified: bool,
+    latest: BiosPackageDescriptor,
+    update_status: str,
+    current_revision: Option<u64>,
+    latest_revision: Option<u64>,
+    current_eligible: bool,
+    notes: Vec<str>,
+}
+
+fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 0xefu8 && s.byte(1u64) == 0xbbu8 && s.byte(2u64) == 0xbfu8 {
+        s[3u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn xml_unescape(s: str) -> str {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn find_from_opt(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if from > haystack.len() {
+        return .None
+    }
+    try {
+        .Some(haystack.find_from(needle, from)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+}
+
+/// Extracts the inner text of the first `<tag ...>...</tag>` occurrence starting at or after `from`.
+fn extract_tag_inner(xml: str, tag: str, from: u64) -> Option<(str, u64)> {
+    let open_prefix = "<$tag"
+    let search_at = from
+    while search_at < xml.len() {
+        let start = match find_from_opt(xml, open_prefix, search_at) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let after_name = start + open_prefix.len()
+        if after_name >= xml.len() {
+            return .None
+        }
+        let next_b = xml.byte(after_name)
+        if next_b != 62u8 && next_b != 32u8 && next_b != 9u8 && next_b != 10u8 && next_b != 13u8 && next_b != 47u8 {
+            search_at = after_name
+            continue
+        }
+        let gt = match find_from_opt(xml, ">", after_name) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        if gt > start && xml.byte(gt - 1u64) == 47u8 {
+            search_at = gt + 1u64
+            continue
+        }
+        let close_tok = "</$tag>"
+        let close_pos = match find_from_opt(xml, close_tok, gt + 1u64) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let inner = xml[(gt + 1u64)..close_pos]
+        return .Some((xml_unescape(inner.trim()), close_pos + close_tok.len()))
+    }
+    .None
+}
+
+/// Extracts the start-tag text (`<tag ...>`) and inner text of the first `<tag ...>...</tag>`.
+fn extract_tag_block(xml: str, tag: str, from: u64) -> Option<(str, str, u64)> {
+    let open_prefix = "<$tag"
+    let search_at = from
+    while search_at < xml.len() {
+        let start = match find_from_opt(xml, open_prefix, search_at) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let after_name = start + open_prefix.len()
+        if after_name >= xml.len() {
+            return .None
+        }
+        let next_b = xml.byte(after_name)
+        if next_b != 62u8 && next_b != 32u8 && next_b != 9u8 && next_b != 10u8 && next_b != 13u8 && next_b != 47u8 {
+            search_at = after_name
+            continue
+        }
+        let gt = match find_from_opt(xml, ">", after_name) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let open_tag = xml[start..(gt + 1u64)].clone()
+        if gt > start && xml.byte(gt - 1u64) == 47u8 {
+            return .Some((open_tag, "", gt + 1u64))
+        }
+        let close_tok = "</$tag>"
+        let close_pos = match find_from_opt(xml, close_tok, gt + 1u64) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let inner = xml[(gt + 1u64)..close_pos].clone()
+        return .Some((open_tag, inner, close_pos + close_tok.len()))
+    }
+    .None
+}
+
+fn extract_attr(open_tag: str, attr_name: str) -> Option<str> {
+    let needle = "$attr_name=\""
+    let search_at: u64 = 0
+    while search_at < open_tag.len() {
+        let pos = match find_from_opt(open_tag, needle, search_at) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        if pos > 0u64 {
+            let prev = open_tag.byte(pos - 1u64)
+            if prev != 32u8 && prev != 9u8 && prev != 10u8 && prev != 13u8 {
+                search_at = pos + needle.len()
+                continue
+            }
+        }
+        let val_start = pos + needle.len()
+        let val_end = match find_from_opt(open_tag, "\"", val_start) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        return .Some(xml_unescape(open_tag[val_start..val_end].clone()))
+    }
+    .None
+}
+
+fn parse_u64_opt(s: str) -> u64 {
+    let t = s.trim()
+    if t.is_empty() {
+        return 0u64
+    }
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+}
+
+fn base_url_dir(url: str) -> str {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < url.len() {
+        if url.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    match last_slash {
+        .Some(pos) => url[0u64..(pos + 1u64)].clone(),
+        .None => url.clone(),
+    }
+}
+
+fn parse_file_ref(section_xml: str, base_dir: str) -> Option<PackageFileRef> {
+    let (_, file_xml, _) = match extract_tag_block(section_xml, "File", 0u64) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let name = match extract_tag_inner(file_xml, "Name", 0u64) {
+        .Some((v, _)) => v,
+        .None => return .None,
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let crc = match extract_tag_inner(file_xml, "CRC", 0u64) {
+        .Some((v, _)) => to_ascii_lower(v),
+        .None => "",
+    }
+    let size_bytes = match extract_tag_inner(file_xml, "Size", 0u64) {
+        .Some((v, _)) => parse_u64_opt(v),
+        .None => 0u64,
+    }
+    .Some(PackageFileRef {
+        name: name.clone(),
+        url: "$base_dir$name",
+        sha256: crc,
+        size_bytes,
+    })
+}
+
+/// Parses Lenovo's `<MODEL>_Win11.xml` package catalog into `CatalogEntry` records.
+pub fn parse_catalog_xml(xml: str) -> Vec<CatalogEntry> fails { CatalogError } {
+    let clean = strip_utf8_bom(xml)
+    if !clean.contains("<packages") {
+        fail CatalogError.Parse { detail: "missing <packages> root element" }
+    }
+    let out: Vec<CatalogEntry> = []
+    let pos: u64 = 0
+    while pos < clean.len() {
+        let (_, body, next_pos) = match extract_tag_block(clean, "package", pos) {
+            .Some(t) => t,
+            .None => break,
+        }
+        let location = match extract_tag_inner(body, "location", 0u64) {
+            .Some((v, _)) => v,
+            .None => "",
+        }
+        let category = match extract_tag_inner(body, "category", 0u64) {
+            .Some((v, _)) => v,
+            .None => "",
+        }
+        let sha256 = match extract_tag_inner(body, "checksum", 0u64) {
+            .Some((v, _)) => to_ascii_lower(v),
+            .None => "",
+        }
+        if !location.is_empty() {
+            out.push(CatalogEntry { category, location, sha256 })
+        }
+        pos = next_pos
+    }
+    out
+}
+
+/// Parses a Lenovo BIOS package descriptor XML (e.g., `nkcn35ww_2_.xml`).
+pub fn parse_package_descriptor_xml(xml: str, descriptor_url: str) -> BiosPackageDescriptor fails { CatalogError } {
+    let clean = strip_utf8_bom(xml)
+    let (pkg_open, pkg_body, _) = match extract_tag_block(clean, "Package", 0u64) {
+        .Some(t) => t,
+        .None => fail CatalogError.Parse { detail: "missing <Package> root element" },
+    }
+    let id = extract_attr(pkg_open, "id") ?? ""
+    let name = extract_attr(pkg_open, "name") ?? ""
+    let version = extract_attr(pkg_open, "version") ?? ""
+    if version.is_empty() {
+        fail CatalogError.Parse { detail: "missing version attribute on <Package>" }
+    }
+
+    let title = match extract_tag_block(pkg_body, "Title", 0u64) {
+        .Some((_, t_xml, _)) => match extract_tag_inner(t_xml, "Desc", 0u64) {
+            .Some((v, _)) => v,
+            .None => "",
+        },
+        .None => "",
+    }
+    let vendor = match extract_tag_inner(pkg_body, "Vendor", 0u64) {
+        .Some((v, _)) => v,
+        .None => "",
+    }
+    let release_date = match extract_tag_inner(pkg_body, "ReleaseDate", 0u64) {
+        .Some((v, _)) => v,
+        .None => "",
+    }
+    let disk_space_needed = match extract_tag_inner(pkg_body, "DiskSpaceNeeded", 0u64) {
+        .Some((v, _)) => parse_u64_opt(v),
+        .None => 0u64,
+    }
+
+    let bios_dependencies: Vec<str> = []
+    match extract_tag_block(pkg_body, "Dependencies", 0u64) {
+        .Some((_, deps_xml, _)) => {
+            let dpos: u64 = 0
+            while dpos < deps_xml.len() {
+                let (_, bios_xml, next_d) = match extract_tag_block(deps_xml, "_Bios", dpos) {
+                    .Some(t) => t,
+                    .None => break,
+                }
+                let lpos: u64 = 0
+                while lpos < bios_xml.len() {
+                    let (lvl, next_l) = match extract_tag_inner(bios_xml, "Level", lpos) {
+                        .Some(t) => t,
+                        .None => break,
+                    }
+                    if !lvl.is_empty() {
+                        bios_dependencies.push(lvl)
+                    }
+                    lpos = next_l
+                }
+                dpos = next_d
+            }
+        }
+        .None => {}
+    }
+
+    let base_dir = base_url_dir(descriptor_url)
+    let installer: Option<PackageFileRef> = .None
+    let readme: Option<PackageFileRef> = .None
+    match extract_tag_block(pkg_body, "Files", 0u64) {
+        .Some((_, files_xml, _)) => {
+            match extract_tag_block(files_xml, "Installer", 0u64) {
+                .Some((_, inst_xml, _)) => { installer = parse_file_ref(inst_xml, base_dir) }
+                .None => {}
+            }
+            match extract_tag_block(files_xml, "Readme", 0u64) {
+                .Some((_, rd_xml, _)) => { readme = parse_file_ref(rd_xml, base_dir) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let has_xmldsig = pkg_body.contains("<Signature")
+    let xmldsig_subject: Option<str> = match extract_tag_inner(pkg_body, "X509SubjectName", 0u64) {
+        .Some((v, _)) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+
+    BiosPackageDescriptor {
+        id,
+        name,
+        version,
+        title,
+        vendor,
+        release_date,
+        disk_space_needed,
+        bios_dependencies,
+        installer,
+        readme,
+        has_xmldsig,
+        xmldsig_subject,
+    }
+}
+
+/// Extracts the numeric revision from a Lenovo BIOS version like `NKCN32WW` -> `Some(32)`.
+pub fn parse_bios_revision(ver: str) -> Option<u64> {
+    let lower = to_ascii_lower(ver.trim())
+    if !lower.starts_with("nkcn") || !lower.ends_with("ww") || lower.len() <= 6u64 {
+        return .None
+    }
+    let digits = lower[4u64..(lower.len() - 2u64)]
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Checks whether `current` matches a Lenovo dependency pattern such as `NKCN32W*` (case-insensitive).
+pub fn matches_bios_pattern(current: str, pattern: str) -> bool {
+    let cur = to_ascii_lower(current.trim())
+    let pat = to_ascii_lower(pattern.trim())
+    if pat.is_empty() {
+        return false
+    }
+    if pat.ends_with("*") {
+        let prefix = pat[0u64..(pat.len() - 1u64)]
+        cur.starts_with(prefix)
+    } else {
+        cur == pat
+    }
+}
+
+fn find_bios_entry(entries: Vec<CatalogEntry>) -> Option<CatalogEntry> {
+    for e in entries {
+        let cat = to_ascii_lower(e.category)
+        if cat.contains("bios") || cat.contains("uefi") {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Fetches Lenovo's catalog for `model_id` (e.g. `"83DN"`), verifies the BIOS descriptor XML SHA-256,
+/// and compares the latest available revision against `current_bios`.
+pub fn check_83dn_catalog(model_id: str, current_bios: str) -> CatalogCheckReport needs { prana.fw.transport.Transport } fails { prana.fw.transport.TransportError, CatalogError } {
+    let clean_model = if model_id.trim().is_empty() { "83DN" } else { model_id.trim() }
+    let catalog_url = "https://download.lenovo.com/catalog/${clean_model}_Win11.xml"
+    let catalog_xml = prana.fw.transport.Transport.fetch_text(catalog_url)?
+    let entries = parse_catalog_xml(catalog_xml)?
+    let total_packages = entries.len()
+
+    let bios_entry = match find_bios_entry(entries) {
+        .Some(e) => e,
+        .None => fail CatalogError.NotFound { detail: "no BIOS UEFI package found in $catalog_url" },
+    }
+    if bios_entry.sha256.is_empty() {
+        fail CatalogError.Parse { detail: "BIOS catalog entry is missing SHA-256 checksum" }
+    }
+
+    let desc_xml = prana.fw.transport.Transport.fetch_verified_text(prana.fw.transport.VerifiedFetch {
+        url: bios_entry.location.clone(),
+        expected_sha256: bios_entry.sha256.clone(),
+    })?
+    let latest = parse_package_descriptor_xml(desc_xml, bios_entry.location)?
+
+    let current_rev = parse_bios_revision(current_bios)
+    let latest_rev = parse_bios_revision(latest.version)
+    let update_status = match (current_rev, latest_rev) {
+        (.Some(cur), .Some(lat)) => {
+            if lat > cur {
+                "update_available"
+            } else if lat == cur {
+                "up_to_date"
+            } else {
+                "newer_than_catalog"
+            }
+        }
+        _ => "unknown",
+    }
+
+    let current_eligible = if latest.bios_dependencies.is_empty() {
+        true
+    } else {
+        let matched = false
+        for pat in latest.bios_dependencies {
+            if matches_bios_pattern(current_bios, pat) {
+                matched = true
+            }
+        }
+        matched
+    }
+
+    let notes: Vec<str> = []
+    if !latest.has_xmldsig {
+        notes.push("descriptor XML has no XMLDSIG <Signature> block")
+    }
+    if !current_eligible {
+        notes.push("current BIOS '$current_bios' did not match descriptor <_Bios> dependency patterns")
+    }
+    if update_status == "update_available" {
+        notes.push("staging is intentionally disabled in Phase 2A until sudo prana esrt confirms the SystemFirmware GUID")
+    }
+
+    CatalogCheckReport {
+        model_id: clean_model.clone(),
+        catalog_url,
+        current_bios: current_bios.trim(),
+        total_packages,
+        bios_descriptor_url: bios_entry.location,
+        bios_descriptor_sha256: bios_entry.sha256,
+        bios_descriptor_sha256_verified: true,
+        latest,
+        update_status,
+        current_revision: current_rev,
+        latest_revision: latest_rev,
+        current_eligible,
+        notes,
+    }
+}

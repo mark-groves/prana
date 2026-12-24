@@ -1,0 +1,184 @@
+namespace prana.fw.insyde
+
+fn build_synthetic_pe32_plus(subsystem: u16, extra: [u8], with_cert: bool) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // DOS header (0x40 bytes)
+    w.push_u8(0x4du8)
+    w.push_u8(0x5au8)
+    let i: u64 = 2
+    while i < 0x3cu64 {
+        w.push_u8(0u8)
+        i += 1
+    }
+    w.push_u32_le(0x40u32)
+    // PE\0\0 + COFF (24 bytes)
+    w.push_u8(0x50u8)
+    w.push_u8(0x45u8)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+    w.push_u16_le(0x8664u16)
+    w.push_u16_le(1u16)
+    w.push_u32_le(0u32)
+    w.push_u32_le(0u32)
+    w.push_u32_le(0u32)
+    w.push_u16_le(240u16)
+    w.push_u16_le(0u16)
+    // Optional header PE32+ (240 bytes)
+    let opt_start = w.len()
+    w.push_u16_le(0x020bu16)
+    let j: u64 = 2
+    while j < 240u64 {
+        w.push_u8(0u8)
+        j += 1
+    }
+    w.put_u16_le(opt_start + 68u64, subsystem)
+    let sec_hdr_off = w.len()
+    // One section header (40 bytes) pointing to raw_ptr = 0x180
+    let k: u64 = 0
+    while k < 40u64 {
+        w.push_u8(0u8)
+        k += 1
+    }
+    let raw_ptr = w.len()
+    let cert_off = raw_ptr + extra.len()
+    let cert_len: u64 = if with_cert { 16u64 } else { 0u64 }
+    w.put_u32_le(sec_hdr_off + 16u64, extra.len().to_u32())
+    w.put_u32_le(sec_hdr_off + 20u64, raw_ptr.to_u32())
+    if with_cert {
+        w.put_u32_le(opt_start + 112u64 + 32u64, cert_off.to_u32())
+        w.put_u32_le(opt_start + 112u64 + 36u64, cert_len.to_u32())
+    }
+    w.push_bytes(extra)
+    if with_cert {
+        let c: u64 = 0
+        while c < cert_len {
+            w.push_u8(0x30u8)
+            c += 1
+        }
+    }
+    w.into_vec()
+}
+
+test "detect_7z_sfx extracts config RunProgram and archive offset" {
+    let stub = build_synthetic_pe32_plus(2u16, [0x90u8, 0x90u8], false)
+    let w = std.bytes.Writer.new()
+    w.push_bytes(stub.view_of())
+    let overlay_start = w.len()
+    w.push_bytes(std.bytes.of_str(";!@Install@!UTF-8!\r\nRunProgram=\"H2OFFT-W.exe -sfx7z %%S \"\r\n;!@InstallEnd@!\r\n").view_of())
+    let arc_off = w.len()
+    w.push_bytes([0x37u8, 0x7au8, 0xbcu8, 0xafu8, 0x27u8, 0x1cu8, 0u8, 4u8])
+    let exe = w.into_vec()
+
+    let info = match detect_7z_sfx(exe.view_of()) {
+        .Some(v) => v,
+        .None => fail InsydeError.InvalidFormat { detail: "expected sfx detection" },
+    }
+    assert info.pe_sections_end == overlay_start
+    assert info.config_offset == .Some(overlay_start)
+    assert info.archive_offset == arc_off
+    assert info.archive_size == 8u64
+    assert info.run_program == .Some("H2OFFT-W.exe -sfx7z %%S")
+}
+
+test "parse_insyde_fd parses authenticode dir, BVDT, IFLASH chunks, and _FVH" {
+    let body = std.bytes.Writer.new()
+    // $BVDT block
+    body.push_bytes(std.bytes.of_str("$$BVDT$$").view_of())
+    body.push_u8(0u8)
+    body.push_u8(0u8)
+    body.push_u8(0u8)
+    body.push_bytes(std.bytes.of_str("$$NKCN35WW").view_of())
+    body.push_u8(0u8)
+    body.push_bytes(std.bytes.of_str("$$Yoga Pro 9 16IMH9").view_of())
+    body.push_u8(0u8)
+    body.push_bytes(std.bytes.of_str("$$05.53.41").view_of())
+    body.push_u8(0xffu8)
+
+    // $_IFLASH_BIOSIMG with _FVH at payload+0x28
+    body.push_bytes(std.bytes.of_str("$$_IFLASH_BIOSIMG").view_of())
+    body.push_u32_le(0x40u32)
+    body.push_u32_le(0x38u32)
+    let z: u64 = 0
+    while z < 0x28u64 {
+        body.push_u8(0u8)
+        z += 1
+    }
+    body.push_bytes([0x5fu8, 0x46u8, 0x56u8, 0x48u8])
+    while z < 0x34u64 {
+        body.push_u8(0u8)
+        z += 1
+    }
+
+    // $_IFLASH_ME_IMG_
+    body.push_bytes(std.bytes.of_str("$$_IFLASH_ME_IMG_").view_of())
+    body.push_u32_le(0x10u32)
+    body.push_u32_le(0x08u32)
+
+    let bvec = body.into_vec()
+    let fd = build_synthetic_pe32_plus(10u16, bvec.view_of(), true)
+    let info = parse_insyde_fd(fd.view_of())?
+
+    assert info.machine == 0x8664u16
+    assert info.subsystem == 10u16
+    assert info.subsystem_label == "EFI_APPLICATION"
+    assert info.has_authenticode_table
+    assert info.authenticode_size == 16u32
+    assert info.bios_img_has_fvh
+    assert !info.has_raw_capsule_header
+    assert info.iflash_chunks.len() == 2u64
+    assert info.iflash_chunks[0].tag == "$$_IFLASH_BIOSIMG"
+    assert info.iflash_chunks[1].tag == "$$_IFLASH_ME_IMG_"
+
+    let bv = match info.bvdt {
+        .Some(v) => v,
+        .None => fail InsydeError.InvalidFormat { detail: "missing bvdt" },
+    }
+    assert bv.bios_version == "NKCN35WW"
+    assert bv.product_name == "Yoga Pro 9 16IMH9"
+    assert bv.build_version == "05.53.41"
+}
+
+test "parse_platform_ini extracts safety settings" {
+    let ini = """
+; comment
+[AC_Adapter]
+Flag=3
+BatteryCheck=1
+BatteryBound=30
+[Bios_Version_Check]
+Flag=2
+[SecureUpdate]
+viaESP=3
+"""
+    let s = parse_platform_ini(ini)
+    assert s.ac_flag == .Some(3u64)
+    assert s.battery_check == .Some(true)
+    assert s.battery_bound_pct == .Some(30u64)
+    assert s.via_esp == .Some(3u64)
+    assert s.bios_version_check_flag == .Some(2u64)
+}
+
+test "insyde parsers never trap on arbitrary tape bytes" (seed: u64, mut t: std.Tape) {
+    let handled: u64 = 0
+    let trial: u64 = 0
+    while trial < 24u64 {
+        let len = t.uint_span(0u64, 128u64)
+        let buf: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            buf.push(t.uint_span(0u64, 255u64).to_u8())
+            i += 1
+        }
+        let _ = detect_7z_sfx(buf.view_of())
+        let ok = try {
+            let info = parse_insyde_fd(buf.view_of())?
+            info.file_size == len
+        } catch {
+            InsydeError.NotPe { .. } | InsydeError.InvalidFormat { .. } => true,
+        }
+        assert ok
+        handled += 1
+        trial += 1
+    }
+    assert handled == 24u64
+}

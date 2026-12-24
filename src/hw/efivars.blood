@@ -1,0 +1,453 @@
+namespace prana.hw.efivars
+
+pub const EFI_GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+pub const EFI_CAPSULE_REPORT_GUID: str = "39b68c46-f7fb-441b-b6ec-16b0f69821f3"
+
+pub const OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED: u64 = 0x04u64
+pub const OS_IND_FMP_CAPSULE_SUPPORTED: u64 = 0x08u64
+pub const OS_IND_CAPSULE_RESULT_VAR_SUPPORTED: u64 = 0x10u64
+pub const OS_IND_JSON_CAPSULE_DELIVERY_SUPPORTED: u64 = 0x80u64
+
+fn join_root(root: str, rel: str) -> str {
+    let base = if root.is_empty() { "/" } else { root }
+    std.path.join_in(std.path.PathFlavor.Posix, base, rel)
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn hex_u64(v: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("0x")
+    b.push_hex(v, 1u64, std.enc.Case.Lower)
+    b.into_str_lossy()
+}
+
+fn pad2(v: u64) -> str {
+    if v < 10u64 { "0$v" } else { "$v" }
+}
+
+fn pad4(v: u64) -> str {
+    if v < 10u64 {
+        "000$v"
+    } else if v < 100u64 {
+        "00$v"
+    } else if v < 1000u64 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}
+
+/// Decodes a 64-bit UEFI `EFI_STATUS` code into a human-readable label.
+pub fn efi_status_label(code: u64) -> str {
+    match code {
+        0u64 => "Success",
+        0x8000000000000001u64 => "LoadError",
+        0x8000000000000002u64 => "InvalidParameter",
+        0x8000000000000003u64 => "Unsupported",
+        0x8000000000000004u64 => "BadBufferSize",
+        0x8000000000000005u64 => "BufferTooSmall",
+        0x8000000000000006u64 => "NotReady",
+        0x8000000000000007u64 => "DeviceError",
+        0x8000000000000008u64 => "WriteProtected",
+        0x8000000000000009u64 => "OutOfResources",
+        0x800000000000000bu64 => "VolumeFull",
+        0x800000000000000fu64 => "AccessDenied",
+        0x8000000000000019u64 => "IncompatibleVersion",
+        0x800000000000001au64 => "SecurityViolation",
+        0x800000000000001bu64 => "CrcError",
+        0x8000000000000021u64 => "CompromisedData",
+        other => "Status(${hex_u64(other)})",
+    }
+}
+
+/// Parsed `EFI_CAPSULE_RESULT_VARIABLE_HEADER` from a `CapsuleXXXX` efivar.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CapsuleResultEntry {
+    name: str,
+    total_size: u32,
+    capsule_guid: str,
+    processed_utc: str,
+    status_code: u64,
+    status_label: str,
+}
+
+/// Snapshot of Capsule-on-Disk UEFI variables under `/sys/firmware/efi/efivars`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EfivarsReport {
+    status: str,
+    os_indications_supported_attr: Option<u32>,
+    os_indications_supported: Option<u64>,
+    file_capsule_delivery_supported: bool,
+    fmp_capsule_supported: bool,
+    capsule_result_var_supported: bool,
+    json_capsule_supported: bool,
+    os_indications_attr: Option<u32>,
+    os_indications: Option<u64>,
+    capsule_delivery_armed: bool,
+    capsule_last: Option<str>,
+    capsule_results: Vec<CapsuleResultEntry>,
+    notes: Vec<str>,
+}
+
+/// Parses a `u32` efivar attribute prefix plus `u64` little-endian payload (12 bytes total).
+fn parse_u64_efivar(path: str, raw: [u8]) -> (u32, u64) fails { prana.sysfs.SysfsError } {
+    if raw.len() != 12u64 {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: path.clone(),
+            detail: "expected 12-byte u64 efivar, got ${raw.len()} bytes",
+        }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let attr = match r.u32_le() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: "truncated efivar attr" },
+    }
+    let val = match r.u64_le() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: "truncated efivar value" },
+    }
+    (attr, val)
+}
+
+/// Decodes a `CapsuleLast` efivar (`4B attr + UTF-16LE` string with optional trailing NULs).
+fn parse_utf16_efivar(path: str, raw: [u8]) -> str fails { prana.sysfs.SysfsError } {
+    if raw.len() < 4u64 {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: path.clone(),
+            detail: "expected >=4 bytes for UTF-16 efivar, got ${raw.len()}",
+        }
+    }
+    let payload_len = raw.len() - 4u64
+    if (payload_len % 2u64) != 0u64 {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: path.clone(),
+            detail: "odd UTF-16LE payload length $payload_len",
+        }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(4u64)
+    let units: Vec<u16> = []
+    let count = payload_len / 2u64
+    let i: u64 = 0
+    while i < count {
+        let u = match r.u16_le() {
+            .Some(v) => v,
+            .None => fail prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: "truncated UTF-16LE unit" },
+        }
+        units.push(u)
+        i += 1
+    }
+    let end = units.len()
+    while end > 0u64 && units[end - 1u64] == 0u16 {
+        end -= 1u64
+    }
+    let trimmed = units.slice(0u64, end)
+    std.utf16.utf16_to_utf8_lossy(trimmed.view_of())
+}
+
+/// Parses a `CapsuleXXXX` result efivar (`4B attr + 48B EFI_CAPSULE_RESULT_VARIABLE_HEADER`).
+pub fn parse_capsule_result_var(name: str, raw: [u8]) -> CapsuleResultEntry fails { prana.sysfs.SysfsError } {
+    if raw.len() < 52u64 {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: name.clone(),
+            detail: "expected >=52 bytes for CapsuleResult efivar, got ${raw.len()}",
+        }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let _attr = match r.u32_le() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated attr" },
+    }
+    let total_size = match r.u32_le() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated total_size" },
+    }
+    if total_size < 48u32 {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: name.clone(),
+            detail: "capsule result total_size $total_size < 48",
+        }
+    }
+    let _reserved = match r.u32_le() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated reserved" },
+    }
+    let guid_bytes = match r.take(16u64) {
+        .Some(s) => s,
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated capsule guid" },
+    }
+    let guid = try {
+        prana.hw.esrt.EfiGuid.from_bytes_le(guid_bytes)?
+    } catch {
+        prana.sysfs.SysfsError.Malformed { detail, .. } => {
+            fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail }
+        }
+        other => fail other,
+    }
+    let year = match r.u16_le() {
+        .Some(v) => v.to_u64(),
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated time.year" },
+    }
+    let month = match r.u8() {
+        .Some(v) => v.to_u64(),
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated time.month" },
+    }
+    let day = match r.u8() {
+        .Some(v) => v.to_u64(),
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated time.day" },
+    }
+    let hour = match r.u8() {
+        .Some(v) => v.to_u64(),
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated time.hour" },
+    }
+    let minute = match r.u8() {
+        .Some(v) => v.to_u64(),
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated time.minute" },
+    }
+    let second = match r.u8() {
+        .Some(v) => v.to_u64(),
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated time.second" },
+    }
+    // Skip pad1(1), nanosecond(4), timezone(2), daylight(1), pad2(1) = 9 bytes.
+    let _ = match r.skip(9u64) {
+        .Some(_) => (),
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated EFI_TIME tail" },
+    }
+    let status_code = match r.u64_le() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.SysfsError.Malformed { path: name.clone(), detail: "truncated EFI_STATUS" },
+    }
+    let processed_utc = "${pad4(year)}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}"
+    CapsuleResultEntry {
+        name: name.clone(),
+        total_size,
+        capsule_guid: prana.hw.esrt.EfiGuid.format(guid),
+        processed_utc,
+        status_code,
+        status_label: efi_status_label(status_code),
+    }
+}
+
+fn is_capsule_result_var_name(entry_name: str) -> bool {
+    let suffix = "-$EFI_CAPSULE_REPORT_GUID"
+    let expected_len = 11u64 + suffix.len()
+    if entry_name.len() != expected_len {
+        return false
+    }
+    if !entry_name.starts_with("Capsule") {
+        return false
+    }
+    let i: u64 = 7
+    while i < 11u64 {
+        if std.enc.hex_nibble(entry_name.byte(i)).is_none() {
+            return false
+        }
+        i += 1
+    }
+    let tail = entry_name[11u64..entry_name.len()]
+    eq_ascii_ci(tail, suffix)
+}
+
+/// Probes Capsule-on-Disk UEFI variables under `<root>/sys/firmware/efi/efivars`.
+pub fn probe_at(root: str) -> EfivarsReport needs { std.sys.Fs } {
+    let dir = join_root(root, "sys/firmware/efi/efivars")
+    let notes: Vec<str> = []
+
+    let entries = try {
+        prana.sysfs.list_dir(dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { path } => {
+            notes.push(prana.sysfs.SysfsError.Missing { path }.describe())
+            return EfivarsReport {
+                status: "missing",
+                os_indications_supported_attr: .None,
+                os_indications_supported: .None,
+                file_capsule_delivery_supported: false,
+                fmp_capsule_supported: false,
+                capsule_result_var_supported: false,
+                json_capsule_supported: false,
+                os_indications_attr: .None,
+                os_indications: .None,
+                capsule_delivery_armed: false,
+                capsule_last: .None,
+                capsule_results: [],
+                notes,
+            }
+        }
+        prana.sysfs.SysfsError.NeedsRoot { path } => {
+            notes.push(prana.sysfs.SysfsError.NeedsRoot { path }.describe())
+            return EfivarsReport {
+                status: "needs_root",
+                os_indications_supported_attr: .None,
+                os_indications_supported: .None,
+                file_capsule_delivery_supported: false,
+                fmp_capsule_supported: false,
+                capsule_result_var_supported: false,
+                json_capsule_supported: false,
+                os_indications_attr: .None,
+                os_indications: .None,
+                capsule_delivery_armed: false,
+                capsule_last: .None,
+                capsule_results: [],
+                notes,
+            }
+        }
+        err => {
+            notes.push(err.describe())
+            return EfivarsReport {
+                status: "error",
+                os_indications_supported_attr: .None,
+                os_indications_supported: .None,
+                file_capsule_delivery_supported: false,
+                fmp_capsule_supported: false,
+                capsule_result_var_supported: false,
+                json_capsule_supported: false,
+                os_indications_attr: .None,
+                os_indications: .None,
+                capsule_delivery_armed: false,
+                capsule_last: .None,
+                capsule_results: [],
+                notes,
+            }
+        }
+    }
+
+    let errors: u64 = 0
+    let needs_root: u64 = 0
+    let missing: u64 = 0
+    let sup_path = std.path.join_in(std.path.PathFlavor.Posix, dir, "OsIndicationsSupported-$EFI_GLOBAL_GUID")
+    let sup_attr: Option<u32> = .None
+    let sup_val: Option<u64> = .None
+    try {
+        let raw = prana.sysfs.read_bytes(sup_path)?
+        let (a, v) = parse_u64_efivar(sup_path, raw.view_of())?
+        sup_attr = .Some(a)
+        sup_val = .Some(v)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => { missing += 1 }
+        prana.sysfs.SysfsError.NeedsRoot { path } => {
+            needs_root += 1
+            notes.push(prana.sysfs.SysfsError.NeedsRoot { path }.describe())
+        }
+        err => {
+            errors += 1
+            notes.push(err.describe())
+        }
+    }
+
+    let ind_path = std.path.join_in(std.path.PathFlavor.Posix, dir, "OsIndications-$EFI_GLOBAL_GUID")
+    let ind_attr: Option<u32> = .None
+    let ind_val: Option<u64> = .None
+    try {
+        let raw = prana.sysfs.read_bytes(ind_path)?
+        let (a, v) = parse_u64_efivar(ind_path, raw.view_of())?
+        ind_attr = .Some(a)
+        ind_val = .Some(v)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => { missing += 1 }
+        prana.sysfs.SysfsError.NeedsRoot { path } => {
+            needs_root += 1
+            notes.push(prana.sysfs.SysfsError.NeedsRoot { path }.describe())
+        }
+        err => {
+            errors += 1
+            notes.push(err.describe())
+        }
+    }
+
+    let last_path = std.path.join_in(std.path.PathFlavor.Posix, dir, "CapsuleLast-$EFI_CAPSULE_REPORT_GUID")
+    let capsule_last: Option<str> = .None
+    try {
+        let raw = prana.sysfs.read_bytes(last_path)?
+        capsule_last = .Some(parse_utf16_efivar(last_path, raw.view_of())?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => { missing += 1 }
+        prana.sysfs.SysfsError.NeedsRoot { path } => {
+            needs_root += 1
+            notes.push(prana.sysfs.SysfsError.NeedsRoot { path }.describe())
+        }
+        err => {
+            errors += 1
+            notes.push(err.describe())
+        }
+    }
+    let _ = missing
+
+    let result_names: Vec<str> = []
+    for e in entries {
+        if is_capsule_result_var_name(e.name) {
+            result_names.push(e.name.clone())
+        }
+    }
+    std.sort.sort_by_key(mut result_names, |n| n.clone())
+
+    let capsule_results: Vec<CapsuleResultEntry> = []
+    for name in result_names {
+        let p = std.path.join_in(std.path.PathFlavor.Posix, dir, name)
+        let short_name = name[0u64..11u64].clone()
+        try {
+            let raw = prana.sysfs.read_bytes(p)?
+            let parsed = parse_capsule_result_var(short_name, raw.view_of())?
+            capsule_results.push(parsed)
+        } catch {
+            prana.sysfs.SysfsError.NeedsRoot { path } => {
+                needs_root += 1
+                notes.push(prana.sysfs.SysfsError.NeedsRoot { path }.describe())
+            }
+            err => {
+                errors += 1
+                notes.push(err.describe())
+            }
+        }
+    }
+
+    let sup_bits = sup_val ?? 0u64
+    let ind_bits = ind_val ?? 0u64
+    let status = if errors > 0u64 {
+        "error"
+    } else if needs_root > 0u64 && sup_val.is_none() {
+        "needs_root"
+    } else if sup_val.is_none() && ind_val.is_none() {
+        "missing"
+    } else {
+        "ok"
+    }
+
+    EfivarsReport {
+        status,
+        os_indications_supported_attr: sup_attr,
+        os_indications_supported: sup_val,
+        file_capsule_delivery_supported: (sup_bits & OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64,
+        fmp_capsule_supported: (sup_bits & OS_IND_FMP_CAPSULE_SUPPORTED) != 0u64,
+        capsule_result_var_supported: (sup_bits & OS_IND_CAPSULE_RESULT_VAR_SUPPORTED) != 0u64,
+        json_capsule_supported: (sup_bits & OS_IND_JSON_CAPSULE_DELIVERY_SUPPORTED) != 0u64,
+        os_indications_attr: ind_attr,
+        os_indications: ind_val,
+        capsule_delivery_armed: (ind_bits & OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64,
+        capsule_last,
+        capsule_results,
+        notes,
+    }
+}
+
+/// Probes Capsule-on-Disk UEFI variables on the live host (`"/"`).
+pub fn probe() -> EfivarsReport needs { std.sys.Fs } {
+    probe_at("/")
+}
