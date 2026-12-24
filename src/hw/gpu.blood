@@ -1,0 +1,257 @@
+namespace prana.hw.gpu
+
+/// PCI device and runtime PM state for a GPU (`0000:01:00.0` or `0000:00:02.0`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct PciGpuInfo {
+    bdf: str,
+    present: bool,
+    vendor: Option<str>,
+    device: Option<str>,
+    driver: Option<str>,
+    runtime_status: Option<str>,
+    power_control: Option<str>,
+    runtime_suspended_ms: Option<u64>,
+    runtime_active_ms: Option<u64>,
+}
+
+/// Sanitized NVIDIA procfs state for the dGPU. `GPU UUID` is intentionally never stored.
+@derive(std.Json, std.Eq, std.Show)
+pub struct NvidiaInfo {
+    information_present: bool,
+    video_bios: Option<str>,
+    gpu_firmware: Option<str>,
+    power_present: bool,
+    runtime_d3_status: Option<str>,
+    video_memory: Option<str>,
+    s0ix_platform_support: Option<str>,
+    s0ix_status: Option<str>,
+    params_present: bool,
+    dynamic_power_management: Option<u64>,
+    preserve_video_memory_allocations: Option<u64>,
+    enable_s0ix_power_management: Option<u64>,
+}
+
+/// Combined dGPU, iGPU, and NVIDIA runtime PM / S0ix snapshot.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GpuReport {
+    dgpu: PciGpuInfo,
+    igpu: PciGpuInfo,
+    nvidia: NvidiaInfo,
+}
+
+fn opt_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_trimmed(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_u64(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_link_basename(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_link_basename(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        prana.sysfs.exists(path)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => false,
+    }
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return Option.None
+    }
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+fn split_key_value(line: str) -> Option<(str, str)> {
+    let colon = try {
+        std.text.find(line, ":")?
+    } catch {
+        NotFound {} => return Option.None,
+    }
+    let key = line[0u64..colon].trim()
+    let val = line[(colon + 1u64)..line.len()].trim()
+    Option.Some((key, val))
+}
+
+fn is_indented(line: str) -> bool {
+    if line.is_empty() {
+        return false
+    }
+    let b = line.byte(0u64)
+    b == ' ' || b == '\t'
+}
+
+fn probe_pci_gpu(root: str, bdf: str) -> PciGpuInfo needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(root, "sys/bus/pci/devices"), bdf)
+    let power_dir = std.path.join(dir, "power")
+    let present = path_exists(dir)
+    PciGpuInfo {
+        bdf: bdf.clone(),
+        present,
+        vendor: opt_trimmed(std.path.join(dir, "vendor")),
+        device: opt_trimmed(std.path.join(dir, "device")),
+        driver: opt_link_basename(std.path.join(dir, "driver")),
+        runtime_status: opt_trimmed(std.path.join(power_dir, "runtime_status")),
+        power_control: opt_trimmed(std.path.join(power_dir, "control")),
+        runtime_suspended_ms: opt_u64(std.path.join(power_dir, "runtime_suspended_time")),
+        runtime_active_ms: opt_u64(std.path.join(power_dir, "runtime_active_time")),
+    }
+}
+
+fn probe_nvidia(root: str) -> NvidiaInfo needs { std.sys.Fs } {
+    let info_path = std.path.join(root, "proc/driver/nvidia/gpus/0000:01:00.0/information")
+    let power_path = std.path.join(root, "proc/driver/nvidia/gpus/0000:01:00.0/power")
+    let params_path = std.path.join(root, "proc/driver/nvidia/params")
+
+    let information_present = false
+    let video_bios: Option<str> = Option.None
+    let gpu_firmware: Option<str> = Option.None
+    match opt_trimmed(info_path) {
+        Option.Some(text) => {
+            information_present = true
+            for line in text.lines() {
+                match split_key_value(line) {
+                    Option.Some((key, val)) => {
+                        // GPU UUID is intentionally ignored.
+                        if key == "Video BIOS" {
+                            video_bios = Option.Some(val)
+                        } else if key == "GPU Firmware" {
+                            gpu_firmware = Option.Some(val)
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    let power_present = false
+    let runtime_d3_status: Option<str> = Option.None
+    let video_memory: Option<str> = Option.None
+    let s0ix_platform_support: Option<str> = Option.None
+    let s0ix_status: Option<str> = Option.None
+    match opt_trimmed(power_path) {
+        Option.Some(text) => {
+            power_present = true
+            let in_s0ix = false
+            for line in text.lines() {
+                let trimmed = line.trim()
+                if trimmed.is_empty() {
+                    in_s0ix = false
+                    continue
+                }
+                if trimmed == "S0ix Power Management:" {
+                    in_s0ix = true
+                    continue
+                }
+                if !is_indented(line) {
+                    in_s0ix = false
+                }
+                match split_key_value(trimmed) {
+                    Option.Some((key, val)) => {
+                        if in_s0ix {
+                            if key == "Platform Support" {
+                                s0ix_platform_support = Option.Some(val)
+                            } else if key == "Status" {
+                                s0ix_status = Option.Some(val)
+                            }
+                        } else if key == "Runtime D3 status" {
+                            runtime_d3_status = Option.Some(val)
+                        } else if key == "Video Memory" {
+                            video_memory = Option.Some(val)
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    let params_present = false
+    let dynamic_power_management: Option<u64> = Option.None
+    let preserve_video_memory_allocations: Option<u64> = Option.None
+    let enable_s0ix_power_management: Option<u64> = Option.None
+    match opt_trimmed(params_path) {
+        Option.Some(text) => {
+            params_present = true
+            for line in text.lines() {
+                match split_key_value(line) {
+                    Option.Some((key, val)) => {
+                        if key == "DynamicPowerManagement" {
+                            dynamic_power_management = parse_u64_opt(val)
+                        } else if key == "PreserveVideoMemoryAllocations" {
+                            preserve_video_memory_allocations = parse_u64_opt(val)
+                        } else if key == "EnableS0ixPowerManagement" {
+                            enable_s0ix_power_management = parse_u64_opt(val)
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    NvidiaInfo {
+        information_present,
+        video_bios,
+        gpu_firmware,
+        power_present,
+        runtime_d3_status,
+        video_memory,
+        s0ix_platform_support,
+        s0ix_status,
+        params_present,
+        dynamic_power_management,
+        preserve_video_memory_allocations,
+        enable_s0ix_power_management,
+    }
+}
+
+/// Probes dGPU, iGPU, and NVIDIA procfs state under `root`.
+pub fn probe_at(root: str) -> GpuReport needs { std.sys.Fs } {
+    GpuReport {
+        dgpu: probe_pci_gpu(root, "0000:01:00.0"),
+        igpu: probe_pci_gpu(root, "0000:00:02.0"),
+        nvidia: probe_nvidia(root),
+    }
+}
+
+/// Probes GPU state on the live system (`/`).
+pub fn probe() -> GpuReport needs { std.sys.Fs } {
+    probe_at("/")
+}

@@ -1,0 +1,158 @@
+namespace prana.sysfs
+
+/// Typed error for sysfs and procfs access so callers never conflate
+/// absent hardware (`Missing`) with permission-gated entries (`NeedsRoot`).
+@derive(std.Eq, std.Show)
+pub enum SysfsError {
+    Missing { path: str },
+    NeedsRoot { path: str },
+    Malformed { path: str, detail: str },
+    Io { path: str, detail: str },
+}
+
+fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .Other { code } => "os error $code",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+    }
+}
+
+/// Maps a `std.sys.IoError` to a typed `SysfsError`.
+pub fn map_io_error(err: std.sys.IoError) -> SysfsError {
+    match err.kind {
+        .NotFound => SysfsError.Missing { path: err.path.clone() },
+        .Denied => SysfsError.NeedsRoot { path: err.path.clone() },
+        other => SysfsError.Io { path: err.path.clone(), detail: io_kind_label(other) },
+    }
+}
+
+/// Formats a `SysfsError` into a human-readable diagnostic message.
+pub fn SysfsError.describe(err: SysfsError) -> str {
+    match err {
+        .Missing { path } => "missing: $path",
+        .NeedsRoot { path } => "needs root: $path",
+        .Malformed { path, detail } => "malformed $path: $detail",
+        .Io { path, detail } => "io error $path: $detail",
+    }
+}
+
+/// Reads a UTF-8 text file from sysfs/procfs and trims leading and trailing whitespace.
+pub fn read_trimmed(path: str) -> str needs { std.sys.Fs } fails { SysfsError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail map_io_error(std.sys.IoError { kind, path: err_path })
+        }
+        std.Malformed { at } => {
+            fail SysfsError.Malformed { path: path.clone(), detail: "invalid utf-8 at byte $at" }
+        }
+    }
+    text.trim()
+}
+
+/// Reads a trimmed unsigned 64-bit decimal integer from `path`.
+pub fn read_u64(path: str) -> u64 needs { std.sys.Fs } fails { SysfsError } {
+    let s = read_trimmed(path)?
+    if s.is_empty() {
+        fail SysfsError.Malformed { path: path.clone(), detail: "empty integer" }
+    }
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => {
+            fail SysfsError.Malformed { path: path.clone(), detail: "expected u64, got '$s'" }
+        }
+        std.Overflow { .. } => {
+            fail SysfsError.Malformed { path: path.clone(), detail: "u64 overflow for '$s'" }
+        }
+    }
+}
+
+/// Reads a trimmed signed 64-bit decimal integer from `path`.
+pub fn read_i64(path: str) -> i64 needs { std.sys.Fs } fails { SysfsError } {
+    let s = read_trimmed(path)?
+    if s.is_empty() {
+        fail SysfsError.Malformed { path: path.clone(), detail: "empty integer" }
+    }
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => {
+            fail SysfsError.Malformed { path: path.clone(), detail: "expected i64, got '$s'" }
+        }
+        std.Overflow { .. } => {
+            fail SysfsError.Malformed { path: path.clone(), detail: "i64 overflow for '$s'" }
+        }
+    }
+}
+
+/// Reads a trimmed `"0"`/`"1"` boolean attribute from `path`.
+pub fn read_bool_01(path: str) -> bool needs { std.sys.Fs } fails { SysfsError } {
+    let s = read_trimmed(path)?
+    match s {
+        "0" => false,
+        "1" => true,
+        other => fail SysfsError.Malformed { path: path.clone(), detail: "expected '0' or '1', got '$other'" },
+    }
+}
+
+/// Reads a symlink at `path` and returns the final path component of its target.
+pub fn read_link_basename(path: str) -> str needs { std.sys.Fs } fails { SysfsError } {
+    let target = try {
+        std.sys.Fs.read_link(path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    try {
+        std.path.file_name_in(std.path.PathFlavor.Posix, target)?
+    } catch {
+        std.NotFound {} => {
+            fail SysfsError.Malformed { path: path.clone(), detail: "symlink target has no basename: '$target'" }
+        }
+    }
+}
+
+/// Lists entries in directory `dir`.
+pub fn list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { SysfsError } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+/// Returns whether anything exists at `path` (`lstat`, so dangling symlinks return `true`).
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { SysfsError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+/// Writes `value` directly to an existing sysfs file using `O_WRONLY` (`write_all` + `close_quiet`).
+/// Never uses `Fs.write` / `write_text` because atomic rename fails on sysfs.
+pub fn write_sysfs(path: str, value: str) -> () needs { std.sys.Fs } fails { SysfsError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, value)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}

@@ -1,0 +1,166 @@
+namespace prana.sysfs
+
+fn write_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "map_io_error distinguishes missing, needs_root, and io" {
+    let missing = map_io_error(std.sys.io(std.sys.IoKind.NotFound, "/sys/missing"))
+    assert missing == SysfsError.Missing { path: "/sys/missing" }
+    assert missing.describe() == "missing: /sys/missing"
+
+    let denied = map_io_error(std.sys.io(std.sys.IoKind.Denied, "/sys/secret"))
+    assert denied == SysfsError.NeedsRoot { path: "/sys/secret" }
+    assert denied.describe() == "needs root: /sys/secret"
+
+    let busy = map_io_error(std.sys.io(std.sys.IoKind.WouldBlock, "/sys/busy"))
+    assert busy == SysfsError.Io { path: "/sys/busy", detail: "would block" }
+    assert busy.describe() == "io error /sys/busy: would block"
+
+    let other = map_io_error(std.sys.io(std.sys.IoKind.Other { code: 5 }, "/sys/eio"))
+    assert other == SysfsError.Io { path: "/sys/eio", detail: "os error 5" }
+}
+
+test "read_trimmed reads and trims whitespace and maps missing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/class/dmi/id")?
+        write_mem("/sys/class/dmi/id/product_name", "  83DN\r\n")?
+
+        assert read_trimmed("/sys/class/dmi/id/product_name")? == "83DN"
+
+        let err = try {
+            let _ = read_trimmed("/sys/class/dmi/id/absent")?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e
+        }
+        assert err == SysfsError.Missing { path: "/sys/class/dmi/id/absent" }
+    }
+}
+
+test "read_trimmed maps invalid utf-8 to malformed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/test")?
+        let bad: Vec<u8> = [0xFFu8, 0xFEu8]
+        std.sys.Fs.write("/sys/test/bad", bad)?
+
+        let err = try {
+            let _ = read_trimmed("/sys/test/bad")?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e
+        }
+        assert err == SysfsError.Malformed { path: "/sys/test/bad", detail: "invalid utf-8 at byte 0" }
+    }
+}
+
+test "read_u64 parses valid values and rejects empty, invalid, and overflow" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/num")?
+        write_mem("/sys/num/ok", "42000000\n")?
+        write_mem("/sys/num/empty", "  \n")?
+        write_mem("/sys/num/bad", "-1\n")?
+        write_mem("/sys/num/overflow", "99999999999999999999999999\n")?
+
+        assert read_u64("/sys/num/ok")? == 42000000u64
+
+        let empty_err = try { let _ = read_u64("/sys/num/empty")?; SysfsError.Missing { path: "" } } catch { e => e }
+        assert empty_err == SysfsError.Malformed { path: "/sys/num/empty", detail: "empty integer" }
+
+        let bad_err = try { let _ = read_u64("/sys/num/bad")?; SysfsError.Missing { path: "" } } catch { e => e }
+        assert bad_err == SysfsError.Malformed { path: "/sys/num/bad", detail: "expected u64, got '-1'" }
+
+        let ov_err = try { let _ = read_u64("/sys/num/overflow")?; SysfsError.Missing { path: "" } } catch { e => e }
+        assert ov_err == SysfsError.Malformed { path: "/sys/num/overflow", detail: "u64 overflow for '99999999999999999999999999'" }
+    }
+}
+
+test "read_i64 parses signed values and rejects invalid and overflow" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/num")?
+        write_mem("/sys/num/neg", "-12345\n")?
+        write_mem("/sys/num/pos", "+987\n")?
+        write_mem("/sys/num/empty", "\n")?
+        write_mem("/sys/num/bad", "abc\n")?
+        write_mem("/sys/num/overflow", "99999999999999999999999999\n")?
+
+        assert read_i64("/sys/num/neg")? == -12345i64
+        assert read_i64("/sys/num/pos")? == 987i64
+
+        let empty_err = try { let _ = read_i64("/sys/num/empty")?; SysfsError.Missing { path: "" } } catch { e => e }
+        assert empty_err == SysfsError.Malformed { path: "/sys/num/empty", detail: "empty integer" }
+
+        let bad_err = try { let _ = read_i64("/sys/num/bad")?; SysfsError.Missing { path: "" } } catch { e => e }
+        assert bad_err == SysfsError.Malformed { path: "/sys/num/bad", detail: "expected i64, got 'abc'" }
+
+        let ov_err = try { let _ = read_i64("/sys/num/overflow")?; SysfsError.Missing { path: "" } } catch { e => e }
+        assert ov_err == SysfsError.Malformed { path: "/sys/num/overflow", detail: "i64 overflow for '99999999999999999999999999'" }
+    }
+}
+
+test "read_bool_01 handles 0, 1, and rejects others" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/bool")?
+        write_mem("/sys/bool/off", "0\n")?
+        write_mem("/sys/bool/on", " 1 \n")?
+        write_mem("/sys/bool/bad", "2\n")?
+
+        assert !read_bool_01("/sys/bool/off")?
+        assert read_bool_01("/sys/bool/on")?
+
+        let err = try { let _ = read_bool_01("/sys/bool/bad")?; SysfsError.Missing { path: "" } } catch { e => e }
+        assert err == SysfsError.Malformed { path: "/sys/bool/bad", detail: "expected '0' or '1', got '2'" }
+    }
+}
+
+test "read_link_basename resolves final component and maps errors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/bus/pci/devices/0000:01:00.0")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "/sys/bus/pci/devices/0000:01:00.0/driver")?
+        std.sys.Fs.symlink("/", "/sys/bus/pci/devices/0000:01:00.0/rootlink")?
+
+        assert read_link_basename("/sys/bus/pci/devices/0000:01:00.0/driver")? == "nvidia"
+
+        let missing_err = try { let _ = read_link_basename("/sys/bus/pci/devices/0000:01:00.0/missing")?; SysfsError.Io { path: "", detail: "" } } catch { e => e }
+        assert missing_err == SysfsError.Missing { path: "/sys/bus/pci/devices/0000:01:00.0/missing" }
+
+        let root_err = try { let _ = read_link_basename("/sys/bus/pci/devices/0000:01:00.0/rootlink")?; SysfsError.Io { path: "", detail: "" } } catch { e => e }
+        assert root_err == SysfsError.Malformed { path: "/sys/bus/pci/devices/0000:01:00.0/rootlink", detail: "symlink target has no basename: '/'" }
+    }
+}
+
+test "list_dir and exists reflect memfs layout and missing paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/firmware/efi/esrt/entries")?
+        write_mem("/sys/firmware/efi/esrt/entries/entry0", "ok")?
+        write_mem("/sys/firmware/efi/esrt/entries/entry1", "ok")?
+
+        assert exists("/sys/firmware/efi/esrt/entries/entry0")?
+        assert !exists("/sys/firmware/efi/esrt/entries/entry9")?
+
+        let entries = list_dir("/sys/firmware/efi/esrt/entries")?
+        assert entries.len() == 2
+
+        let err = try { let _ = list_dir("/sys/firmware/efi/absent")?; SysfsError.Io { path: "", detail: "" } } catch { e => e }
+        assert err == SysfsError.Missing { path: "/sys/firmware/efi/absent" }
+    }
+}
+
+test "write_sysfs writes existing file in place and fails missing without creating" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/conservation_mode", "0")?
+
+        write_sysfs("/sys/ec/conservation_mode", "1")?
+        assert read_trimmed("/sys/ec/conservation_mode")? == "1"
+
+        let err = try {
+            write_sysfs("/sys/ec/nonexistent", "1")?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e
+        }
+        assert err == SysfsError.Missing { path: "/sys/ec/nonexistent" }
+        assert !exists("/sys/ec/nonexistent")?
+    }
+}

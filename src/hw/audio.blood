@@ -1,0 +1,292 @@
+namespace prana.hw.audio
+
+/// Parsed entry from `proc/asound/cards`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AlsaCard {
+    id: u64,
+    short_name: str,
+    name: str,
+    description: str,
+}
+
+/// ACPI node state for `TIAS2781:00`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AcpiTas2781 {
+    present: bool,
+    status: Option<u64>,
+    hid: Option<str>,
+    uid: Option<str>,
+    path: Option<str>,
+}
+
+/// I2C device state for `i2c-TIAS2781:00`.
+/// Live Yoga Pro 9 kernels may have no `driver` symlink (`i2c_driver_bound == false`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct I2cTas2781 {
+    present: bool,
+    name: Option<str>,
+    driver: Option<str>,
+    i2c_driver_bound: bool,
+}
+
+/// Presence status of a TAS2781 firmware blob under `usr/lib/firmware/` or `lib/firmware/`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct FirmwareFileStatus {
+    name: str,
+    present: bool,
+    matched_path: Option<str>,
+}
+
+/// Loaded kernel module status under `sys/module/` and its holder count.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModuleStatus {
+    name: str,
+    loaded: bool,
+    holders_count: u64,
+}
+
+/// Combined audio controller, ALSA card, TAS2781 ACPI/I2C, firmware, and module snapshot.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AudioReport {
+    cards: Vec<AlsaCard>,
+    sof_hda_dsp_present: bool,
+    pci_driver: Option<str>,
+    acpi_tas2781: AcpiTas2781,
+    i2c_tas2781: I2cTas2781,
+    firmware: Vec<FirmwareFileStatus>,
+    tas2781_modules: Vec<ModuleStatus>,
+    snd_hda_scodec_tas2781_holders: u64,
+}
+
+fn opt_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_trimmed(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_u64(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_link_basename(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_link_basename(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        prana.sysfs.exists(path)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => false,
+    }
+}
+
+fn count_dir_entries(dir: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let entries = prana.sysfs.list_dir(dir)?
+        entries.len()
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => 0u64,
+    }
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return Option.None
+    }
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+fn parse_card_header(line: str) -> Option<AlsaCard> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let lb = try {
+        std.text.find(trimmed, "[")?
+    } catch {
+        NotFound {} => return Option.None,
+    }
+    let rb = try {
+        std.text.find_from(trimmed, "]:", lb + 1u64)?
+    } catch {
+        NotFound {} => return Option.None,
+    }
+    let id_str = trimmed[0u64..lb].trim()
+    let id = match parse_u64_opt(id_str) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let short_name = trimmed[(lb + 1u64)..rb].trim()
+    let name = trimmed[(rb + 2u64)..trimmed.len()].trim()
+    Option.Some(AlsaCard {
+        id,
+        short_name,
+        name,
+        description: "",
+    })
+}
+
+fn probe_cards(root: str) -> (Vec<AlsaCard>, bool) needs { std.sys.Fs } {
+    let cards: Vec<AlsaCard> = Vec.new()
+    let text = match opt_trimmed(std.path.join(root, "proc/asound/cards")) {
+        Option.Some(t) => t,
+        Option.None => return (cards, false),
+    }
+    let lines = text.lines()
+    let i: u64 = 0u64
+    let sof_present = false
+    while i < lines.len() {
+        match parse_card_header(lines[i]) {
+            Option.Some(card) => {
+                let desc = ""
+                if i + 1u64 < lines.len() {
+                    let next_line = lines[i + 1u64]
+                    if parse_card_header(next_line).is_none() {
+                        desc = next_line.trim()
+                        i = i + 1u64
+                    }
+                }
+                let updated = AlsaCard {
+                    id: card.id,
+                    short_name: card.short_name,
+                    name: card.name,
+                    description: desc,
+                }
+                if updated.short_name == "sofhdadsp"
+                    || std.text.contains(updated.name, "sof-hda-dsp")
+                    || std.text.contains(updated.description, "sof-hda-dsp")
+                {
+                    sof_present = true
+                }
+                cards.push(updated)
+            }
+            Option.None => {}
+        }
+        i = i + 1u64
+    }
+    (cards, sof_present)
+}
+
+fn probe_acpi_tas2781(root: str) -> AcpiTas2781 needs { std.sys.Fs } {
+    let dir = std.path.join(root, "sys/bus/acpi/devices/TIAS2781:00")
+    AcpiTas2781 {
+        present: path_exists(dir),
+        status: opt_u64(std.path.join(dir, "status")),
+        hid: opt_trimmed(std.path.join(dir, "hid")),
+        uid: opt_trimmed(std.path.join(dir, "uid")),
+        path: opt_trimmed(std.path.join(dir, "path")),
+    }
+}
+
+fn probe_i2c_tas2781(root: str) -> I2cTas2781 needs { std.sys.Fs } {
+    let dir = std.path.join(root, "sys/bus/i2c/devices/i2c-TIAS2781:00")
+    let driver = opt_link_basename(std.path.join(dir, "driver"))
+    let i2c_driver_bound = driver.is_some()
+    I2cTas2781 {
+        present: path_exists(dir),
+        name: opt_trimmed(std.path.join(dir, "name")),
+        driver,
+        i2c_driver_bound,
+    }
+}
+
+fn probe_firmware_file(root: str, base_name: str) -> FirmwareFileStatus needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        std.text.concat("usr/lib/firmware/", std.text.concat(base_name, ".zst")),
+        std.text.concat("usr/lib/firmware/", base_name),
+        std.text.concat("lib/firmware/", std.text.concat(base_name, ".zst")),
+        std.text.concat("lib/firmware/", base_name),
+    ]
+    for rel in candidates {
+        if path_exists(std.path.join(root, rel)) {
+            return FirmwareFileStatus {
+                name: base_name.clone(),
+                present: true,
+                matched_path: Option.Some(rel.clone()),
+            }
+        }
+    }
+    FirmwareFileStatus {
+        name: base_name.clone(),
+        present: false,
+        matched_path: Option.None,
+    }
+}
+
+fn probe_module(root: str, name: str) -> ModuleStatus needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(root, "sys/module"), name)
+    let loaded = path_exists(dir)
+    let holders_count = if loaded {
+        count_dir_entries(std.path.join(dir, "holders"))
+    } else {
+        0u64
+    }
+    ModuleStatus {
+        name: name.clone(),
+        loaded,
+        holders_count,
+    }
+}
+
+/// Probes ALSA, PCI audio driver, TAS2781 ACPI/I2C nodes, firmware blobs, and modules under `root`.
+pub fn probe_at(root: str) -> AudioReport needs { std.sys.Fs } {
+    let (cards, sof_hda_dsp_present) = probe_cards(root)
+    let pci_driver = opt_link_basename(std.path.join(root, "sys/bus/pci/devices/0000:00:1f.3/driver"))
+    let firmware: Vec<FirmwareFileStatus> = [
+        probe_firmware_file(root, "TIAS2781RCA2.bin"),
+        probe_firmware_file(root, "TIAS2781RCA4.bin"),
+        probe_firmware_file(root, "TAS2XXX38D6.bin"),
+    ]
+    let m_hda = probe_module(root, "snd_hda_scodec_tas2781")
+    let snd_hda_scodec_tas2781_holders = m_hda.holders_count
+    let tas2781_modules: Vec<ModuleStatus> = [
+        m_hda,
+        probe_module(root, "snd_soc_tas2781_comlib"),
+        probe_module(root, "snd_soc_tas2781_comlib_i2c"),
+        probe_module(root, "snd_soc_tas2781_fmwlib"),
+    ]
+    AudioReport {
+        cards,
+        sof_hda_dsp_present,
+        pci_driver,
+        acpi_tas2781: probe_acpi_tas2781(root),
+        i2c_tas2781: probe_i2c_tas2781(root),
+        firmware,
+        tas2781_modules,
+        snd_hda_scodec_tas2781_holders,
+    }
+}
+
+/// Probes audio state on the live system (`/`).
+pub fn probe() -> AudioReport needs { std.sys.Fs } {
+    probe_at("/")
+}

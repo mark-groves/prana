@@ -1,0 +1,793 @@
+namespace prana.doctor
+
+/// Classification for a single `prana doctor` check.
+@derive(std.Eq, std.Show, Copy)
+pub enum Severity {
+    Ok,
+    Warn,
+    Fail,
+    NeedsRoot,
+}
+
+/// Lowercase JSON-safe label for `Severity`.
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Ok => "ok",
+        .Warn => "warn",
+        .Fail => "fail",
+        .NeedsRoot => "needs_root",
+    }
+}
+
+fn severity_tag(sev: str) -> str {
+    match sev {
+        "ok" => "OK  ",
+        "warn" => "WARN",
+        "fail" => "FAIL",
+        "needs_root" => "ROOT",
+        other => other.clone(),
+    }
+}
+
+/// One diagnostic finding emitted by `prana doctor`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Finding {
+    severity: str,
+    category: str,
+    title: str,
+    detail: str,
+    hint: str,
+}
+
+/// Aggregate finding counts across all diagnostic categories.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct DoctorSummary {
+    ok: u64,
+    warn: u64,
+    fail: u64,
+    needs_root: u64,
+}
+
+/// Complete read-only diagnostics report aggregating all hardware probes.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DoctorReport {
+    root: str,
+    summary: DoctorSummary,
+    findings: Vec<Finding>,
+    dmi: prana.hw.dmi.DmiReport,
+    esrt: prana.hw.esrt.EsrtReport,
+    power: prana.hw.power.PowerReport,
+    gpu: prana.hw.gpu.GpuReport,
+    audio: prana.hw.audio.AudioReport,
+    sleep: prana.hw.sleep.SleepReport,
+}
+
+struct FindingSpec {
+    category: str,
+    title: str,
+    detail: str,
+    hint: str = "",
+}
+
+fn push_finding(
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+    sev: Severity,
+    spec: FindingSpec,
+) {
+    match sev {
+        .Ok => summary.ok = summary.ok + 1,
+        .Warn => summary.warn = summary.warn + 1,
+        .Fail => summary.fail = summary.fail + 1,
+        .NeedsRoot => summary.needs_root = summary.needs_root + 1,
+    }
+    findings.push(Finding {
+        severity: sev.as_str(),
+        category: spec.category.clone(),
+        title: spec.title.clone(),
+        detail: spec.detail.clone(),
+        hint: spec.hint.clone(),
+    })
+}
+
+fn format_tenths_pct(x10: u64) -> str {
+    let whole = x10 / 10u64
+    let frac = x10 % 10u64
+    "${whole}.${frac}%"
+}
+
+fn format_watts_uw(uw: u64) -> str {
+    let whole = uw / 1000000u64
+    let centi = (uw % 1000000u64) / 10000u64
+    if centi < 10u64 {
+        "${whole}.0${centi} W"
+    } else {
+        "${whole}.${centi} W"
+    }
+}
+
+fn opt_str_or(o: Option<str>, fallback: str) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+fn non_empty_or(s: str, fallback: str) -> str {
+    if s.is_empty() { fallback.clone() } else { s.clone() }
+}
+
+fn str_in_vec(target: str, xs: Vec<str>) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+fn eval_dmi(
+    dmi: prana.hw.dmi.DmiReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    if dmi.is_target_model {
+        let bios = non_empty_or(dmi.bios_version, "unknown")
+        let ec = non_empty_or(dmi.ec_firmware_release, "unknown")
+        let fam = non_empty_or(dmi.product_family, "Yoga Pro 9 16IMH9")
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "dmi",
+            title: "Target laptop detected",
+            detail: "${dmi.sys_vendor} ${dmi.product_name} ($fam), BIOS $bios, EC $ec",
+        })
+        if dmi.error_count > 0u64 {
+            push_finding(mut findings, mut summary, Severity.Fail, FindingSpec {
+                category: "dmi",
+                title: "Some DMI fields failed to read",
+                detail: "${dmi.error_count} field(s) reported I/O or format errors",
+                hint: "Inspect DMI notes via 'prana doctor --json'",
+            })
+        }
+        if dmi.needs_root_count > 0u64 {
+            push_finding(mut findings, mut summary, Severity.NeedsRoot, FindingSpec {
+                category: "dmi",
+                title: "Some DMI fields require root",
+                detail: "${dmi.needs_root_count} field(s) denied for unprivileged read",
+                hint: "Run 'sudo prana doctor' to inspect all DMI fields",
+            })
+        }
+    } else if dmi.status == "needs_root" {
+        push_finding(mut findings, mut summary, Severity.NeedsRoot, FindingSpec {
+            category: "dmi",
+            title: "DMI identity requires root",
+            detail: "needs_root_count=${dmi.needs_root_count}",
+            hint: "Run 'sudo prana doctor' to inspect DMI identity",
+        })
+    } else if dmi.status == "missing" || dmi.status == "error" {
+        push_finding(mut findings, mut summary, Severity.Fail, FindingSpec {
+            category: "dmi",
+            title: "DMI identity unavailable",
+            detail: "status=${dmi.status}, missing=${dmi.missing_count}, errors=${dmi.error_count}",
+            hint: "Check /sys/class/dmi/id permissions and SMBIOS exposure",
+        })
+    } else {
+        let vendor = non_empty_or(dmi.sys_vendor, "unknown")
+        let product = non_empty_or(dmi.product_name, "unknown")
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "dmi",
+            title: "Non-target laptop model",
+            detail: "Detected $vendor / $product (expected LENOVO / 83DN)",
+            hint: "Yoga Pro 9 16IMH9-specific thresholds may not match this system",
+        })
+        if dmi.error_count > 0u64 {
+            push_finding(mut findings, mut summary, Severity.Fail, FindingSpec {
+                category: "dmi",
+                title: "Some DMI fields failed to read",
+                detail: "${dmi.error_count} field(s) reported I/O or format errors",
+                hint: "Inspect DMI notes via 'prana doctor --json'",
+            })
+        }
+    }
+}
+
+fn eval_esrt(
+    esrt: prana.hw.esrt.EsrtReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    let has_error = esrt.error_count > 0u64 || esrt.status == "error"
+    if has_error {
+        push_finding(mut findings, mut summary, Severity.Fail, FindingSpec {
+            category: "esrt",
+            title: "ESRT read error",
+            detail: esrt.detail.clone(),
+            hint: "Inspect 'prana esrt --json' for per-entry error details",
+        })
+    }
+    if esrt.entry_count > 0u64 && esrt.needs_root_count > 0u64 {
+        push_finding(mut findings, mut summary, Severity.NeedsRoot, FindingSpec {
+            category: "esrt",
+            title: "ESRT entry attributes require root",
+            detail: "${esrt.entry_count} entries found (${esrt.readable_count} readable, ${esrt.needs_root_count} root-only)",
+            hint: "Run 'sudo prana doctor' or 'sudo prana esrt' to inspect firmware GUIDs & versions",
+        })
+    } else if esrt.status == "needs_root" {
+        push_finding(mut findings, mut summary, Severity.NeedsRoot, FindingSpec {
+            category: "esrt",
+            title: "ESRT table requires root",
+            detail: esrt.detail.clone(),
+            hint: "Run 'sudo prana doctor' or 'sudo prana esrt' to inspect firmware GUIDs & versions",
+        })
+    } else if esrt.status == "missing" {
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "esrt",
+            title: "ESRT table missing",
+            detail: esrt.detail.clone(),
+            hint: "Verify UEFI boot mode and kernel ESRT exposure",
+        })
+        return
+    }
+    if esrt.entry_count == 0u64 {
+        if !has_error && esrt.status != "needs_root" {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "esrt",
+                title: "No ESRT entries present",
+                detail: "ESRT directory is readable but empty",
+            })
+        }
+        return
+    }
+    let bad_count: u64 = 0
+    let bad_names: Vec<str> = []
+    for entry in esrt.entries {
+        if entry.last_attempt_status is .Some(code) {
+            if code != 0u64 {
+                bad_count = bad_count + 1
+                let label = opt_str_or(entry.last_attempt_status_label, "$code")
+                bad_names.push("${entry.name}=$label")
+            }
+        }
+    }
+    if bad_count > 0u64 {
+        let joined = std.text.join(bad_names, ", ")
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "esrt",
+            title: "ESRT reports non-zero update status",
+            detail: "$bad_count entry/entries non-zero: $joined",
+            hint: "Run 'prana esrt' to inspect firmware update attempt details",
+        })
+    } else if !has_error && esrt.needs_root_count == 0u64 && esrt.status != "needs_root" {
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "esrt",
+            title: "ESRT firmware status clean",
+            detail: "${esrt.readable_count}/${esrt.entry_count} entries report last_attempt_status=Success",
+        })
+    }
+}
+
+fn is_discharging(power: prana.hw.power.PowerReport) -> bool {
+    match power.bat0.status {
+        .Some(s) => s == "Discharging",
+        .None => false,
+    }
+}
+
+fn eval_power(
+    power: prana.hw.power.PowerReport,
+    gpu: prana.hw.gpu.GpuReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    match power.bat0.health_pct_x10 {
+        .Some(h) => {
+            let pct = format_tenths_pct(h)
+            let cycles = match power.bat0.cycle_count {
+                .Some(c) => "$c cycles",
+                .None => "unknown cycles",
+            }
+            if h >= 800u64 {
+                push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                    category: "power",
+                    title: "Battery health healthy",
+                    detail: "$pct of design capacity ($cycles)",
+                })
+            } else {
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    category: "power",
+                    title: "Battery wear elevated",
+                    detail: "$pct of design capacity ($cycles)",
+                    hint: "Battery health is below 80% of design capacity",
+                })
+            }
+        }
+        .None => {
+            let msg = if power.bat0.present is .Some(false) {
+                "BAT0 not present"
+            } else {
+                "BAT0 energy_full/energy_full_design unavailable"
+            }
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "power",
+                title: "Battery health unavailable",
+                detail: msg,
+            })
+        }
+    }
+
+    let discharging = is_discharging(power)
+    let dgpu_active = gpu.dgpu.runtime_status is .Some("active")
+    if discharging {
+        if power.bat0.power_now_uw is .Some(pw) {
+            let watts = format_watts_uw(pw)
+            if pw > 20000000u64 {
+                let hint = if dgpu_active {
+                    "dGPU 0000:01:00.0 is active; check clients preventing D3cold suspend"
+                } else {
+                    "Check background CPU load, screen brightness, or USB-C peripherals"
+                }
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    category: "power",
+                    title: "High discharging power draw",
+                    detail: "$watts while discharging",
+                    hint,
+                })
+            } else {
+                push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                    category: "power",
+                    title: "Discharging power draw nominal",
+                    detail: "$watts while discharging",
+                })
+            }
+        }
+    } else if power.bat0.power_now_uw is .Some(pw) {
+        let state = opt_str_or(power.bat0.status, "unknown")
+        let watts = format_watts_uw(pw)
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "power",
+            title: "Battery power state",
+            detail: "$state ($watts)",
+        })
+    }
+
+    if power.ideapad_acpi.conservation_mode is .Some(cm) {
+        let cm_val = if cm { "1" } else { "0" }
+        let on_ac = power.adp0.online is .Some(true)
+        let hint = if !cm && on_ac {
+            "On AC with conservation_mode=0; enable it if kept plugged in"
+        } else {
+            ""
+        }
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "power",
+            title: "Battery conservation mode",
+            detail: "conservation_mode=$cm_val",
+            hint,
+        })
+    }
+
+    match power.platform_profile.current {
+        .Some(cur) => {
+            if power.platform_profile.choices.is_empty() || str_in_vec(cur, power.platform_profile.choices) {
+                let choices = std.text.join(power.platform_profile.choices, " ")
+                push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                    category: "power",
+                    title: "Platform profile valid",
+                    detail: "active='$cur' (choices: $choices)",
+                })
+            } else {
+                let choices = std.text.join(power.platform_profile.choices, " ")
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    category: "power",
+                    title: "Platform profile outside reported choices",
+                    detail: "active='$cur', choices='$choices'",
+                })
+            }
+        }
+        .None => {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "power",
+                title: "Platform profile unavailable",
+                detail: "/sys/firmware/acpi/platform_profile could not be read",
+            })
+        }
+    }
+
+    let drv = opt_str_or(power.cpu_epp.scaling_driver, "missing")
+    let gov = opt_str_or(power.cpu_epp.scaling_governor, "missing")
+    let epp_desc = match power.cpu_epp.epp_numeric {
+        .Some(n) => "$n (numeric)",
+        .None => opt_str_or(power.cpu_epp.epp_raw, "missing"),
+    }
+    if drv == "intel_pstate" && gov == "powersave" {
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "power",
+            title: "CPU frequency scaling configured",
+            detail: "driver=$drv, governor=$gov, epp=$epp_desc",
+        })
+    } else {
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "power",
+            title: "Unexpected CPU scaling configuration",
+            detail: "driver=$drv, governor=$gov, epp=$epp_desc",
+            hint: "Expected intel_pstate + powersave for dynamic EPP tuning",
+        })
+    }
+
+    let rapl_total = power.rapl_domains.len()
+    let rapl_ok: u64 = 0
+    let rapl_root: u64 = 0
+    let rapl_err: u64 = 0
+    for dom in power.rapl_domains {
+        if dom.energy_status == "needs_root" {
+            rapl_root = rapl_root + 1
+        } else if dom.energy_status == "ok" {
+            rapl_ok = rapl_ok + 1
+        } else if dom.energy_status == "error" {
+            rapl_err = rapl_err + 1
+        }
+    }
+    if rapl_err > 0u64 {
+        push_finding(mut findings, mut summary, Severity.Fail, FindingSpec {
+            category: "power",
+            title: "RAPL energy counter read errors",
+            detail: "$rapl_err/$rapl_total domain(s) failed to read energy_uj ($rapl_ok readable, $rapl_root root-only)",
+            hint: "Inspect RAPL domain entries via 'prana doctor --json'",
+        })
+    }
+    if rapl_root > 0u64 {
+        push_finding(mut findings, mut summary, Severity.NeedsRoot, FindingSpec {
+            category: "power",
+            title: "RAPL energy counters require root",
+            detail: "$rapl_root/$rapl_total domain(s) denied for energy_uj ($rapl_ok readable)",
+            hint: "Run 'sudo prana doctor' to inspect RAPL energy_uj counters",
+        })
+    } else if rapl_ok > 0u64 && rapl_err == 0u64 {
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "power",
+            title: "RAPL energy counters readable",
+            detail: "$rapl_ok/$rapl_total domain(s) readable",
+        })
+    }
+}
+
+fn eval_gpu(
+    gpu: prana.hw.gpu.GpuReport,
+    power: prana.hw.power.PowerReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    let discharging = is_discharging(power)
+    if !gpu.dgpu.present {
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "gpu",
+            title: "dGPU 0000:01:00.0 not present",
+            detail: "PCI device path missing under sys/bus/pci/devices",
+        })
+    } else {
+        let ctrl = opt_str_or(gpu.dgpu.power_control, "unknown")
+        let st = opt_str_or(gpu.dgpu.runtime_status, "unknown")
+        let susp_ms = gpu.dgpu.runtime_suspended_ms ?? 0u64
+        let act_ms = gpu.dgpu.runtime_active_ms ?? 0u64
+        if ctrl != "auto" {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "gpu",
+                title: "dGPU runtime PM not set to auto",
+                detail: "power/control='$ctrl', runtime_status='$st'",
+                hint: "Set power/control to 'auto' to allow D3cold suspend",
+            })
+        } else if st == "suspended" {
+            push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                category: "gpu",
+                title: "dGPU suspended (D3cold)",
+                detail: "control=$ctrl, suspended_ms=$susp_ms, active_ms=$act_ms",
+            })
+        } else if st == "active" && discharging {
+            let hint = if susp_ms > 0u64 {
+                "runtime_suspended_ms=$susp_ms proves D3cold works; check processes holding the dGPU awake"
+            } else {
+                "Check NVIDIA DynamicPowerManagement=3 and active GPU clients"
+            }
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "gpu",
+                title: "dGPU active while discharging",
+                detail: "control=$ctrl, runtime_status=$st, suspended_ms=$susp_ms, active_ms=$act_ms",
+                hint,
+            })
+        } else {
+            push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                category: "gpu",
+                title: "dGPU runtime PM configured",
+                detail: "control=$ctrl, runtime_status=$st, suspended_ms=$susp_ms, active_ms=$act_ms",
+            })
+        }
+    }
+
+    let s0ix_plat = opt_str_or(gpu.nvidia.s0ix_platform_support, "")
+    let s0ix_st = opt_str_or(gpu.nvidia.s0ix_status, "")
+    if s0ix_st == "Disabled" && s0ix_plat == "Supported" {
+        let param = match gpu.nvidia.enable_s0ix_power_management {
+            .Some(v) => "$v",
+            .None => "unset",
+        }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "gpu",
+            title: "NVIDIA S0ix power management disabled",
+            detail: "platform=Supported, status=Disabled, EnableS0ixPowerManagement=$param",
+            hint: "Enable NVIDIA S0ix power management (EnableS0ixPowerManagement=1) if deep s2idle fails",
+        })
+    } else if s0ix_st == "Enabled" {
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "gpu",
+            title: "NVIDIA S0ix power management enabled",
+            detail: "platform=${non_empty_or(s0ix_plat, "unknown")}, status=Enabled",
+        })
+    }
+}
+
+fn eval_audio(
+    audio: prana.hw.audio.AudioReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    let fw_total = audio.firmware.len()
+    let fw_ok: u64 = 0
+    let missing_fw: Vec<str> = []
+    for f in audio.firmware {
+        if f.present {
+            fw_ok = fw_ok + 1
+        } else {
+            missing_fw.push(f.name.clone())
+        }
+    }
+    let acpi_ok = audio.acpi_tas2781.status is .Some(15u64)
+    if audio.sof_hda_dsp_present && acpi_ok && fw_total > 0u64 && fw_ok == fw_total {
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "audio",
+            title: "SOF audio & TAS2781 firmware present",
+            detail: "sof-hda-dsp=present, TIAS2781:00 status=15, firmware=$fw_ok/$fw_total",
+        })
+    } else {
+        let st_txt = match audio.acpi_tas2781.status {
+            .Some(v) => "$v",
+            .None => "missing",
+        }
+        let miss = if missing_fw.is_empty() { "none" } else { std.text.join(missing_fw, ", ") }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "audio",
+            title: "Audio or TAS2781 prerequisites incomplete",
+            detail: "sof-hda-dsp=${audio.sof_hda_dsp_present}, TIAS2781:00 status=$st_txt, firmware=$fw_ok/$fw_total (missing: $miss)",
+            hint: "Verify SOF driver loading and TAS2781 firmware files under /usr/lib/firmware",
+        })
+    }
+
+    if !audio.i2c_tas2781.i2c_driver_bound || audio.snd_hda_scodec_tas2781_holders == 0u64 {
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "audio",
+            title: "TAS2781 smart-amp path appears unbound",
+            detail: "i2c_driver_bound=${audio.i2c_tas2781.i2c_driver_bound}, snd_hda_scodec_tas2781_holders=${audio.snd_hda_scodec_tas2781_holders}",
+            hint: "Verify internal speaker output; smart-amp codec binding may be inactive",
+        })
+    } else {
+        let drv = opt_str_or(audio.i2c_tas2781.driver, "bound")
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "audio",
+            title: "TAS2781 smart-amp codec bound",
+            detail: "i2c_driver=$drv, snd_hda_scodec_tas2781_holders=${audio.snd_hda_scodec_tas2781_holders}",
+        })
+    }
+}
+
+fn eval_sleep(
+    sleep: prana.hw.sleep.SleepReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    let active_mode = opt_str_or(sleep.mem_sleep.active, "unknown")
+    let fail_count = sleep.suspend_stats.fail ?? 0u64
+    let success_count = sleep.suspend_stats.success ?? 0u64
+    let last_errno = sleep.suspend_stats.last_failed_errno ?? 0i64
+
+    if active_mode == "s2idle" {
+        if fail_count == 0u64 && last_errno == 0i64 {
+            push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                category: "sleep",
+                title: "s2idle sleep mode active",
+                detail: "mem_sleep=[s2idle], success=$success_count, fail=$fail_count",
+            })
+        } else {
+            let dev = opt_str_or(sleep.suspend_stats.last_failed_dev, "none")
+            let step = opt_str_or(sleep.suspend_stats.last_failed_step, "none")
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "sleep",
+                title: "Kernel recorded suspend failures",
+                detail: "mem_sleep=[s2idle], success=$success_count, fail=$fail_count, last_failed_errno=$last_errno, dev=$dev, step=$step",
+                hint: "Check journalctl -k for suspend/resume errors",
+            })
+        }
+    } else {
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "sleep",
+            title: "Active sleep mode is not s2idle",
+            detail: "mem_sleep active='$active_mode'",
+            hint: "Yoga Pro 9 16IMH9 uses Modern Standby (s2idle)",
+        })
+    }
+
+    match sleep.low_power_idle_system_residency_us {
+        .Some(res) => {
+            if success_count > 0u64 && res == 0u64 {
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    category: "sleep",
+                    title: "S0ix residency stayed at 0 after suspend",
+                    detail: "success=$success_count, low_power_idle_system_residency_us=0",
+                    hint: "Inspect /sys/kernel/debug/pmc_core as root and review enabled wakeup sources",
+                })
+            } else if res > 0u64 {
+                push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                    category: "sleep",
+                    title: "S0ix residency accumulating",
+                    detail: "low_power_idle_system_residency_us=$res us",
+                })
+            } else {
+                push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                    category: "sleep",
+                    title: "S0ix residency idle (no suspends yet)",
+                    detail: "success=0, low_power_idle_system_residency_us=0 us",
+                })
+            }
+        }
+        .None => {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "sleep",
+                title: "S0ix residency counter unavailable",
+                detail: "low_power_idle_system_residency_us missing",
+            })
+        }
+    }
+
+    match sleep.pmc_core_status {
+        "ok" => push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            category: "sleep",
+            title: "pmc_core debugfs accessible",
+            detail: "/sys/kernel/debug/pmc_core readable",
+        }),
+        "needs_root" => push_finding(mut findings, mut summary, Severity.NeedsRoot, FindingSpec {
+            category: "sleep",
+            title: "pmc_core debugfs requires root",
+            detail: "/sys/kernel/debug/pmc_core denied for unprivileged user",
+            hint: "Run 'sudo prana doctor' to inspect /sys/kernel/debug/pmc_core",
+        }),
+        "missing" => push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "sleep",
+            title: "pmc_core debugfs unavailable",
+            detail: "/sys/kernel/debug/pmc_core not present",
+        }),
+        other => push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "sleep",
+            title: "pmc_core debugfs status unexpected",
+            detail: "status=$other",
+        }),
+    }
+}
+
+/// Probes all hardware subsystems under `root` and evaluates health checks.
+pub fn probe_at(root: str) -> DoctorReport needs { std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let dmi = prana.hw.dmi.probe_at(base)
+    let esrt = prana.hw.esrt.probe_at(base)
+    let power = prana.hw.power.probe_at(base)
+    let gpu = prana.hw.gpu.probe_at(base)
+    let audio = prana.hw.audio.probe_at(base)
+    let sleep = prana.hw.sleep.probe_at(base)
+
+    let findings: Vec<Finding> = []
+    let summary = DoctorSummary { ok: 0, warn: 0, fail: 0, needs_root: 0 }
+
+    eval_dmi(dmi, mut findings, mut summary)
+    eval_esrt(esrt, mut findings, mut summary)
+    eval_power(power, gpu, mut findings, mut summary)
+    eval_gpu(gpu, power, mut findings, mut summary)
+    eval_audio(audio, mut findings, mut summary)
+    eval_sleep(sleep, mut findings, mut summary)
+
+    DoctorReport {
+        root: base.clone(),
+        summary,
+        findings,
+        dmi,
+        esrt,
+        power,
+        gpu,
+        audio,
+        sleep,
+    }
+}
+
+/// Probes all hardware subsystems on the live host (`"/"`).
+pub fn probe() -> DoctorReport needs { std.sys.Fs } {
+    probe_at("/")
+}
+
+/// Formats a `DoctorReport` as human-readable terminal text.
+pub fn format_doctor_text(r: DoctorReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prana doctor\n")
+    let model = if r.dmi.product_family.is_empty() {
+        "${r.dmi.sys_vendor} ${r.dmi.product_name}"
+    } else {
+        "${r.dmi.sys_vendor} ${r.dmi.product_name} (${r.dmi.product_family})"
+    }
+    out.push_str("Model: $model | BIOS: ${non_empty_or(r.dmi.bios_version, "?")} | EC: ${non_empty_or(r.dmi.ec_firmware_release, "?")}\n\n")
+
+    out.push_str("Checks:\n")
+    for f in r.findings {
+        let tag = severity_tag(f.severity)
+        out.push_str("  [$tag] ${f.category}: ${f.title} — ${f.detail}\n")
+        if !f.hint.is_empty() {
+            out.push_str("         hint: ${f.hint}\n")
+        }
+    }
+
+    out.push_str("\nSnapshot:\n")
+    let bat_pct = match r.power.bat0.capacity_pct { .Some(v) => "$v%", .None => "?" }
+    let bat_health = match r.power.bat0.health_pct_x10 { .Some(v) => format_tenths_pct(v), .None => "?" }
+    let bat_pw = match r.power.bat0.power_now_uw { .Some(v) => format_watts_uw(v), .None => "?" }
+    let ac_txt = match r.power.adp0.online { .Some(true) => "online", .Some(false) => "offline", .None => "?" }
+    let fan_txt = match (r.power.fans.fan1_rpm, r.power.fans.fan2_rpm) {
+        (.Some(f1), .Some(f2)) => "$f1 / $f2 RPM",
+        _ => "n/a",
+    }
+    let fan_mode = match r.power.ideapad_acpi.fan_mode { .Some(v) => "$v", .None => "?" }
+    out.push_str("  Power : AC=$ac_txt, BAT0=$bat_pct ($bat_health health, $bat_pw), profile=${opt_str_or(r.power.platform_profile.current, "?")}, fan_mode=$fan_mode, fans=$fan_txt\n")
+    out.push_str("  GPU   : dGPU=${opt_str_or(r.gpu.dgpu.runtime_status, "?")} (ctrl=${opt_str_or(r.gpu.dgpu.power_control, "?")}, drv=${opt_str_or(r.gpu.dgpu.driver, "?")}), iGPU=${opt_str_or(r.gpu.igpu.runtime_status, "?")} (drv=${opt_str_or(r.gpu.igpu.driver, "?")}), NVIDIA S0ix=${opt_str_or(r.gpu.nvidia.s0ix_status, "?")}\n")
+    out.push_str("  Audio : cards=${r.audio.cards.len()}, sof-hda-dsp=${r.audio.sof_hda_dsp_present}, i2c_bound=${r.audio.i2c_tas2781.i2c_driver_bound}, holders=${r.audio.snd_hda_scodec_tas2781_holders}\n")
+    let wake_list = if r.sleep.enabled_wakeup_devices.is_empty() {
+        "none"
+    } else {
+        std.text.join(r.sleep.enabled_wakeup_devices, " ")
+    }
+    out.push_str("  Sleep : mode=${opt_str_or(r.sleep.mem_sleep.active, "?")}, pmc_core=${r.sleep.pmc_core_status}, wakeup=[$wake_list]\n")
+
+    out.push_str("\nSummary: ${r.summary.ok} ok, ${r.summary.warn} warn, ${r.summary.fail} fail, ${r.summary.needs_root} needs_root\n")
+    if r.summary.needs_root > 0u64 {
+        out.push_str("Hint: Run 'sudo prana doctor' to inspect root-only ESRT/RAPL/pmc_core telemetry.\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "prana doctor: formatting error\n" }
+}
+
+/// Formats an `EsrtReport` as human-readable terminal text.
+pub fn format_esrt_text(r: prana.hw.esrt.EsrtReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prana esrt\n")
+    out.push_str("Status: ${r.status} | entries=${r.entry_count}, readable=${r.readable_count}, needs_root=${r.needs_root_count}, errors=${r.error_count}\n")
+    if !r.detail.is_empty() {
+        out.push_str("Detail: ${r.detail}\n")
+    }
+    if r.fw_resource_count is .Some(cnt) {
+        let max_txt = match r.fw_resource_count_max { .Some(m) => "$m", .None => "?" }
+        let ver_txt = match r.fw_resource_version { .Some(v) => "$v", .None => "?" }
+        out.push_str("Header: fw_resource_count=$cnt, max=$max_txt, version=$ver_txt\n")
+    }
+    if !r.entries.is_empty() {
+        out.push_str("\nEntries:\n")
+        for e in r.entries {
+            if e.status == "ok" {
+                let guid = opt_str_or(e.fw_class, "?")
+                let ftype = opt_str_or(e.fw_type_label, "?")
+                let ver = match e.fw_version { .Some(v) => "$v", .None => "?" }
+                let low = match e.lowest_supported_fw_version { .Some(v) => "$v", .None => "?" }
+                let las = opt_str_or(e.last_attempt_status_label, "?")
+                out.push_str("  ${e.name}: $guid [$ftype] ver=$ver min=$low last=$las\n")
+            } else if e.status == "needs_root" {
+                out.push_str("  ${e.name}: [ROOT] attributes require root\n")
+            } else {
+                let err = opt_str_or(e.error_detail, "unreadable")
+                out.push_str("  ${e.name}: [${e.status}] $err\n")
+            }
+        }
+    }
+    if r.needs_root_count > 0u64 {
+        out.push_str("\nHint: Run 'sudo prana esrt' to inspect firmware GUIDs, versions, and update status.\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "prana esrt: formatting error\n" }
+}
