@@ -1,0 +1,364 @@
+namespace prana.hw.gpu_clients
+
+fn join_root(root: str, rel: str) -> str {
+    let base = if root.is_empty() { "/" } else { root }
+    std.path.join_in(std.path.PathFlavor.Posix, base, rel)
+}
+
+fn dgpu_card_bypath_rel() -> str { "dev/dri/by-path/pci-0000:01:00.0-card" }
+fn dgpu_render_bypath_rel() -> str { "dev/dri/by-path/pci-0000:01:00.0-render" }
+fn dgpu_power_rel() -> str { "sys/bus/pci/devices/0000:01:00.0/power" }
+
+/// A single process holding one or more open file descriptors on dGPU device nodes.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuClient {
+    pid: u64,
+    comm: str,
+    cmdline: str,
+    device_paths: Vec<str>,
+}
+
+/// Snapshot of dGPU runtime PM state and processes currently holding dGPU device nodes.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuClientsReport {
+    dgpu_runtime_status: Option<str>,
+    dgpu_power_control: Option<str>,
+    dgpu_card_path: str,
+    dgpu_render_path: str,
+    used_drm_fallback: bool,
+    matched_device_paths: Vec<str>,
+    clients: Vec<GpuClient>,
+    scanned_pids: u64,
+    unreadable_pids: u64,
+}
+
+fn opt_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_trimmed(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn resolve_drm_node(root: str, bypath_rel: str, fallback_leaf: str) -> (str, bool) needs { std.sys.Fs } {
+    let link_path = join_root(root, bypath_rel)
+    try {
+        let leaf = prana.sysfs.read_link_basename(link_path)?
+        ("/dev/dri/$leaf", false)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => ("/dev/dri/$fallback_leaf", true),
+        prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => ("/dev/dri/$fallback_leaf", true),
+    }
+}
+
+fn strip_deleted_suffix(target: str) -> str {
+    let suffix = " (deleted)"
+    if target.ends_with(suffix) {
+        target[0u64..(target.len() - suffix.len())].clone()
+    } else {
+        target.clone()
+    }
+}
+
+fn is_nvidia_node(path: str) -> bool {
+    if path == "/dev/nvidia0"
+        || path == "/dev/nvidiactl"
+        || path == "/dev/nvidia-modeset"
+        || path == "/dev/nvidia-uvm"
+        || path == "/dev/nvidia-uvm-tools"
+    {
+        return true
+    }
+    let caps_prefix = "/dev/nvidia-caps/"
+    path.starts_with(caps_prefix) && path.len() > caps_prefix.len()
+}
+
+fn is_dgpu_device(clean_target: str, card_path: str, render_path: str) -> bool {
+    clean_target == card_path || clean_target == render_path || is_nvidia_node(clean_target)
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn parse_pid(name: str) -> Option<u64> {
+    if !is_ascii_digits(name) {
+        return Option.None
+    }
+    try {
+        Option.Some(std.num.parse_u64(name)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+fn ascii_lossy_cmdline(raw: [u8], end: u64) -> str {
+    let lossy = std.bytes.Bytes.with_capacity(end)
+    let j: u64 = 0
+    while j < end {
+        let b = raw[j]
+        if b == 0u8 {
+            lossy.push_byte(32u8)
+        } else if b < 128u8 {
+            lossy.push_byte(b)
+        } else {
+            lossy.push_byte(63u8)
+        }
+        j = j + 1
+    }
+    try { lossy.to_str()? } catch { std.Malformed { at } => "<invalid-utf8@$at>" }
+}
+
+fn decode_and_truncate_cmdline(raw: [u8]) -> str {
+    let end = raw.len()
+    while end > 0u64 && raw[end - 1u64] == 0u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0
+    while i < end {
+        let b = raw[i]
+        if b == 0u8 {
+            buf.push_byte(32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    let full = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => ascii_lossy_cmdline(raw, end),
+    }
+    let trimmed = full.trim()
+    if trimmed.len() <= 160u64 {
+        trimmed
+    } else {
+        let cut = trimmed.floor_char_boundary(160u64)
+        trimmed[0u64..cut].clone()
+    }
+}
+
+fn read_cmdline(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let raw = prana.sysfs.read_bytes(path)?
+        Option.Some(decode_and_truncate_cmdline(raw))
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn cmp_str(a: str, b: str) -> std.Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return std.Ordering.Less
+        } else if ba > bb {
+            return std.Ordering.Greater
+        }
+        i = i + 1
+    }
+    if a.len() < b.len() {
+        std.Ordering.Less
+    } else if a.len() > b.len() {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn cmp_client_pid(a: GpuClient, b: GpuClient) -> std.Ordering {
+    if a.pid < b.pid {
+        std.Ordering.Less
+    } else if a.pid > b.pid {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn push_unique(mut list: Vec<str>, item: str) {
+    if !list.contains(item) {
+        list.push(item.clone())
+    }
+}
+
+enum FdListResult {
+    Entries(Vec<std.sys.DirEntry>),
+    Gone,
+    Unreadable,
+}
+
+fn list_fd_dir(fd_dir: str) -> FdListResult needs { std.sys.Fs } {
+    try {
+        FdListResult.Entries(prana.sysfs.list_dir(fd_dir)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => FdListResult.Gone,
+        prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => FdListResult.Unreadable,
+    }
+}
+
+enum LinkOutcome {
+    Target(str),
+    Denied,
+    Skip,
+}
+
+fn read_fd_target(fd_path: str) -> LinkOutcome needs { std.sys.Fs } {
+    try {
+        LinkOutcome.Target(std.sys.Fs.read_link(fd_path)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .Denied => LinkOutcome.Denied,
+            .NotFound
+            | .Exists
+            | .NotDir
+            | .IsDir
+            | .Invalid
+            | .Other { .. }
+            | .NotEmpty
+            | .TimedOut
+            | .BrokenPipe
+            | .UnexpectedEof
+            | .WouldBlock => LinkOutcome.Skip,
+        },
+    }
+}
+
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing the RTX 4050 dGPU.
+/// Resolves DRM nodes from `by-path` symlinks (falling back to `card0`/`renderD129` only
+/// when absent) and always matches `/dev/nvidia*`. Counts `unreadable_pids` on `NeedsRoot`
+/// without failing.
+pub fn probe_at(root: str) -> GpuClientsReport needs { std.sys.Fs } {
+    let power_dir = join_root(root, dgpu_power_rel())
+    let dgpu_runtime_status = opt_trimmed(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "runtime_status"))
+    let dgpu_power_control = opt_trimmed(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "control"))
+
+    let (dgpu_card_path, card_fb) = resolve_drm_node(root, dgpu_card_bypath_rel(), "card0")
+    let (dgpu_render_path, render_fb) = resolve_drm_node(root, dgpu_render_bypath_rel(), "renderD129")
+    let used_drm_fallback = card_fb || render_fb
+
+    let matched_device_paths: Vec<str> = [
+        dgpu_card_path.clone(),
+        dgpu_render_path.clone(),
+        "/dev/nvidia0",
+        "/dev/nvidiactl",
+        "/dev/nvidia-modeset",
+        "/dev/nvidia-uvm",
+        "/dev/nvidia-uvm-tools",
+        "/dev/nvidia-caps/*",
+    ]
+
+    let clients: Vec<GpuClient> = []
+    let scanned_pids: u64 = 0
+    let unreadable_pids: u64 = 0
+
+    let proc_dir = join_root(root, "proc")
+    let proc_entries: Vec<std.sys.DirEntry> = try {
+        prana.sysfs.list_dir(proc_dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => [],
+    }
+
+    for proc_entry in proc_entries {
+        match parse_pid(proc_entry.name) {
+            .Some(pid) => {
+                scanned_pids = scanned_pids + 1
+                let pid_dir = std.path.join_in(std.path.PathFlavor.Posix, proc_dir, proc_entry.name)
+                let fd_dir = std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "fd")
+                match list_fd_dir(fd_dir) {
+                    .Unreadable => {
+                        unreadable_pids = unreadable_pids + 1
+                    }
+                    .Gone => {}
+                    .Entries(fd_entries) => {
+                        let devices: Vec<str> = []
+                        let saw_denied = false
+                        for fd_entry in fd_entries {
+                            let fd_path = std.path.join_in(std.path.PathFlavor.Posix, fd_dir, fd_entry.name)
+                            match read_fd_target(fd_path) {
+                                .Target(target) => {
+                                    let clean = strip_deleted_suffix(target)
+                                    if is_dgpu_device(clean, dgpu_card_path, dgpu_render_path) {
+                                        push_unique(mut devices, clean)
+                                    }
+                                }
+                                .Denied => { saw_denied = true }
+                                .Skip => {}
+                            }
+                        }
+                        if saw_denied && devices.is_empty() {
+                            unreadable_pids = unreadable_pids + 1
+                        }
+                        if !devices.is_empty() {
+                            devices.sort_by(cmp_str)
+                            let comm = match opt_trimmed(std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "comm")) {
+                                .Some(c) => c,
+                                .None => "",
+                            }
+                            let cmdline = match read_cmdline(std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "cmdline")) {
+                                .Some(s) => s,
+                                .None => "",
+                            }
+                            clients.push(GpuClient {
+                                pid,
+                                comm,
+                                cmdline,
+                                device_paths: devices,
+                            })
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    clients.sort_by(cmp_client_pid)
+    GpuClientsReport {
+        dgpu_runtime_status,
+        dgpu_power_control,
+        dgpu_card_path,
+        dgpu_render_path,
+        used_drm_fallback,
+        matched_device_paths,
+        clients,
+        scanned_pids,
+        unreadable_pids,
+    }
+}
+
+/// Scans the live system (`/`).
+pub fn probe() -> GpuClientsReport needs { std.sys.Fs } {
+    probe_at("/")
+}
