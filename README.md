@@ -6,7 +6,7 @@ Standalone hardware companion, diagnostics, opt-in firmware staging, and sysfs c
 
 ## Toolchain & Updates
 
-- **Blood compiler:** `v0.0.21` installed in `~/.blood/toolchains/v0.0.21`, symlinked at `~/.local/bin/blood -> ~/.blood/bin/blood`.
+- **Blood compiler:** `v0.0.23` installed in `~/.blood/toolchains/v0.0.23`, symlinked at `~/.local/bin/blood -> ~/.blood/bin/blood`.
 - **Omarchy integration:** `~/.config/omarchy/hooks/post-update.d/blood-update` runs `"$BLOOD_BIN" update </dev/null` during `omarchy update`, skipping cleanly if absent and exiting `0` with a warning on offline/transient failure.
 - **Zero Arch packages:** `prana` intentionally never installs or invokes `pacman`/`yay`/`paru`/`fwupd`/`innoextract`/`cabextract` or modifies `/usr/share/omarchy/`. Phase 2 uses only already-installed `curl`, `sha256sum`, `bsdtar`, `findmnt`, `lsblk`, `df`, `lsattr`, and `chattr` behind testable Blood services.
 
@@ -67,13 +67,22 @@ Exit codes: `0` for `ok`/`warn`/`needs_root` (on `doctor`, `esrt`, `fw inspect`)
 
 - `entry3` `[SystemFirmware]`: `be248459-caf2-4b09-af02-69b6a49974c1`, current `0x72055032` (`NKCN32WW`) -> package `$ESRT` `0x72055035` (`NKCN35WW`), `min=0x52430000`, `flags=0x0` (wrapped with `0x00050000` `PERSIST_ACROSS_RESET | INITIATE_RESET`).
 
+## Omarchy Bar Widget
+
+A companion Omarchy shell bar widget (`markgroves.prana`) lives in its own repository at [mark-groves/omarchy-prana](https://github.com/mark-groves/omarchy-prana):
+
+```sh
+omarchy plugin add https://github.com/mark-groves/omarchy-prana --enable
+omarchy bar put markgroves.prana --before omarchy.power
+```
+
 ## Roadmap
 
 - **Phase 0 (done):** Blood toolchain install, Omarchy `post-update` hook, `prana.sysfs` abstraction with `MemFs` tests.
-- **Phase 1 (done):** Read-only hardware probes (`dmi`, `esrt`, `power`, `gpu`, `audio`, `sleep`), `prana doctor`, `prana esrt`, JSON output, and threshold diagnostics.
+- **Phase 1 (done):** Read-only hardware probes (`dmi`, `esrt`, `power`, `gpu`, `audio`, `sleep`), `prana doctor`, `prana esrt`, JSON output, and threshold diagnostics (including intentional TAS2781 `modprobe.d` blacklist and 2-vs-4-amp `2pa-byps.sh` verification).
 - **Phase 2A (done, read-only):** `prana.hw.efivars` Capsule-on-Disk probe, `curl`+`sha256sum` Lenovo `83DN` catalog checker (`prana fw check`), pure-Blood UEFI capsule & Insyde SecureFlash `.fd`/7z-SFX parser (`bsdtar`), and read-only preflight inspector (`prana fw inspect`). See [docs/phase2-no-arch-pkgs.md](docs/phase2-no-arch-pkgs.md).
 - **Phase 2B (implemented; live reboot flash not yet executed):** Insyde `$ESRT` parsing and live ESRT cross-check, 28-byte `EFI_CAPSULE_HEADER` wrapping, `prana fw download`, and dry-run-default `prana fw stage`/`unstage` with full hard gates and read-back verification. Live `--apply` Capsule-on-Disk reboot flashing has **not** been executed on hardware.
-- **Phase 3 (implemented):** Opt-in sysfs tuning controls (`prana ctl status|conservation|camera|fn-lock|usb-charging|profile|epp|kbd|udev-rules`), minimal udev guide ([docs/udev-rules.md](docs/udev-rules.md)), and dGPU client scanner (`prana gpu clients`).
+- **Phase 3 (done):** Opt-in sysfs tuning controls (`prana ctl status|conservation|camera|fn-lock|usb-charging|profile|epp|kbd|udev-rules`), minimal udev guide ([docs/udev-rules.md](docs/udev-rules.md)), and dGPU client scanner (`prana gpu clients`).
 
 ## License
 

@@ -56,6 +56,11 @@ pub struct AudioReport {
     firmware: Vec<FirmwareFileStatus>,
     tas2781_modules: Vec<ModuleStatus>,
     snd_hda_scodec_tas2781_holders: u64,
+    tas2781_i2c_blacklisted: bool,
+    tas2781_blacklist_file: Option<str>,
+    bypass_script_present: bool,
+    bypass_script_quad_amp: bool,
+    cali_amp_count: Option<u64>,
 }
 
 fn opt_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -257,6 +262,175 @@ fn probe_module(root: str, name: str) -> ModuleStatus needs { std.sys.Fs } {
     }
 }
 
+fn normalize_mod_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == '-' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn is_noop_install_target(target: str) -> bool {
+    target == "/bin/false"
+        || target == "/usr/bin/false"
+        || target == "false"
+        || target == "/bin/true"
+        || target == "/usr/bin/true"
+        || target == "true"
+}
+
+fn modprobe_line_blacklists_tas2781_i2c(line: str) -> bool {
+    let stripped = try {
+        let hash_idx = std.text.find(line, "#")?
+        line[0u64..hash_idx]
+    } catch {
+        NotFound {} => line,
+    }
+    let trimmed = stripped.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let tokens = std.text.split_whitespace(trimmed)
+    if tokens.len() < 2u64 {
+        return false
+    }
+    let directive = tokens[0u64]
+    let module_name = normalize_mod_name(tokens[1u64])
+    if module_name != "snd_hda_scodec_tas2781_i2c" {
+        return false
+    }
+    if directive == "blacklist" {
+        return true
+    }
+    if directive == "install" && tokens.len() >= 3u64 {
+        return is_noop_install_target(tokens[2u64])
+    }
+    false
+}
+
+fn probe_modprobe_dir_for_tas2781(root: str, rel_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let full_dir = std.path.join(root, rel_dir)
+    let entries = try {
+        prana.sysfs.list_dir(full_dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => return Option.None,
+    }
+    let conf_names: Vec<str> = Vec.new()
+    for entry in entries {
+        if std.text.ends_with(entry.name, ".conf") {
+            conf_names.push(entry.name.clone())
+        }
+    }
+    conf_names.sort_by(|a: str, b: str| std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)))
+    for name in conf_names {
+        let rel_file = std.path.join(rel_dir, name)
+        match opt_trimmed(std.path.join(root, rel_file)) {
+            Option.Some(text) => {
+                for line in text.lines() {
+                    if modprobe_line_blacklists_tas2781_i2c(line) {
+                        return Option.Some(rel_file)
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+    Option.None
+}
+
+fn probe_tas2781_blacklist(root: str) -> (bool, Option<str>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = ["etc/modprobe.d", "usr/lib/modprobe.d"]
+    for rel_dir in dirs {
+        match probe_modprobe_dir_for_tas2781(root, rel_dir) {
+            Option.Some(matched) => return (true, Option.Some(matched)),
+            Option.None => {}
+        }
+    }
+    (false, Option.None)
+}
+
+const TAS2781_CALI_EFIVAR: str = "sys/firmware/efi/efivars/CALI_DATA-1f52d2a1-bb3a-457d-bc09-43a3f4310a92"
+
+fn probe_cali_amp_count(root: str) -> Option<u64> needs { std.sys.Fs } {
+    let raw = try {
+        prana.sysfs.read_bytes(std.path.join(root, TAS2781_CALI_EFIVAR))?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => return Option.None,
+    }
+    // UEFI efivar begins with 4-byte attribute header, followed by up to 4
+    // 20-byte per-amplifier calibration slots (r0, invr0, r0_low, pow, tlimit).
+    if raw.len() < 24u64 {
+        return Option.None
+    }
+    let payload_len = raw.len() - 4u64
+    let max_slots = payload_len / 20u64
+    let capped_slots = if max_slots > 4u64 { 4u64 } else { max_slots }
+    let count: u64 = 0u64
+    let slot: u64 = 0u64
+    while slot < capped_slots {
+        let base = 4u64 + slot * 20u64
+        let has_nonzero = false
+        let all_ff = true
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let b = raw[base + i]
+            if b != 0u8 {
+                has_nonzero = true
+            }
+            if b != 0xffu8 {
+                all_ff = false
+            }
+            i = i + 1u64
+        }
+        if has_nonzero && !all_ff {
+            count = count + 1u64
+        }
+        slot = slot + 1u64
+    }
+    Option.Some(count)
+}
+
+fn probe_bypass_script(root: str) -> (bool, bool) needs { std.sys.Fs } {
+    let path = std.path.join(root, "usr/local/bin/2pa-byps.sh")
+    if !path_exists(path) {
+        return (false, false)
+    }
+    let text = match opt_trimmed(path) {
+        Option.Some(t) => t,
+        Option.None => return (true, false),
+    }
+    let has_3e = false
+    let has_3d = false
+    for line in text.lines() {
+        let stripped = try {
+            let hash_idx = std.text.find(line, "#")?
+            line[0u64..hash_idx]
+        } catch {
+            NotFound {} => line,
+        }
+        if std.text.contains(stripped, "0x3e") || std.text.contains(stripped, "0x3E") {
+            has_3e = true
+        }
+        if std.text.contains(stripped, "0x3d") || std.text.contains(stripped, "0x3D") {
+            has_3d = true
+        }
+    }
+    (true, has_3e && has_3d)
+}
+
 /// Probes ALSA, PCI audio driver, TAS2781 ACPI/I2C nodes, firmware blobs, and modules under `root`.
 pub fn probe_at(root: str) -> AudioReport needs { std.sys.Fs } {
     let (cards, sof_hda_dsp_present) = probe_cards(root)
@@ -274,6 +448,9 @@ pub fn probe_at(root: str) -> AudioReport needs { std.sys.Fs } {
         probe_module(root, "snd_soc_tas2781_comlib_i2c"),
         probe_module(root, "snd_soc_tas2781_fmwlib"),
     ]
+    let (tas2781_i2c_blacklisted, tas2781_blacklist_file) = probe_tas2781_blacklist(root)
+    let (bypass_script_present, bypass_script_quad_amp) = probe_bypass_script(root)
+    let cali_amp_count = probe_cali_amp_count(root)
     AudioReport {
         cards,
         sof_hda_dsp_present,
@@ -283,6 +460,11 @@ pub fn probe_at(root: str) -> AudioReport needs { std.sys.Fs } {
         firmware,
         tas2781_modules,
         snd_hda_scodec_tas2781_holders,
+        tas2781_i2c_blacklisted,
+        tas2781_blacklist_file,
+        bypass_script_present,
+        bypass_script_quad_amp,
+        cali_amp_count,
     }
 }
 
