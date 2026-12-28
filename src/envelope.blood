@@ -1,0 +1,406 @@
+namespace prana.envelope
+
+/// Unified JSON schema version for `prana` v2 agent-plane payloads and error envelopes.
+pub const SCHEMA_VERSION: u64 = 2u64
+
+/// Normalized CLI exit codes across all `prana` subcommands.
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FAIL: u8 = 1u8
+pub const EXIT_INVALID: u8 = 2u8
+pub const EXIT_NEEDS_ROOT: u8 = 3u8
+pub const EXIT_GUARD: u8 = 4u8
+
+/// Explicit attestation listing sensitive hardware identifiers never read or emitted.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RedactionAttestation {
+    omitted_fields: Vec<str>,
+    policy: str,
+}
+
+/// Returns the default hardware redaction attestation shared across diagnostics,
+/// causal explanations, snapshots, diffs, and incident bundles.
+pub fn default_redaction() -> RedactionAttestation {
+    RedactionAttestation {
+        omitted_fields: [
+            "gpu_uuid",
+            "bat0_serial_number",
+            "dmi_product_serial",
+            "dmi_product_uuid",
+            "dmi_board_serial",
+            "dmi_chassis_serial",
+            "edid_serial_number",
+        ],
+        policy: "hardware serial numbers, UUIDs, and raw EDID serial descriptors are omitted",
+    }
+}
+
+/// Actionable privilege escalation guidance attached to `NEEDS_ROOT` structured errors.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PrivilegeHint {
+    required: str,
+    suggested_argv: Vec<str>,
+    polkit_reason: Option<str>,
+    note: str,
+}
+
+/// Machine-readable error payload embedded inside `ErrorEnvelope`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StructuredError {
+    code: str,
+    message: str,
+    detail: str,
+    privilege: Option<PrivilegeHint>,
+}
+
+/// Unified JSON error envelope emitted on stdout whenever `--json` is set and a command fails.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ErrorEnvelope {
+    schema_version: u64,
+    ok: bool,
+    command: str,
+    error: StructuredError,
+}
+
+/// Named specification for constructing a normalized v2 `ErrorEnvelope`.
+@derive(std.Eq, std.Show)
+pub struct ErrorSpec {
+    command: str,
+    code: str,
+    message: str,
+    detail: str,
+    privilege: Option<PrivilegeHint> = Option.None,
+}
+
+/// Builds a normalized v2 `ErrorEnvelope`.
+pub fn make_error_envelope(spec: ErrorSpec) -> ErrorEnvelope {
+    ErrorEnvelope {
+        schema_version: SCHEMA_VERSION,
+        ok: false,
+        command: spec.command.clone(),
+        error: StructuredError {
+            code: spec.code.clone(),
+            message: spec.message.clone(),
+            detail: spec.detail.clone(),
+            privilege: spec.privilege.clone(),
+        },
+    }
+}
+
+/// Encodes an `ErrorEnvelope` as pretty-printed JSON with a trailing newline.
+pub fn encode_error_pretty(env: ErrorEnvelope) -> str {
+    let raw = std.json.encode<ErrorEnvelope>(env)
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+    "$pretty\n"
+}
+
+/// Encodes an `ErrorEnvelope` as a single compact JSON line with a trailing newline (for NDJSON commands).
+pub fn encode_error_line(env: ErrorEnvelope) -> str {
+    let raw = std.json.encode<ErrorEnvelope>(env)
+    "$raw\n"
+}
+
+/// Emits a structured JSON error on stdout when `json == true`, or a concise human error on stderr
+/// when `json == false`, and returns `exit_code`.
+pub fn emit_error(env: ErrorEnvelope, exit_code: u8, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let payload = encode_error_pretty(env)
+        let ok = try {
+            std.sys.Stdio.write_out(payload)?
+            true
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("prana: write failed on $path")
+                false
+            }
+        }
+        if !ok { EXIT_FAIL } else { exit_code }
+    } else {
+        std.sys.Stdio.eprintln("${env.command}: ${env.error.message}")
+        exit_code
+    }
+}
+
+/// Emits a single-line compact JSON error on stdout (for NDJSON streaming commands like `watch`)
+/// when `json == true`, or a stderr line when `json == false`, returning `exit_code`.
+pub fn emit_error_line(env: ErrorEnvelope, exit_code: u8, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let payload = encode_error_line(env)
+        let ok = try {
+            std.sys.Stdio.write_out(payload)?
+            true
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("prana: write failed on $path")
+                false
+            }
+        }
+        if !ok { EXIT_FAIL } else { exit_code }
+    } else {
+        std.sys.Stdio.eprintln("${env.command}: ${env.error.message}")
+        exit_code
+    }
+}
+
+fn ctl_privilege_hint(path: str) -> PrivilegeHint {
+    if path.contains("charge_types") {
+        PrivilegeHint {
+            required: "root",
+            suggested_argv: ["pkexec", "prana", "ctl", "charge-type"],
+            polkit_reason: Option.Some("Write opt-in BAT0/charge_types sysfs attribute (not in default udev allowlist)"),
+            note: "BAT0/charge_types requires root or an explicit opt-in udev rule",
+        }
+    } else {
+        PrivilegeHint {
+            required: "wheel_udev_or_root",
+            suggested_argv: ["prana", "ctl", "udev-rules"],
+            polkit_reason: Option.Some("Write hardware control sysfs attribute or install 90-prana-yoga-83dn.rules"),
+            note: "Install 90-prana-yoga-83dn.rules for wheel write access or run with pkexec/sudo",
+        }
+    }
+}
+
+/// Maps `prana.ctl.CtlError` to a v2 `ErrorEnvelope` and normalized exit code.
+pub fn map_ctl_error(command: str, err: prana.ctl.CtlError) -> (ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .NotTargetModel { vendor, product } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "NOT_TARGET_MODEL",
+                message: msg,
+                detail: "detected vendor='$vendor', product='$product' (expected LENOVO / 83DN)",
+            }),
+            EXIT_GUARD,
+        ),
+        .InvalidValue { knob, value, allowed } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "INVALID_VALUE",
+                message: msg,
+                detail: "knob=$knob, value='$value', allowed='$allowed'",
+            }),
+            EXIT_INVALID,
+        ),
+        .OutOfRange { knob, value, max } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "OUT_OF_RANGE",
+                message: msg,
+                detail: "knob=$knob, value=$value, max=$max",
+            }),
+            EXIT_INVALID,
+        ),
+        .NeedsRoot { path } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "NEEDS_ROOT",
+                message: msg,
+                detail: "path=$path",
+                privilege: Option.Some(ctl_privilege_hint(path)),
+            }),
+            EXIT_NEEDS_ROOT,
+        ),
+        .Missing { path } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "MISSING", message: msg, detail: "path=$path" }),
+            EXIT_FAIL,
+        ),
+        .Malformed { path, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "MALFORMED", message: msg, detail: "$path: $detail" }),
+            EXIT_FAIL,
+        ),
+        .Io { path, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "IO_ERROR", message: msg, detail: "$path: $detail" }),
+            EXIT_FAIL,
+        ),
+        .VerifyMismatch { path, expected, actual } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "VERIFY_MISMATCH",
+                message: msg,
+                detail: "path=$path, expected='$expected', actual='$actual'",
+            }),
+            EXIT_FAIL,
+        ),
+        .NoCpusFound { path } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "NO_CPUS_FOUND", message: msg, detail: "path=$path" }),
+            EXIT_FAIL,
+        ),
+    }
+}
+
+/// Maps `prana.ctl.CtlWriteError` to a v2 `ErrorEnvelope` and normalized exit code (`4` on `StateConflict`).
+pub fn map_ctl_write_error(command: str, err: prana.ctl.CtlWriteError) -> (ErrorEnvelope, u8) {
+    match err {
+        .StateConflict { knob, expected, actual } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "STATE_CONFLICT",
+                message: err.describe(),
+                detail: "knob=$knob, expected='$expected', actual='$actual'",
+            }),
+            EXIT_GUARD,
+        ),
+        .Ctl(inner) => map_ctl_error(command, inner),
+    }
+}
+
+/// Maps `prana.audio.AudioError` to a v2 `ErrorEnvelope` and normalized exit code.
+pub fn map_audio_error(command: str, err: prana.audio.AudioError) -> (ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .InvalidMode { mode, allowed } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "INVALID_MODE", message: msg, detail: "mode='$mode', allowed='$allowed'" }),
+            EXIT_INVALID,
+        ),
+        .MissingAsset { path, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "MISSING_ASSET", message: msg, detail: "$path: $detail" }),
+            EXIT_FAIL,
+        ),
+        .CommandFailed { program, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "COMMAND_FAILED", message: msg, detail: "$program: $detail" }),
+            EXIT_FAIL,
+        ),
+        .VerifyFailed { path, expected, actual } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "VERIFY_FAILED",
+                message: msg,
+                detail: "path=$path, expected='$expected', actual='$actual'",
+            }),
+            EXIT_FAIL,
+        ),
+        .Io { path, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "IO_ERROR", message: msg, detail: "$path: $detail" }),
+            EXIT_FAIL,
+        ),
+    }
+}
+
+/// Maps `prana.fw.stage.StageError` to a v2 `ErrorEnvelope` and normalized exit code (`3` on `NeedsRoot`).
+pub fn map_stage_error(command: str, err: prana.fw.stage.StageError) -> (ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .NeedsRoot { path, detail } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "NEEDS_ROOT",
+                message: msg,
+                detail: "$path: $detail",
+                privilege: Option.Some(PrivilegeHint {
+                    required: "root",
+                    suggested_argv: ["sudo", "prana", "fw"],
+                    polkit_reason: Option.Some("Tier-2 human-gated EFI System Partition and efivars firmware staging requires root"),
+                    note: "Firmware staging/unstaging with --apply is strictly human-gated and requires root",
+                }),
+            }),
+            EXIT_NEEDS_ROOT,
+        ),
+        .CommandFailed { program, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "COMMAND_FAILED", message: msg, detail: "$program: $detail" }),
+            EXIT_FAIL,
+        ),
+        .InvalidState { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "INVALID_STATE", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+        .VerifyFailed { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "VERIFY_FAILED", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+        .Io { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "IO_ERROR", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+    }
+}
+
+/// Maps `prana.fw.transport.TransportError` to a v2 `ErrorEnvelope` and normalized exit code.
+pub fn map_transport_error(command: str, err: prana.fw.transport.TransportError) -> (ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .InvalidUrl { url, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "INVALID_URL", message: msg, detail: "$url: $detail" }),
+            EXIT_INVALID,
+        ),
+        .CommandFailed { program, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "COMMAND_FAILED", message: msg, detail: "$program: $detail" }),
+            EXIT_FAIL,
+        ),
+        .ChecksumMismatch { expected, actual } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "CHECKSUM_MISMATCH", message: msg, detail: "expected=$expected, actual=$actual" }),
+            EXIT_FAIL,
+        ),
+        .Io { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "IO_ERROR", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+    }
+}
+
+/// Maps `prana.fw.catalog.CatalogError` to a v2 `ErrorEnvelope` and normalized exit code.
+pub fn map_catalog_error(command: str, err: prana.fw.catalog.CatalogError) -> (ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .Parse { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "CATALOG_PARSE", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+        .NotFound { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "CATALOG_NOT_FOUND", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+    }
+}
+
+/// Maps `prana.fw.inspect.ArchiveError` to a v2 `ErrorEnvelope` and normalized exit code.
+pub fn map_archive_error(command: str, err: prana.fw.inspect.ArchiveError) -> (ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .Unsupported { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "UNSUPPORTED_ARCHIVE", message: msg, detail: detail.clone() }),
+            EXIT_INVALID,
+        ),
+        .ExtractFailed { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "EXTRACT_FAILED", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+        .Io { detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "IO_ERROR", message: msg, detail: detail.clone() }),
+            EXIT_FAIL,
+        ),
+    }
+}
+
+/// Maps `prana.sysfs.SysfsError` to a v2 `ErrorEnvelope` and normalized exit code.
+pub fn map_sysfs_error(command: str, err: prana.sysfs.SysfsError) -> (ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .NeedsRoot { path } => (
+            make_error_envelope(ErrorSpec {
+                command: command.clone(),
+                code: "NEEDS_ROOT",
+                message: msg,
+                detail: "path=$path",
+                privilege: Option.Some(PrivilegeHint {
+                    required: "root",
+                    suggested_argv: ["sudo", "prana"],
+                    polkit_reason: Option.Some("Access root-restricted hardware path"),
+                    note: "Run with sudo/pkexec to read root-restricted firmware or sysfs entries",
+                }),
+            }),
+            EXIT_NEEDS_ROOT,
+        ),
+        .Missing { path } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "MISSING", message: msg, detail: "path=$path" }),
+            EXIT_FAIL,
+        ),
+        .Malformed { path, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "MALFORMED", message: msg, detail: "$path: $detail" }),
+            EXIT_FAIL,
+        ),
+        .Io { path, detail } => (
+            make_error_envelope(ErrorSpec { command: command.clone(), code: "IO_ERROR", message: msg, detail: "$path: $detail" }),
+            EXIT_FAIL,
+        ),
+    }
+}

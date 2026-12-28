@@ -1,0 +1,1029 @@
+namespace prana.explain
+
+pub const PROBE_BURST_DEFAULT_SECONDS: u64 = 3u64
+pub const PROBE_BURST_MIN_SECONDS: u64 = 1u64
+pub const PROBE_BURST_MAX_SECONDS: u64 = 10u64
+pub const PROBE_BURST_INTERVAL_MS: u64 = 500u64
+pub const SLEEP_HISTORY_HEALTHY_S0IX_PCT: u64 = 70u64
+
+/// Typed remediation action attached to a `CausalChain`.
+/// `tier` is strictly one of `"observe"`, `"autonomous_safe"`, or `"human_gated"`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Remediation {
+    id: str,
+    tier: str,
+    title: str,
+    argv: Vec<str>,
+    verify_argv: Vec<str>,
+    rollback_argv: Vec<str>,
+    requires_reboot: bool,
+    polkit_reason: Option<str>,
+}
+
+/// Hypothesis-driven causal correlation linking multiple hardware signals to root causes.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CausalChain {
+    id: str,
+    title: str,
+    severity: str,
+    confidence_pct: u64,
+    summary: str,
+    evidence: Vec<str>,
+    remediations: Vec<Remediation>,
+}
+
+/// Read-only causal analysis report emitted by `prana explain --json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ExplainReport {
+    schema_version: u64,
+    ok: bool,
+    root: str,
+    chains: Vec<CausalChain>,
+    observability_gaps: Vec<str>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Request parameters for `prana probe-burst`.
+@derive(std.Eq, std.Show)
+pub struct ProbeBurstReq {
+    root: str,
+    seconds: u64 = PROBE_BURST_DEFAULT_SECONDS,
+    home_dir: Option<str> = Option.None,
+}
+
+/// Process observed holding dGPU device descriptors during a `probe-burst` window.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProbeBurstClient {
+    pid: u64,
+    comm: str,
+    device_paths: Vec<str>,
+    seen_samples: u64,
+}
+
+/// Short active micro-experiment telemetry + causal correlation report from `prana probe-burst`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProbeBurstReport {
+    schema_version: u64,
+    ok: bool,
+    root: str,
+    seconds: u64,
+    sample_count: u64,
+    interval_ms: u64,
+    mean_power_uw: Option<u64>,
+    p95_power_uw: Option<u64>,
+    dgpu_active_duty_pct: u64,
+    new_gpu_clients: Vec<ProbeBurstClient>,
+    persistent_gpu_clients: Vec<ProbeBurstClient>,
+    pkg_temp_start_mc: Option<i64>,
+    pkg_temp_end_mc: Option<i64>,
+    pkg_temp_delta_mc: Option<i64>,
+    observability_gap: Option<str>,
+    chains: Vec<CausalChain>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Validates `--seconds` for `prana probe-burst` (`1..=10`).
+pub fn validate_probe_burst_seconds(seconds: u64) -> Option<str> {
+    if seconds < PROBE_BURST_MIN_SECONDS || seconds > PROBE_BURST_MAX_SECONDS {
+        Option.Some("invalid --seconds $seconds (expected ${PROBE_BURST_MIN_SECONDS}..=${PROBE_BURST_MAX_SECONDS})")
+    } else {
+        Option.None
+    }
+}
+
+fn format_watts_uw(uw: u64) -> str {
+    let whole = uw / 1000000u64
+    let centi = (uw % 1000000u64) / 10000u64
+    if centi < 10u64 {
+        "${whole}.0${centi} W"
+    } else {
+        "${whole}.${centi} W"
+    }
+}
+
+fn opt_str_or(o: Option<str>, fallback: str) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+fn check_path_writable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn map_ppd_to_preset(ppd: str) -> Option<str> {
+    match ppd {
+        "power-saver" => Option.Some("quiet"),
+        "balanced" => Option.Some("balanced"),
+        "performance" => Option.Some("performance"),
+        _ => Option.None,
+    }
+}
+
+fn build_thermal_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
+    let clamp = doc.thermal.thermald_clamp
+    let any_gt_throttle = false
+    let throttled_gts: Vec<str> = []
+    for gt in doc.thermal.i915_gts {
+        if gt.any_throttling {
+            any_gt_throttle = true
+            let flags: Vec<str> = []
+            if gt.throttle.pl1 == Option.Some(true) { flags.push("pl1") }
+            if gt.throttle.pl2 == Option.Some(true) { flags.push("pl2") }
+            if gt.throttle.pl4 == Option.Some(true) { flags.push("pl4") }
+            if gt.throttle.prochot == Option.Some(true) { flags.push("prochot") }
+            if gt.throttle.thermal == Option.Some(true) { flags.push("thermal") }
+            if gt.throttle.vr_tdc == Option.Some(true) { flags.push("vr_tdc") }
+            if gt.throttle.vr_thermalert == Option.Some(true) { flags.push("vr_thermalert") }
+            let joined = if flags.is_empty() { "status" } else { std.text.join(flags, ",") }
+            throttled_gts.push("${gt.card}/${gt.gt} ($joined)")
+        }
+    }
+    let pkg_high = match doc.thermal.coretemp.package_mc {
+        .Some(mc) => mc >= 90000i64,
+        .None => false,
+    }
+    if !clamp.active_clamp && !any_gt_throttle && !pkg_high {
+        return Option.None
+    }
+
+    let evidence: Vec<str> = []
+    if doc.thermal.coretemp.package_mc is .Some(mc) {
+        evidence.push("coretemp package=${mc / 1000i64}C")
+    }
+    if doc.thermal.rapl.effective_pl1_uw is .Some(eff) {
+        let eff_w = format_watts_uw(eff)
+        if doc.thermal.rapl.msr_clamped_below_mmio {
+            let mmio_w = match doc.thermal.rapl.mmio.pl1_uw { .Some(m) => format_watts_uw(m), .None => "?" }
+            evidence.push("MSR PL1=$eff_w clamped below MMIO PL1=$mmio_w")
+        } else {
+            evidence.push("effective PL1=$eff_w")
+        }
+    }
+    if clamp.max_perf_pct is .Some(pct) && pct < 100u64 {
+        evidence.push("intel_pstate max_perf_pct=$pct%")
+    }
+    if clamp.no_turbo == Option.Some(true) {
+        evidence.push("intel_pstate no_turbo=1")
+    }
+    if clamp.tcc_offset_c is .Some(tcc) && tcc > 0u64 {
+        evidence.push("TCC offset=${tcc}C")
+    }
+    if !throttled_gts.is_empty() {
+        evidence.push("i915 GT throttling: ${std.text.join(throttled_gts, "; ")}")
+    }
+    if doc.power.fans.fan1_rpm is .Some(f1) {
+        let f2 = doc.power.fans.fan2_rpm ?? 0u64
+        evidence.push("yogafan RPM=${f1}/${f2}")
+    }
+
+    let confidence: u64 = if clamp.msr_pl1_below_mmio && (any_gt_throttle || pkg_high) {
+        94u64
+    } else if clamp.active_clamp {
+        86u64
+    } else {
+        76u64
+    }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_OBSERVE_THERMAL_BURST",
+            tier: "observe",
+            title: "Monitor thermal/PL1 decay across 5 samples",
+            argv: ["prana", "watch", "--count", "5", "--interval-ms", "1000", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+    if doc.power.platform_profile.current == Option.Some("performance") {
+        let target_preset = if doc.power.bat0.status == Option.Some("Discharging") { "quiet" } else { "balanced" }
+        remediations.push(Remediation {
+            id: "REM_LOWER_PRESET_FROM_PERF",
+            tier: "autonomous_safe",
+            title: "Step down from performance preset to '$target_preset' with 3s verification",
+            argv: ["prana", "ctl", "preset", target_preset, "--expect-previous", "performance", "--verify-seconds", "3", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: ["prana", "ctl", "preset", "performance", "--json"],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        })
+    }
+
+    Option.Some(CausalChain {
+        id: "THERMAL_PL1_CLAMP",
+        title: "Active thermal or RAPL PL1 power clamp",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "thermald/EC or CPU thermal headroom is actively clamping package power or turbo frequency.",
+        evidence,
+        remediations,
+    })
+}
+
+fn build_ppd_conflict_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
+    let pp = doc.omarchy.power_profiles
+    if !pp.drift_detected {
+        return Option.None
+    }
+    let evidence: Vec<str> = []
+    for reason in pp.drift_reasons {
+        evidence.push("drift_reason=$reason")
+    }
+    evidence.push("ppd_profile=${opt_str_or(pp.ppd_profile, "none")}")
+    if pp.expected_omarchy_profile is .Some(exp) {
+        evidence.push("expected_omarchy_profile=$exp")
+    }
+    evidence.push("live_platform_profile=${opt_str_or(pp.live_platform_profile, "none")}")
+    evidence.push("live_epp=${opt_str_or(pp.live_epp, "none")}")
+
+    let confidence: u64 = if pp.drift_reasons.len() >= 2u64 { 95u64 } else { 88u64 }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_INSPECT_PROFILE_STATE",
+            tier: "observe",
+            title: "Inspect current profile, EPP, and PPD state",
+            argv: ["prana", "status", "--json"],
+            verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+    if pp.expected_omarchy_profile is .Some(exp) {
+        if map_ppd_to_preset(exp) is .Some(preset) {
+            let prev_profile = opt_str_or(pp.live_platform_profile, "balanced")
+            let rollback_preset = match prev_profile {
+                "low-power" => "quiet",
+                "performance" => "performance",
+                _ => "balanced",
+            }
+            remediations.push(Remediation {
+                id: "REM_ALIGN_PRESET_TO_OMARCHY",
+                tier: "autonomous_safe",
+                title: "Align live platform_profile and EPP to Omarchy's expected '$exp' ($preset)",
+                argv: ["prana", "ctl", "preset", preset, "--verify-seconds", "2", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: ["prana", "ctl", "preset", rollback_preset, "--json"],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            })
+        }
+    }
+
+    Option.Some(CausalChain {
+        id: "PWR_POWERPROFILESD_CONFLICT",
+        title: "Power profile drift between power-profiles-daemon, Omarchy state, and sysfs",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "Saved power-profiles-daemon / Omarchy state disagrees with live ACPI platform_profile or CPU EPP.",
+        evidence,
+        remediations,
+    })
+}
+
+fn build_high_idle_draw_chain(
+    doc: prana.doctor.DoctorReport,
+    gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
+) -> Option<CausalChain> {
+    let discharging = doc.power.bat0.status == Option.Some("Discharging")
+    let pw_uw = match doc.power.bat0.power_now_uw {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if !discharging || pw_uw <= 20000000u64 {
+        return Option.None
+    }
+
+    let evidence: Vec<str> = [
+        "battery draw=${format_watts_uw(pw_uw)} while discharging (>20.00 W threshold)",
+        "dgpu runtime_status=${opt_str_or(doc.gpu.dgpu.runtime_status, "unknown")}, control=${opt_str_or(doc.gpu.dgpu.power_control, "unknown")}",
+        "platform_profile=${opt_str_or(doc.power.platform_profile.current, "unknown")}, epp=${opt_str_or(doc.power.cpu_epp.epp_raw, "unknown")}",
+    ]
+    if !gpu_clients.clients.is_empty() {
+        evidence.push("${gpu_clients.clients.len()} visible process(es) holding dGPU nodes")
+    }
+    if gpu_clients.unreadable_pids > 0u64 {
+        evidence.push("${gpu_clients.unreadable_pids} PIDs unreadable without root")
+    }
+    if doc.omarchy.pcie_aspm.active is .Some(aspm) {
+        evidence.push("pcie_aspm=$aspm")
+    }
+
+    let dgpu_active = doc.gpu.dgpu.runtime_status == Option.Some("active")
+    let perf_on_bat = doc.power.platform_profile.current == Option.Some("performance")
+    let confidence: u64 = if dgpu_active || perf_on_bat { 91u64 } else { 78u64 }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_BURST_POWER_CHECK",
+            tier: "observe",
+            title: "Run 5-second micro-experiment to separate transient spikes from sustained drain",
+            argv: ["prana", "probe-burst", "--seconds", "5", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+    if doc.power.platform_profile.current != Option.Some("low-power") {
+        let prev_preset = match doc.power.platform_profile.current {
+            .Some("performance") => "performance",
+            _ => "balanced",
+        }
+        remediations.push(Remediation {
+            id: "REM_PRESET_QUIET_ON_BATTERY",
+            tier: "autonomous_safe",
+            title: "Apply quiet preset on battery with 3s power-regression verification",
+            argv: ["prana", "ctl", "preset", "quiet", "--verify-seconds", "3", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: ["prana", "ctl", "preset", prev_preset, "--json"],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        })
+    }
+
+    Option.Some(CausalChain {
+        id: "HIGH_IDLE_DRAW",
+        title: "High battery discharge power draw (>20 W)",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "System is drawing over 20 W on battery; correlates with dGPU wake state, active profile, or background load.",
+        evidence,
+        remediations,
+    })
+}
+
+fn build_gpu_wake_lock_chain(
+    doc: prana.doctor.DoctorReport,
+    gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
+) -> Option<CausalChain> {
+    if !doc.gpu.dgpu.present {
+        return Option.None
+    }
+    let ctrl_bad = doc.gpu.dgpu.power_control != Option.Some("auto")
+    let active = doc.gpu.dgpu.runtime_status == Option.Some("active")
+    let discharging = doc.power.bat0.status == Option.Some("Discharging")
+    let has_clients = !gpu_clients.clients.is_empty()
+
+    if !ctrl_bad && !(active && (discharging || has_clients)) {
+        return Option.None
+    }
+
+    let susp_ms = doc.gpu.dgpu.runtime_suspended_ms ?? 0u64
+    let act_ms = doc.gpu.dgpu.runtime_active_ms ?? 0u64
+    let evidence: Vec<str> = [
+        "dGPU ${doc.gpu.dgpu.bdf} runtime_status=${opt_str_or(doc.gpu.dgpu.runtime_status, "unknown")}, power/control=${opt_str_or(doc.gpu.dgpu.power_control, "unknown")}",
+        "runtime_suspended_ms=$susp_ms, runtime_active_ms=$act_ms",
+    ]
+    if susp_ms > 0u64 {
+        evidence.push("historical D3cold confirmed (runtime_suspended_ms=$susp_ms > 0)")
+    }
+    for c in gpu_clients.clients {
+        let devs = std.text.join(c.device_paths, ",")
+        evidence.push("client PID ${c.pid} (${c.comm}) holds $devs")
+    }
+    if gpu_clients.unreadable_pids > 0u64 {
+        evidence.push("${gpu_clients.unreadable_pids}/${gpu_clients.scanned_pids} PIDs unreadable without root")
+    }
+
+    let confidence: u64 = if ctrl_bad || has_clients { 95u64 } else { 82u64 }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_LIST_GPU_CLIENTS",
+            tier: "observe",
+            title: "List user-visible processes holding dGPU device nodes",
+            argv: ["prana", "gpu", "clients", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+        Remediation {
+            id: "REM_PROBE_BURST_DGPU",
+            tier: "observe",
+            title: "Measure dGPU active duty cycle and transient vs persistent clients over 5s",
+            argv: ["prana", "probe-burst", "--seconds", "5", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+    if gpu_clients.unreadable_pids > 0u64 {
+        remediations.push(Remediation {
+            id: "REM_ROOT_GPU_CLIENTS",
+            tier: "human_gated",
+            title: "Inspect all root-owned processes holding dGPU descriptors via pkexec",
+            argv: ["pkexec", "prana", "gpu", "clients", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.Some("Read /proc/<pid>/fd symlinks for root-owned processes keeping dGPU out of D3cold"),
+        })
+    }
+
+    Option.Some(CausalChain {
+        id: "GPU_WAKE_LOCK",
+        title: "Discrete GPU kept awake (D3cold wake-lock or PM disabled)",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "RTX 4050 dGPU is prevented from entering D3cold suspend by active clients or non-auto runtime PM.",
+        evidence,
+        remediations,
+    })
+}
+
+fn is_sleep_history_healthy(sleep: prana.hw.sleep.SleepReport) -> bool {
+    match sleep.sleep_history {
+        .Some(h) if h.present && h.s2idle_count > 0u64 => {
+            match h.latest_s0ix_pct {
+                .Some(latest) => latest >= SLEEP_HISTORY_HEALTHY_S0IX_PCT,
+                .None => match h.avg_s0ix_pct_x10 {
+                    .Some(avg_x10) => avg_x10 >= SLEEP_HISTORY_HEALTHY_S0IX_PCT * 10u64,
+                    .None => false,
+                },
+            }
+        }
+        _ => false,
+    }
+}
+
+fn build_sleep_s0ix_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
+    let sleep = doc.sleep
+    let active_mode = opt_str_or(sleep.mem_sleep.active, "unknown")
+    let fail_count = sleep.suspend_stats.fail ?? 0u64
+    let success_count = sleep.suspend_stats.success ?? 0u64
+    let res_us = sleep.low_power_idle_system_residency_us
+    let history_healthy = is_sleep_history_healthy(sleep)
+
+    let low_history = match sleep.sleep_history {
+        .Some(h) if h.present && h.s2idle_count > 0u64 => match h.latest_s0ix_pct {
+            .Some(lp) => lp < SLEEP_HISTORY_HEALTHY_S0IX_PCT,
+            .None => false,
+        },
+        _ => false,
+    }
+    let wrong_mode = active_mode != "s2idle" && active_mode != "unknown"
+    let has_failures = fail_count > 0u64
+    let zero_res_after_suspend = success_count > 0u64 && res_us == Option.Some(0u64)
+    let nv_s0ix_disabled = doc.gpu.nvidia.s0ix_platform_support == Option.Some("Supported")
+        && doc.gpu.nvidia.s0ix_status == Option.Some("Disabled")
+
+    // Suppress false-alarm S0ix warnings when Omarchy sleep-history.tsv proves >= 70% S0ix
+    // residency and there are no kernel suspend failures or wrong mem_sleep mode.
+    if history_healthy && !has_failures && !wrong_mode {
+        return Option.None
+    }
+    if !low_history && !has_failures && !wrong_mode && !zero_res_after_suspend && !nv_s0ix_disabled {
+        return Option.None
+    }
+
+    let evidence: Vec<str> = [
+        "mem_sleep active='$active_mode', suspend success=$success_count, fail=$fail_count",
+    ]
+    if sleep.sleep_history is .Some(h) && h.present && h.s2idle_count > 0u64 {
+        let lp_txt = match h.latest_s0ix_pct { .Some(v) => "$v%", .None => "?" }
+        evidence.push("sleep-history.tsv latest_s0ix=$lp_txt across ${h.s2idle_count} s2idle sleep(s)")
+    }
+    if res_us is .Some(us) {
+        evidence.push("low_power_idle_system_residency_us=$us")
+    }
+    if nv_s0ix_disabled {
+        evidence.push("NVIDIA S0ix platform=Supported, status=Disabled")
+    }
+    if !sleep.enabled_wakeup_devices.is_empty() {
+        evidence.push("enabled ACPI wakeups: ${std.text.join(sleep.enabled_wakeup_devices, " ")}")
+    }
+
+    let confidence: u64 = if low_history || has_failures || wrong_mode { 92u64 } else { 78u64 }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_INSPECT_SLEEP_ISSUES",
+            tier: "observe",
+            title: "Inspect sleep, wakeup, and NVIDIA S0ix findings",
+            argv: ["prana", "doctor", "--only-issues", "--json"],
+            verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+    if sleep.pmc_core_status == "needs_root" {
+        remediations.push(Remediation {
+            id: "REM_READ_PMC_CORE_ROOT",
+            tier: "human_gated",
+            title: "Inspect /sys/kernel/debug/pmc_core S0ix blockers as root",
+            argv: ["pkexec", "prana", "doctor", "--json"],
+            verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.Some("Read root-only /sys/kernel/debug/pmc_core substate residency counters"),
+        })
+    }
+
+    Option.Some(CausalChain {
+        id: "SLEEP_S0IX_REGRESSION",
+        title: "Modern Standby (s2idle / S0ix) residency regression or suspend error",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "Deep S0ix sleep residency is degraded or suspend errors were recorded.",
+        evidence,
+        remediations,
+    })
+}
+
+fn build_audio_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
+    let audio = doc.audio
+    let fw_missing: Vec<str> = []
+    for f in audio.firmware {
+        if !f.present {
+            fw_missing.push(f.name.clone())
+        }
+    }
+    let prereqs_bad = !audio.sof_hda_dsp_present
+        || audio.acpi_tas2781.status != Option.Some(15u64)
+        || !fw_missing.is_empty()
+    let quad_missing = audio.tas2781_i2c_blacklisted
+        && audio.bypass_script_present
+        && !audio.bypass_script_quad_amp
+        && match audio.cali_amp_count { .Some(n) => n >= 4u64, .None => false }
+    let unbound = (!audio.i2c_tas2781.i2c_driver_bound || audio.snd_hda_scodec_tas2781_holders == 0u64)
+        && !audio.tas2781_i2c_blacklisted
+    let i2c_pm_bad = doc.omarchy.tas2781_i2c_pm.present
+        && doc.omarchy.tas2781_i2c_pm.control != Option.Some("on")
+
+    if !prereqs_bad && !quad_missing && !unbound && !i2c_pm_bad {
+        return Option.None
+    }
+
+    let evidence: Vec<str> = []
+    if quad_missing {
+        let amps = audio.cali_amp_count ?? 4u64
+        evidence.push("CALI_DATA reports $amps calibrated amps, but 2pa-byps.sh only wakes 2 (missing 0x3e/0x3d)")
+    }
+    if i2c_pm_bad {
+        evidence.push("0000:00:15.2/power/control=${opt_str_or(doc.omarchy.tas2781_i2c_pm.control, "unknown")} (runtime suspend can reset TAS2781 amp state)")
+    }
+    if unbound {
+        evidence.push("i2c_driver_bound=${audio.i2c_tas2781.i2c_driver_bound}, snd_hda_scodec_tas2781_holders=${audio.snd_hda_scodec_tas2781_holders}")
+    }
+    if prereqs_bad {
+        let miss = if fw_missing.is_empty() { "none" } else { std.text.join(fw_missing, ",") }
+        evidence.push("sof-hda-dsp=${audio.sof_hda_dsp_present}, missing_fw=$miss")
+    }
+
+    let confidence: u64 = if quad_missing || i2c_pm_bad { 92u64 } else { 84u64 }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_INSPECT_AUDIO_STATUS",
+            tier: "observe",
+            title: "Inspect Dolby PipeWire filter mode and quad-amp readiness",
+            argv: ["prana", "audio", "status", "--json"],
+            verify_argv: ["prana", "audio", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+    if quad_missing || i2c_pm_bad {
+        remediations.push(Remediation {
+            id: "REM_REVIEW_TAS2781_SYSTEM_FIX",
+            tier: "human_gated",
+            title: "Human-review /usr/local/bin/2pa-byps.sh (0x3e/0x3d) and 0000:00:15.2 power/control=on udev rule",
+            argv: ["prana", "doctor", "--only-issues", "--json"],
+            verify_argv: ["prana", "audio", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.Some("Editing /usr/local/bin/2pa-byps.sh or /etc/udev/rules.d requires root administrator approval"),
+        })
+    }
+
+    Option.Some(CausalChain {
+        id: "AUDIO_AMP_OR_I2C_PM",
+        title: "TAS2781 smart-amp initialization or I2C controller runtime PM risk",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "Internal quad-speaker amplifiers may be partially initialized or vulnerable to I2C controller runtime suspend.",
+        evidence,
+        remediations,
+    })
+}
+
+fn build_rapid_charge_chain(root: str, doc: prana.doctor.DoctorReport) -> Option<CausalChain> needs { std.sys.Fs } {
+    let raw_ct = match doc.power.bat0.charge_types {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    let ct = prana.hw.power.parse_charge_types(raw_ct)
+    if !ct.fast_charge_active {
+        return Option.None
+    }
+
+    let evidence: Vec<str> = [
+        "BAT0/charge_types='$raw_ct' (Fast rapid-charge active)",
+    ]
+    if doc.power.bat0.cycle_count is .Some(c) {
+        evidence.push("BAT0 cycle_count=$c")
+    }
+    if doc.power.ideapad_acpi.conservation_mode is .Some(cm) {
+        evidence.push("conservation_mode=$cm")
+    }
+
+    let ct_path = std.path.join_in(
+        std.path.PathFlavor.Posix,
+        root,
+        "sys/class/power_supply/BAT0/charge_types",
+    )
+    let writable = check_path_writable(ct_path)
+    let remediations: Vec<Remediation> = if writable {
+        [
+            Remediation {
+                id: "REM_SET_CHARGE_TYPE_LONG_LIFE",
+                tier: "autonomous_safe",
+                title: "Switch BAT0 charge_type from Fast to Long_Life with CAS guard",
+                argv: ["prana", "ctl", "charge-type", "Long_Life", "--expect-previous", "Fast", "--verify-seconds", "2", "--json"],
+                verify_argv: ["prana", "ctl", "status", "--json"],
+                rollback_argv: ["prana", "ctl", "charge-type", "Fast", "--json"],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ]
+    } else {
+        [
+            Remediation {
+                id: "REM_SET_CHARGE_TYPE_LONG_LIFE_ROOT",
+                tier: "human_gated",
+                title: "Switch opt-in BAT0 charge_type from Fast to Long_Life via pkexec",
+                argv: ["pkexec", "prana", "ctl", "charge-type", "Long_Life", "--expect-previous", "Fast", "--json"],
+                verify_argv: ["prana", "ctl", "status", "--json"],
+                rollback_argv: ["pkexec", "prana", "ctl", "charge-type", "Fast", "--json"],
+                requires_reboot: false,
+                polkit_reason: Option.Some("Write opt-in /sys/class/power_supply/BAT0/charge_types to disable Rapid Charge"),
+            },
+        ]
+    }
+
+    Option.Some(CausalChain {
+        id: "BAT_RAPID_CHARGE",
+        title: "Battery Rapid Charge (Fast) mode active",
+        severity: "warn",
+        confidence_pct: 95u64,
+        summary: "Rapid Charge increases thermal stress and accelerates Li-ion wear compared to Long_Life or Standard.",
+        evidence,
+        remediations,
+    })
+}
+
+fn collect_observability_gaps(
+    doc: prana.doctor.DoctorReport,
+    gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
+) -> Vec<str> {
+    let gaps: Vec<str> = []
+    if gpu_clients.observability_gap is .Some(gap) {
+        gaps.push(gap.clone())
+    }
+    if doc.esrt.needs_root_count > 0u64 || doc.esrt.status == "needs_root" {
+        gaps.push("ESRT attributes require root (${doc.esrt.needs_root_count} root-only entries)")
+    }
+    let rapl_root: u64 = 0u64
+    for dom in doc.power.rapl_domains {
+        if dom.energy_status == "needs_root" {
+            rapl_root = rapl_root + 1u64
+        }
+    }
+    if rapl_root > 0u64 {
+        gaps.push("RAPL energy_uj requires root on $rapl_root domain(s)")
+    }
+    if doc.sleep.pmc_core_status == "needs_root" {
+        gaps.push("/sys/kernel/debug/pmc_core requires root for S0ix substate breakdown")
+    }
+    if doc.efivars.status == "needs_root" {
+        gaps.push("UEFI efivars require root")
+    }
+    gaps
+}
+
+/// Runs hypothesis-driven causal correlation under `root`, optionally using `home_dir` for Omarchy PPD state.
+pub fn explain_at_with_home(root: str, home_dir: Option<str>) -> ExplainReport needs { std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root.clone() }
+    let doc = prana.doctor.probe_at_with_home(base, home_dir)
+    let gpu_clients = prana.hw.gpu_clients.probe_at_opts(
+        base,
+        false,
+        Option.None,
+        doc.gpu.dgpu.runtime_status,
+    )
+
+    let chains: Vec<CausalChain> = []
+    if build_thermal_chain(doc) is .Some(c) { chains.push(c) }
+    if build_ppd_conflict_chain(doc) is .Some(c) { chains.push(c) }
+    if build_high_idle_draw_chain(doc, gpu_clients) is .Some(c) { chains.push(c) }
+    if build_gpu_wake_lock_chain(doc, gpu_clients) is .Some(c) { chains.push(c) }
+    if build_sleep_s0ix_chain(doc) is .Some(c) { chains.push(c) }
+    if build_audio_chain(doc) is .Some(c) { chains.push(c) }
+    if build_rapid_charge_chain(base, doc) is .Some(c) { chains.push(c) }
+
+    ExplainReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: doc.summary.fail == 0u64,
+        root: base,
+        chains,
+        observability_gaps: collect_observability_gaps(doc, gpu_clients),
+        redaction: prana.envelope.default_redaction(),
+    }
+}
+
+/// Runs hypothesis-driven causal correlation deterministically under `root`.
+pub fn explain_at(root: str) -> ExplainReport needs { std.sys.Fs } {
+    explain_at_with_home(root, Option.None)
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn cmp_burst_client(a: ProbeBurstClient, b: ProbeBurstClient) -> std.Ordering {
+    if a.pid < b.pid { std.Ordering.Less } else if a.pid > b.pid { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn compute_p95_u64(values: Vec<u64>) -> Option<u64> {
+    if values.is_empty() {
+        return Option.None
+    }
+    let sorted = values.clone()
+    sorted.sort_by(cmp_u64)
+    let n = sorted.len()
+    let rank = (n * 95u64 + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    Option.Some(sorted[idx])
+}
+
+struct TrackedClient {
+    pid: u64,
+    comm: str,
+    device_paths: Vec<str>,
+    seen_initial: bool,
+    seen_samples: u64,
+}
+
+fn record_client(mut tracked: Vec<TrackedClient>, c: prana.watch.WatchGpuClient, is_initial: bool) {
+    let i: u64 = 0u64
+    while i < tracked.len() {
+        if tracked[i].pid == c.pid {
+            let entry = tracked[i].clone()
+            entry.seen_samples = entry.seen_samples + 1u64
+            for dp in c.device_paths {
+                if !entry.device_paths.contains(dp) {
+                    entry.device_paths.push(dp.clone())
+                }
+            }
+            if entry.comm.is_empty() && !c.comm.is_empty() {
+                entry.comm = c.comm.clone()
+            }
+            tracked[i] = entry
+            return
+        }
+        i = i + 1u64
+    }
+    tracked.push(TrackedClient {
+        pid: c.pid,
+        comm: c.comm.clone(),
+        device_paths: c.device_paths.clone(),
+        seen_initial: is_initial,
+        seen_samples: 1u64,
+    })
+}
+
+/// Runs a short active micro-experiment across `req.seconds` (bounded `1..=10`), sampling
+/// power draw, dGPU duty cycle, transient vs persistent GPU clients, and package temperature delta.
+/// Uses injectable `std.sys.Clock` for deterministic, zero-wait unit testing.
+pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, std.sys.Clock } {
+    let base = if req.root.is_empty() { "/" } else { req.root.clone() }
+    let clamped_secs = if req.seconds < PROBE_BURST_MIN_SECONDS {
+        PROBE_BURST_MIN_SECONDS
+    } else if req.seconds > PROBE_BURST_MAX_SECONDS {
+        PROBE_BURST_MAX_SECONDS
+    } else {
+        req.seconds
+    }
+    let interval_ms = PROBE_BURST_INTERVAL_MS
+    let interval_ns = interval_ms * 1000000u64
+    let sample_count = clamped_secs * 2u64 + 1u64
+
+    let state = prana.watch.WatchState.new()
+    let powers: Vec<u64> = []
+    let power_sum: u64 = 0u64
+    let active_samples: u64 = 0u64
+    let first_act_ms: Option<u64> = Option.None
+    let last_act_ms: Option<u64> = Option.None
+    let first_susp_ms: Option<u64> = Option.None
+    let last_susp_ms: Option<u64> = Option.None
+    let pkg_temp_start_mc: Option<i64> = Option.None
+    let pkg_temp_end_mc: Option<i64> = Option.None
+    let observability_gap: Option<str> = Option.None
+    let tracked: Vec<TrackedClient> = []
+
+    let idx: u64 = 1u64
+    while idx <= sample_count {
+        let s = prana.watch.sample_once(base, idx, mut state)
+        if s.battery_power_uw is .Some(pw) {
+            powers.push(pw)
+            power_sum = power_sum + pw
+        }
+        if s.dgpu_status == Option.Some("active") {
+            active_samples = active_samples + 1u64
+        }
+        if s.dgpu_active_ms is .Some(am) {
+            if first_act_ms.is_none() { first_act_ms = Option.Some(am) }
+            last_act_ms = Option.Some(am)
+        }
+        if s.dgpu_suspended_ms is .Some(sm) {
+            if first_susp_ms.is_none() { first_susp_ms = Option.Some(sm) }
+            last_susp_ms = Option.Some(sm)
+        }
+        if s.pkg_temp_mc is .Some(tmc) {
+            if pkg_temp_start_mc.is_none() { pkg_temp_start_mc = Option.Some(tmc) }
+            pkg_temp_end_mc = Option.Some(tmc)
+        }
+        if s.dgpu_observability_gap is .Some(gap) {
+            observability_gap = Option.Some(gap)
+        }
+        for c in s.dgpu_clients {
+            record_client(mut tracked, c, idx == 1u64)
+        }
+        if idx < sample_count {
+            std.sys.Clock.sleep(std.time.Duration { ns: interval_ns.to_i64() })
+        }
+        idx = idx + 1u64
+    }
+
+    let mean_power_uw: Option<u64> = if !powers.is_empty() {
+        Option.Some(power_sum / powers.len())
+    } else {
+        Option.None
+    }
+    let p95_power_uw = compute_p95_u64(powers)
+
+    let delta_act: u64 = match (first_act_ms, last_act_ms) {
+        (.Some(a0), .Some(a1)) if a1 >= a0 => a1 - a0,
+        _ => 0u64,
+    }
+    let delta_susp: u64 = match (first_susp_ms, last_susp_ms) {
+        (.Some(s0), .Some(s1)) if s1 >= s0 => s1 - s0,
+        _ => 0u64,
+    }
+    let dgpu_active_duty_pct: u64 = if delta_act + delta_susp > 0u64 {
+        (delta_act * 100u64) / (delta_act + delta_susp)
+    } else if sample_count > 0u64 {
+        (active_samples * 100u64) / sample_count
+    } else {
+        0u64
+    }
+
+    let new_gpu_clients: Vec<ProbeBurstClient> = []
+    let persistent_gpu_clients: Vec<ProbeBurstClient> = []
+    for tc in tracked {
+        let entry = ProbeBurstClient {
+            pid: tc.pid,
+            comm: tc.comm.clone(),
+            device_paths: tc.device_paths.clone(),
+            seen_samples: tc.seen_samples,
+        }
+        if !tc.seen_initial {
+            new_gpu_clients.push(entry)
+        } else if tc.seen_samples >= 2u64 {
+            persistent_gpu_clients.push(entry)
+        }
+    }
+    new_gpu_clients.sort_by(cmp_burst_client)
+    persistent_gpu_clients.sort_by(cmp_burst_client)
+
+    let pkg_temp_delta_mc: Option<i64> = match (pkg_temp_start_mc, pkg_temp_end_mc) {
+        (.Some(t0), .Some(t1)) => Option.Some(t1 - t0),
+        _ => Option.None,
+    }
+
+    let exp = explain_at_with_home(base, req.home_dir)
+    let chains = exp.chains
+    // Enrich or append GPU_WAKE_LOCK if burst observed new/persistent clients or active dGPU duty.
+    let has_gpu_chain = false
+    for c in chains {
+        if c.id == "GPU_WAKE_LOCK" {
+            has_gpu_chain = true
+        }
+    }
+    if !has_gpu_chain && (dgpu_active_duty_pct > 0u64 || !new_gpu_clients.is_empty() || !persistent_gpu_clients.is_empty()) {
+        let ev: Vec<str> = [
+            "burst dGPU active duty=${dgpu_active_duty_pct}% across $sample_count samples (${clamped_secs}s)",
+            "persistent_clients=${persistent_gpu_clients.len()}, new_clients=${new_gpu_clients.len()}",
+        ]
+        chains.push(CausalChain {
+            id: "GPU_WAKE_LOCK",
+            title: "Discrete GPU active during micro-experiment burst",
+            severity: "warn",
+            confidence_pct: 90u64,
+            summary: "dGPU remained active or woke during the ${clamped_secs}s probe burst.",
+            evidence: ev,
+            remediations: [
+                Remediation {
+                    id: "REM_LIST_GPU_CLIENTS",
+                    tier: "observe",
+                    title: "Inspect processes holding dGPU device nodes",
+                    argv: ["prana", "gpu", "clients", "--json"],
+                    verify_argv: ["prana", "status", "--json"],
+                    rollback_argv: [],
+                    requires_reboot: false,
+                    polkit_reason: Option.None,
+                },
+            ],
+        })
+    }
+
+    ProbeBurstReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: exp.ok,
+        root: base,
+        seconds: clamped_secs,
+        sample_count,
+        interval_ms,
+        mean_power_uw,
+        p95_power_uw,
+        dgpu_active_duty_pct,
+        new_gpu_clients,
+        persistent_gpu_clients,
+        pkg_temp_start_mc,
+        pkg_temp_end_mc,
+        pkg_temp_delta_mc,
+        observability_gap,
+        chains,
+        redaction: prana.envelope.default_redaction(),
+    }
+}
+
+/// Formats an `ExplainReport` as human-readable terminal text.
+pub fn format_explain_text(r: ExplainReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prana explain\n")
+    if r.chains.is_empty() {
+        out.push_str("Causal chains: none (all subsystems nominal)\n")
+    } else {
+        out.push_str("Causal chains (${r.chains.len()}):\n")
+        for c in r.chains {
+            out.push_str("\n  [${c.id}] (${c.confidence_pct}% confidence) ${c.title}\n")
+            out.push_str("    ${c.summary}\n")
+            for ev in c.evidence {
+                out.push_str("    - $ev\n")
+            }
+            for rem in c.remediations {
+                let cmd = std.text.join(rem.argv, " ")
+                out.push_str("    -> [${rem.tier}] ${rem.title}: $cmd\n")
+            }
+        }
+    }
+    if !r.observability_gaps.is_empty() {
+        out.push_str("\nObservability gaps:\n")
+        for g in r.observability_gaps {
+            out.push_str("  - $g\n")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "prana explain: formatting error\n" }
+}
+
+/// Formats a `ProbeBurstReport` as human-readable terminal text.
+pub fn format_probe_burst_text(r: ProbeBurstReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prana probe-burst (${r.seconds}s, ${r.sample_count} samples @ ${r.interval_ms}ms)\n")
+    let mean_w = match r.mean_power_uw { .Some(w) => format_watts_uw(w), .None => "n/a" }
+    let p95_w = match r.p95_power_uw { .Some(w) => format_watts_uw(w), .None => "n/a" }
+    out.push_str("Power : mean=$mean_w, p95=$p95_w\n")
+    out.push_str("dGPU  : active_duty=${r.dgpu_active_duty_pct}%, persistent_clients=${r.persistent_gpu_clients.len()}, new_clients=${r.new_gpu_clients.len()}\n")
+    let t_start = match r.pkg_temp_start_mc { .Some(v) => "${v / 1000i64}C", .None => "n/a" }
+    let t_end = match r.pkg_temp_end_mc { .Some(v) => "${v / 1000i64}C", .None => "n/a" }
+    let t_delta = match r.pkg_temp_delta_mc { .Some(d) => "${d / 1000i64}C", .None => "n/a" }
+    out.push_str("Temp  : start=$t_start, end=$t_end, delta=$t_delta\n")
+    if r.observability_gap is .Some(gap) {
+        out.push_str("Gap   : $gap\n")
+    }
+    if !r.chains.is_empty() {
+        out.push_str("Chains: ")
+        let ids: Vec<str> = []
+        for c in r.chains {
+            ids.push(c.id.clone())
+        }
+        out.push_str("${std.text.join(ids, ", ")}\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "prana probe-burst: formatting error\n" }
+}
