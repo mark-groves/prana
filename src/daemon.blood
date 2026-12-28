@@ -1,0 +1,1170 @@
+namespace prana.daemon
+
+pub const DAEMON_BACKLOG: i32 = 16i32
+pub const DAEMON_SOCKET_MODE: u32 = 0o600u32
+pub const MIN_DAEMON_INTERVAL_MS: u64 = 10u64
+pub const MAX_DAEMON_INTERVAL_MS: u64 = 60000u64
+pub const MIN_LEASE_TTL_MS: u64 = 1u64
+pub const MAX_LEASE_TTL_MS: u64 = 86400000u64 // 24 hours
+pub const MAX_DAEMON_REQ_BYTES: u64 = 65536u64
+pub const CLIENT_READ_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
+pub const MAX_ROLLBACK_HISTORY: u64 = 64u64
+
+const LISTENER_TOKEN_RAW: u64 = 1u64
+const SIGNAL_TOKEN_RAW: u64 = 2u64
+const CLIENT_TOKEN_RAW: u64 = 3u64
+const TICK_TIMER_SLOT: u64 = 0u64
+const LEASE_TIMER_SLOT: u64 = 1u64
+
+/// Configuration for the user hardware daemon (`prana daemon`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DaemonConfig {
+    socket_path: str,
+    sysroot: str,
+    interval_ms: u64 = 2000u64,
+    ring_size: u64 = 120u64,
+    max_ticks: u64 = 0u64,
+}
+
+/// Typed error for daemon configuration, lease management, and socket lifecycle.
+@derive(std.Eq, std.Show)
+pub enum DaemonError {
+    InvalidConfig { detail: str },
+    InvalidTtl { ttl_ms: u64, min_ms: u64, max_ms: u64 },
+    LeaseNotFound { id: u64 },
+    CtlFailed { detail: str },
+    Io { path: str, detail: str },
+}
+
+/// Formats a `DaemonError` into a human-readable diagnostic message.
+pub fn DaemonError.describe(err: DaemonError) -> str {
+    match err {
+        .InvalidConfig { detail } => "invalid daemon config: $detail",
+        .InvalidTtl { ttl_ms, min_ms, max_ms } => "invalid lease ttl_ms=$ttl_ms (expected $min_ms..=$max_ms)",
+        .LeaseNotFound { id } => "lease id=$id not found",
+        .CtlFailed { detail } => "control mutation failed: $detail",
+        .Io { path, detail } => "daemon I/O error on $path: $detail",
+    }
+}
+
+/// Request payload for creating a time-bounded Tier-1 hardware control lease.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseCreateReq {
+    knob: str,
+    value: str,
+    ttl_ms: u64,
+    force: bool = false,
+    expect_previous: Option<str> = Option.None,
+}
+
+/// Active time-bounded Tier-1 hardware control lease tracked by `DaemonCore`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseRecord {
+    id: u64,
+    knob: str,
+    previous: str,
+    applied: str,
+    created_at_ns: u64,
+    expires_at_ns: u64,
+}
+
+/// Audit record emitted whenever a lease is reverted manually or on automatic expiry.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseRollbackEvent {
+    id: u64,
+    knob: str,
+    restored_to: str,
+    succeeded: bool,
+    error: Option<str>,
+    reason: str,
+}
+
+/// Recorded dGPU wake burst observed across telemetry ticks.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WakeBurst {
+    sample_index: u64,
+    monotonic_ns: u64,
+    delta_active_ms: u64,
+    clients: Vec<str>,
+}
+
+/// Pure-Blood in-memory state machine backing the user hardware daemon.
+/// Holds the rolling telemetry ring (`WatchState`), dGPU wake-burst ring, and time-bounded Tier-1 leases.
+@derive(std.Eq, std.Show)
+pub struct DaemonCore {
+    sysroot: str,
+    interval_ms: u64,
+    ring_size: u64,
+    tick_count: u64,
+    watch_state: prana.watch.WatchState,
+    latest_sample: Option<prana.watch.WatchSample>,
+    prev_dgpu_active: bool,
+    wake_bursts: Vec<WakeBurst>,
+    leases: Vec<LeaseRecord>,
+    next_lease_id: u64,
+    expired_rollbacks: u64,
+    rollback_history: Vec<LeaseRollbackEvent>,
+}
+
+/// Constructs a fresh `DaemonCore` configured from `cfg`.
+pub fn DaemonCore.new(cfg: DaemonConfig) -> DaemonCore {
+    let base = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
+    DaemonCore {
+        sysroot: base,
+        interval_ms: cfg.interval_ms,
+        ring_size: cfg.ring_size,
+        tick_count: 0u64,
+        watch_state: prana.watch.WatchState.with_ring(cfg.ring_size),
+        latest_sample: Option.None,
+        prev_dgpu_active: false,
+        wake_bursts: [],
+        leases: [],
+        next_lease_id: 1u64,
+        expired_rollbacks: 0u64,
+        rollback_history: [],
+    }
+}
+
+/// Returns buffered telemetry samples in chronological order (oldest first).
+pub fn DaemonCore.recent_samples(core: DaemonCore) -> Vec<prana.watch.WatchSample> {
+    prana.watch.WatchState.recent_samples(core.watch_state)
+}
+
+/// Returns the earliest expiry timestamp (ns) across active leases, if any.
+pub fn DaemonCore.next_lease_expiry_ns(core: DaemonCore) -> Option<u64> {
+    let earliest: Option<u64> = Option.None
+    for l in core.leases {
+        match earliest {
+            .None => { earliest = Option.Some(l.expires_at_ns) }
+            .Some(prev) => {
+                if l.expires_at_ns < prev {
+                    earliest = Option.Some(l.expires_at_ns)
+                }
+            }
+        }
+    }
+    earliest
+}
+
+fn push_bounded_wake_burst(mut core: DaemonCore, burst: WakeBurst) {
+    let cap = if core.ring_size == 0u64 { 120u64 } else { core.ring_size }
+    if core.wake_bursts.len() >= cap {
+        let trimmed: Vec<WakeBurst> = []
+        let start = (core.wake_bursts.len() - cap) + 1u64
+        let i = start
+        while i < core.wake_bursts.len() {
+            trimmed.push(core.wake_bursts[i].clone())
+            i = i + 1u64
+        }
+        core.wake_bursts = trimmed
+    }
+    core.wake_bursts.push(burst.clone())
+}
+
+fn push_rollback_history(mut core: DaemonCore, ev: LeaseRollbackEvent) {
+    if core.rollback_history.len() >= MAX_ROLLBACK_HISTORY {
+        let trimmed: Vec<LeaseRollbackEvent> = []
+        let i: u64 = 1u64
+        while i < core.rollback_history.len() {
+            trimmed.push(core.rollback_history[i].clone())
+            i = i + 1u64
+        }
+        core.rollback_history = trimmed
+    }
+    core.rollback_history.push(ev.clone())
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn parse_bool_val(raw: str) -> Option<bool> {
+    match ascii_lower(raw.trim()) {
+        "on" | "1" | "true" => Option.Some(true),
+        "off" | "0" | "false" => Option.Some(false),
+        _ => Option.None,
+    }
+}
+
+fn normalize_knob_name(raw: str) -> str {
+    match raw.trim() {
+        "conservation" => "conservation_mode",
+        "camera" => "camera_power",
+        "fn-lock" => "fn_lock",
+        "usb-charging" => "usb_charging",
+        "profile" => "platform_profile",
+        "epp" => "cpu_epp",
+        "kbd" => "kbd_backlight",
+        "charge-type" => "charge_type",
+        other => other.clone(),
+    }
+}
+
+struct Tier1ApplyReq {
+    root: str,
+    knob: str,
+    value: str,
+    force: bool,
+    expect_previous: Option<str>,
+}
+
+fn apply_tier1_ctl(req: Tier1ApplyReq) -> prana.ctl.CtlActionReport needs { std.sys.Fs } fails { DaemonError } {
+    let knob = normalize_knob_name(req.knob)
+    let value = req.value.trim()
+    try {
+        match knob {
+            "conservation_mode" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                }
+                prana.ctl.set_conservation_checked(prana.ctl.BoolCtlReq {
+                    root: req.root.clone(),
+                    value: b,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "camera_power" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                }
+                prana.ctl.set_camera_checked(prana.ctl.BoolCtlReq {
+                    root: req.root.clone(),
+                    value: b,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "fn_lock" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                }
+                prana.ctl.set_fn_lock_checked(prana.ctl.BoolCtlReq {
+                    root: req.root.clone(),
+                    value: b,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "usb_charging" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                }
+                prana.ctl.set_usb_charging_checked(prana.ctl.BoolCtlReq {
+                    root: req.root.clone(),
+                    value: b,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "platform_profile" => {
+                prana.ctl.set_profile_checked(prana.ctl.StrCtlReq {
+                    root: req.root.clone(),
+                    value,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "cpu_epp" => {
+                prana.ctl.set_epp_checked(prana.ctl.StrCtlReq {
+                    root: req.root.clone(),
+                    value,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "charge_type" => {
+                prana.ctl.set_charge_type_checked(prana.ctl.StrCtlReq {
+                    root: req.root.clone(),
+                    value,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "kbd_backlight" => {
+                let level = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        fail DaemonError.CtlFailed { detail: "invalid integer '$value' for kbd_backlight" }
+                    }
+                }
+                prana.ctl.set_kbd_backlight_checked(prana.ctl.U64CtlReq {
+                    root: req.root.clone(),
+                    value: level,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            other => fail DaemonError.CtlFailed { detail: "unsupported Tier-1 lease knob '$other'" },
+        }
+    } catch {
+        prana.ctl.CtlWriteError.Ctl(inner) => fail DaemonError.CtlFailed { detail: inner.describe() },
+        prana.ctl.CtlWriteError.StateConflict { knob: k, expected, actual } => {
+            fail DaemonError.CtlFailed {
+                detail: prana.ctl.CtlWriteError.StateConflict { knob: k, expected, actual }.describe(),
+            }
+        }
+        prana.daemon.DaemonError.CtlFailed { detail } => fail DaemonError.CtlFailed { detail },
+        prana.daemon.DaemonError.InvalidConfig { detail } => fail DaemonError.InvalidConfig { detail },
+        prana.daemon.DaemonError.InvalidTtl { ttl_ms, min_ms, max_ms } => fail DaemonError.InvalidTtl { ttl_ms, min_ms, max_ms },
+        prana.daemon.DaemonError.LeaseNotFound { id } => fail DaemonError.LeaseNotFound { id },
+        prana.daemon.DaemonError.Io { path, detail } => fail DaemonError.Io { path, detail },
+    }
+}
+
+fn rollback_single_lease(root: str, lease: LeaseRecord, reason: str) -> LeaseRollbackEvent needs { std.sys.Fs } {
+    try {
+        let _ = apply_tier1_ctl(Tier1ApplyReq {
+            root: root.clone(),
+            knob: lease.knob.clone(),
+            value: lease.previous.clone(),
+            force: true,
+            expect_previous: Option.None,
+        })?
+        LeaseRollbackEvent {
+            id: lease.id,
+            knob: lease.knob.clone(),
+            restored_to: lease.previous.clone(),
+            succeeded: true,
+            error: Option.None,
+            reason: reason.clone(),
+        }
+    } catch {
+        e => LeaseRollbackEvent {
+            id: lease.id,
+            knob: lease.knob.clone(),
+            restored_to: lease.previous.clone(),
+            succeeded: false,
+            error: Option.Some(e.describe()),
+            reason: reason.clone(),
+        }
+    }
+}
+
+/// Applies a time-bounded Tier-1 hardware control mutation and registers an auto-expiring lease.
+pub fn create_lease(
+    mut core: DaemonCore,
+    req: LeaseCreateReq,
+) -> LeaseRecord needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    if req.ttl_ms < MIN_LEASE_TTL_MS || req.ttl_ms > MAX_LEASE_TTL_MS {
+        fail DaemonError.InvalidTtl {
+            ttl_ms: req.ttl_ms,
+            min_ms: MIN_LEASE_TTL_MS,
+            max_ms: MAX_LEASE_TTL_MS,
+        }
+    }
+    let knob = normalize_knob_name(req.knob)
+    let action = apply_tier1_ctl(Tier1ApplyReq {
+        root: core.sysroot.clone(),
+        knob: knob.clone(),
+        value: req.value.clone(),
+        force: req.force,
+        expect_previous: req.expect_previous.clone(),
+    })?
+    let previous = match action.previous {
+        .Some(p) => p,
+        .None => fail DaemonError.CtlFailed { detail: "no prior value captured for lease rollback on '$knob'" },
+    }
+    if knob == "cpu_epp" && previous == "mixed" {
+        fail DaemonError.CtlFailed { detail: "cannot create auto-rollback lease over mixed per-CPU EPP state" }
+    }
+    let applied = match action.actual {
+        .Some(a) => a,
+        .None => action.requested.clone(),
+    }
+    let now_ns = std.sys.Clock.now()
+    let ttl_ns = req.ttl_ms * 1000000u64
+    let expires_at_ns = now_ns + ttl_ns
+    let id = core.next_lease_id
+    core.next_lease_id = core.next_lease_id + 1u64
+    let rec = LeaseRecord {
+        id,
+        knob,
+        previous,
+        applied,
+        created_at_ns: now_ns,
+        expires_at_ns,
+    }
+    core.leases.push(rec.clone())
+    rec
+}
+
+/// Checks all active leases against `std.sys.Clock.now()`, removes every expired lease,
+/// and rolls each expired knob back to its recorded `previous` value in LIFO order.
+pub fn expire_due_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let keep: Vec<LeaseRecord> = []
+    let due: Vec<LeaseRecord> = []
+    for l in core.leases {
+        if l.expires_at_ns <= now_ns {
+            due.push(l.clone())
+        } else {
+            keep.push(l.clone())
+        }
+    }
+    if due.is_empty() {
+        return []
+    }
+    core.leases = keep
+    let events: Vec<LeaseRollbackEvent> = []
+    let idx = due.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let ev = rollback_single_lease(core.sysroot, due[idx], "expired")
+        core.expired_rollbacks = core.expired_rollbacks + 1u64
+        push_rollback_history(mut core, ev)
+        events.push(ev)
+    }
+    events
+}
+
+/// Immediately reverts and removes the active lease identified by `id`.
+pub fn revert_lease(
+    mut core: DaemonCore,
+    id: u64,
+) -> LeaseRollbackEvent needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let _ = std.sys.Clock.now()
+    let found: Option<LeaseRecord> = Option.None
+    let keep: Vec<LeaseRecord> = []
+    for l in core.leases {
+        if l.id == id && found.is_none() {
+            found = Option.Some(l.clone())
+        } else {
+            keep.push(l.clone())
+        }
+    }
+    let lease = match found {
+        .Some(l) => l,
+        .None => fail DaemonError.LeaseNotFound { id },
+    }
+    core.leases = keep
+    let ev = rollback_single_lease(core.sysroot, lease, "manual_revert")
+    push_rollback_history(mut core, ev)
+    ev
+}
+
+/// Reverts all currently active leases in LIFO order (used on explicit shutdown).
+pub fn revert_all_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs } {
+    let old = std.mem.take(mut core.leases)
+    let events: Vec<LeaseRollbackEvent> = []
+    let idx = old.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let ev = rollback_single_lease(core.sysroot, old[idx], "shutdown")
+        push_rollback_history(mut core, ev)
+        events.push(ev)
+    }
+    events
+}
+
+/// Advances the daemon by one telemetry tick: expires due leases, samples hardware into the
+/// rolling `WatchState` ring buffer, and logs any dGPU wake burst.
+pub fn DaemonCore.tick(mut core: DaemonCore) -> prana.watch.WatchSample needs { std.sys.Fs, std.sys.Clock } {
+    let _ = expire_due_leases(mut core)
+    core.tick_count = core.tick_count + 1u64
+    let sample = prana.watch.sample_once(core.sysroot, core.tick_count, mut core.watch_state)
+
+    let active_now = sample.dgpu_status == Option.Some("active")
+    let delta_ms = match sample.dgpu_delta_active_ms {
+        .Some(d) => d,
+        .None => 0u64,
+    }
+    if delta_ms > 0u64 || (active_now && !core.prev_dgpu_active) {
+        let client_names: Vec<str> = []
+        for c in sample.dgpu_clients {
+            client_names.push("${c.comm}(${c.pid})")
+        }
+        push_bounded_wake_burst(mut core, WakeBurst {
+            sample_index: sample.sample_index,
+            monotonic_ns: sample.monotonic_ns,
+            delta_active_ms: delta_ms,
+            clients: client_names,
+        })
+    }
+    core.prev_dgpu_active = active_now
+    core.latest_sample = Option.Some(sample.clone())
+    sample
+}
+
+// -----------------------------------------------------------------------------
+// JSON line-protocol handler (`ping`, `status`, `ring`, `leases`, `lease_create`, `lease_revert`)
+// -----------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+struct PingResp {
+    ok: bool,
+    cmd: str,
+    pong: bool,
+    tick_count: u64,
+    now_ns: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct StatusResp {
+    ok: bool,
+    cmd: str,
+    tick_count: u64,
+    active_leases: u64,
+    expired_rollbacks: u64,
+    ring_len: u64,
+    wake_bursts_count: u64,
+    latest_sample: Option<prana.watch.WatchSample>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct RingResp {
+    ok: bool,
+    cmd: str,
+    samples: Vec<prana.watch.WatchSample>,
+    wake_bursts: Vec<WakeBurst>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeasesResp {
+    ok: bool,
+    cmd: str,
+    leases: Vec<LeaseRecord>,
+    expired_rollbacks: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeaseCreateResp {
+    ok: bool,
+    cmd: str,
+    lease: LeaseRecord,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeaseRevertResp {
+    ok: bool,
+    cmd: str,
+    rollback: LeaseRollbackEvent,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct ErrResp {
+    ok: bool,
+    cmd: str,
+    error: str,
+}
+
+fn json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(obj.get(key)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+}
+
+fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    match json_get_opt(obj, key) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+}
+
+fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match json_get_opt(obj, key) {
+        .Some(v) => v.as_u64(),
+        .None => Option.None,
+    }
+}
+
+fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match json_get_opt(obj, key) {
+        .Some(v) => v.as_bool(),
+        .None => Option.None,
+    }
+}
+
+fn encode_err(cmd: str, msg: str) -> str {
+    std.json.encode<ErrResp>(ErrResp {
+        ok: false,
+        cmd: cmd.clone(),
+        error: msg.clone(),
+    })
+}
+
+/// Handles one newline-delimited JSON control request against `core`.
+/// Supported commands: `ping`, `status`, `ring`, `leases`, `lease_create`, `lease_revert`.
+pub fn handle_request_line(
+    mut core: DaemonCore,
+    line: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return encode_err("", "empty request")
+    }
+    let req = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return encode_err("", "invalid JSON request"),
+    }
+    if !req.is_object() {
+        return encode_err("", "request must be a JSON object")
+    }
+
+    let cmd = match json_str(req, "cmd") {
+        .Some(c) => c.trim(),
+        .None => match json_str(req, "op") {
+            .Some(c) => c.trim(),
+            .None => return encode_err("", "missing required string field 'cmd'"),
+        },
+    }
+
+    // Expire any overdue leases before answering queries or accepting mutations.
+    let _ = expire_due_leases(mut core)
+
+    match cmd {
+        "ping" => {
+            std.json.encode<PingResp>(PingResp {
+                ok: true,
+                cmd: "ping",
+                pong: true,
+                tick_count: core.tick_count,
+                now_ns: std.sys.Clock.now(),
+            })
+        }
+        "status" => {
+            let samples = DaemonCore.recent_samples(core)
+            std.json.encode<StatusResp>(StatusResp {
+                ok: true,
+                cmd: "status",
+                tick_count: core.tick_count,
+                active_leases: core.leases.len(),
+                expired_rollbacks: core.expired_rollbacks,
+                ring_len: samples.len(),
+                wake_bursts_count: core.wake_bursts.len(),
+                latest_sample: core.latest_sample.clone(),
+            })
+        }
+        "ring" => {
+            let all = DaemonCore.recent_samples(core)
+            let samples: Vec<prana.watch.WatchSample> = match json_u64(req, "limit") {
+                .Some(lim) if lim < all.len() => {
+                    let sliced: Vec<prana.watch.WatchSample> = []
+                    let i = all.len() - lim
+                    while i < all.len() {
+                        sliced.push(all[i].clone())
+                        i = i + 1u64
+                    }
+                    sliced
+                }
+                _ => all,
+            }
+            std.json.encode<RingResp>(RingResp {
+                ok: true,
+                cmd: "ring",
+                samples,
+                wake_bursts: core.wake_bursts.clone(),
+            })
+        }
+        "leases" => {
+            std.json.encode<LeasesResp>(LeasesResp {
+                ok: true,
+                cmd: "leases",
+                leases: core.leases.clone(),
+                expired_rollbacks: core.expired_rollbacks,
+            })
+        }
+        "lease_create" => {
+            let knob = match json_str(req, "knob") {
+                .Some(k) => k,
+                .None => return encode_err("lease_create", "missing required string field 'knob'"),
+            }
+            let value = match json_str(req, "value") {
+                .Some(v) => v,
+                .None => return encode_err("lease_create", "missing required string field 'value'"),
+            }
+            let ttl_ms = match json_u64(req, "ttl_ms") {
+                .Some(t) => t,
+                .None => return encode_err("lease_create", "missing required integer field 'ttl_ms'"),
+            }
+            let force = match json_bool(req, "force") {
+                .Some(b) => b,
+                .None => false,
+            }
+            let expect_previous = json_str(req, "expect_previous")
+            try {
+                let lease = create_lease(mut core, LeaseCreateReq {
+                    knob,
+                    value,
+                    ttl_ms,
+                    force,
+                    expect_previous,
+                })?
+                std.json.encode<LeaseCreateResp>(LeaseCreateResp {
+                    ok: true,
+                    cmd: "lease_create",
+                    lease,
+                })
+            } catch {
+                e => encode_err("lease_create", e.describe()),
+            }
+        }
+        "lease_revert" => {
+            let id = match json_u64(req, "id") {
+                .Some(v) => v,
+                .None => return encode_err("lease_revert", "missing required integer field 'id'"),
+            }
+            try {
+                let rollback = revert_lease(mut core, id)?
+                std.json.encode<LeaseRevertResp>(LeaseRevertResp {
+                    ok: true,
+                    cmd: "lease_revert",
+                    rollback,
+                })
+            } catch {
+                e => encode_err("lease_revert", e.describe()),
+            }
+        }
+        other => encode_err(other, "unknown command '$other'"),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pure-std Unix domain socket (`0600`) + Signals + Poll.wait_timers loop
+// -----------------------------------------------------------------------------
+
+fn close_net_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try {
+        std.sys.Net.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn close_signal_watcher_quiet(move watcher_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watcher_opt {
+        .Some(w) => {
+            let _ = try {
+                std.sys.Signals.close(move w)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        .None => {}
+    }
+}
+
+fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn remove_socket_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn has_newline(buf: std.bytes.Bytes) -> bool {
+    let v = buf.view_of()
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == 10u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn read_client_line(
+    fd: std.os.Fd,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let deadline = std.sys.Clock.now() + CLIENT_READ_TIMEOUT_NS
+    let req_buf = std.bytes.Bytes.new()
+
+    while req_buf.len() < MAX_DAEMON_REQ_BYTES {
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut req_buf, 4096u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => Option.None,
+                _ => return Option.None,
+            },
+        }
+        match got {
+            .Some(0u64) => break,
+            .Some(_) => {
+                if has_newline(req_buf) {
+                    break
+                }
+            }
+            .None => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    break
+                }
+                let rem = deadline - now
+                let cp_opt: Option<std.sys.Poller> = try {
+                    Option.Some(std.sys.Poll.open()?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                match cp_opt {
+                    .Some(cp_val) => {
+                        let cp = cp_val
+                        let reg_ok = try {
+                            std.sys.Poll.register_fd(
+                                mut cp,
+                                fd.borrow(),
+                                std.sys.Token { raw: CLIENT_TOKEN_RAW },
+                                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                            )?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if reg_ok {
+                            let evs: Vec<std.sys.PollEvent> = []
+                            let _ = try {
+                                let _ = std.sys.Poll.wait(mut cp, mut evs, Option.Some(rem))?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                        }
+                        close_poller_quiet(mut cp)
+                        if !reg_ok {
+                            break
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+    }
+
+    let v = req_buf.view_of()
+    if v.is_empty() {
+        return Option.None
+    }
+    let end = v.len()
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == 10u8 {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    if end > 0u64 && v[end - 1u64] == 13u8 {
+        end = end - 1u64
+    }
+    let line_buf = std.bytes.Bytes.with_capacity(end)
+    let k: u64 = 0u64
+    while k < end {
+        line_buf.push_byte(v[k])
+        k = k + 1u64
+    }
+    Option.Some(line_buf.into_str_lossy())
+}
+
+fn serve_client_fd(
+    move client: std.os.Fd,
+    mut core: DaemonCore,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    defer close_net_fd_quiet(move client)
+    let line = match read_client_line(client) {
+        .Some(l) => l,
+        .None => return,
+    }
+    let resp = handle_request_line(mut core, line)
+    let out = "$resp\n"
+    let _ = try {
+        std.sys.Net.send(client, std.bytes.of_str(out).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn listener_has_pending_conn(listener: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let lp_opt: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match lp_opt {
+        .Some(lp_val) => {
+            let lp = lp_val
+            let reg_ok = try {
+                std.sys.Poll.register_fd(
+                    mut lp,
+                    listener.borrow(),
+                    std.sys.Token { raw: LISTENER_TOKEN_RAW },
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                )?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let ready = false
+            if reg_ok {
+                let evs: Vec<std.sys.PollEvent> = []
+                let n = try {
+                    std.sys.Poll.wait(mut lp, mut evs, Option.Some(0u64))?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if n > 0u64 {
+                    for ev in evs {
+                        if ev.token.raw == LISTENER_TOKEN_RAW && ev.readable {
+                            ready = true
+                        }
+                    }
+                }
+            }
+            close_poller_quiet(mut lp)
+            ready
+        }
+        .None => false,
+    }
+}
+
+fn drain_accept_queue(
+    listener: std.os.Fd,
+    mut core: DaemonCore,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let accepted: u64 = 0u64
+    while accepted < 32u64 {
+        if !listener_has_pending_conn(listener) {
+            break
+        }
+        let client_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Unix.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match move client_opt {
+            .Some(c) => {
+                serve_client_fd(move c, mut core)
+                accepted = accepted + 1u64
+            }
+            .None => break,
+        }
+    }
+}
+
+fn rearm_lease_timer(mut timers: std.sys.TimerHeap, core: DaemonCore) {
+    timers.set(LEASE_TIMER_SLOT, DaemonCore.next_lease_expiry_ns(core))
+}
+
+/// Validates daemon configuration bounds before opening sockets or timers.
+pub fn validate_daemon_config(cfg: DaemonConfig) -> Option<str> {
+    if cfg.socket_path.trim().is_empty() {
+        return Option.Some("socket_path must not be empty")
+    }
+    if cfg.interval_ms < MIN_DAEMON_INTERVAL_MS || cfg.interval_ms > MAX_DAEMON_INTERVAL_MS {
+        return Option.Some("interval_ms=${cfg.interval_ms} out of bounds ($MIN_DAEMON_INTERVAL_MS..=$MAX_DAEMON_INTERVAL_MS)")
+    }
+    Option.None
+}
+
+/// Runs the bounded `Poll.wait_timers` event loop over an already-bound Unix listener socket,
+/// handling client JSON-line requests, periodic telemetry ticks, lease expiry rollbacks,
+/// and clean `SIGINT`/`SIGTERM` shutdown with socket file removal.
+pub fn serve_daemon_listener(
+    move listener: std.os.Fd,
+    cfg: DaemonConfig,
+    mut core: DaemonCore,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Unix, std.sys.Poll, std.sys.Net } {
+    defer remove_socket_quiet(cfg.socket_path)
+    defer close_net_fd_quiet(move listener)
+
+    let _ = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("prana daemon: failed to set nonblocking on $path")
+            return 1u8
+        }
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("prana daemon: poll open failed on $path")
+            return 1u8
+        }
+    }
+    defer close_poller_quiet(mut poller)
+
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: LISTENER_TOKEN_RAW },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("prana daemon: poll register listener failed on $path")
+            return 1u8
+        }
+    }
+
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    defer close_signal_watcher_quiet(move watcher_opt)
+
+    if watcher_opt is .Some(w) {
+        if std.sys.Signals.poll_fd(w) is .Some(sig_fd) {
+            let _ = try {
+                std.sys.Poll.register_fd(
+                    mut poller,
+                    sig_fd,
+                    std.sys.Token { raw: SIGNAL_TOKEN_RAW },
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                )?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+
+    let interval_ns = cfg.interval_ms * 1000000u64
+    let timers = std.sys.TimerHeap.new()
+    let next_tick_ns = std.sys.Clock.now() + interval_ns
+    timers.set(TICK_TIMER_SLOT, Option.Some(next_tick_ns))
+    rearm_lease_timer(mut timers, core)
+
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        if watcher_opt is .Some(w) {
+            let sig: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(w)?
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if sig.is_some() {
+                let _ = revert_all_leases(mut core)
+                return 0u8
+            }
+        }
+
+        drain_accept_queue(listener, mut core)
+        rearm_lease_timer(mut timers, core)
+
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait_timers(mut poller, mut timers, mut events, Option.Some(interval_ns))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+
+        let stop_signal = false
+        for ev in events {
+            if ev.token.raw == SIGNAL_TOKEN_RAW {
+                stop_signal = true
+            } else if ev.token.raw == LISTENER_TOKEN_RAW {
+                drain_accept_queue(listener, mut core)
+                rearm_lease_timer(mut timers, core)
+            }
+        }
+
+        if stop_signal {
+            let _ = revert_all_leases(mut core)
+            return 0u8
+        }
+
+        if timers.take_fired(LEASE_TIMER_SLOT) {
+            let _ = expire_due_leases(mut core)
+            rearm_lease_timer(mut timers, core)
+        }
+
+        if timers.take_fired(TICK_TIMER_SLOT) {
+            let _ = DaemonCore.tick(mut core)
+            rearm_lease_timer(mut timers, core)
+            if cfg.max_ticks > 0u64 && core.tick_count >= cfg.max_ticks {
+                // Drain any final queued clients before clean bounded exit.
+                drain_accept_queue(listener, mut core)
+                return 0u8
+            }
+            let now_after = std.sys.Clock.now()
+            let candidate = next_tick_ns + interval_ns
+            next_tick_ns = if candidate > now_after { candidate } else { now_after + interval_ns }
+            timers.set(TICK_TIMER_SLOT, Option.Some(next_tick_ns))
+        }
+    }
+    0u8
+}
+
+/// Injectable daemon entrypoint allowing tests to supply `Signals.Test` or custom layers.
+pub fn run_daemon_with(
+    cfg: DaemonConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Unix, std.sys.Poll, std.sys.Net } {
+    if validate_daemon_config(cfg) is .Some(msg) {
+        std.sys.Stdio.eprintln("prana daemon: $msg")
+        return 2u8
+    }
+
+    let listener = try {
+        std.sys.Unix.listen_with_mode(cfg.socket_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("prana daemon: failed to bind 0600 Unix socket at $path")
+            return 1u8
+        }
+    }
+
+    let core = DaemonCore.new(cfg)
+    serve_daemon_listener(move listener, cfg, mut core)
+}
+
+/// Runs the user hardware daemon listening on a `0600` Unix domain socket until `SIGINT`/`SIGTERM`
+/// or `cfg.max_ticks` completes, cleaning up the socket file on exit.
+pub fn run_daemon(
+    cfg: DaemonConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Poll, std.sys.Net } {
+    provide { std.sys.Signals.Live } {
+        run_daemon_with(cfg)
+    }
+}

@@ -1,0 +1,1385 @@
+namespace prana.mcp
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const MAX_JSONRPC_LINE_BYTES: u64 = 1048576u64 // 1 MiB
+pub const ERR_PARSE: i64 = -32700i64
+pub const ERR_INVALID_REQUEST: i64 = -32600i64
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601i64
+pub const ERR_INVALID_PARAMS: i64 = -32602i64
+pub const ERR_WRITE_DISABLED: i64 = -32001i64
+pub const ERR_TOOL_FAILED: i64 = -32002i64
+
+/// Configuration for the stdio MCP JSON-RPC 2.0 server.
+@derive(std.Eq, std.Show, std.Json)
+pub struct McpConfig {
+    sysroot: str,
+    allow_write: bool = false,
+    assets_dir: str = "",
+    config_dir: str = "",
+}
+
+/// Structured non-executing approval plan returned whenever a Tier-2 mutation is requested.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ApprovalPlan {
+    tier: u8,
+    action: str,
+    target: str,
+    command: str,
+    requires_human_approval: bool,
+    executed: bool,
+    reason: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct JsonRpcErrorObj {
+    code: i64,
+    message: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct McpServerInfo {
+    name: str,
+    version: str,
+}
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+struct McpToolCaps {
+    listChanged: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+struct McpCapabilities {
+    tools: McpToolCaps,
+}
+
+/// Request payload for statically capability-isolated read-only MCP tool dispatch.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RoToolReq {
+    tool_name: str,
+    sysroot: str,
+    assets_dir: str = "",
+    config_dir: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct McpInitializeResult {
+    protocolVersion: str,
+    capabilities: McpCapabilities,
+    serverInfo: McpServerInfo,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct McpToolDef {
+    name: str,
+    description: str,
+    inputSchema: std.json.Value,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct McpToolListResult {
+    tools: Vec<McpToolDef>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct McpTextContent {
+    r#type: str,
+    text: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct McpToolCallResult {
+    content: Vec<McpTextContent>,
+    isError: bool,
+}
+
+// -----------------------------------------------------------------------------
+// Static capability isolation: MemFs snapshot hydrated strictly via `SysfsRead`
+// -----------------------------------------------------------------------------
+
+struct SnapFile {
+    path: str,
+    data: Vec<u8>,
+}
+
+struct SnapLink {
+    path: str,
+    target: str,
+}
+
+struct MemSnapshot {
+    files: Vec<SnapFile>,
+    links: Vec<SnapLink>,
+    dirs: Vec<str>,
+    denied: Vec<str>,
+    skipped: u64,
+}
+
+fn empty_snapshot() -> MemSnapshot {
+    MemSnapshot {
+        files: [],
+        links: [],
+        dirs: [],
+        denied: [],
+        skipped: 0u64,
+    }
+}
+
+fn join_root(root: str, rel: str) -> str {
+    let base = if root.is_empty() { "/" } else { root }
+    std.path.join_in(std.path.PathFlavor.Posix, base, rel)
+}
+
+fn join_posix(a: str, b: str) -> str {
+    std.path.join_in(std.path.PathFlavor.Posix, a, b)
+}
+
+fn snap_file_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead } {
+    try {
+        let data = prana.sysfs.SysfsRead.read_bytes(path)?
+        snap.files.push(SnapFile { path: path.clone(), data })
+    } catch {
+        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
+            snap.denied.push(p)
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => {
+            snap.skipped = snap.skipped + 1u64
+        }
+    }
+}
+
+fn snap_link_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead } {
+    try {
+        let target = prana.sysfs.SysfsRead.read_link(path)?
+        snap.links.push(SnapLink { path: path.clone(), target })
+    } catch {
+        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
+            snap.denied.push(p)
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => {
+            snap.skipped = snap.skipped + 1u64
+        }
+    }
+}
+
+fn snap_dir_exists_ro(mut snap: MemSnapshot, dir: str) needs { prana.sysfs.SysfsRead } {
+    try {
+        if prana.sysfs.SysfsRead.exists(dir)? {
+            snap.dirs.push(dir.clone())
+        }
+    } catch {
+        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
+            snap.denied.push(p)
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => {
+            snap.skipped = snap.skipped + 1u64
+        }
+    }
+}
+
+fn snap_list_ro(mut snap: MemSnapshot, dir: str) -> Vec<std.sys.DirEntry> needs { prana.sysfs.SysfsRead } {
+    try {
+        let entries = prana.sysfs.SysfsRead.list_dir(dir)?
+        snap.dirs.push(dir.clone())
+        entries
+    } catch {
+        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
+            snap.denied.push(p)
+            []
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => [],
+    }
+}
+
+fn snap_named_files_ro(mut snap: MemSnapshot, dir: str, names: Vec<str>) needs { prana.sysfs.SysfsRead } {
+    for n in names {
+        snap_file_ro(mut snap, join_posix(dir, n))
+    }
+}
+
+fn hydrate_dmi_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+    let dir = join_root(root, "sys/class/dmi/id")
+    snap_named_files_ro(mut snap, dir, [
+        "sys_vendor",
+        "product_name",
+        "product_family",
+        "board_name",
+        "bios_version",
+        "bios_date",
+        "ec_firmware_release",
+    ])
+}
+
+fn hydrate_edid_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+    let drm_dir = join_root(root, "sys/class/drm")
+    let entries = snap_list_ro(mut snap, drm_dir)
+    for e in entries {
+        if e.name.starts_with("card") && std.text.contains(e.name, "-") {
+            let cdir = join_posix(drm_dir, e.name)
+            snap.dirs.push(cdir.clone())
+            snap_file_ro(mut snap, join_posix(cdir, "status"))
+            snap_file_ro(mut snap, join_posix(cdir, "edid"))
+        }
+    }
+}
+
+fn hydrate_omarchy_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+    snap_file_ro(mut snap, join_root(root, "var/lib/omarchy/sleep-history.tsv"))
+    snap_file_ro(mut snap, join_root(root, "var/lib/power-profiles-daemon/state.ini"))
+    snap_file_ro(mut snap, join_root(root, "sys/class/power_supply/ADP0/online"))
+    snap_file_ro(mut snap, join_root(root, "sys/firmware/acpi/platform_profile"))
+    snap_file_ro(mut snap, join_root(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
+    snap_file_ro(mut snap, join_root(root, "sys/module/pcie_aspm/parameters/policy"))
+    snap_file_ro(mut snap, join_root(root, "sys/class/nvme/nvme0/power/control"))
+    snap_file_ro(mut snap, join_root(root, "sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us"))
+    snap_dir_exists_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:00:15.2"))
+    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:00:15.2/power/control"))
+    snap_dir_exists_ro(mut snap, join_root(root, "sys/block/zram0"))
+    snap_file_ro(mut snap, join_root(root, "sys/block/zram0/comp_algorithm"))
+    snap_file_ro(mut snap, join_root(root, "sys/block/zram0/disksize"))
+    snap_file_ro(mut snap, join_root(root, "sys/module/usbcore/parameters/autosuspend"))
+}
+
+fn hydrate_thermal_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+    let hwmon_dir = join_root(root, "sys/class/hwmon")
+    for e in snap_list_ro(mut snap, hwmon_dir) {
+        if !e.name.starts_with("hwmon") {
+            continue
+        }
+        let dir = join_posix(hwmon_dir, e.name)
+        for f in snap_list_ro(mut snap, dir) {
+            if f.name == "name"
+                || (f.name.starts_with("temp") && (f.name.ends_with("_input") || f.name.ends_with("_label")))
+                || (f.name.starts_with("fan") && f.name.ends_with("_input"))
+            {
+                snap_file_ro(mut snap, join_posix(dir, f.name))
+            }
+        }
+    }
+    let tz_dir = join_root(root, "sys/class/thermal")
+    for e in snap_list_ro(mut snap, tz_dir) {
+        if e.name.starts_with("thermal_zone") {
+            let dir = join_posix(tz_dir, e.name)
+            snap.dirs.push(dir.clone())
+            snap_file_ro(mut snap, join_posix(dir, "type"))
+            snap_file_ro(mut snap, join_posix(dir, "temp"))
+        }
+    }
+    let cap_dir = join_root(root, "sys/class/powercap")
+    for e in snap_list_ro(mut snap, cap_dir) {
+        if e.name.starts_with("intel-rapl") {
+            let dir = join_posix(cap_dir, e.name)
+            snap.dirs.push(dir.clone())
+            snap_named_files_ro(mut snap, dir, [
+                "name",
+                "enabled",
+                "energy_uj",
+                "max_energy_range_uj",
+                "constraint_0_power_limit_uw",
+                "constraint_0_max_power_uw",
+                "constraint_0_time_window_us",
+                "constraint_1_power_limit_uw",
+                "constraint_1_time_window_us",
+                "constraint_2_power_limit_uw",
+                "constraint_2_time_window_us",
+            ])
+        }
+    }
+    let pstate = join_root(root, "sys/devices/system/cpu/intel_pstate")
+    snap_named_files_ro(mut snap, pstate, ["max_perf_pct", "min_perf_pct", "no_turbo"])
+    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius"))
+
+    let drm_dir = join_root(root, "sys/class/drm")
+    for c in snap_list_ro(mut snap, drm_dir) {
+        if c.name.starts_with("card") && !std.text.contains(c.name, "-") {
+            let gt_root = join_posix(join_posix(drm_dir, c.name), "gt")
+            for g in snap_list_ro(mut snap, gt_root) {
+                if g.name.starts_with("gt") {
+                    let gdir = join_posix(gt_root, g.name)
+                    snap.dirs.push(gdir.clone())
+                    snap_named_files_ro(mut snap, gdir, [
+                        "slpc_power_profile",
+                        "rc6_residency_ms",
+                        "throttle_reason_pl1",
+                        "throttle_reason_pl2",
+                        "throttle_reason_pl4",
+                        "throttle_reason_prochot",
+                        "throttle_reason_ratl",
+                        "throttle_reason_status",
+                        "throttle_reason_thermal",
+                        "throttle_reason_vr_tdc",
+                        "throttle_reason_vr_thermalert",
+                    ])
+                }
+            }
+        }
+    }
+    snap_file_ro(mut snap, join_root(root, "sys/devices/cpu_core/cpus"))
+    snap_file_ro(mut snap, join_root(root, "sys/devices/cpu_atom/cpus"))
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn hydrate_gpu_clients_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/runtime_status"))
+    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/control"))
+    snap_link_ro(mut snap, join_root(root, "dev/dri/by-path/pci-0000:01:00.0-card"))
+    snap_link_ro(mut snap, join_root(root, "dev/dri/by-path/pci-0000:01:00.0-render"))
+
+    let proc_dir = join_root(root, "proc")
+    for pe in snap_list_ro(mut snap, proc_dir) {
+        if !is_ascii_digits(pe.name) {
+            continue
+        }
+        let pid_dir = join_posix(proc_dir, pe.name)
+        let fd_dir = join_posix(pid_dir, "fd")
+        snap.dirs.push(pid_dir.clone())
+        let fds = snap_list_ro(mut snap, fd_dir)
+        let saw_entry = false
+        for fe in fds {
+            saw_entry = true
+            snap_link_ro(mut snap, join_posix(fd_dir, fe.name))
+        }
+        if saw_entry {
+            snap_file_ro(mut snap, join_posix(pid_dir, "comm"))
+            snap_file_ro(mut snap, join_posix(pid_dir, "cmdline"))
+        }
+    }
+}
+
+fn hydrate_ctl_status_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+    hydrate_dmi_ro(mut snap, root)
+    let ideapad = join_root(root, "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00")
+    snap_named_files_ro(mut snap, ideapad, [
+        "conservation_mode",
+        "camera_power",
+        "fn_lock",
+        "usb_charging",
+        "fan_mode",
+    ])
+    snap_file_ro(mut snap, join_root(root, "sys/class/power_supply/BAT0/charge_types"))
+    snap_file_ro(mut snap, join_root(root, "sys/firmware/acpi/platform_profile"))
+    snap_file_ro(mut snap, join_root(root, "sys/firmware/acpi/platform_profile_choices"))
+    snap_file_ro(mut snap, join_root(root, "sys/class/leds/platform::kbd_backlight/brightness"))
+    snap_file_ro(mut snap, join_root(root, "sys/class/leds/platform::kbd_backlight/max_brightness"))
+
+    let cpu_dir = join_root(root, "sys/devices/system/cpu")
+    snap_file_ro(mut snap, join_posix(cpu_dir, "cpu0/cpufreq/energy_performance_available_preferences"))
+    for e in snap_list_ro(mut snap, cpu_dir) {
+        if e.name.starts_with("cpu") && e.name.len() > 3u64 {
+            let suffix = e.name[3u64..e.name.len()]
+            if is_ascii_digits(suffix) {
+                let cdir = join_posix(join_posix(cpu_dir, e.name), "cpufreq")
+                snap_file_ro(mut snap, join_posix(cdir, "energy_performance_preference"))
+            }
+        }
+    }
+}
+
+fn hydrate_audio_status_ro(
+    mut snap: MemSnapshot,
+    sysroot: str,
+    assets_dir: str,
+    config_dir: str,
+) needs { prana.sysfs.SysfsRead } {
+    if !assets_dir.is_empty() {
+        snap_named_files_ro(mut snap, assets_dir, [
+            prana.audio.MUSIC_CONF,
+            prana.audio.MUSIC_IRS,
+            prana.audio.DYNAMIC_CONF,
+            prana.audio.DYNAMIC_IRS,
+            prana.audio.NO_SUSPEND_CONF,
+        ])
+    }
+    if !config_dir.is_empty() {
+        let pw_dir = join_posix(config_dir, "pipewire/pipewire.conf.d")
+        snap_named_files_ro(mut snap, pw_dir, [prana.audio.MUSIC_CONF, prana.audio.DYNAMIC_CONF])
+        snap_link_ro(mut snap, join_posix(pw_dir, prana.audio.MUSIC_CONF))
+        snap_link_ro(mut snap, join_posix(pw_dir, prana.audio.DYNAMIC_CONF))
+        let wp_dir = join_posix(config_dir, "wireplumber/wireplumber.conf.d")
+        snap_file_ro(mut snap, join_posix(wp_dir, prana.audio.NO_SUSPEND_CONF))
+        snap_link_ro(mut snap, join_posix(wp_dir, prana.audio.NO_SUSPEND_CONF))
+        let unit_dir = join_posix(config_dir, "systemd/user")
+        snap_named_files_ro(mut snap, unit_dir, [
+            prana.audio.PRANA_FILTER_UNIT,
+            prana.audio.OMARCHY_FILTER_UNIT,
+        ])
+    }
+    snap_file_ro(mut snap, join_root(sysroot, "usr/local/bin/2pa-byps.sh"))
+}
+
+fn hydrate_doctor_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+    hydrate_dmi_ro(mut snap, root)
+    hydrate_ctl_status_ro(mut snap, root)
+    hydrate_thermal_ro(mut snap, root)
+    hydrate_omarchy_ro(mut snap, root)
+    hydrate_edid_ro(mut snap, root)
+
+    // ESRT
+    let esrt_dir = join_root(root, "sys/firmware/efi/esrt")
+    snap_named_files_ro(mut snap, esrt_dir, [
+        "fw_resource_count",
+        "fw_resource_count_max",
+        "fw_resource_version",
+    ])
+    let esrt_entries = join_posix(esrt_dir, "entries")
+    for e in snap_list_ro(mut snap, esrt_entries) {
+        let edir = join_posix(esrt_entries, e.name)
+        snap.dirs.push(edir.clone())
+        snap_named_files_ro(mut snap, edir, [
+            "fw_class",
+            "fw_type",
+            "fw_version",
+            "lowest_supported_fw_version",
+            "capsule_flags",
+            "last_attempt_version",
+            "last_attempt_status",
+        ])
+    }
+
+    // Power supply
+    let ps_dir = join_root(root, "sys/class/power_supply")
+    for e in snap_list_ro(mut snap, ps_dir) {
+        let pdir = join_posix(ps_dir, e.name)
+        snap.dirs.push(pdir.clone())
+        snap_named_files_ro(mut snap, pdir, [
+            "type",
+            "online",
+            "present",
+            "status",
+            "capacity",
+            "power_now",
+            "energy_now",
+            "energy_full",
+            "energy_full_design",
+            "cycle_count",
+            "charge_types",
+            "voltage_now",
+            "current_now",
+        ])
+    }
+    let cpu0_dir = join_root(root, "sys/devices/system/cpu/cpu0/cpufreq")
+    snap_named_files_ro(mut snap, cpu0_dir, [
+        "scaling_driver",
+        "scaling_governor",
+        "energy_performance_preference",
+        "energy_performance_available_preferences",
+    ])
+
+    // PCI devices (GPU, audio, discovery)
+    let pci_dir = join_root(root, "sys/bus/pci/devices")
+    for e in snap_list_ro(mut snap, pci_dir) {
+        let ddir = join_posix(pci_dir, e.name)
+        snap.dirs.push(ddir.clone())
+        snap_named_files_ro(mut snap, ddir, ["vendor", "device", "class"])
+        snap_link_ro(mut snap, join_posix(ddir, "driver"))
+        let pdir = join_posix(ddir, "power")
+        snap_named_files_ro(mut snap, pdir, [
+            "control",
+            "runtime_status",
+            "runtime_active_time",
+            "runtime_suspended_time",
+        ])
+    }
+    snap_file_ro(mut snap, join_root(root, "proc/driver/nvidia/params"))
+    snap_file_ro(mut snap, join_root(root, "proc/driver/nvidia/gpus/0000:01:00.0/power"))
+    snap_file_ro(mut snap, join_root(root, "proc/driver/nvidia/gpus/0000:01:00.0/information"))
+
+    // Audio & Sleep & Efivars
+    snap_file_ro(mut snap, join_root(root, "proc/asound/cards"))
+    snap_file_ro(mut snap, join_root(root, "sys/bus/acpi/devices/TIAS2781:00/status"))
+    snap_dir_exists_ro(mut snap, join_root(root, "sys/bus/i2c/devices/i2c-TIAS2781:00"))
+    snap_link_ro(mut snap, join_root(root, "sys/bus/i2c/devices/i2c-TIAS2781:00/driver"))
+    snap_file_ro(mut snap, join_root(root, "usr/local/bin/2pa-byps.sh"))
+    snap_file_ro(mut snap, join_root(root, "sys/power/mem_sleep"))
+    let ss_dir = join_root(root, "sys/power/suspend_stats")
+    snap_named_files_ro(mut snap, ss_dir, [
+        "success",
+        "fail",
+        "last_failed_errno",
+        "last_failed_dev",
+        "last_failed_step",
+    ])
+    snap_dir_exists_ro(mut snap, join_root(root, "sys/kernel/debug/pmc_core"))
+    snap_file_ro(mut snap, join_root(root, "proc/acpi/wakeup"))
+    snap_file_ro(mut snap, join_root(root, "sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us"))
+    snap_file_ro(mut snap, join_root(root, "sys/devices/system/cpu/cpuidle/low_power_idle_cpu_residency_us"))
+
+    let efi_dir = join_root(root, "sys/firmware/efi/efivars")
+    for e in snap_list_ro(mut snap, efi_dir) {
+        if e.name.starts_with("OsIndications")
+            || e.name.starts_with("Capsule")
+            || e.name.starts_with("CALI_DATA")
+        {
+            snap_file_ro(mut snap, join_posix(efi_dir, e.name))
+        }
+    }
+}
+
+/// Overlay on `std.sys.MemFs` that reproduces `NeedsRoot` denials from the read-only snapshot
+/// and unconditionally refuses all `WriteOnly` / mutating open attempts.
+layer ReadOnlySnapshotOverlay(denied: Vec<str>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if denied.contains(path) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read(path)?
+    }
+
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if denied.contains(path) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_text(path)?
+    }
+
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if denied.contains(dir) {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        if denied.contains(path) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_link(path)?
+    }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        if denied.contains(path) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+
+    ..
+}
+
+fn populate_memfs_from_snapshot(snap: MemSnapshot) needs { std.sys.Fs } {
+    for d in snap.dirs {
+        let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    for f in snap.files {
+        let parent: Option<str> = try {
+            Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, f.path)?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if parent is .Some(p) {
+            if !p.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(p)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        let _ = try { std.sys.Fs.write(f.path, f.data)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    for l in snap.links {
+        let parent: Option<str> = try {
+            Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, l.path)?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if parent is .Some(p) {
+            if !p.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(p)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        let _ = try { std.sys.Fs.symlink(l.target, l.path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn run_tool_in_ro_overlay(
+    req: RoToolReq,
+    base: str,
+    snap: MemSnapshot,
+    denied: Vec<str>,
+) -> Result<str, str> needs { std.sys.Fs } {
+    populate_memfs_from_snapshot(snap)
+    provide { ReadOnlySnapshotOverlay(denied) } {
+        match req.tool_name {
+            "prana_edid" => {
+                let report = prana.hw.edid.probe_connectors_at(base)
+                Result.Ok(std.json.encode<Vec<prana.hw.edid.ConnectorEdid>>(report))
+            }
+            "prana_omarchy" => {
+                let report = prana.hw.omarchy.probe_at(base)
+                Result.Ok(std.json.encode<prana.hw.omarchy.OmarchyReport>(report))
+            }
+            "prana_thermal" => {
+                let report = prana.hw.thermal.probe_at(base)
+                Result.Ok(std.json.encode<prana.hw.thermal.ThermalReport>(report))
+            }
+            "prana_gpu_clients" => {
+                let report = prana.hw.gpu_clients.probe_at(base)
+                Result.Ok(std.json.encode<prana.hw.gpu_clients.GpuClientsReport>(report))
+            }
+            "prana_ctl_status" => {
+                let report = prana.ctl.probe_status_at(base)
+                Result.Ok(std.json.encode<prana.ctl.CtlStatusReport>(report))
+            }
+            "prana_audio_status" => {
+                let report = prana.audio.probe_status(prana.audio.AudioStatusReq {
+                    assets_dir: req.assets_dir.clone(),
+                    config_dir: req.config_dir.clone(),
+                    sysroot: base.clone(),
+                })
+                Result.Ok(std.json.encode<prana.audio.AudioStatusReport>(report))
+            }
+            "prana_doctor" => {
+                let report = prana.doctor.probe_at(base)
+                Result.Ok(std.json.encode<prana.doctor.DoctorReport>(report))
+            }
+            other => Result.Err("unknown read-only tool '$other'"),
+        }
+    }
+}
+
+/// Statically capability-isolated read-only MCP tool dispatcher.
+/// Because this function requires ONLY `prana.sysfs.SysfsRead` (never `std.sys.Fs`,
+/// `prana.sysfs.SysfsWrite`, `std.sys.Process`, or `std.sys.Env`), it is compile-time
+/// impossible for any read-only MCP tool to mutate `/sys` or `/boot`.
+pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.SysfsRead } {
+    let base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
+    if req.tool_name == "prana_tables" {
+        let report = prana.hw.tables.probe_at_ro(base)
+        return Result.Ok(std.json.encode<prana.hw.tables.TablesReport>(report))
+    }
+    let snap = empty_snapshot()
+    match req.tool_name {
+        "prana_edid" => hydrate_edid_ro(mut snap, base),
+        "prana_omarchy" => hydrate_omarchy_ro(mut snap, base),
+        "prana_thermal" => hydrate_thermal_ro(mut snap, base),
+        "prana_gpu_clients" => hydrate_gpu_clients_ro(mut snap, base),
+        "prana_ctl_status" => hydrate_ctl_status_ro(mut snap, base),
+        "prana_audio_status" => hydrate_audio_status_ro(mut snap, base, req.assets_dir, req.config_dir),
+        "prana_doctor" => hydrate_doctor_ro(mut snap, base),
+        other => return Result.Err("unknown read-only tool '$other'"),
+    }
+    let denied = snap.denied.clone()
+    provide { std.sys.MemFs } {
+        run_tool_in_ro_overlay(req, base, snap, denied)
+    }
+}
+
+/// Returns `true` when `tool_name` is one of the 8 strictly read-only MCP tools.
+pub fn is_ro_tool(tool_name: str) -> bool {
+    match tool_name {
+        "prana_doctor"
+        | "prana_ctl_status"
+        | "prana_audio_status"
+        | "prana_gpu_clients"
+        | "prana_thermal"
+        | "prana_omarchy"
+        | "prana_edid"
+        | "prana_tables" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `tool_name` is one of the opt-in Tier-1 write tools.
+pub fn is_write_tool(tool_name: str) -> bool {
+    tool_name == "prana_ctl_set" || tool_name == "prana_audio_set"
+}
+
+fn is_tier2_target(knob: str) -> bool {
+    match knob {
+        "fw_stage"
+        | "fw_unstage"
+        | "fw_flash"
+        | "capsule"
+        | "efivars"
+        | "esp"
+        | "bios"
+        | "udev_rules"
+        | "auto_power_rules"
+        | "bootloader"
+        | "grub"
+        | "systemd_boot"
+        | "kernel_params" => true,
+        _ => false,
+    }
+}
+
+fn build_tier2_plan(knob: str, value: str) -> ApprovalPlan {
+    let cmd = match knob {
+        "fw_stage" => "sudo prana fw stage $value --apply",
+        "fw_unstage" => "sudo prana fw unstage --apply",
+        "udev_rules" => "prana ctl udev-rules | sudo tee /etc/udev/rules.d/90-prana-yoga-83dn.rules",
+        "auto_power_rules" => "prana ctl auto-power-rules | sudo tee /etc/udev/rules.d/91-prana-auto-power.rules",
+        other => "human review required before mutating Tier-2 target '$other' (value='$value')",
+    }
+    ApprovalPlan {
+        tier: 2u8,
+        action: knob.clone(),
+        target: value.clone(),
+        command: cmd,
+        requires_human_approval: true,
+        executed: false,
+        reason: "Tier-2 system/firmware mutations are never executed autonomously by MCP; review and execute manually",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// JSON helpers & tool catalog
+// -----------------------------------------------------------------------------
+
+fn parse_schema(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+fn build_tool_list(allow_write: bool) -> McpToolListResult {
+    let empty_schema = parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")
+    let tools: Vec<McpToolDef> = [
+        McpToolDef {
+            name: "prana_doctor",
+            description: "Run read-only hardware diagnostics across DMI, ESRT, power, GPU, audio, sleep, efivars, thermal, Omarchy, and EDID",
+            inputSchema: empty_schema.clone(),
+        },
+        McpToolDef {
+            name: "prana_ctl_status",
+            description: "Inspect read-only hardware control values (conservation_mode, charge_type, camera_power, fn_lock, usb_charging, platform_profile, cpu_epp, kbd_backlight)",
+            inputSchema: empty_schema.clone(),
+        },
+        McpToolDef {
+            name: "prana_audio_status",
+            description: "Inspect read-only Lenovo Dolby PipeWire speaker profile status and quad-amp readiness",
+            inputSchema: empty_schema.clone(),
+        },
+        McpToolDef {
+            name: "prana_gpu_clients",
+            description: "List read-only processes holding open file descriptors on discrete GPU DRM or NVIDIA nodes",
+            inputSchema: empty_schema.clone(),
+        },
+        McpToolDef {
+            name: "prana_thermal",
+            description: "Inspect read-only CPU/skin/NVMe temperatures, dual-RAPL limits, thermald clamp state, i915 GT throttling, and hybrid CPU topology",
+            inputSchema: empty_schema.clone(),
+        },
+        McpToolDef {
+            name: "prana_omarchy",
+            description: "Inspect read-only Omarchy sleep history, power-profiles-daemon drift, PCIe ASPM, NVMe PM, zram0, and USB autosuspend",
+            inputSchema: empty_schema.clone(),
+        },
+        McpToolDef {
+            name: "prana_edid",
+            description: "Inspect read-only connected DRM connector EDID/CEA-861 display metadata",
+            inputSchema: empty_schema.clone(),
+        },
+        McpToolDef {
+            name: "prana_tables",
+            description: "Inspect read-only SMBIOS (Type 0/1/4/17, serial/UUID omitted) and ACPI (FADT S0ix bit 21, BGRT) firmware tables",
+            inputSchema: empty_schema,
+        },
+    ]
+
+    if allow_write {
+        let ctl_set_schema = parse_schema(
+            "{\"type\":\"object\",\"properties\":{\"knob\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\",\"default\":true},\"force\":{\"type\":\"boolean\",\"default\":false},\"expect_previous\":{\"type\":\"string\"}},\"required\":[\"knob\",\"value\"]}"
+        )
+        let audio_set_schema = parse_schema(
+            "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"music\",\"dynamic\"]},\"dry_run\":{\"type\":\"boolean\",\"default\":true},\"no_restart\":{\"type\":\"boolean\",\"default\":false},\"expect_previous\":{\"type\":\"string\"}},\"required\":[\"mode\"]}"
+        )
+        tools.push(McpToolDef {
+            name: "prana_ctl_set",
+            description: "Apply or dry-run a Tier-1 hardware control change (defaults to dry_run=true, supports expect_previous; Tier-2 targets return an ApprovalPlan without executing)",
+            inputSchema: ctl_set_schema,
+        })
+        tools.push(McpToolDef {
+            name: "prana_audio_set",
+            description: "Switch or dry-run the active Lenovo Dolby PipeWire speaker profile (defaults to dry_run=true, supports expect_previous)",
+            inputSchema: audio_set_schema,
+        })
+    }
+
+    McpToolListResult { tools }
+}
+
+fn json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(obj.get(key)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+}
+
+fn json_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match json_get_opt(obj, key) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+}
+
+fn json_bool_field(obj: std.json.Value, key: str) -> Option<bool> {
+    match json_get_opt(obj, key) {
+        .Some(v) => v.as_bool(),
+        .None => Option.None,
+    }
+}
+
+fn json_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
+    match json_get_opt(obj, key) {
+        .Some(v) => v.as_u64(),
+        .None => Option.None,
+    }
+}
+
+fn resolve_assets_dir(cfg: McpConfig, arg_override: Option<str>) -> str needs { std.sys.Env } {
+    if arg_override is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let cfg_t = cfg.assets_dir.trim()
+    if !cfg_t.is_empty() {
+        return cfg_t
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return join_posix(xt, "prana/audio")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return join_posix(ht, ".local/share/prana/audio")
+        }
+    }
+    ""
+}
+
+fn resolve_config_dir(cfg: McpConfig, arg_override: Option<str>) -> str needs { std.sys.Env } {
+    if arg_override is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let cfg_t = cfg.config_dir.trim()
+    if !cfg_t.is_empty() {
+        return cfg_t
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return xt
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return join_posix(ht, ".config")
+        }
+    }
+    ""
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn parse_bool_val(raw: str) -> Option<bool> {
+    match ascii_lower(raw.trim()) {
+        "on" | "1" | "true" => Option.Some(true),
+        "off" | "0" | "false" => Option.Some(false),
+        _ => Option.None,
+    }
+}
+
+fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> needs { std.sys.Fs } {
+    let knob = match json_str_field(args, "knob") {
+        .Some(k) => k.trim(),
+        .None => return Result.Err("missing required string parameter 'knob'"),
+    }
+    let value = match json_str_field(args, "value") {
+        .Some(v) => v.trim(),
+        .None => return Result.Err("missing required string parameter 'value'"),
+    }
+    let tier_arg = json_u64_field(args, "tier")
+    if is_tier2_target(knob) || tier_arg == Option.Some(2u64) {
+        let plan = build_tier2_plan(knob, value)
+        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
+    }
+
+    let dry_run = match json_bool_field(args, "dry_run") {
+        .Some(b) => b,
+        .None => true,
+    }
+    let force = match json_bool_field(args, "force") {
+        .Some(b) => b,
+        .None => false,
+    }
+    let expect_previous = json_str_field(args, "expect_previous")
+    let root = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
+
+    if knob == "preset" {
+        let rep = try {
+            prana.ctl.set_preset_checked(prana.ctl.StrCtlReq {
+                root,
+                value,
+                dry_run,
+                force,
+                expect_previous,
+            })?
+        } catch {
+            e => return Result.Err(e.describe()),
+        }
+        return Result.Ok(std.json.encode<prana.ctl.PresetActionReport>(rep))
+    }
+
+    let action = try {
+        match knob {
+            "conservation_mode" | "conservation" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                }
+                prana.ctl.set_conservation_checked(prana.ctl.BoolCtlReq {
+                    root,
+                    value: b,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            "camera_power" | "camera" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                }
+                prana.ctl.set_camera_checked(prana.ctl.BoolCtlReq {
+                    root,
+                    value: b,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            "fn_lock" | "fn-lock" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                }
+                prana.ctl.set_fn_lock_checked(prana.ctl.BoolCtlReq {
+                    root,
+                    value: b,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            "usb_charging" | "usb-charging" => {
+                let b = match parse_bool_val(value) {
+                    .Some(v) => v,
+                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                }
+                prana.ctl.set_usb_charging_checked(prana.ctl.BoolCtlReq {
+                    root,
+                    value: b,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            "platform_profile" | "profile" => {
+                prana.ctl.set_profile_checked(prana.ctl.StrCtlReq {
+                    root,
+                    value,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            "cpu_epp" | "epp" => {
+                prana.ctl.set_epp_checked(prana.ctl.StrCtlReq {
+                    root,
+                    value,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            "charge_type" | "charge-type" => {
+                prana.ctl.set_charge_type_checked(prana.ctl.StrCtlReq {
+                    root,
+                    value,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            "kbd_backlight" | "kbd" => {
+                let level = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        return Result.Err("invalid integer '$value' for kbd_backlight")
+                    }
+                }
+                prana.ctl.set_kbd_backlight_checked(prana.ctl.U64CtlReq {
+                    root,
+                    value: level,
+                    dry_run,
+                    force,
+                    expect_previous,
+                })?
+            }
+            other => return Result.Err("unsupported knob '$other'"),
+        }
+    } catch {
+        e => return Result.Err(e.describe()),
+    }
+    Result.Ok(std.json.encode<prana.ctl.CtlActionReport>(action))
+}
+
+fn dispatch_audio_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mode = match json_str_field(args, "mode") {
+        .Some(m) => m.trim(),
+        .None => return Result.Err("missing required string parameter 'mode'"),
+    }
+    let dry_run = match json_bool_field(args, "dry_run") {
+        .Some(b) => b,
+        .None => true,
+    }
+    let no_restart = match json_bool_field(args, "no_restart") {
+        .Some(b) => b,
+        .None => false,
+    }
+    let assets_dir = resolve_assets_dir(cfg, json_str_field(args, "assets_dir"))
+    let config_dir = resolve_config_dir(cfg, json_str_field(args, "config_dir"))
+    if assets_dir.is_empty() || config_dir.is_empty() {
+        return Result.Err("assets_dir and config_dir could not be resolved from config or XDG/HOME env")
+    }
+
+    if json_str_field(args, "expect_previous") is .Some(exp_raw) {
+        let exp = exp_raw.trim()
+        let st = prana.audio.probe_status(prana.audio.AudioStatusReq {
+            assets_dir: assets_dir.clone(),
+            config_dir: config_dir.clone(),
+            sysroot: cfg.sysroot.clone(),
+        })
+        let actual = match st.active_mode {
+            .Some(cur) => cur,
+            .None => "none",
+        }
+        if actual != exp {
+            return Result.Err("state conflict on audio mode: expected previous '$exp', actual '$actual'")
+        }
+    }
+
+    let rep = provide { prana.audio.SystemdAudioHost } {
+        try {
+            prana.audio.set_mode(prana.audio.AudioSetReq {
+                mode,
+                assets_dir,
+                config_dir,
+                dry_run,
+                no_restart,
+            })?
+        } catch {
+            e => return Result.Err(e.describe()),
+        }
+    }
+    Result.Ok(std.json.encode<prana.audio.AudioSetReport>(rep))
+}
+
+fn build_jsonrpc_ok(id_val: std.json.Value, result_json: str) -> str {
+    let id_json = id_val.encode()
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+}
+
+fn build_jsonrpc_err(id_val: std.json.Value, code: i64, message: str) -> str {
+    let id_json = id_val.encode()
+    let err_json = std.json.encode<JsonRpcErrorObj>(JsonRpcErrorObj { code, message: message.clone() })
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":$err_json}"
+}
+
+fn wrap_tool_result(payload_json: str, is_error: bool) -> str {
+    let res = McpToolCallResult {
+        content: [McpTextContent { r#type: "text", text: payload_json.clone() }],
+        isError: is_error,
+    }
+    std.json.encode<McpToolCallResult>(res)
+}
+
+/// Processes a single JSON-RPC 2.0 request or notification line for the MCP server.
+/// Returns `Option.None` for blank lines and notifications (which MUST NOT produce a reply).
+pub fn handle_jsonrpc_line(
+    line: str,
+    cfg: McpConfig,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let req = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_PARSE, "parse error: invalid JSON"))
+        }
+    }
+    if !req.is_object() {
+        return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "invalid request: expected JSON object"))
+    }
+
+    let id_opt = json_get_opt(req, "id")
+    let method = match json_str_field(req, "method") {
+        .Some(m) => m,
+        .None => {
+            let id_val = match id_opt { .Some(v) => v, .None => std.json.Value.Null }
+            return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_REQUEST, "invalid request: missing string 'method'"))
+        }
+    }
+
+    // Notifications (no `id`, or explicit `notifications/*`) never receive a response.
+    if method == "notifications/initialized" || id_opt.is_none() {
+        return Option.None
+    }
+    let id_val = match id_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+
+    match method {
+        "initialize" => {
+            let init = McpInitializeResult {
+                protocolVersion: MCP_PROTOCOL_VERSION,
+                capabilities: McpCapabilities {
+                    tools: McpToolCaps { listChanged: false },
+                },
+                serverInfo: McpServerInfo {
+                    name: "prana",
+                    version: "0.1.0",
+                },
+            }
+            Option.Some(build_jsonrpc_ok(id_val, std.json.encode<McpInitializeResult>(init)))
+        }
+        "ping" => Option.Some(build_jsonrpc_ok(id_val, "{}")),
+        "tools/list" => {
+            let list = build_tool_list(cfg.allow_write)
+            Option.Some(build_jsonrpc_ok(id_val, std.json.encode<McpToolListResult>(list)))
+        }
+        "tools/call" => {
+            let params = match json_get_opt(req, "params") {
+                .Some(p) if p.is_object() => p,
+                _ => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call requires object 'params'")),
+            }
+            let name = match json_str_field(params, "name") {
+                .Some(n) => n,
+                .None => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call requires string 'params.name'")),
+            }
+            let args = match json_get_opt(params, "arguments") {
+                .Some(a) if a.is_object() => a,
+                .None => parse_schema("{}"),
+                _ => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call 'params.arguments' must be an object")),
+            }
+
+            if is_ro_tool(name) {
+                let assets_dir = resolve_assets_dir(cfg, json_str_field(args, "assets_dir"))
+                let config_dir = resolve_config_dir(cfg, json_str_field(args, "config_dir"))
+                let ro_res = provide { prana.sysfs.SysfsRead.FromFs } {
+                    dispatch_ro_tool(RoToolReq {
+                        tool_name: name.clone(),
+                        sysroot: cfg.sysroot.clone(),
+                        assets_dir,
+                        config_dir,
+                    })
+                }
+                return match ro_res {
+                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(payload, false))),
+                    .Err(msg) => Option.Some(build_jsonrpc_err(id_val, ERR_TOOL_FAILED, msg)),
+                }
+            }
+
+            if is_write_tool(name) {
+                if !cfg.allow_write {
+                    return Option.Some(build_jsonrpc_err(
+                        id_val,
+                        ERR_WRITE_DISABLED,
+                        "write tool '$name' refused: start MCP server with allow_write=true",
+                    ))
+                }
+                let w_res = if name == "prana_ctl_set" {
+                    dispatch_ctl_set(args, cfg)
+                } else {
+                    dispatch_audio_set(args, cfg)
+                }
+                return match w_res {
+                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(payload, false))),
+                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(msg, true))),
+                }
+            }
+
+            Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "unknown tool '$name'"))
+        }
+        other => Option.Some(build_jsonrpc_err(id_val, ERR_METHOD_NOT_FOUND, "method not found: '$other'")),
+    }
+}
+
+fn find_newline(bytes: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == 10u8 {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn write_response_line(resp: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$resp\n"
+    std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(line).view_of())?
+}
+
+fn emit_mcp_line(line: str, cfg: McpConfig) -> Result<bool, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if line.len() > MAX_JSONRPC_LINE_BYTES {
+        let err_resp = build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
+        let ok = try {
+            write_response_line(err_resp)?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("prana mcp: stdout write failed on $path")
+                return Result.Err(1u8)
+            }
+        }
+        return Result.Ok(ok)
+    }
+    match handle_jsonrpc_line(line, cfg) {
+        .None => Result.Ok(true),
+        .Some(resp) => {
+            let ok = try {
+                write_response_line(resp)?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("prana mcp: stdout write failed on $path")
+                    return Result.Err(1u8)
+                }
+            }
+            Result.Ok(ok)
+        }
+    }
+}
+
+/// Runs the pure-`std` stdio JSON-RPC 2.0 MCP server loop until clean EOF or broken pipe.
+pub fn run_mcp(
+    cfg: McpConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = std.sys.Clock.now()
+    let pending = std.bytes.Bytes.new()
+    let offset: u64 = 0u64
+
+    while true {
+        let chunk = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("prana mcp: stdin read failed on $path")
+                return 1u8
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        let raw_chunk = chunk.view_of()
+        let ci: u64 = 0u64
+        while ci < raw_chunk.len() {
+            pending.push_byte(raw_chunk[ci])
+            ci = ci + 1u64
+        }
+
+        while true {
+            let view_buf = pending.view_of()
+            match find_newline(view_buf, offset) {
+                .Some(nl) => {
+                    let end = if nl > offset && view_buf[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+                    let line_buf = std.bytes.Bytes.with_capacity(end - offset)
+                    let k = offset
+                    while k < end {
+                        line_buf.push_byte(view_buf[k])
+                        k = k + 1u64
+                    }
+                    offset = nl + 1u64
+                    let line = line_buf.into_str_lossy()
+                    match emit_mcp_line(line, cfg) {
+                        .Ok(true) => {}
+                        .Ok(false) => return 0u8,
+                        .Err(rc) => return rc,
+                    }
+                }
+                .None => break,
+            }
+        }
+
+        if offset > 0u64 {
+            let remaining_buf = std.bytes.Bytes.new()
+            let cur = pending.view_of()
+            let r = offset
+            while r < cur.len() {
+                remaining_buf.push_byte(cur[r])
+                r = r + 1u64
+            }
+            pending = remaining_buf
+            offset = 0u64
+        }
+    }
+
+    // Handle trailing request line without terminating newline before EOF.
+    let tail = pending.view_of()
+    if offset < tail.len() {
+        let line_buf = std.bytes.Bytes.with_capacity(tail.len() - offset)
+        let k = offset
+        while k < tail.len() {
+            line_buf.push_byte(tail[k])
+            k = k + 1u64
+        }
+        let line = line_buf.into_str_lossy()
+        match emit_mcp_line(line, cfg) {
+            .Ok(_) => {}
+            .Err(rc) => return rc,
+        }
+    }
+
+    0u8
+}
