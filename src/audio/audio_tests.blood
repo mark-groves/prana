@@ -49,7 +49,7 @@ test "probe_status reports available Dolby modes, active symlink, no-suspend, an
     }
 }
 
-test "set_mode switches between music and dynamic, removes legacy eq, and is idempotent" {
+test "set_mode switches between music and dynamic, removes legacy eq, and reloads cleanly" {
     provide { std.sys.MemFs, MockAudioHost(true) } {
         let assets = "/home/u/.local/share/prana/audio"
         let cfg = "/home/u/.config"
@@ -94,36 +94,66 @@ test "set_mode switches between music and dynamic, removes legacy eq, and is ide
         assert st_music.active_mode == Option.Some("music")
         assert st_music.no_suspend_installed
 
-        // Idempotent second call skips restart.
-        let again = set_mode(AudioSetReq {
-            mode: "music",
-            assets_dir: assets.clone(),
-            config_dir: cfg.clone(),
-            dry_run: false,
-            no_restart: false,
-        })?
-        assert again.verified
-        assert !again.restarted
-        assert again.note.contains("already active")
-
-        // Switch to dynamic removes music symlink and links dynamic.
-        let dyn_res = set_mode(AudioSetReq {
+        // Switch to dynamic with --no-restart, then re-apply dynamic without --no-restart to confirm reload runs.
+        let dyn_no_restart = set_mode(AudioSetReq {
             mode: "dynamic",
             assets_dir: assets.clone(),
             config_dir: cfg.clone(),
             dry_run: false,
             no_restart: true,
         })?
-        assert dyn_res.verified
-        assert !dyn_res.restarted
-        assert dyn_res.previous == Option.Some("music")
-        assert dyn_res.active == Option.Some("dynamic")
+        assert dyn_no_restart.verified
+        assert !dyn_no_restart.restarted
+        assert dyn_no_restart.previous == Option.Some("music")
+        assert dyn_no_restart.active == Option.Some("dynamic")
         assert !path_exists_quiet("$pw_dir/$MUSIC_CONF")
         assert std.sys.Fs.read_link("$pw_dir/$DYNAMIC_CONF")? == "$assets/$DYNAMIC_CONF"
 
-        let txt = prana.audio.format.format_set_text(dyn_res)
+        let dyn_reload = set_mode(AudioSetReq {
+            mode: "dynamic",
+            assets_dir: assets.clone(),
+            config_dir: cfg.clone(),
+            dry_run: false,
+            no_restart: false,
+        })?
+        assert dyn_reload.verified
+        assert dyn_reload.restarted
+
+        let txt = prana.audio.format.format_set_text(dyn_no_restart)
         assert txt.contains("prana audio set dynamic (applied)")
         assert txt.contains("Before  : music")
+    }
+}
+
+layer ResolveAgainstCwd(cwd: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        let base = if path.starts_with("/") {
+            path.clone()
+        } else {
+            std.path.join_in(std.path.PathFlavor.Posix, cwd, path)
+        }
+        std.sys.Fs.resolve(base)?
+    }
+    ..
+}
+
+test "set_mode resolves relative assets_dir to an absolute symlink target" {
+    provide { std.sys.MemFs } {
+        populate_audio_assets("/work/rel-audio", "/sysroot")?
+        populate_audio_assets("rel-audio", "/sysroot")?
+        provide { ResolveAgainstCwd("/work"), MockAudioHost(true) } {
+            let applied = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: "rel-audio",
+                config_dir: "/home/u/.config",
+                dry_run: false,
+                no_restart: true,
+            })?
+            assert applied.verified
+            assert applied.target_path == "/work/rel-audio/$MUSIC_CONF"
+            assert std.sys.Fs.read_link("/home/u/.config/pipewire/pipewire.conf.d/$MUSIC_CONF")? == "/work/rel-audio/$MUSIC_CONF"
+            assert std.sys.Fs.read_link("/home/u/.config/wireplumber/wireplumber.conf.d/$NO_SUSPEND_CONF")? == "/work/rel-audio/$NO_SUSPEND_CONF"
+        }
     }
 }
 
@@ -162,10 +192,10 @@ test "set_mode rejects legacy or unknown modes and missing assets" {
     }
 }
 
-test "set_mode propagates PipeWire restart failure cleanly" {
-    provide { std.sys.MemFs, MockAudioHost(false) } {
+test "set_mode rolls back symlinks when PipeWire restart fails" {
+    provide { std.sys.MemFs } {
         populate_audio_assets("/assets", "/sysroot")?
-        let err = try {
+        provide { MockAudioHost(true) } {
             let _ = set_mode(AudioSetReq {
                 mode: "music",
                 assets_dir: "/assets",
@@ -173,10 +203,26 @@ test "set_mode propagates PipeWire restart failure cleanly" {
                 dry_run: false,
                 no_restart: false,
             })?
-            AudioError.Io { path: "", detail: "" }
-        } catch {
-            e => e
         }
-        assert err == AudioError.CommandFailed { program: "systemctl", detail: "mock restart failed" }
+
+        // Switching to dynamic fails on restart and restores the previous music symlink.
+        provide { MockAudioHost(false) } {
+            let err = try {
+                let _ = set_mode(AudioSetReq {
+                    mode: "dynamic",
+                    assets_dir: "/assets",
+                    config_dir: "/cfg",
+                    dry_run: false,
+                    no_restart: false,
+                })?
+                AudioError.Io { path: "", detail: "" }
+            } catch {
+                e => e
+            }
+            assert err == AudioError.CommandFailed { program: "systemctl", detail: "mock restart failed" }
+        }
+
+        assert !path_exists_quiet("/cfg/pipewire/pipewire.conf.d/$DYNAMIC_CONF")
+        assert std.sys.Fs.read_link("/cfg/pipewire/pipewire.conf.d/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
     }
 }
