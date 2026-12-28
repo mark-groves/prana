@@ -33,6 +33,9 @@ blood build -o ./prana
 ./prana esrt --json
 ./prana gpu clients                    # list processes holding dGPU DRM / NVIDIA nodes
 ./prana gpu clients --json
+./prana watch                          # live 1s power, fan, preset, and dGPU wake-lock monitor
+./prana watch --interval-ms 2000 --count 5 --no-clear
+./prana watch --json                   # stream newline-delimited JSON snapshots (NDJSON)
 
 # Firmware (check/inspect/download + dry-run-default ESP staging)
 ./prana fw check                       # check Lenovo 83DN_Win11.xml catalog (HTTPS + SHA-256)
@@ -92,7 +95,7 @@ omarchy bar put markgroves.prana --before omarchy.power
 - **Phase 1 (done):** Read-only hardware probes (`dmi`, `esrt`, `power`, `gpu`, `audio`, `sleep`), `prana doctor`, `prana esrt`, JSON output, and threshold diagnostics (including intentional TAS2781 `modprobe.d` blacklist and 2-vs-4-amp `2pa-byps.sh` verification).
 - **Phase 2A (done, read-only):** `prana.hw.efivars` Capsule-on-Disk probe, `curl`+`sha256sum` Lenovo `83DN` catalog checker (`prana fw check`), pure-Blood UEFI capsule & Insyde SecureFlash `.fd`/7z-SFX parser (`bsdtar`), and read-only preflight inspector (`prana fw inspect`). See [docs/phase2-no-arch-pkgs.md](docs/phase2-no-arch-pkgs.md).
 - **Phase 2B (implemented; live reboot flash not yet executed):** Insyde `$ESRT` parsing and live ESRT cross-check, 28-byte `EFI_CAPSULE_HEADER` wrapping, `prana fw download`, and dry-run-default `prana fw stage`/`unstage` with full hard gates and read-back verification. Live `--apply` Capsule-on-Disk reboot flashing has **not** been executed on hardware.
-- **Phase 3 (done):** Opt-in sysfs tuning controls (`prana ctl status|preset|auto-power|conservation|camera|fn-lock|usb-charging|profile|epp|kbd|udev-rules|auto-power-rules`), Dolby speaker profile switching (`prana audio status|set`), minimal udev guide ([docs/udev-rules.md](docs/udev-rules.md)), and dGPU client scanner (`prana gpu clients`).
+- **Phase 3 (done):** Opt-in sysfs tuning controls (`prana ctl status|preset|auto-power|conservation|camera|fn-lock|usb-charging|profile|epp|kbd|udev-rules|auto-power-rules`), Dolby speaker profile switching (`prana audio status|set`), live wattage & dGPU wake-lock monitor (`prana watch`), minimal udev guide ([docs/udev-rules.md](docs/udev-rules.md)), and dGPU client scanner (`prana gpu clients`).
 
 ## License
 

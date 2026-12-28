@@ -1,0 +1,356 @@
+namespace prana.watch
+
+pub const MIN_INTERVAL_MS: u64 = 250u64
+pub const MAX_INTERVAL_MS: u64 = 60000u64
+pub const HIGH_DRAW_ALERT_UW: u64 = 20000000u64
+
+/// Active process holding a dGPU DRM or NVIDIA device node during a watch sample.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WatchGpuClient {
+    pid: u64,
+    comm: str,
+    device_paths: Vec<str>,
+}
+
+/// Single point-in-time hardware telemetry sample emitted by `prana watch`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WatchSample {
+    sample_index: u64,
+    monotonic_ns: u64,
+    elapsed_ms: u64,
+    delta_ms: Option<u64>,
+    local_time: str,
+    model: str,
+    ac_online: Option<bool>,
+    battery_status: Option<str>,
+    battery_pct: Option<u64>,
+    battery_power_uw: Option<u64>,
+    conservation_mode: Option<bool>,
+    rapl_pkg_power_uw: Option<u64>,
+    rapl_needs_root: bool,
+    platform_profile: Option<str>,
+    cpu_epp: Option<str>,
+    active_preset: Option<str>,
+    fan1_rpm: Option<u64>,
+    fan2_rpm: Option<u64>,
+    dgpu_status: Option<str>,
+    dgpu_power_control: Option<str>,
+    dgpu_suspended_ms: Option<u64>,
+    dgpu_active_ms: Option<u64>,
+    dgpu_delta_active_ms: Option<u64>,
+    dgpu_delta_suspended_ms: Option<u64>,
+    dgpu_clients: Vec<WatchGpuClient>,
+    dgpu_unreadable_pids: u64,
+    alerts: Vec<str>,
+}
+
+/// Rolling state across consecutive `prana watch` samples for delta power & dGPU counters.
+@derive(std.Eq, std.Show)
+pub struct WatchState {
+    initialized: bool,
+    start_ns: u64,
+    prev_ns: u64,
+    prev_rapl_pkg_uj: Option<u64>,
+    prev_dgpu_active_ms: Option<u64>,
+    prev_dgpu_suspended_ms: Option<u64>,
+}
+
+/// Returns a fresh empty `WatchState` before the first sample.
+pub fn WatchState.new() -> WatchState {
+    WatchState {
+        initialized: false,
+        start_ns: 0u64,
+        prev_ns: 0u64,
+        prev_rapl_pkg_uj: Option.None,
+        prev_dgpu_active_ms: Option.None,
+        prev_dgpu_suspended_ms: Option.None,
+    }
+}
+
+/// Configuration for running `prana watch`.
+@derive(std.Eq, std.Show)
+pub struct WatchReq {
+    root: str,
+    interval_ms: u64,
+    count: u64,
+    json: bool,
+    no_clear: bool,
+}
+
+/// Validates `--interval-ms` is within `[250, 60000]`.
+pub fn validate_interval_ms(interval_ms: u64) -> Option<str> {
+    if interval_ms < MIN_INTERVAL_MS || interval_ms > MAX_INTERVAL_MS {
+        Option.Some("invalid --interval-ms $interval_ms (expected ${MIN_INTERVAL_MS}..=${MAX_INTERVAL_MS})")
+    } else {
+        Option.None
+    }
+}
+
+fn push_two_digits(mut buf: std.bytes.Bytes, n: u64) {
+    let tens = (n / 10u64) % 10u64
+    let ones = n % 10u64
+    buf.push_byte((48u64 + tens).to_u8())
+    buf.push_byte((48u64 + ones).to_u8())
+}
+
+/// Formats `HH:MM:SS` in local time from wall-clock timestamp + timezone offset seconds.
+pub fn format_hms_from_epoch(unix_secs: i64, offset_secs: i64) -> str {
+    let local = unix_secs + offset_secs
+    let rem = local % 86400i64
+    let day_secs = if rem < 0i64 { (rem + 86400i64).to_u64() } else { rem.to_u64() }
+    let hour = day_secs / 3600u64
+    let minute = (day_secs % 3600u64) / 60u64
+    let second = day_secs % 60u64
+    let buf = std.bytes.Bytes.with_capacity(8u64)
+    push_two_digits(mut buf, hour)
+    buf.push_byte(58u8)
+    push_two_digits(mut buf, minute)
+    buf.push_byte(58u8)
+    push_two_digits(mut buf, second)
+    buf.into_str_lossy()
+}
+
+fn current_local_hms() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let unix_secs = ts.ns / 1000000000i64
+    let offset_secs = try {
+        std.sys.Clock.zone_offset(ts)?
+    } catch {
+        std.sys.IoError { .. } => 0i64,
+    }
+    format_hms_from_epoch(unix_secs, offset_secs)
+}
+
+/// Computes delta microjoules between consecutive RAPL samples, handling counter wraparound.
+pub fn rapl_delta_uj(prev: u64, cur: u64, max_range_opt: Option<u64>) -> Option<u64> {
+    if cur >= prev {
+        Option.Some(cur - prev)
+    } else {
+        match max_range_opt {
+            .Some(max_range) if max_range >= prev => Option.Some((max_range - prev) + cur),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Converts delta energy (`uJ`) over elapsed time (`ns`) into power (`uW`).
+/// `uW = uJ * 1_000_000_000 / ns` (scaled safely to avoid u64 overflow).
+pub fn energy_delta_to_uw(delta_uj: u64, delta_ns: u64) -> Option<u64> {
+    if delta_ns == 0u64 {
+        return Option.None
+    }
+    let dt_us = delta_ns / 1000u64
+    if dt_us == 0u64 {
+        return Option.None
+    }
+    let u64_max: u64 = 18446744073709551615u64
+    if delta_uj <= u64_max / 1000000u64 {
+        Option.Some((delta_uj * 1000000u64) / dt_us)
+    } else {
+        let dt_ms = dt_us / 1000u64
+        if dt_ms == 0u64 {
+            Option.None
+        } else {
+            Option.Some((delta_uj / dt_ms) * 1000u64)
+        }
+    }
+}
+
+fn find_rapl_pkg(domains: Vec<prana.hw.power.RaplDomain>) -> (Option<u64>, Option<u64>, bool) {
+    let any_needs_root = false
+    for dom in domains {
+        if dom.id == "intel-rapl:0" {
+            let needs_root = dom.energy_status == "needs_root"
+            return (dom.energy_uj, dom.max_energy_range_uj, needs_root)
+        }
+        if dom.energy_status == "needs_root" {
+            any_needs_root = true
+        }
+    }
+    (Option.None, Option.None, any_needs_root)
+}
+
+fn counter_delta(prev_opt: Option<u64>, cur_opt: Option<u64>) -> Option<u64> {
+    match prev_opt {
+        .Some(prev) => match cur_opt {
+            .Some(cur) if cur >= prev => Option.Some(cur - prev),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn build_model_label(dmi: prana.hw.dmi.DmiReport) -> str {
+    let vendor = if dmi.sys_vendor.is_empty() { "unknown" } else { dmi.sys_vendor.clone() }
+    let product = if dmi.product_name.is_empty() { "unknown" } else { dmi.product_name.clone() }
+    if dmi.product_family.is_empty() {
+        "$vendor $product"
+    } else {
+        "$vendor $product (${dmi.product_family})"
+    }
+}
+
+/// Collects a single hardware snapshot under `root` and updates rolling delta state.
+pub fn sample_once(root: str, sample_index: u64, mut state: WatchState) -> WatchSample needs { std.sys.Fs, std.sys.Clock } {
+    let base = if root.is_empty() { "/" } else { root }
+    let now_ns = std.sys.Clock.now()
+    let local_time = current_local_hms()
+
+    let elapsed_ms: u64 = 0u64
+    let delta_ns_opt: Option<u64> = Option.None
+    let delta_ms: Option<u64> = Option.None
+    if !state.initialized {
+        state.initialized = true
+        state.start_ns = now_ns
+    } else if now_ns >= state.start_ns {
+        elapsed_ms = (now_ns - state.start_ns) / 1000000u64
+        if now_ns >= state.prev_ns {
+            let dn = now_ns - state.prev_ns
+            delta_ns_opt = Option.Some(dn)
+            delta_ms = Option.Some(dn / 1000000u64)
+        }
+    }
+
+    let dmi = prana.hw.dmi.probe_at(base)
+    let power = prana.hw.power.probe_at(base)
+    let gpu = prana.hw.gpu.probe_at(base)
+    let clients_rep = prana.hw.gpu_clients.probe_at(base)
+
+    let (rapl_cur_uj, rapl_max_uj, rapl_needs_root) = find_rapl_pkg(power.rapl_domains)
+    let rapl_pkg_power_uw: Option<u64> = match delta_ns_opt {
+        .Some(dn) => match state.prev_rapl_pkg_uj {
+            .Some(prev_uj) => match rapl_cur_uj {
+                .Some(cur_uj) => match rapl_delta_uj(prev_uj, cur_uj, rapl_max_uj) {
+                    .Some(duj) => energy_delta_to_uw(duj, dn),
+                    .None => Option.None,
+                },
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+
+    let dgpu_delta_active_ms = counter_delta(state.prev_dgpu_active_ms, gpu.dgpu.runtime_active_ms)
+    let dgpu_delta_suspended_ms = counter_delta(state.prev_dgpu_suspended_ms, gpu.dgpu.runtime_suspended_ms)
+
+    state.prev_ns = now_ns
+    state.prev_rapl_pkg_uj = rapl_cur_uj
+    state.prev_dgpu_active_ms = gpu.dgpu.runtime_active_ms
+    state.prev_dgpu_suspended_ms = gpu.dgpu.runtime_suspended_ms
+
+    let cpu_epp = power.cpu_epp.epp_raw.clone()
+    let epp_for_preset = match cpu_epp {
+        .Some(s) => s,
+        .None => "",
+    }
+    let active_preset = prana.ctl.infer_active_preset(power.platform_profile.current, epp_for_preset)
+
+    let dgpu_clients: Vec<WatchGpuClient> = []
+    for c in clients_rep.clients {
+        dgpu_clients.push(WatchGpuClient {
+            pid: c.pid,
+            comm: c.comm.clone(),
+            device_paths: c.device_paths.clone(),
+        })
+    }
+
+    let discharging = power.bat0.status is .Some("Discharging")
+    let dgpu_active = gpu.dgpu.runtime_status is .Some("active")
+    let alerts: Vec<str> = []
+    if discharging && dgpu_active {
+        alerts.push("ALERT: dGPU active while on battery — check clients below")
+    }
+    if discharging {
+        if power.bat0.power_now_uw is .Some(pw) {
+            if pw > HIGH_DRAW_ALERT_UW {
+                alerts.push("WARN: High battery draw (>20 W)")
+            }
+        }
+        if power.platform_profile.current is .Some("performance") {
+            alerts.push("HINT: On battery in performance mode — run 'prana ctl preset quiet'")
+        }
+    }
+
+    WatchSample {
+        sample_index,
+        monotonic_ns: now_ns,
+        elapsed_ms,
+        delta_ms,
+        local_time,
+        model: build_model_label(dmi),
+        ac_online: power.adp0.online,
+        battery_status: power.bat0.status,
+        battery_pct: power.bat0.capacity_pct,
+        battery_power_uw: power.bat0.power_now_uw,
+        conservation_mode: power.ideapad_acpi.conservation_mode,
+        rapl_pkg_power_uw,
+        rapl_needs_root,
+        platform_profile: power.platform_profile.current,
+        cpu_epp,
+        active_preset,
+        fan1_rpm: power.fans.fan1_rpm,
+        fan2_rpm: power.fans.fan2_rpm,
+        dgpu_status: gpu.dgpu.runtime_status,
+        dgpu_power_control: gpu.dgpu.power_control,
+        dgpu_suspended_ms: gpu.dgpu.runtime_suspended_ms,
+        dgpu_active_ms: gpu.dgpu.runtime_active_ms,
+        dgpu_delta_active_ms,
+        dgpu_delta_suspended_ms,
+        dgpu_clients,
+        dgpu_unreadable_pids: clients_rep.unreadable_pids,
+        alerts,
+    }
+}
+
+/// Runs the live `prana watch` sampling loop until `req.count` samples complete (or indefinitely when `count == 0`).
+pub fn run_watch(req: WatchReq) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if validate_interval_ms(req.interval_ms) is .Some(msg) {
+        std.sys.Stdio.eprintln("prana watch: $msg")
+        return 2u8
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(1i32)
+    let clear_screen = !req.no_clear && !req.json && is_tty
+    let sleep_dur = std.time.Duration { ns: req.interval_ms.to_i64() * 1000000i64 }
+
+    let state = WatchState.new()
+    let idx: u64 = 1u64
+    while req.count == 0u64 || idx <= req.count {
+        let sample = sample_once(req.root, idx, mut state)
+        let chunk = if req.json {
+            let line = std.json.encode<WatchSample>(sample)
+            "$line\n"
+        } else {
+            let body = prana.watch.format.format_frame(sample, req.interval_ms)
+            if clear_screen {
+                "\x1b[2J\x1b[H$body"
+            } else if idx > 1u64 {
+                "---\n$body"
+            } else {
+                body
+            }
+        }
+        let write_ok = try {
+            std.sys.Stdio.write_out(chunk)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .BrokenPipe => return 0u8,
+                _ => {
+                    std.sys.Stdio.eprintln("prana watch: write failed on $path")
+                    return 1u8
+                }
+            },
+        }
+        if !write_ok {
+            return 1u8
+        }
+        if req.count > 0u64 && idx >= req.count {
+            break
+        }
+        std.sys.Clock.sleep(sleep_dur)
+        idx = idx + 1u64
+    }
+    0u8
+}
