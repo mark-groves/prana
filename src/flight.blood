@@ -556,6 +556,55 @@ pub fn FsRecorder.into_bundle(move rec: FsRecorder, model: str) -> TraceBundle {
     }
 }
 
+fn redact_recorded_text(path: str, text: str) -> str {
+    if std.text.contains(path, "/proc/driver/nvidia/gpus/") && path.ends_with("/information") {
+        let out = std.bytes.Bytes.new()
+        for line in text.lines() {
+            let lower = line.trim()
+            if std.text.contains(lower, "UUID") || std.text.contains(lower, "uuid") || std.text.contains(lower, "Serial") || std.text.contains(lower, "serial") {
+                continue
+            }
+            out.push_str(line)
+            out.push_byte(10u8)
+        }
+        return out.into_str_lossy()
+    }
+    text.clone()
+}
+
+fn redact_recorded_bytes(path: str, bytes: Vec<u8>) -> Vec<u8> {
+    if path.ends_with("/edid") && bytes.len() >= 128u64 {
+        let copy = bytes.clone()
+        // Zero 32-bit EDID serial number (bytes 12..16).
+        copy[12] = 0u8
+        copy[13] = 0u8
+        copy[14] = 0u8
+        copy[15] = 0u8
+        // Zero any 0xff monitor serial descriptor blocks (54..126, stride 18).
+        let off: u64 = 54u64
+        while off + 18u64 <= 126u64 {
+            if copy[off] == 0u8 && copy[off + 1u64] == 0u8 && copy[off + 2u64] == 0u8 && copy[off + 3u64] == 0xffu8 {
+                let k: u64 = 5u64
+                while k < 18u64 {
+                    copy[off + k] = 32u8
+                    k = k + 1u64
+                }
+            }
+            off = off + 18u64
+        }
+        // Recompute base block checksum byte 127 so checksum_ok remains preserved.
+        let sum: u32 = 0u32
+        let i: u64 = 0u64
+        while i < 127u64 {
+            sum = (sum + copy[i].to_u32()) & 0xffu32
+            i = i + 1u64
+        }
+        copy[127] = ((256u32 - sum) & 0xffu32).to_u8()
+        return copy
+    }
+    bytes.clone()
+}
+
 /// Forwarding `std.sys.Fs` middleware that records every read (`read`, `read_text`, `read_link`,
 /// `list`, `exists`) into `rec` as a `TraceBundle` compatible with `SysfsRead.Replay` and `FsReplay`.
 pub layer FsRecord(rec: FsRecorder): std.sys.Fs needs { std.sys.Fs } {
@@ -567,7 +616,7 @@ pub layer FsRecord(rec: FsRecorder): std.sys.Fs needs { std.sys.Fs } {
             std.Malformed { at } => Result.Err(prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: "invalid utf-8 at byte $at" }),
         }
         let outcome = match res {
-            .Ok(v) => TraceOutcome.Text { value: v.clone() },
+            .Ok(v) => TraceOutcome.Text { value: redact_recorded_text(path, v) },
             .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
         }
         let ev = TraceEvent { op: "read_text", path: path.clone(), outcome }
@@ -588,7 +637,7 @@ pub layer FsRecord(rec: FsRecorder): std.sys.Fs needs { std.sys.Fs } {
             e => Result.Err(prana.sysfs.map_io_error(e)),
         }
         let outcome = match res {
-            .Ok(v) => TraceOutcome.Bytes { value: v.clone() },
+            .Ok(v) => TraceOutcome.Bytes { value: redact_recorded_bytes(path, v) },
             .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
         }
         let ev = TraceEvent { op: "read_bytes", path: path.clone(), outcome }
@@ -859,8 +908,13 @@ pub fn decode_trace_zstd(raw: [u8]) -> TraceBundle fails { FlightError } {
     }
 
     let zstd_slice = raw[TRACE_HEADER_LEN..raw.len()]
+    let decomp_cap = if expected_uncompressed < MAX_UNCOMPRESSED_TRACE_BYTES {
+        expected_uncompressed + 1u64
+    } else {
+        MAX_UNCOMPRESSED_TRACE_BYTES
+    }
     let decompressed = try {
-        std.compress.zstd.decompress(zstd_slice, MAX_UNCOMPRESSED_TRACE_BYTES)?
+        std.compress.zstd.decompress(zstd_slice, decomp_cap)?
     } catch {
         e => fail FlightError.CorruptCompression { detail: zstd_err_label(e) },
     }
@@ -906,6 +960,17 @@ pub fn save_trace_file(path: str, bundle: TraceBundle) -> u64 needs { std.sys.Fs
 
 /// Reads and validates a `PRNT` zstd-compressed flight trace file from `path`.
 pub fn load_trace_file(path: str) -> TraceBundle needs { std.sys.Fs } fails { FlightError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => fail FlightError.Io { path: ep, detail: "failed to stat trace file" },
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail FlightError.Io { path: path.clone(), detail: "trace input must be a regular file" }
+    }
+    if st.len > MAX_COMPRESSED_TRACE_BYTES {
+        fail FlightError.TooLarge { size: st.len, max: MAX_COMPRESSED_TRACE_BYTES }
+    }
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {

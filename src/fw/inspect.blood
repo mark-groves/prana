@@ -333,7 +333,7 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs 
             e => fail ArchiveError.Io { detail: "create extract dir ${e.path}" },
         }
         let ex_cmd = std.sys.command("bsdtar")
-        ex_cmd.args = ["-xf", arc_path, "-C", out_dir.clone()]
+        ex_cmd.args = ["-xf", arc_path, "-C", out_dir.clone(), "--no-same-owner", "--no-same-permissions"]
         ex_cmd.timeout_ns = BSDTAR_TIMEOUT_NS
         let ex_out = try {
             std.sys.Process.run_status(ex_cmd)?
@@ -348,38 +348,57 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs 
         let members: Vec<ExtractedMember> = []
         let total_read: u64 = 0
         let stack: Vec<str> = [out_dir.clone()]
+        let visited_dirs: u64 = 0u64
         while !stack.is_empty() {
             let cur_dir = try {
                 stack.pop()?
             } catch {
                 std.NotFound {} => break,
             }
+            visited_dirs += 1u64
+            if visited_dirs > MAX_ARCHIVE_MEMBERS {
+                fail ArchiveError.Io { detail: "extracted directory count exceeds $MAX_ARCHIVE_MEMBERS limit" }
+            }
             let entries = try {
                 std.sys.Fs.list(cur_dir)?
             } catch {
                 e => fail ArchiveError.Io { detail: "list ${e.path}" },
             }
+            let sorted_names: Vec<str> = []
             for e in entries {
-                let full = std.path.join_in(std.path.PathFlavor.Posix, cur_dir, e.name)
+                sorted_names.push(e.name.clone())
+            }
+            // Deterministic lexical sort for reproducible firmware member selection.
+            let si: u64 = 1u64
+            while si < sorted_names.len() {
+                let key = sorted_names[si].clone()
+                let sj = si
+                while sj > 0u64 && sorted_names[sj - 1u64] > key {
+                    sorted_names[sj] = sorted_names[sj - 1u64].clone()
+                    sj = sj - 1u64
+                }
+                sorted_names[sj] = key
+                si = si + 1u64
+            }
+            for ename in sorted_names {
+                let full = std.path.join_in(std.path.PathFlavor.Posix, cur_dir, ename)
                 let st = try {
                     std.sys.Fs.lstat(full)?
                 } catch {
                     err => fail ArchiveError.Io { detail: "lstat ${err.path}" },
                 }
                 if st.kind == std.sys.FileKind.Dir {
-                    if stack.len() < 16u64 {
-                        stack.push(full)
-                    }
+                    stack.push(full)
                     continue
                 }
                 if st.kind != std.sys.FileKind.File {
                     continue
                 }
-                if !is_firmware_member(e.name) {
+                if !is_firmware_member(ename) {
                     continue
                 }
                 if st.len > MAX_MEMBER_BYTES {
-                    fail ArchiveError.Io { detail: "member '${e.name}' exceeds $MAX_MEMBER_BYTES bytes" }
+                    fail ArchiveError.Io { detail: "member '$ename' exceeds $MAX_MEMBER_BYTES bytes" }
                 }
                 if total_read > MAX_ARCHIVE_TOTAL_BYTES - st.len {
                     fail ArchiveError.Io { detail: "extracted members exceed $MAX_ARCHIVE_TOTAL_BYTES bytes" }
@@ -390,7 +409,7 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs 
                     err => fail ArchiveError.Io { detail: "read ${err.path}" },
                 }
                 total_read += data.len()
-                members.push(ExtractedMember { name: e.name.clone(), bytes: data })
+                members.push(ExtractedMember { name: ename.clone(), bytes: data })
             }
         }
         members
@@ -1114,6 +1133,36 @@ fn parse_firmware_slice(
     }
 }
 
+fn read_bounded_bytes(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { prana.sysfs.SysfsError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail prana.sysfs.map_io_error(e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let cap = max_bytes + 1u64
+    while out.len() < cap {
+        let want = cap - out.len()
+        let chunk_max = if want < 65536u64 { want } else { 65536u64 }
+        let n = try {
+            std.sys.Fs.read_some_max(fd, mut out, chunk_max)?
+        } catch {
+            e => fail prana.sysfs.map_io_error(e),
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    if out.len() > max_bytes {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: path.clone(),
+            detail: "input size exceeds $max_bytes byte limit",
+        }
+    }
+    out
+}
+
 fn load_and_parse_image(
     path: str,
     include_payload: bool,
@@ -1136,8 +1185,8 @@ fn load_and_parse_image(
         }
     }
 
-    // Zero-copy read-only mmap fast path for regular files, with clean fallback to read_bytes
-    // for non-regular files or filesystems that decline mmap (`IoKind.Invalid`).
+    // Zero-copy read-only mmap fast path for regular files, with clean bounded fallback
+    // on non-regular files or filesystems that decline mmap (EINVAL, ENODEV=19, EOPNOTSUPP=95, ENOSYS=38).
     if st.kind == std.sys.FileKind.File {
         let mapped_res: Result<std.ReadMap, std.sys.IoError> = try {
             Result.Ok(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
@@ -1150,14 +1199,19 @@ fn load_and_parse_image(
                 return parse_firmware_slice(path, map.view_of(), include_payload)?
             }
             .Err(err) => {
-                if err.kind != std.sys.IoKind.Invalid {
+                let can_fallback = match err.kind {
+                    .Invalid => true,
+                    .Other { code } => code == 19i32 || code == 95i32 || code == 38i32,
+                    _ => false,
+                }
+                if !can_fallback {
                     fail prana.sysfs.map_io_error(err)
                 }
             }
         }
     }
 
-    let raw = prana.sysfs.read_bytes(path)?
+    let raw = read_bounded_bytes(path, MAX_INPUT_BYTES)?
     parse_firmware_slice(path, raw.view_of(), include_payload)?
 }
 

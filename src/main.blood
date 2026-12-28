@@ -224,18 +224,39 @@ struct PresetVerifyOutcome {
 fn check_verify_regression(
     baseline: prana.ctl.VerifySnapshot,
     after: prana.ctl.VerifySnapshot,
+    action: prana.ctl.PresetActionReport,
+    after_epp: Option<str>,
 ) -> Option<str> {
+    if after.value != Option.Some(action.profile_target.clone()) {
+        let got = match after.value { .Some(v) => v, .None => "unreadable" }
+        return Option.Some("platform_profile drifted during verification window (expected '${action.profile_target}', actual '$got')")
+    }
+    let epp_expected = match action.epp.actual {
+        .Some(a) => a,
+        .None => action.epp_target.clone(),
+    }
+    if after_epp != Option.Some(epp_expected.clone()) {
+        let got_epp = match after_epp { .Some(v) => v, .None => "unreadable" }
+        return Option.Some("cpu_epp drifted during verification window (expected '$epp_expected', actual '$got_epp')")
+    }
     if baseline.dgpu_status != Option.Some("active") && after.dgpu_status == Option.Some("active") {
         return Option.Some("dGPU became active during verification window")
     }
-    match (baseline.battery_power_uw, after.battery_power_uw) {
-        (.Some(b), .Some(a)) => {
-            if a > b && (a - b) > DEFAULT_VERIFY_MAX_POWER_INC_UW {
-                let delta = a - b
-                return Option.Some("battery power increased by $delta uW (limit $DEFAULT_VERIFY_MAX_POWER_INC_UW uW)")
+    let discharging_only = match (baseline.battery_status, after.battery_status) {
+        (.Some(bs), .Some(as_)) => bs == "Discharging" && as_ == "Discharging",
+        (.None, .None) => true,
+        _ => false,
+    }
+    if discharging_only {
+        match (baseline.battery_power_uw, after.battery_power_uw) {
+            (.Some(b), .Some(a)) => {
+                if a > b && (a - b) > DEFAULT_VERIFY_MAX_POWER_INC_UW {
+                    let delta = a - b
+                    return Option.Some("battery power increased by $delta uW (limit $DEFAULT_VERIFY_MAX_POWER_INC_UW uW)")
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
     Option.None
 }
@@ -248,7 +269,7 @@ fn verify_and_maybe_rollback_preset(
     baseline: prana.ctl.VerifySnapshot,
 ) -> PresetVerifyOutcome needs { std.sys.Fs, std.sys.Clock } {
     if action.dry_run {
-            return PresetVerifyOutcome {
+        return PresetVerifyOutcome {
             schema_version: prana.envelope.SCHEMA_VERSION,
             preset: action.preset.clone(),
             verify_seconds,
@@ -263,7 +284,8 @@ fn verify_and_maybe_rollback_preset(
     }
     std.sys.Clock.sleep(std.time.Duration { ns: verify_seconds.to_i64() * 1000000000i64 })
     let after = prana.ctl.snapshot_verify_state(root, "platform_profile")
-    match check_verify_regression(baseline, after) {
+    let after_epp = prana.ctl.snapshot_verify_state(root, "cpu_epp").value
+    match check_verify_regression(baseline, after, action, after_epp) {
         .None => PresetVerifyOutcome {
             schema_version: prana.envelope.SCHEMA_VERSION,
             preset: action.preset.clone(),
@@ -278,25 +300,42 @@ fn verify_and_maybe_rollback_preset(
         },
         .Some(reason) => {
             let (rb_ok, rb_err): (bool, Option<str>) = try {
-                if action.profile.previous is .Some(prev_prof) {
-                    let _ = prana.ctl.set_profile_checked(prana.ctl.StrCtlReq {
-                        root: root.clone(),
-                        value: prev_prof.clone(),
-                        dry_run: false,
-                        force,
-                        expect_previous: Option.None,
-                    })?
+                let missing_err: Option<str> = Option.None
+                match action.profile.previous {
+                    .Some(prev_prof) => {
+                        let _ = prana.ctl.set_profile_checked(prana.ctl.StrCtlReq {
+                            root: root.clone(),
+                            value: prev_prof.clone(),
+                            dry_run: false,
+                            force,
+                            expect_previous: Option.None,
+                        })?
+                    }
+                    .None => {
+                        missing_err = Option.Some("no previous platform_profile recorded for rollback")
+                    }
                 }
-                if action.epp.previous is .Some(prev_epp) && prev_epp != "mixed" {
-                    let _ = prana.ctl.set_epp_checked(prana.ctl.StrCtlReq {
-                        root: root.clone(),
-                        value: prev_epp.clone(),
-                        dry_run: false,
-                        force,
-                        expect_previous: Option.None,
-                    })?
+                match action.epp.previous {
+                    .Some(prev_epp) if prev_epp != "mixed" => {
+                        let _ = prana.ctl.set_epp_checked(prana.ctl.StrCtlReq {
+                            root: root.clone(),
+                            value: prev_epp.clone(),
+                            dry_run: false,
+                            force,
+                            expect_previous: Option.None,
+                        })?
+                    }
+                    .Some(_) => {
+                        missing_err = Option.Some("cannot auto-rollback mixed per-CPU EPP state")
+                    }
+                    .None => {
+                        missing_err = Option.Some("no previous cpu_epp recorded for rollback")
+                    }
                 }
-                (true, Option.None)
+                match missing_err {
+                    .Some(msg) => (false, Option.Some(msg)),
+                    .None => (true, Option.None),
+                }
             } catch {
                 e => (false, Option.Some(e.describe())),
             }
@@ -1206,18 +1245,29 @@ fn format_tables_text(r: prana.hw.tables.TablesReport) -> str {
     out.into_str_lossy()
 }
 
-fn resolve_daemon_socket(raw: str) -> str needs { std.sys.Env } {
+fn resolve_daemon_socket(raw: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let trimmed = raw.trim()
     if !trimmed.is_empty() {
-        return trimmed
+        return Option.Some(trimmed)
     }
     if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(rt) {
         let r = rt.trim()
         if !r.is_empty() {
-            return std.path.join_in(std.path.PathFlavor.Posix, r, "prana.sock")
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, r, "prana.sock"))
         }
     }
-    "/tmp/prana.sock"
+    let state_dir: Option<str> = if std.sys.Env.var("XDG_STATE_HOME") is .Some(st) && !st.trim().is_empty() {
+        Option.Some(std.path.join_in(std.path.PathFlavor.Posix, st.trim(), "prana"))
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        Option.Some(std.path.join_in(std.path.PathFlavor.Posix, home.trim(), ".local/state/prana"))
+    } else {
+        Option.None
+    }
+    if state_dir is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, dir, "prana.sock"))
+    }
+    Option.None
 }
 
 fn dispatch_trace(trace_cmd: prana.cli.TraceCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -1515,7 +1565,13 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             })
         }
         .Daemon { socket, interval_ms, ring, max_ticks, sysroot } => {
-            let sock = resolve_daemon_socket(socket)
+            let sock = match resolve_daemon_socket(socket) {
+                .Some(s) => s,
+                .None => {
+                    std.sys.Stdio.eprintln("prana daemon: neither XDG_RUNTIME_DIR, XDG_STATE_HOME, nor HOME is set; pass --socket PATH")
+                    return prana.envelope.EXIT_INVALID
+                }
+            }
             prana.daemon.run_daemon(prana.daemon.DaemonConfig {
                 socket_path: sock,
                 sysroot: sysroot.clone(),

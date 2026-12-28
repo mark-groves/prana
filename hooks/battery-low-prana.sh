@@ -33,16 +33,13 @@ fi
 
 applied_actions=()
 
-# 1. Power preset: respect powerprofilesctl / Omarchy saved state if active.
+# 1. Power preset: switch temporarily via powerprofilesctl if active (without
+#    clobbering the user's saved Omarchy battery preference in state/).
 ppd_active=0
 if [[ "${PRANA_BATTERY_HOOK_NO_PPD:-0}" != "1" ]] && command -v powerprofilesctl >/dev/null 2>&1; then
   if powerprofilesctl get >/dev/null 2>&1; then
     ppd_active=1
-    if command -v omarchy-powerprofiles-set >/dev/null 2>&1; then
-      if omarchy-powerprofiles-set battery power-saver >/dev/null 2>&1; then
-        applied_actions+=("ppd=power-saver")
-      fi
-    elif powerprofilesctl set power-saver >/dev/null 2>&1; then
+    if powerprofilesctl set power-saver >/dev/null 2>&1; then
       applied_actions+=("ppd=power-saver")
     fi
   fi

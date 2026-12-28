@@ -1242,6 +1242,7 @@ test "verify_and_mint_stage_permit refuses to mint when any required hard gate i
             ind_path: "/sys/sys/firmware/efi/efivars/OsIndications",
             os_ind_existed: true,
             os_ind_attr: .Some(DEFAULT_EFI_VAR_ATTR),
+            os_ind_before: .Some(0x01u64),
             os_ind_after: .Some(0x05u64),
             is_insyde_fd: true,
         },
@@ -1273,6 +1274,7 @@ test "verify_and_mint_stage_permit refuses to mint when any required hard gate i
                 ind_path: "/sys/sys/firmware/efi/efivars/OsIndications",
                 os_ind_existed: true,
                 os_ind_attr: .Some(DEFAULT_EFI_VAR_ATTR),
+                os_ind_before: .Some(0x01u64),
                 os_ind_after: .Some(0x05u64),
                 is_insyde_fd: true,
             },
@@ -1340,5 +1342,78 @@ test "stage_firmware reuses loaded ESRT snapshot instead of re-probing ESRT sysf
         })?
         assert dry.verdict == "dry_run_ready"
         assert EsrtReadCounter.count() == 1u64
+    }
+}
+
+layer CorruptedOsIndReadbackFs(target: str): std.sys.Fs needs { std.sys.Fs } {
+    // State: 0 = idle, 1 = armed (corrupt next read once), 2 = already fired once.
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target && (how == std.sys.OpenHow.WriteOnly || how == std.sys.OpenHow.CreateNew) {
+            std.sync.Shared.with_mutex<u64, ()>(state, |mut s: u64| {
+                if s == 0u64 {
+                    s = 1u64
+                }
+            })
+        }
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == target {
+            let tripped = std.sync.Shared.with_mutex<u64, bool>(state, |mut s: u64| {
+                if s == 1u64 {
+                    s = 2u64
+                    true
+                } else {
+                    false
+                }
+            })
+            if tripped {
+                // Return mismatched attribute while bit 0x04 is armed in underlying MemFs.
+                return encode_efivar_12(0x00000003u32, 0x05u64)
+            }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "apply_with_permit disarms OsIndications before deleting capsule on read-back mismatch" {
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_path = "/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"
+    provide {
+        std.sys.MemFs,
+        CorruptedOsIndReadbackFs(ind_path),
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let failed = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            false
+        } catch {
+            StageError.VerifyFailed { .. } => true,
+            other => fail other,
+        }
+        assert failed
+        // Both capsule and OsIndications bit 0x04 must be rolled back (restored to 0x01).
+        assert !std.sys.Fs.exists(cap_path)?
+        let final_raw = std.sys.Fs.read(ind_path)?
+        let (final_attr, final_val) = parse_os_indications_raw(ind_path, final_raw.view_of())?
+        assert final_attr == DEFAULT_EFI_VAR_ATTR
+        assert final_val == 0x01u64
+        assert (final_val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) == 0u64
     }
 }

@@ -225,6 +225,51 @@ fn has_control_chars(s: str) -> bool {
     false
 }
 
+fn is_root_equivalent(path: str) -> bool {
+    let i: u64 = 0u64
+    let saw_slash = false
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 {
+            saw_slash = true
+        } else if b == 46u8 {
+            // Only "." segment between slashes keeps root equivalence.
+            let prev_ok = i == 0u64 || path.byte(i - 1u64) == 47u8
+            let next_ok = (i + 1u64) == path.len() || path.byte(i + 1u64) == 47u8
+            if !prev_ok || !next_ok {
+                return false
+            }
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    saw_slash
+}
+
+fn has_parent_traversal(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+fn reject_symlink_if_exists(path: str) -> () needs { std.sys.Fs } fails { SnapshotError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => Option.None,
+            _ => fail SnapshotError.Io { path: path.clone(), detail: "failed to lstat output path" },
+        },
+    }
+    if st_opt is .Some(st) && st.kind == std.sys.FileKind.Symlink {
+        fail SnapshotError.InvalidArg { field: "path", detail: "refusing to follow symlink at '$path'" }
+    }
+}
+
 fn validate_dir_arg(field: str, raw: str, forbid_root: bool) -> str fails { SnapshotError } {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
@@ -233,8 +278,8 @@ fn validate_dir_arg(field: str, raw: str, forbid_root: bool) -> str fails { Snap
     if has_control_chars(trimmed) {
         fail SnapshotError.InvalidArg { field: field.clone(), detail: "contains control characters" }
     }
-    if forbid_root && trimmed == "/" {
-        fail SnapshotError.InvalidArg { field: field.clone(), detail: "refusing to write directly to '/'" }
+    if forbid_root && (is_root_equivalent(trimmed) || has_parent_traversal(trimmed)) {
+        fail SnapshotError.InvalidArg { field: field.clone(), detail: "refusing root or parent-traversal output path '$trimmed'" }
     }
     trimmed
 }
@@ -260,6 +305,7 @@ fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { SnapshotError
 
 fn write_text_file(path: str, text: str) -> () needs { std.sys.Fs } fails { SnapshotError } {
     ensure_parent_dir(path)?
+    reject_symlink_if_exists(path)?
     try {
         std.sys.Fs.write(path, std.bytes.of_str(text))?
     } catch {
@@ -269,6 +315,7 @@ fn write_text_file(path: str, text: str) -> () needs { std.sys.Fs } fails { Snap
 
 fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { SnapshotError } {
     ensure_parent_dir(path)?
+    reject_symlink_if_exists(path)?
     try {
         std.sys.Fs.write(path, data)?
     } catch {
@@ -444,6 +491,7 @@ fn opt_read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
 pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     let src_root = if root.trim().is_empty() { "/" } else { root.trim() }
     let dst_root = validate_dir_arg("--out", out_dir, true)?
+    reject_symlink_if_exists(dst_root)?
     try {
         std.sys.Fs.make_dir_all(dst_root)?
     } catch {
@@ -738,14 +786,18 @@ fn make_change(before: Option<str>, after: Option<str>) -> ValueChange {
 }
 
 fn esrt_signature(r: prana.hw.esrt.EsrtReport) -> Option<str> {
-    if r.status == "missing" {
+    if r.status == "missing" || r.status == "needs_root" {
         return Option.None
     }
     if r.entries.is_empty() {
         return Option.Some("status=${r.status},count=${r.entry_count}")
     }
+    let all_needs_root = true
     let parts: Vec<str> = []
     for e in r.entries {
+        if e.status != "needs_root" {
+            all_needs_root = false
+        }
         if e.status == "ok" {
             let ver = match e.fw_version { .Some(v) => "$v", .None => "?" }
             let las = match e.last_attempt_status { .Some(v) => "$v", .None => "?" }
@@ -753,6 +805,9 @@ fn esrt_signature(r: prana.hw.esrt.EsrtReport) -> Option<str> {
         } else {
             parts.push("${e.name}:${e.status}")
         }
+    }
+    if all_needs_root {
+        return Option.None
     }
     Option.Some(std.text.join(parts, ","))
 }
@@ -802,10 +857,10 @@ fn is_priv_observability_diff(f: prana.doctor.Finding, other_issues: Vec<prana.d
     if f.id == "ESRT_MISSING" && has_issue_id(other_issues, "ESRT_NEEDS_ROOT") {
         return true
     }
-    if f.id == "SLEEP_PMC_CORE_MISSING" && has_issue_id(other_issues, "SLEEP_PMC_CORE_NEEDS_ROOT") {
+    if f.id == "EFIVARS_MISSING" && has_issue_id(other_issues, "EFIVARS_NEEDS_ROOT") {
         return true
     }
-    if f.id == "PWR_RAPL_MISSING" && has_issue_id(other_issues, "PWR_RAPL_NEEDS_ROOT") {
+    if f.id == "SLEEP_PMC_CORE_MISSING" && has_issue_id(other_issues, "SLEEP_PMC_CORE_NEEDS_ROOT") {
         return true
     }
     false
@@ -887,6 +942,7 @@ pub fn diff_sysroots(
 pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
     let out_dir = validate_dir_arg("--out", req.out_dir, true)?
+    reject_symlink_if_exists(out_dir)?
     try {
         std.sys.Fs.make_dir_all(out_dir)?
     } catch {
@@ -964,47 +1020,116 @@ pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys
     }
 }
 
-fn action_label_for_remediation(rem: prana.explain.Remediation) -> str {
+fn action_label_for_remediation(rem: prana.explain.Remediation) -> Option<str> {
     match rem.id {
-        "REM_OBSERVE_THERMAL_BURST" => "Watch Thermal",
-        "REM_LOWER_PRESET_FROM_PERF" => "Lower Preset",
-        "REM_INSPECT_PROFILE_STATE" => "Check Profile",
-        "REM_ALIGN_PRESET_TO_OMARCHY" => "Align Profile",
-        "REM_BURST_POWER_CHECK" => "Probe Power",
-        "REM_PRESET_QUIET_ON_BATTERY" => "Quiet Preset",
-        "REM_LIST_GPU_CLIENTS" => "GPU Clients",
-        "REM_PROBE_BURST_DGPU" => "Probe dGPU",
-        "REM_INSPECT_SLEEP_ISSUES" => "Sleep Issues",
-        "REM_INSPECT_AUDIO_STATUS" => "Audio Status",
-        "REM_SET_CHARGE_TYPE_LONG_LIFE" => "Long-Life Charge",
-        _ => rem.id.clone(),
+        "REM_OBSERVE_THERMAL_BURST" => Option.Some("Watch Thermal"),
+        "REM_LOWER_PRESET_FROM_PERF" => Option.Some("Lower Preset"),
+        "REM_INSPECT_PROFILE_STATE" => Option.Some("Check Profile"),
+        "REM_ALIGN_PRESET_TO_OMARCHY" => Option.Some("Align Profile"),
+        "REM_BURST_POWER_CHECK" => Option.Some("Probe Power"),
+        "REM_PRESET_QUIET_ON_BATTERY" => Option.Some("Quiet Preset"),
+        "REM_LIST_GPU_CLIENTS" => Option.Some("GPU Clients"),
+        "REM_PROBE_BURST_DGPU" => Option.Some("Probe dGPU"),
+        "REM_INSPECT_SLEEP_ISSUES" => Option.Some("Sleep Issues"),
+        "REM_INSPECT_AUDIO_STATUS" => Option.Some("Audio Status"),
+        "REM_SET_CHARGE_TYPE_LONG_LIFE" => Option.Some("Long-Life Charge"),
+        other => {
+            let trimmed = other.trim()
+            if trimmed.is_empty() || trimmed.starts_with("-") || has_control_chars(trimmed) {
+                Option.None
+            } else {
+                Option.Some(trimmed)
+            }
+        }
     }
 }
 
 fn is_safe_notify_action_argv(argv: Vec<str>) -> bool {
-    if argv.is_empty() {
-        return false
-    }
-    let prog = argv[0]
-    // Strictly allow only read-only or Tier-1 prana commands; never shells, pkexec, sudo, or fw apply.
-    if prog != "prana" {
-        return false
-    }
-    if argv.len() >= 2u64 && argv[1] == "fw" {
+    if argv.len() < 2u64 || argv[0] != "prana" {
         return false
     }
     for tok in argv {
         if tok.is_empty() || has_control_chars(tok) {
             return false
         }
-        if tok == "--action" || tok == "--with" || tok == "--exec" || tok == "--apply" {
-            return false
-        }
         if std.text.contains(tok, " ") || std.text.contains(tok, "\t") {
             return false
         }
+        if tok.starts_with("--action")
+            || tok.starts_with("--with")
+            || tok.starts_with("--exec")
+            || tok.starts_with("--apply")
+            || tok.starts_with("--force")
+            || tok.starts_with("--sysroot")
+            || tok.starts_with("--assets-dir")
+            || tok.starts_with("--config-dir")
+            || tok.starts_with("--out")
+            || tok.starts_with("--bundle")
+            || tok.starts_with("--register")
+            || tok.starts_with("--allow-write")
+        {
+            return false
+        }
     }
-    true
+    match argv[1] {
+        "status" | "doctor" | "explain" | "probe-burst" | "watch" | "esrt" | "tables" => true,
+        "gpu" => argv.len() >= 3u64 && argv[2] == "clients",
+        "audio" => argv.len() >= 3u64 && argv[2] == "status",
+        "ctl" => argv.len() >= 3u64 && (argv[2] == "status" || argv[2] == "preset" || argv[2] == "charge-type"),
+        _ => false,
+    }
+}
+
+fn sanitize_single_line(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy().trim()
+}
+
+fn shell_quote_if_needed(raw: str) -> str {
+    let needs_quote = raw.is_empty()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let safe = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 47u8 // '/'
+            || b == 46u8 // '.'
+            || b == 95u8 // '_'
+            || b == 45u8 // '-'
+        if !safe {
+            needs_quote = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !needs_quote {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    out.push_byte(39u8) // '\''
+    let j: u64 = 0u64
+    while j < raw.len() {
+        let b = raw.byte(j)
+        if b == 39u8 {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(b)
+        }
+        j = j + 1u64
+    }
+    out.push_byte(39u8)
+    out.into_str_lossy()
 }
 
 fn format_exit_failure(program: str, out: std.sys.Output) -> SnapshotError {
@@ -1082,7 +1207,10 @@ pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Pr
         body_parts.push("PPD drift")
     }
     if status_rep.dgpu_status is .Some(ds) {
-        body_parts.push("dGPU $ds")
+        let clean_ds = sanitize_single_line(ds)
+        if !clean_ds.is_empty() {
+            body_parts.push("dGPU $clean_ds")
+        }
     }
     let body = if body_parts.is_empty() {
         "Bundle ready in $bdir"
@@ -1111,15 +1239,16 @@ pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Pr
                     break
                 }
                 if (rem.tier == "observe" || rem.tier == "autonomous_safe") && is_safe_notify_action_argv(rem.argv) {
-                    let label = action_label_for_remediation(rem)
-                    if !seen_labels.contains(label) && !has_control_chars(label) {
-                        seen_labels.push(label.clone())
-                        argv.push("--action")
-                        argv.push(label)
-                        for tok in rem.argv {
-                            argv.push(tok.clone())
+                    if action_label_for_remediation(rem) is .Some(label) {
+                        if !seen_labels.contains(label) && !has_control_chars(label) {
+                            seen_labels.push(label.clone())
+                            argv.push("--action")
+                            argv.push(label)
+                            for tok in rem.argv {
+                                argv.push(tok.clone())
+                            }
+                            action_count = action_count + 1u64
                         }
-                        action_count = action_count + 1u64
                     }
                 }
             }
@@ -1177,6 +1306,7 @@ pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Pr
 pub fn run_reboot_verify(req: RebootVerifyReq) -> RebootVerifyReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { SnapshotError } {
     let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
     let bdir = validate_dir_arg("--bundle", req.bundle_dir, true)?
+    reject_symlink_if_exists(bdir)?
     try {
         std.sys.Fs.make_dir_all(bdir)?
     } catch {
@@ -1187,7 +1317,8 @@ pub fn run_reboot_verify(req: RebootVerifyReq) -> RebootVerifyReport needs { std
     let meta = create_snapshot(base, snap_dir)?
     let prompt_file = join_p(bdir, "post-reboot.md")
 
-    let diff_cmd = "prana diff $snap_dir / --json"
+    let quoted_snap = shell_quote_if_needed(snap_dir)
+    let diff_cmd = "prana diff $quoted_snap / --json"
     let esrt_cmd = "prana esrt --json"
     let unstage_dry_cmd = "prana fw unstage --json"
     let read_only_commands: Vec<str> = [

@@ -847,3 +847,107 @@ test "set_charge_type parses brackets, supports dry_run and CAS, and stays opt-i
         assert rules.contains("Optional (disabled by default)")
     }
 }
+
+layer MutateKnobOnSleep(target_path: str, new_val: str): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 0u64 }
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+        let _ = try {
+            std.sys.Fs.write(target_path, std.bytes.of_str(new_val))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+}
+
+layer ChargeJumpOnSleep(bat_power_path: str, bat_status_path: str): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 0u64 }
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+        let _ = try {
+            std.sys.Fs.write(bat_status_path, std.bytes.of_str("Charging\n"))?
+            std.sys.Fs.write(bat_power_path, std.bytes.of_str("40000000\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+}
+
+test "apply_and_verify detects value drift and ignores AC charging power jumps; bool CAS accepts on/off" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        write_mem("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "1\n")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Not charging\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/power_now", "0\n")?
+        std.sys.Fs.make_dir_all("/m/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        // On AC power, turning conservation off (using boolean alias expect_previous="on")
+        // triggers battery charging (+40W) and must NOT false-positive rollback!
+        provide {
+            SysfsWriteSemantics(),
+            ChargeJumpOnSleep(
+                "/m/sys/class/power_supply/BAT0/power_now",
+                "/m/sys/class/power_supply/BAT0/status",
+            ),
+        } {
+            let ac_ok = apply_and_verify(
+                "/m",
+                "conservation_mode",
+                StrCtlReq {
+                    root: "/m",
+                    value: "off",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("on"),
+                },
+                5u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert !ac_ok.rolled_back
+            assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+        }
+
+        // If external daemon (e.g. PPD) overwrites platform_profile during verify wait,
+        // apply_and_verify must detect drift and roll back.
+        provide {
+            SysfsWriteSemantics(),
+            MutateKnobOnSleep("/m/sys/firmware/acpi/platform_profile", "performance\n"),
+        } {
+            let drifted = apply_and_verify(
+                "/m",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/m",
+                    value: "balanced",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("performance"),
+                },
+                5u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert drifted.rolled_back
+            assert drifted.reason.contains("drifted")
+        }
+    }
+}

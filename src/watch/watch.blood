@@ -594,12 +594,19 @@ fn wait_for_signal_or_sleep(watcher_opt: Option<std.sys.SignalWatcher>, wait_ns:
         return false
     }
     if watcher_opt is .Some(w) {
-        let sig: Option<std.sys.Signal> = try {
-            std.sys.Signals.wait(w, Option.Some(wait_ns))?
+        let res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            Result.Ok(std.sys.Signals.wait(w, Option.Some(wait_ns))?)
         } catch {
-            std.sys.IoError { .. } => Option.None,
+            e => Result.Err(e),
         }
-        sig.is_some()
+        match res {
+            .Ok(sig) => sig.is_some(),
+            .Err(_) => {
+                // Fall back to Clock.sleep instead of busy-spinning on persistent wait errors.
+                std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
+                false
+            }
+        }
     } else {
         std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
         false
@@ -635,6 +642,7 @@ pub fn run_watch_signals(req: WatchReq) -> u8 needs { std.sys.Fs, std.sys.Clock,
     defer close_signal_watcher(move watcher_opt)
 
     let state = WatchState.with_ring(req.ring_size)
+    let next_deadline_ns: u64 = 0u64
     let idx: u64 = 1u64
     while req.count == 0u64 || idx <= req.count {
         if watcher_opt is .Some(w) {
@@ -649,6 +657,13 @@ pub fn run_watch_signals(req: WatchReq) -> u8 needs { std.sys.Fs, std.sys.Clock,
         }
 
         let sample = sample_once(req.root, idx, mut state)
+        if idx == 1u64 {
+            next_deadline_ns = state.start_ns + interval_ns
+        } else {
+            let candidate = next_deadline_ns + interval_ns
+            let now_cur = std.sys.Clock.now()
+            next_deadline_ns = if candidate > now_cur { candidate } else { now_cur + interval_ns }
+        }
         let chunk = if req.json {
             let line = std.json.encode<WatchSample>(sample)
             "$line\n"
@@ -681,7 +696,7 @@ pub fn run_watch_signals(req: WatchReq) -> u8 needs { std.sys.Fs, std.sys.Clock,
             break
         }
         let now_ns = std.sys.Clock.now()
-        let wait_ns = next_deadline_sleep_ns(state.start_ns, idx, interval_ns, now_ns)
+        let wait_ns = if next_deadline_ns > now_ns { next_deadline_ns - now_ns } else { 0u64 }
         if wait_for_signal_or_sleep(watcher_opt, wait_ns) {
             return 0u8
         }

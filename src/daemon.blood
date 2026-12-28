@@ -498,7 +498,9 @@ pub fn expire_due_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs 
     while idx > 0u64 {
         idx = idx - 1u64
         let ev = rollback_single_lease(core.sysroot, due[idx], "expired")
-        core.expired_rollbacks = core.expired_rollbacks + 1u64
+        if ev.succeeded {
+            core.expired_rollbacks = core.expired_rollbacks + 1u64
+        }
         push_rollback_history(mut core, ev)
         events.push(ev)
     }
@@ -612,6 +614,8 @@ struct LeasesResp {
     cmd: str,
     leases: Vec<LeaseRecord>,
     expired_rollbacks: u64,
+    failed_rollbacks: u64,
+    rollback_history: Vec<LeaseRollbackEvent>,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -655,6 +659,32 @@ fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
         .Some(v) => v.as_u64(),
         .None => Option.None,
     }
+}
+
+fn json_opt_str_strict(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match json_get_opt(obj, key) {
+        .None => Result.Ok(Option.None),
+        .Some(v) => {
+            if v.encode() == "null" {
+                Result.Ok(Option.None)
+            } else {
+                match v.as_str() {
+                    .Some(s) => Result.Ok(Option.Some(s)),
+                    .None => Result.Err("field '$key' must be a string"),
+                }
+            }
+        }
+    }
+}
+
+fn count_failed_rollbacks(history: Vec<LeaseRollbackEvent>) -> u64 {
+    let n: u64 = 0u64
+    for ev in history {
+        if !ev.succeeded {
+            n = n + 1u64
+        }
+    }
+    n
 }
 
 fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
@@ -752,6 +782,8 @@ pub fn handle_request_line(
                 cmd: "leases",
                 leases: core.leases.clone(),
                 expired_rollbacks: core.expired_rollbacks,
+                failed_rollbacks: count_failed_rollbacks(core.rollback_history),
+                rollback_history: core.rollback_history.clone(),
             })
         }
         "lease_create" => {
@@ -767,17 +799,23 @@ pub fn handle_request_line(
                 .Some(t) => t,
                 .None => return encode_err("lease_create", "missing required integer field 'ttl_ms'"),
             }
-            let force = match json_bool(req, "force") {
+            let force_req = match json_bool(req, "force") {
                 .Some(b) => b,
                 .None => false,
             }
-            let expect_previous = json_str(req, "expect_previous")
+            if force_req {
+                return encode_err("lease_create", "force DMI override is Tier-2 human-gated and refused by daemon")
+            }
+            let expect_previous = match json_opt_str_strict(req, "expect_previous") {
+                .Ok(v) => v,
+                .Err(msg) => return encode_err("lease_create", msg),
+            }
             try {
                 let lease = create_lease(mut core, LeaseCreateReq {
                     knob,
                     value,
                     ttl_ms,
-                    force,
+                    force: false,
                     expect_previous,
                 })?
                 std.json.encode<LeaseCreateResp>(LeaseCreateResp {
@@ -866,9 +904,15 @@ fn has_newline(buf: std.bytes.Bytes) -> bool {
     false
 }
 
+enum ClientReadOutcome {
+    Line(str),
+    Oversized,
+    NoneOrTimeout,
+}
+
 fn read_client_line(
     fd: std.os.Fd,
-) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> ClientReadOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let _ = try {
         std.sys.Net.set_nonblocking(fd, true)?
         true
@@ -878,6 +922,9 @@ fn read_client_line(
 
     let deadline = std.sys.Clock.now() + CLIENT_READ_TIMEOUT_NS
     let req_buf = std.bytes.Bytes.new()
+    let saw_newline = false
+    let saw_eof = false
+    let timed_out = false
 
     while req_buf.len() < MAX_DAEMON_REQ_BYTES {
         let got: Option<u64> = try {
@@ -885,19 +932,24 @@ fn read_client_line(
         } catch {
             std.sys.IoError { kind, .. } => match kind {
                 .WouldBlock => Option.None,
-                _ => return Option.None,
+                _ => return ClientReadOutcome.NoneOrTimeout,
             },
         }
         match got {
-            .Some(0u64) => break,
+            .Some(0u64) => {
+                saw_eof = true
+                break
+            }
             .Some(_) => {
                 if has_newline(req_buf) {
+                    saw_newline = true
                     break
                 }
             }
             .None => {
                 let now = std.sys.Clock.now()
                 if now >= deadline {
+                    timed_out = true
                     break
                 }
                 let rem = deadline - now
@@ -940,9 +992,16 @@ fn read_client_line(
         }
     }
 
+    if !saw_newline && req_buf.len() >= MAX_DAEMON_REQ_BYTES {
+        return ClientReadOutcome.Oversized
+    }
+    if timed_out && !saw_newline && !saw_eof {
+        return ClientReadOutcome.NoneOrTimeout
+    }
+
     let v = req_buf.view_of()
     if v.is_empty() {
-        return Option.None
+        return ClientReadOutcome.NoneOrTimeout
     }
     let end = v.len()
     let i: u64 = 0u64
@@ -962,7 +1021,74 @@ fn read_client_line(
         line_buf.push_byte(v[k])
         k = k + 1u64
     }
-    Option.Some(line_buf.into_str_lossy())
+    ClientReadOutcome.Line(line_buf.into_str_lossy())
+}
+
+fn send_all_bounded(
+    fd: std.os.Fd,
+    payload: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + CLIENT_READ_TIMEOUT_NS
+    let total = payload.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        let n_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(fd, payload, sent)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => Option.None,
+                _ => return,
+            },
+        }
+        match n_opt {
+            .Some(0u64) => return,
+            .Some(n) => {
+                sent = sent + n
+            }
+            .None => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    return
+                }
+                let rem = deadline - now
+                let cp_opt: Option<std.sys.Poller> = try {
+                    Option.Some(std.sys.Poll.open()?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                match cp_opt {
+                    .Some(cp_val) => {
+                        let cp = cp_val
+                        let reg_ok = try {
+                            std.sys.Poll.register_fd(
+                                mut cp,
+                                fd.borrow(),
+                                std.sys.Token { raw: CLIENT_TOKEN_RAW },
+                                std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                            )?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if reg_ok {
+                            let evs: Vec<std.sys.PollEvent> = []
+                            let _ = try {
+                                let _ = std.sys.Poll.wait(mut cp, mut evs, Option.Some(rem))?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                        }
+                        close_poller_quiet(mut cp)
+                        if !reg_ok {
+                            return
+                        }
+                    }
+                    .None => return,
+                }
+            }
+        }
+    }
 }
 
 fn serve_client_fd(
@@ -970,18 +1096,14 @@ fn serve_client_fd(
     mut core: DaemonCore,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     defer close_net_fd_quiet(move client)
-    let line = match read_client_line(client) {
-        .Some(l) => l,
-        .None => return,
+    let resp = match read_client_line(client) {
+        .Line(l) => handle_request_line(mut core, l),
+        .Oversized => encode_err("request", "request exceeds 64 KiB limit"),
+        .NoneOrTimeout => return,
     }
-    let resp = handle_request_line(mut core, line)
     let out = "$resp\n"
-    let _ = try {
-        std.sys.Net.send(client, std.bytes.of_str(out).view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    let out_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(out))
+    send_all_bounded(client, out_bytes)
 }
 
 fn listener_has_pending_conn(listener: std.os.Fd) -> bool needs { std.sys.Poll } {
@@ -1188,8 +1310,9 @@ pub fn serve_daemon_listener(
             let _ = DaemonCore.tick(mut core)
             rearm_lease_timer(mut timers, core)
             if cfg.max_ticks > 0u64 && core.tick_count >= cfg.max_ticks {
-                // Drain any final queued clients before clean bounded exit.
+                // Drain any final queued clients, then revert all active leases before clean bounded exit.
                 drain_accept_queue(listener, mut core)
+                let _ = revert_all_leases(mut core)
                 return 0u8
             }
             let now_after = std.sys.Clock.now()
@@ -1201,6 +1324,41 @@ pub fn serve_daemon_listener(
     0u8
 }
 
+fn cleanup_stale_socket_if_dead(
+    sock_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(sock_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let st = match st_opt {
+        .Some(s) => s,
+        .None => return true,
+    }
+    // Never unlink regular files, directories, or symlinks.
+    if st.kind != std.sys.FileKind.Other {
+        return false
+    }
+    // Probe whether a live daemon is already listening on this socket.
+    let alive = try {
+        let conn = std.sys.Unix.connect(sock_path)?
+        close_net_fd_quiet(move conn)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if alive {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(sock_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Injectable daemon entrypoint allowing tests to supply `Signals.Test` or custom layers.
 pub fn run_daemon_with(
     cfg: DaemonConfig,
@@ -1208,6 +1366,11 @@ pub fn run_daemon_with(
     if validate_daemon_config(cfg) is .Some(msg) {
         std.sys.Stdio.eprintln("prana daemon: $msg")
         return 2u8
+    }
+
+    if !cleanup_stale_socket_if_dead(cfg.socket_path) {
+        std.sys.Stdio.eprintln("prana daemon: socket path '${cfg.socket_path}' already active or unsafe")
+        return 1u8
     }
 
     let listener = try {

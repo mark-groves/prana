@@ -542,6 +542,7 @@ pub linear struct StagePermit {
     priv ind_path: str,
     priv os_ind_existed: bool,
     priv os_ind_attr: u32,
+    priv os_ind_before: u64,
     priv os_ind_after: u64,
 }
 
@@ -618,6 +619,7 @@ struct PermitCandidate {
     ind_path: str,
     os_ind_existed: bool,
     os_ind_attr: Option<u32>,
+    os_ind_before: Option<u64>,
     os_ind_after: Option<u64>,
     is_insyde_fd: bool,
 }
@@ -671,6 +673,10 @@ fn verify_and_mint_stage_permit(
         .Some(v) => v,
         .None => return .None,
     }
+    let before_val = match cand.os_ind_before {
+        .Some(v) => v,
+        .None => if cand.os_ind_existed { return .None } else { 0u64 },
+    }
     let after_val = match cand.os_ind_after {
         .Some(v) if (v & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64 => v,
         _ => return .None,
@@ -684,6 +690,7 @@ fn verify_and_mint_stage_permit(
         ind_path: cand.ind_path,
         os_ind_existed: cand.os_ind_existed,
         os_ind_attr: attr,
+        os_ind_before: before_val,
         os_ind_after: after_val,
     })
 }
@@ -712,6 +719,43 @@ fn write_and_sync_fd(move fd: std.os.Fd, bytes: [u8]) -> () needs { std.sys.Fs }
 /// syncs the directory, re-verifies final size + post-rename SHA-256 on FAT32 ESP, and arms
 /// `OsIndications` bit `0x04` with read-back verification. Linear `StagedCapsule` guarantees
 /// cleanup via `rollback(move staged)` on every failure path.
+fn best_effort_disarm_efivar(
+    ind_path: str,
+    os_ind_existed: bool,
+    os_ind_attr: u32,
+    os_ind_before: u64,
+) needs { std.sys.Fs, EspHost } {
+    let disarmed_val = os_ind_before & 0xfffffffffffffffbu64
+    if !os_ind_existed && disarmed_val == 0u64 {
+        let removed = try {
+            EspHost.clear_immutable(ind_path)?
+            std.sys.Fs.remove(ind_path)?
+            true
+        } catch {
+            StageError.NeedsRoot { .. }
+            | StageError.InvalidState { .. }
+            | StageError.CommandFailed { .. }
+            | StageError.VerifyFailed { .. }
+            | StageError.Io { .. }
+            | std.sys.IoError { .. } => false,
+        }
+        if removed {
+            return
+        }
+    }
+    let restore_buf = encode_efivar_12(os_ind_attr, disarmed_val)
+    let _ = try {
+        write_efivar_12(ind_path, restore_buf.view_of(), true)?
+        true
+    } catch {
+        StageError.NeedsRoot { .. }
+        | StageError.InvalidState { .. }
+        | StageError.CommandFailed { .. }
+        | StageError.VerifyFailed { .. }
+        | StageError.Io { .. } => false,
+    }
+}
+
 fn apply_with_permit(move permit: StagePermit) -> ArmedOutcome needs {
     std.sys.Fs,
     prana.fw.transport.Transport,
@@ -725,6 +769,7 @@ fn apply_with_permit(move permit: StagePermit) -> ArmedOutcome needs {
         ind_path,
         os_ind_existed,
         os_ind_attr,
+        os_ind_before,
         os_ind_after,
     } = move permit
 
@@ -848,8 +893,10 @@ fn apply_with_permit(move permit: StagePermit) -> ArmedOutcome needs {
 
     // Step 4: Arm OsIndications bit 0x04 and verify read-back before committing.
     let efivar_buf = encode_efivar_12(os_ind_attr, os_ind_after)
+    let wrote_efivar = false
     let arm_res: Result<(u32, u64), StageError> = try {
         write_efivar_12(ind_path, efivar_buf.view_of(), os_ind_existed)?
+        wrote_efivar = true
         let rb_raw = try {
             prana.sysfs.read_bytes(ind_path)?
         } catch {
@@ -870,6 +917,9 @@ fn apply_with_permit(move permit: StagePermit) -> ArmedOutcome needs {
     let (rb_attr, rb_val) = match arm_res {
         .Ok(pair) => pair,
         .Err(err) => {
+            if wrote_efivar {
+                best_effort_disarm_efivar(ind_path, os_ind_existed, os_ind_attr, os_ind_before)
+            }
             rollback(move staged)
             fail err
         }
@@ -1352,6 +1402,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
             ind_path: ind_path.clone(),
             os_ind_existed,
             os_ind_attr,
+            os_ind_before,
             os_ind_after,
             is_insyde_fd,
         },
@@ -1627,23 +1678,8 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
         }
     }
 
-    let removed_files: Vec<str> = []
-    for p in found_files {
-        try {
-            std.sys.Fs.remove(p)?
-        } catch {
-            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-        }
-        removed_files.push(p.clone())
-    }
-    if !removed_files.is_empty() {
-        try {
-            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
-        } catch {
-            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-        }
-    }
-
+    // Disarm OsIndications bit 0x04 BEFORE removing capsules so a failed efivar write/verify
+    // never leaves OsIndications armed with missing capsules on the ESP.
     let cleared = false
     if should_clear {
         let attr = match ind_attr {
@@ -1669,6 +1705,23 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
         }
         ind_after = .Some(rb_val)
         cleared = true
+    }
+
+    let removed_files: Vec<str> = []
+    for p in found_files {
+        try {
+            std.sys.Fs.remove(p)?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        removed_files.push(p.clone())
+    }
+    if !removed_files.is_empty() {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
     }
 
     notes.push("unstaged ${removed_files.len()} capsule file(s); os_indications_cleared=$cleared")

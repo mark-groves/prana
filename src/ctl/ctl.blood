@@ -91,6 +91,7 @@ pub fn CtlWriteError.describe(err: CtlWriteError) -> str {
 @derive(std.Eq, std.Show, std.Json)
 pub struct VerifySnapshot {
     battery_power_uw: Option<u64>,
+    battery_status: Option<str> = Option.None,
     dgpu_status: Option<str>,
     value: Option<str>,
 }
@@ -778,7 +779,15 @@ fn set_bool_knob_checked(req: BoolCtlReq, knob: str, attr: str) -> CtlActionRepo
     } catch {
         e => fail wrap_ctl_err(e),
     }
-    check_expect_previous(knob, req.expect_previous, previous)?
+    let normalized_exp: Option<str> = match req.expect_previous {
+        .Some(raw) => match parse_bool_str(raw) {
+            .Some(true) => Option.Some("1"),
+            .Some(false) => Option.Some("0"),
+            .None => Option.Some(raw.clone()),
+        },
+        .None => Option.None,
+    }
+    check_expect_previous(knob, normalized_exp, previous)?
     let requested = if req.value { "1" } else { "0" }
     let target_paths: Vec<str> = [path.clone()]
     if req.dry_run {
@@ -1209,6 +1218,11 @@ pub fn set_epp_checked(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } f
     }
     check_expect_previous("cpu_epp", req.expect_previous, prep.previous)?
     try {
+        if !req.dry_run {
+            for p in prep.target_paths {
+                check_writable_upfront(p)?
+            }
+        }
         apply_epp_prepared(prep, req.dry_run)?
     } catch {
         e => fail wrap_ctl_err(e),
@@ -1367,7 +1381,28 @@ pub fn set_preset_checked(req: StrCtlReq) -> PresetActionReport needs { std.sys.
             check_writable_upfront(p)?
         }
         let prof_res = apply_profile_prepared(prof_path, prof_wanted, prof_prev, false)?
-        let epp_res = apply_epp_prepared(epp_prep, false)?
+        let epp_res = try {
+            apply_epp_prepared(epp_prep, false)?
+        } catch {
+            err => {
+                // Best-effort restore platform_profile so a failed EPP write doesn't leave partial preset state.
+                let _ = try {
+                    write_sysfs_for_ctl(prof_path, prof_prev)?
+                    true
+                } catch {
+                    CtlError.Missing { .. }
+                    | CtlError.NeedsRoot { .. }
+                    | CtlError.NotTargetModel { .. }
+                    | CtlError.InvalidValue { .. }
+                    | CtlError.OutOfRange { .. }
+                    | CtlError.VerifyMismatch { .. }
+                    | CtlError.Malformed { .. }
+                    | CtlError.Io { .. }
+                    | CtlError.NoCpusFound { .. } => false,
+                }
+                fail err
+            }
+        }
         PresetActionReport {
             preset: spec.name.clone(),
             profile_target: spec.profile.clone(),
@@ -1507,10 +1542,11 @@ fn read_knob_value_quiet(root: str, knob: str) -> Option<str> needs { std.sys.Fs
     }
 }
 
-/// Captures battery power draw, dGPU runtime status, and current value for `knob`.
+/// Captures battery power draw, battery status, dGPU runtime status, and current value for `knob`.
 pub fn snapshot_verify_state(root: str, knob: str) -> VerifySnapshot needs { std.sys.Fs } {
     VerifySnapshot {
         battery_power_uw: opt_read_u64_quiet(join_root(root, "sys/class/power_supply/BAT0/power_now")),
+        battery_status: opt_read_trimmed_quiet(join_root(root, "sys/class/power_supply/BAT0/status")),
         dgpu_status: opt_read_trimmed_quiet(join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/runtime_status")),
         value: read_knob_value_quiet(root, knob),
     }
@@ -1564,14 +1600,37 @@ fn apply_named_knob_checked(knob: str, req: StrCtlReq) -> CtlActionReport needs 
     }
 }
 
-fn evaluate_verify_guard(baseline: VerifySnapshot, after: VerifySnapshot, guard: VerifyGuard) -> Option<str> {
+fn evaluate_verify_guard(
+    knob: str,
+    expected_val: Option<str>,
+    baseline: VerifySnapshot,
+    after: VerifySnapshot,
+    guard: VerifyGuard,
+) -> Option<str> {
+    if expected_val is .Some(exp) {
+        match after.value {
+            .Some(cur) => {
+                if cur != exp {
+                    return Option.Some("knob '$knob' drifted during verification window (expected '$exp', actual '$cur')")
+                }
+            }
+            .None => {
+                return Option.Some("knob '$knob' became unreadable during verification window")
+            }
+        }
+    }
     if guard.forbid_dgpu_active
         && baseline.dgpu_status != Option.Some("active")
         && after.dgpu_status == Option.Some("active")
     {
         return Option.Some("dGPU became active during verification window")
     }
-    if guard.max_battery_power_increase_uw is .Some(max_inc) {
+    let discharging_only = match (baseline.battery_status, after.battery_status) {
+        (.Some(bs), .Some(as_)) => bs == "Discharging" && as_ == "Discharging",
+        (.None, .None) => true,
+        _ => false,
+    }
+    if discharging_only && guard.max_battery_power_increase_uw is .Some(max_inc) {
         match (baseline.battery_power_uw, after.battery_power_uw) {
             (.Some(base_uw), .Some(after_uw)) => {
                 if after_uw > base_uw && (after_uw - base_uw) > max_inc {
@@ -1621,7 +1680,11 @@ pub fn apply_and_verify(
         std.sys.Clock.sleep(std.time.Duration { ns: verify_seconds.to_i64() * 1000000000i64 })
     }
     let after = snapshot_verify_state(root, knob)
-    match evaluate_verify_guard(baseline, after, guard) {
+    let expected_after: Option<str> = match action.actual {
+        .Some(a) => Option.Some(a.clone()),
+        .None => Option.Some(action.requested.clone()),
+    }
+    match evaluate_verify_guard(knob, expected_after, baseline, after, guard) {
         .None => CtlVerifyOutcome {
             knob: knob.clone(),
             baseline,
