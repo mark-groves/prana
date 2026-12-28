@@ -301,3 +301,87 @@ test "run_daemon_with binds 0600 socket, exits cleanly on SIGTERM and max_ticks,
         assert std.sys.Signals.Test.open_count() == 0u64
     }
 }
+
+test "create_lease rejects mixed per-CPU EPP without mutating sysfs" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_mix")?
+        std.sys.Fs.make_dir_all("/d_mix/sys/devices/system/cpu/cpu1/cpufreq")?
+        write_text_mem("/d_mix/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_text_mem("/d_mix/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+        provide { SysfsWriteSemantics() } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-mix.sock",
+                sysroot: "/d_mix",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let err = try {
+                let _ = create_lease(mut core, LeaseCreateReq {
+                    knob: "cpu_epp",
+                    value: "balance_power",
+                    ttl_ms: 5000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert err is .CtlFailed { .. }
+            assert core.leases.is_empty()
+            assert std.sys.Fs.read_text("/d_mix/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "performance"
+            assert std.sys.Fs.read_text("/d_mix/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")?.trim() == "power"
+        }
+    }
+}
+
+test "create_lease rejects overlapping leases on normalized knob and restores original baseline after expiry" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(2000000000u64)
+        populate_daemon_sysfs("/d_ovl")?
+        write_text_mem("/d_ovl/sys/firmware/acpi/platform_profile", "balanced\n")?
+        provide { SysfsWriteSemantics() } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-ovl.sock",
+                sysroot: "/d_ovl",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let l1 = create_lease(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 5000u64,
+            })?
+            assert l1.previous == "balanced"
+            assert std.sys.Fs.read_text("/d_ovl/sys/firmware/acpi/platform_profile")?.trim() == "performance"
+
+            // Alias "profile" normalizes to "platform_profile" -> rejected without mutating sysfs.
+            let err = try {
+                let _ = create_lease(mut core, LeaseCreateReq {
+                    knob: "profile",
+                    value: "low-power",
+                    ttl_ms: 10000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert err is .CtlFailed { .. }
+            assert core.leases.len() == 1u64
+            assert std.sys.Fs.read_text("/d_ovl/sys/firmware/acpi/platform_profile")?.trim() == "performance"
+
+            // Once l1 expires, creating a new lease expires l1 back to "balanced" first, then applies "low-power".
+            std.sim.ClockCtrl.advance(6000000000u64)
+            let l2 = create_lease(mut core, LeaseCreateReq {
+                knob: "profile",
+                value: "low-power",
+                ttl_ms: 5000u64,
+            })?
+            assert l2.previous == "balanced"
+            assert core.leases.len() == 1u64
+            assert std.sys.Fs.read_text("/d_ovl/sys/firmware/acpi/platform_profile")?.trim() == "low-power"
+
+            let _ = revert_lease(mut core, l2.id)?
+            assert std.sys.Fs.read_text("/d_ovl/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+        }
+    }
+}

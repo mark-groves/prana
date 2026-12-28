@@ -364,6 +364,59 @@ fn rollback_single_lease(root: str, lease: LeaseRecord, reason: str) -> LeaseRol
     }
 }
 
+fn is_cpu_dir_name(name: str) -> bool {
+    if !name.starts_with("cpu") || name.len() <= 3u64 {
+        return false
+    }
+    let i: u64 = 3u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn is_cpu_epp_mixed(root: str) -> bool needs { std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let cpu_dir = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/devices/system/cpu")
+    let entries = try {
+        prana.sysfs.list_dir(cpu_dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => return false,
+    }
+    let first: Option<str> = Option.None
+    for e in entries {
+        if !is_cpu_dir_name(e.name) {
+            continue
+        }
+        let path = std.path.join_in(
+            std.path.PathFlavor.Posix,
+            std.path.join_in(std.path.PathFlavor.Posix, cpu_dir, e.name),
+            "cpufreq/energy_performance_preference",
+        )
+        let val = try {
+            prana.sysfs.read_trimmed(path)?
+        } catch {
+            prana.sysfs.SysfsError.Missing { .. }
+            | prana.sysfs.SysfsError.NeedsRoot { .. }
+            | prana.sysfs.SysfsError.Malformed { .. }
+            | prana.sysfs.SysfsError.Io { .. } => continue,
+        }
+        match first {
+            .None => first = Option.Some(val),
+            .Some(prev) if prev != val => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Applies a time-bounded Tier-1 hardware control mutation and registers an auto-expiring lease.
 pub fn create_lease(
     mut core: DaemonCore,
@@ -377,6 +430,17 @@ pub fn create_lease(
         }
     }
     let knob = normalize_knob_name(req.knob)
+    let _ = expire_due_leases(mut core)
+    for existing in core.leases {
+        if existing.knob == knob {
+            fail DaemonError.CtlFailed {
+                detail: "active lease id=${existing.id} already holds knob '$knob'; revert or wait for expiry before creating an overlapping lease",
+            }
+        }
+    }
+    if knob == "cpu_epp" && is_cpu_epp_mixed(core.sysroot) {
+        fail DaemonError.CtlFailed { detail: "cannot create auto-rollback lease over mixed per-CPU EPP state" }
+    }
     let action = apply_tier1_ctl(Tier1ApplyReq {
         root: core.sysroot.clone(),
         knob: knob.clone(),

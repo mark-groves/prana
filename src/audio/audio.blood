@@ -8,7 +8,8 @@ pub const NO_SUSPEND_CONF: str = "53-speaker-no-suspend.conf"
 pub const LEGACY_EQ_CONF: str = "yoga-speaker-eq.conf"
 pub const PRANA_FILTER_UNIT: str = "prana-speaker-tuning.service"
 pub const OMARCHY_FILTER_UNIT: str = "omarchy-speaker-tuning.service"
-pub const DEFAULT_FILTER_CONF: str = "%h/.config/pipewire/prana-speaker-tuning.conf"
+pub const DEFAULT_FILTER_CONF: str = "prana-speaker-tuning.conf"
+pub const OMARCHY_FILTER_CONF: str = "omarchy-speaker-tuning.conf"
 pub const FULL_STACK_RESTART_TARGET: str = "pipewire pipewire-pulse wireplumber"
 pub const AUDIO_RESTART_TIMEOUT_NS: u64 = 15000000000u64
 
@@ -93,6 +94,29 @@ pub layer SystemdAudioHost: AudioHost needs { std.sys.Process } {
             }
         }
         run_systemctl_restart(["--user", "restart", unit.clone()])?
+    }
+}
+
+/// Returns the minimal PipeWire filter-chain client host config for dedicated restart-free units.
+/// PipeWire automatically merges drop-ins from `<name>.conf.d/` when launched with `pipewire -c <name>.conf`.
+pub fn filter_host_conf_text() -> str {
+    "# Host config for prana restart-free speaker tuning.\ncontext.properties = {\n    log.level = 0\n}\n\ncontext.spa-libs = {\n    audio.convert.* = audioconvert/libspa-audioconvert\n    support.*       = support/libspa-support\n}\n\ncontext.modules = [\n    { name = libpipewire-module-rt\n        args = { rtportal.enabled = false }\n        flags = [ ifexists nofail ]\n    }\n    { name = libpipewire-module-protocol-native }\n    { name = libpipewire-module-client-node }\n    { name = libpipewire-module-adapter }\n]\n"
+}
+
+fn filter_conf_paths(config_dir: str, filter_unit: Option<str>) -> (Option<str>, str) {
+    match filter_unit {
+        .Some(unit) if unit == PRANA_FILTER_UNIT => (
+            Option.Some(join_posix(config_dir, "pipewire/$DEFAULT_FILTER_CONF")),
+            join_posix(config_dir, "pipewire/${DEFAULT_FILTER_CONF}.d"),
+        ),
+        .Some(unit) if unit == OMARCHY_FILTER_UNIT => (
+            Option.Some(join_posix(config_dir, "pipewire/$OMARCHY_FILTER_CONF")),
+            join_posix(config_dir, "pipewire/${OMARCHY_FILTER_CONF}.d"),
+        ),
+        _ => (
+            Option.None,
+            join_posix(config_dir, "pipewire/pipewire.conf.d"),
+        ),
     }
 }
 
@@ -336,7 +360,8 @@ pub fn probe_status(req: AudioStatusReq) -> AudioStatusReport needs { std.sys.Fs
         | AudioError.VerifyFailed { .. }
         | AudioError.Io { .. } => req.assets_dir.clone(),
     }
-    let pipewire_dir = join_posix(req.config_dir, "pipewire/pipewire.conf.d")
+    let filter_unit = detect_filter_unit(req.config_dir)
+    let (_, pipewire_dir) = filter_conf_paths(req.config_dir, filter_unit)
     let wireplumber_dir = join_posix(req.config_dir, "wireplumber/wireplumber.conf.d")
 
     let available_modes: Vec<str> = []
@@ -352,7 +377,6 @@ pub fn probe_status(req: AudioStatusReq) -> AudioStatusReport needs { std.sys.Fs
     }
 
     let active_mode = detect_active_mode(pipewire_dir)
-    let filter_unit = detect_filter_unit(req.config_dir)
     let restart_free = filter_unit.is_some()
     let no_suspend_installed = path_exists_quiet(join_posix(wireplumber_dir, NO_SUSPEND_CONF))
     let (bypass_present, bypass_quad_amp) = probe_bypass_script_fast(req.sysroot)
@@ -424,18 +448,26 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
         }
     }
 
-    let pipewire_dir = join_posix(req.config_dir, "pipewire/pipewire.conf.d")
+    let filter_unit = detect_filter_unit(req.config_dir)
+    let (host_conf_path, pipewire_dir) = filter_conf_paths(req.config_dir, filter_unit)
+    let daemon_pw_dir = join_posix(req.config_dir, "pipewire/pipewire.conf.d")
     let wireplumber_dir = join_posix(req.config_dir, "wireplumber/wireplumber.conf.d")
     let symlink_path = join_posix(pipewire_dir, spec.conf_file)
     let other_link = join_posix(pipewire_dir, spec.other_conf_file)
     let legacy_link = join_posix(pipewire_dir, LEGACY_EQ_CONF)
+
+    let stale_daemon_music = join_posix(daemon_pw_dir, MUSIC_CONF)
+    let stale_daemon_dynamic = join_posix(daemon_pw_dir, DYNAMIC_CONF)
+    let stale_daemon_legacy = join_posix(daemon_pw_dir, LEGACY_EQ_CONF)
+    let prev_daemon_music = read_link_opt(stale_daemon_music)
+    let prev_daemon_dynamic = read_link_opt(stale_daemon_dynamic)
+    let prev_daemon_legacy = read_link_opt(stale_daemon_legacy)
 
     let no_suspend_src = join_posix(resolved_assets, NO_SUSPEND_CONF)
     let has_no_suspend = file_present_non_dir(no_suspend_src)
     let no_suspend_link = join_posix(wireplumber_dir, NO_SUSPEND_CONF)
 
     let previous = detect_active_mode(pipewire_dir)
-    let filter_unit = detect_filter_unit(req.config_dir)
     let restart_free = filter_unit.is_some()
     let restart_target = match filter_unit {
         .Some(u) => u.clone(),
@@ -469,6 +501,27 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
         }
     }
 
+    let created_host_conf = false
+    if host_conf_path is .Some(hp) {
+        let pw_root = join_posix(req.config_dir, "pipewire")
+        try {
+            std.sys.Fs.make_dir_all(pw_root)?
+        } catch {
+            e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create PipeWire config dir" },
+        }
+        if !path_exists_quiet(hp) {
+            try {
+                std.sys.Fs.write(hp, std.bytes.of_str(filter_host_conf_text()))?
+            } catch {
+                e => fail AudioError.Io { path: e.path.clone(), detail: "failed to write PipeWire filter host config" },
+            }
+            created_host_conf = true
+        }
+        if !file_present_non_dir(hp) {
+            fail AudioError.Io { path: hp.clone(), detail: "PipeWire filter host config is missing or not a file" }
+        }
+    }
+
     try {
         std.sys.Fs.make_dir_all(pipewire_dir)?
     } catch {
@@ -478,6 +531,11 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
     remove_if_exists(symlink_path)?
     remove_if_exists(other_link)?
     remove_if_exists(legacy_link)?
+    if host_conf_path.is_some() {
+        remove_if_exists(stale_daemon_music)?
+        remove_if_exists(stale_daemon_dynamic)?
+        remove_if_exists(stale_daemon_legacy)?
+    }
 
     try {
         std.sys.Fs.symlink(target_conf, symlink_path)?
@@ -527,9 +585,17 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
             }
         } catch {
             e => {
-                // Roll back symlinks so a failed reload never leaves disk claiming a mode PipeWire did not load.
+                // Roll back symlinks and any newly written host config so a failed reload never leaves disk claiming a mode PipeWire did not load.
                 restore_symlink_best_effort(symlink_path, prev_symlink_target)
                 restore_symlink_best_effort(other_link, prev_other_target)
+                if host_conf_path is .Some(hp) {
+                    restore_symlink_best_effort(stale_daemon_music, prev_daemon_music)
+                    restore_symlink_best_effort(stale_daemon_dynamic, prev_daemon_dynamic)
+                    restore_symlink_best_effort(stale_daemon_legacy, prev_daemon_legacy)
+                    if created_host_conf {
+                        let _ = try { std.sys.Fs.remove(hp)?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
                 if has_no_suspend {
                     restore_symlink_best_effort(no_suspend_link, prev_no_suspend_target)
                 }
