@@ -9,12 +9,21 @@ fn dgpu_card_bypath_rel() -> str { "dev/dri/by-path/pci-0000:01:00.0-card" }
 fn dgpu_render_bypath_rel() -> str { "dev/dri/by-path/pci-0000:01:00.0-render" }
 fn dgpu_power_rel() -> str { "sys/bus/pci/devices/0000:01:00.0/power" }
 
+/// Cached resolved DRM device node paths for the discrete GPU (`0000:01:00.0`).
+@derive(std.Eq, std.Show)
+pub struct DrmNodeCache {
+    card_path: str,
+    render_path: str,
+    used_fallback: bool,
+}
+
 /// A single process holding one or more open file descriptors on dGPU device nodes.
 @derive(std.Eq, std.Show, std.Json)
 pub struct GpuClient {
     pid: u64,
     comm: str,
     cmdline: str,
+    cmdline_truncated: bool,
     device_paths: Vec<str>,
 }
 
@@ -30,6 +39,8 @@ pub struct GpuClientsReport {
     clients: Vec<GpuClient>,
     scanned_pids: u64,
     unreadable_pids: u64,
+    unreadable_ratio_pct: u64,
+    observability_gap: Option<str>,
 }
 
 fn opt_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -53,6 +64,18 @@ fn resolve_drm_node(root: str, bypath_rel: str, fallback_leaf: str) -> (str, boo
         prana.sysfs.SysfsError.NeedsRoot { .. }
         | prana.sysfs.SysfsError.Malformed { .. }
         | prana.sysfs.SysfsError.Io { .. } => ("/dev/dri/$fallback_leaf", true),
+    }
+}
+
+/// Resolves dGPU DRM card/render device paths once from `by-path` symlinks so callers
+/// such as `prana watch` can cache and reuse them across samples.
+pub fn resolve_drm_nodes(root: str) -> DrmNodeCache needs { std.sys.Fs } {
+    let (card_path, card_fb) = resolve_drm_node(root, dgpu_card_bypath_rel(), "card0")
+    let (render_path, render_fb) = resolve_drm_node(root, dgpu_render_bypath_rel(), "renderD129")
+    DrmNodeCache {
+        card_path,
+        render_path,
+        used_fallback: card_fb || render_fb,
     }
 }
 
@@ -125,13 +148,13 @@ fn ascii_lossy_cmdline(raw: [u8], end: u64) -> str {
     try { lossy.to_str()? } catch { std.Malformed { at } => "<invalid-utf8@$at>" }
 }
 
-fn decode_and_truncate_cmdline(raw: [u8]) -> str {
+fn decode_and_truncate_cmdline(raw: [u8]) -> (str, bool) {
     let end = raw.len()
     while end > 0u64 && raw[end - 1u64] == 0u8 {
         end = end - 1u64
     }
     if end == 0u64 {
-        return ""
+        return ("", false)
     }
     let buf = std.bytes.Bytes.with_capacity(end)
     let i: u64 = 0
@@ -151,14 +174,14 @@ fn decode_and_truncate_cmdline(raw: [u8]) -> str {
     }
     let trimmed = full.trim()
     if trimmed.len() <= 160u64 {
-        trimmed
+        (trimmed, false)
     } else {
         let cut = trimmed.floor_char_boundary(160u64)
-        trimmed[0u64..cut].clone()
+        (trimmed[0u64..cut].clone(), true)
     }
 }
 
-fn read_cmdline(path: str) -> Option<str> needs { std.sys.Fs } {
+fn read_cmdline(path: str) -> Option<(str, bool)> needs { std.sys.Fs } {
     try {
         let raw = prana.sysfs.read_bytes(path)?
         Option.Some(decode_and_truncate_cmdline(raw))
@@ -253,17 +276,33 @@ fn read_fd_target(fd_path: str) -> LinkOutcome needs { std.sys.Fs } {
 }
 
 /// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing the RTX 4050 dGPU.
-/// Resolves DRM nodes from `by-path` symlinks (falling back to `card0`/`renderD129` only
-/// when absent) and always matches `/dev/nvidia*`. Counts `unreadable_pids` on `NeedsRoot`
-/// without failing.
-pub fn probe_at(root: str) -> GpuClientsReport needs { std.sys.Fs } {
-    let power_dir = join_root(root, dgpu_power_rel())
-    let dgpu_runtime_status = opt_trimmed(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "runtime_status"))
-    let dgpu_power_control = opt_trimmed(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "control"))
+/// When `include_cmdline` is `false`, skips reading `/proc/<pid>/cmdline` (ideal for `watch`).
+/// When `cached_nodes` is `Some`, reuses resolved DRM `by-path` targets instead of re-reading symlinks.
+/// When `pre_dgpu_status` is `Some`, reuses that runtime status and skips `dgpu/power/*` reads.
+pub fn probe_at_opts(
+    root: str,
+    include_cmdline: bool,
+    cached_nodes: Option<DrmNodeCache>,
+    pre_dgpu_status: Option<str>,
+) -> GpuClientsReport needs { std.sys.Fs } {
+    let (dgpu_runtime_status, dgpu_power_control): (Option<str>, Option<str>) = match pre_dgpu_status {
+        .Some(st) => (Option.Some(st.clone()), Option.None),
+        .None => {
+            let power_dir = join_root(root, dgpu_power_rel())
+            (
+                opt_trimmed(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "runtime_status")),
+                opt_trimmed(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "control")),
+            )
+        }
+    }
 
-    let (dgpu_card_path, card_fb) = resolve_drm_node(root, dgpu_card_bypath_rel(), "card0")
-    let (dgpu_render_path, render_fb) = resolve_drm_node(root, dgpu_render_bypath_rel(), "renderD129")
-    let used_drm_fallback = card_fb || render_fb
+    let nodes = match cached_nodes {
+        .Some(n) => n,
+        .None => resolve_drm_nodes(root),
+    }
+    let dgpu_card_path = nodes.card_path
+    let dgpu_render_path = nodes.render_path
+    let used_drm_fallback = nodes.used_fallback
 
     let matched_device_paths: Vec<str> = [
         dgpu_card_path.clone(),
@@ -326,14 +365,19 @@ pub fn probe_at(root: str) -> GpuClientsReport needs { std.sys.Fs } {
                                 .Some(c) => c,
                                 .None => "",
                             }
-                            let cmdline = match read_cmdline(std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "cmdline")) {
-                                .Some(s) => s,
-                                .None => "",
+                            let (cmdline, cmdline_truncated) = if include_cmdline {
+                                match read_cmdline(std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "cmdline")) {
+                                    .Some(pair) => pair,
+                                    .None => ("", false),
+                                }
+                            } else {
+                                ("", false)
                             }
                             clients.push(GpuClient {
                                 pid,
                                 comm,
                                 cmdline,
+                                cmdline_truncated,
                                 device_paths: devices,
                             })
                         }
@@ -345,6 +389,16 @@ pub fn probe_at(root: str) -> GpuClientsReport needs { std.sys.Fs } {
     }
 
     clients.sort_by(cmp_client_pid)
+    let unreadable_ratio_pct: u64 = if unreadable_pids > 0u64 && scanned_pids > 0u64 {
+        (unreadable_pids * 100u64) / scanned_pids
+    } else {
+        0u64
+    }
+    let observability_gap: Option<str> = if unreadable_pids > 0u64 {
+        Option.Some("$unreadable_pids/$scanned_pids PIDs unreadable (${unreadable_ratio_pct}%); run with sudo for complete dGPU client visibility")
+    } else {
+        Option.None
+    }
     GpuClientsReport {
         dgpu_runtime_status,
         dgpu_power_control,
@@ -355,7 +409,17 @@ pub fn probe_at(root: str) -> GpuClientsReport needs { std.sys.Fs } {
         clients,
         scanned_pids,
         unreadable_pids,
+        unreadable_ratio_pct,
+        observability_gap,
     }
+}
+
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing the RTX 4050 dGPU.
+/// Resolves DRM nodes from `by-path` symlinks (falling back to `card0`/`renderD129` only
+/// when absent) and always matches `/dev/nvidia*`. Counts `unreadable_pids` on `NeedsRoot`
+/// without failing.
+pub fn probe_at(root: str) -> GpuClientsReport needs { std.sys.Fs } {
+    probe_at_opts(root, true, Option.None, Option.None)
 }
 
 /// Scans the live system (`/`).

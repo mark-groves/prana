@@ -1,0 +1,117 @@
+namespace prana.hw.omarchy
+
+fn write_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "probe_at_with_home parses sleep-history, PPD drift, ASPM, nvme0/power (not device/power), TAS2781 PM, zram0, usbcore" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/var/lib/omarchy")?
+        write_mem(
+            "/var/lib/omarchy/sleep-history.tsv",
+            "1797455948\ts2idle\t1691\t0\t0.3\t0.22\t0.6\t0.5\t100\n1797654612\ts2idle\t533\t0\t0.1\t0.08\t0.7\t0.3\t90\n1797892051\ts2idle\t16\t0\t0.1\t0.04\t\t\t77\n1798020829\thybrid-sleep\t22\t0\t0.7\t0.55\t\t\t\n"
+        )?
+
+        std.sys.Fs.make_dir_all("/var/lib/power-profiles-daemon")?
+        write_mem(
+            "/var/lib/power-profiles-daemon/state.ini",
+            "[State]\nbattery_aware=false\nCpuDriver=intel_pstate\nPlatformDriver=platform_profile\nProfile=performance\n\n[Actions]\ntrickle_charge=true\n"
+        )?
+
+        std.sys.Fs.make_dir_all("/home/u/.local/state/omarchy/powerprofiles")?
+        write_mem("/home/u/.local/state/omarchy/powerprofiles/ac", "balanced\n")?
+        write_mem("/home/u/.local/state/omarchy/powerprofiles/battery", "power-saver\n")?
+
+        std.sys.Fs.make_dir_all("/sys/class/power_supply/ADP0")?
+        write_mem("/sys/class/power_supply/ADP0/online", "1\n")?
+        std.sys.Fs.make_dir_all("/sys/firmware/acpi")?
+        write_mem("/sys/firmware/acpi/platform_profile", "balanced\n")?
+        std.sys.Fs.make_dir_all("/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_mem("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+
+        std.sys.Fs.make_dir_all("/sys/module/pcie_aspm/parameters")?
+        write_mem("/sys/module/pcie_aspm/parameters/policy", "[default] performance powersave powersupersave\n")?
+
+        // Put a decoy under nvme0/device/power/* to prove we ONLY read nvme0/power/*.
+        std.sys.Fs.make_dir_all("/sys/class/nvme/nvme0/power")?
+        write_mem("/sys/class/nvme/nvme0/power/control", "auto\n")?
+        write_mem("/sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us", "15000\n")?
+        std.sys.Fs.make_dir_all("/sys/class/nvme/nvme0/device/power")?
+        write_mem("/sys/class/nvme/nvme0/device/power/control", "WRONG\n")?
+        write_mem("/sys/class/nvme/nvme0/device/power/pm_qos_latency_tolerance_us", "99999\n")?
+
+        std.sys.Fs.make_dir_all("/sys/bus/pci/devices/0000:00:15.2/power")?
+        write_mem("/sys/bus/pci/devices/0000:00:15.2/power/control", "on\n")?
+
+        std.sys.Fs.make_dir_all("/sys/block/zram0")?
+        write_mem("/sys/block/zram0/comp_algorithm", "[lzo-rle] lzo lz4 zstd\n")?
+        write_mem("/sys/block/zram0/disksize", "16610492416\n")?
+
+        std.sys.Fs.make_dir_all("/sys/module/usbcore/parameters")?
+        write_mem("/sys/module/usbcore/parameters/autosuspend", "-1\n")?
+
+        let r = probe_at_with_home("/", Option.Some("/home/u"))
+        assert r.sleep_history.present
+        assert r.sleep_history.total_count == 4u64
+        assert r.sleep_history.s2idle_count == 3u64
+        assert r.sleep_history.latest_mode == Option.Some("hybrid-sleep")
+        assert r.sleep_history.latest_s0ix_pct == Option.Some(77u64)
+        assert r.sleep_history.min_s0ix_pct == Option.Some(77u64)
+        assert r.sleep_history.avg_s0ix_pct_x10 == Option.Some(890u64)
+        assert r.sleep_history.latest_drain_w_mw == Option.Some(300u64)
+        assert r.sleep_history.avg_drain_w_mw == Option.Some(400u64)
+        assert r.sleep_history.drain_sample_count == 2u64
+
+        assert r.power_profiles.ppd_state_present
+        assert r.power_profiles.ppd_profile == Option.Some("performance")
+        assert r.power_profiles.expected_omarchy_profile == Option.Some("balanced")
+        assert r.power_profiles.drift_detected
+        assert r.power_profiles.drift_reasons.len() == 3u64
+
+        assert r.pcie_aspm.active == Option.Some("default")
+        assert r.pcie_aspm.available.len() == 4u64
+
+        assert r.nvme_pm.control == Option.Some("auto")
+        assert r.nvme_pm.pm_qos_latency_tolerance_us == Option.Some(15000i64)
+
+        assert r.tas2781_i2c_pm.present
+        assert r.tas2781_i2c_pm.control == Option.Some("on")
+
+        assert r.zram0.present
+        assert r.zram0.active_algorithm == Option.Some("lzo-rle")
+        assert r.zram0.disksize_bytes == Option.Some(16610492416u64)
+
+        assert r.usb_autosuspend.autosuspend_s == Option.Some(-1i64)
+    }
+}
+
+test "parse_watts_to_mw converts decimals safely and rejects garbage" {
+    assert parse_watts_to_mw("0.5") == Option.Some(500u64)
+    assert parse_watts_to_mw("1.25") == Option.Some(1250u64)
+    assert parse_watts_to_mw("2") == Option.Some(2000u64)
+    assert parse_watts_to_mw("") == Option.None
+    assert parse_watts_to_mw("abc") == Option.None
+    assert parse_watts_to_mw("1.2.3") == Option.None
+}
+
+test "probe_at handles empty sysfs cleanly" {
+    provide { std.sys.MemFs } {
+        let r = probe_at("/empty")
+        assert !r.sleep_history.present
+        assert !r.power_profiles.drift_detected
+        assert r.pcie_aspm.active == Option.None
+        assert r.nvme_pm.control == Option.None
+        assert !r.tas2781_i2c_pm.present
+        assert !r.zram0.present
+        assert r.usb_autosuspend.autosuspend_s == Option.None
+    }
+}
+
+test "epp_matches_ppd accepts numeric Meteor Lake EPP bands without false drift" {
+    assert epp_matches_ppd("balanced", "178")
+    assert epp_matches_ppd("balanced", "128")
+    assert epp_matches_ppd("performance", "0")
+    assert !epp_matches_ppd("performance", "178")
+    assert epp_matches_ppd("power-saver", "255")
+    assert !epp_matches_ppd("power-saver", "128")
+}

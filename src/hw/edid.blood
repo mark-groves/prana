@@ -1,0 +1,493 @@
+namespace prana.hw.edid
+
+/// Error variants for zero-allocation EDID 1.4 / CEA-861 binary parsing.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum EdidError {
+    TooShort,
+    BadHeader,
+    BadChecksum,
+    BadExtensionCount,
+    BadCeaBlock,
+}
+
+/// Zero-allocation parsed EDID 1.4 / CEA-861 core representation.
+/// All strings are stored inline as fixed byte arrays so parsing allocates zero heap memory.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct EdidCore {
+    manufacturer: [u8; 3],
+    product_code: u16,
+    version: u8,
+    revision: u8,
+    extension_count: u8,
+    extensions_present: u8,
+    ext_checksum_ok: bool,
+    has_preferred_timing: bool,
+    preferred_width: u16,
+    preferred_height: u16,
+    preferred_refresh_hz_x100: u32,
+    has_range_limits: bool,
+    vrr_min_hz: u16,
+    vrr_max_hz: u16,
+    has_monitor_name: bool,
+    monitor_name: [u8; 13],
+    monitor_name_len: u8,
+    has_model_string: bool,
+    model_string: [u8; 13],
+    model_string_len: u8,
+    hdr_static_metadata_present: bool,
+    hdr_eotf_flags: u8,
+    hdr_static_metadata_types: u8,
+}
+
+/// JSON-serializable preferred video timing.
+@derive(std.Copy, std.Json, std.Eq, std.Show)
+pub struct PreferredTiming {
+    width: u16,
+    height: u16,
+    refresh_hz_x100: u32,
+}
+
+/// JSON-serializable EDID 1.4 / CEA-861 summary (`serial_number` intentionally omitted).
+@derive(std.Json, std.Eq, std.Show)
+pub struct EdidInfo {
+    manufacturer: str,
+    product_code: u16,
+    version: u8,
+    revision: u8,
+    extension_count: u8,
+    extensions_present: u8,
+    ext_checksum_ok: bool,
+    monitor_name: Option<str>,
+    model_string: Option<str>,
+    display_name: Option<str>,
+    preferred_timing: Option<PreferredTiming>,
+    vrr_min_hz: Option<u16>,
+    vrr_max_hz: Option<u16>,
+    hdr_static_metadata_present: bool,
+    hdr_eotf_flags: Option<u8>,
+    hdr_static_metadata_types: Option<u8>,
+}
+
+/// Parsed EDID attached to a DRM connector (`/sys/class/drm/<connector>/edid`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectorEdid {
+    connector: str,
+    edid: Option<EdidInfo>,
+    error: Option<str>,
+}
+
+fn check_magic_header(bytes: [u8]) -> bool {
+    bytes[0] == 0x00u8
+        && bytes[1] == 0xffu8
+        && bytes[2] == 0xffu8
+        && bytes[3] == 0xffu8
+        && bytes[4] == 0xffu8
+        && bytes[5] == 0xffu8
+        && bytes[6] == 0xffu8
+        && bytes[7] == 0x00u8
+}
+
+fn block_checksum_ok(bytes: [u8], base: u64) -> bool {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 128u64 {
+        sum = sum + bytes[base + i].to_u32()
+        i = i + 1u64
+    }
+    (sum & 0xffu32) == 0u32
+}
+
+fn decode_pnp_letter(v: u16) -> u8 {
+    let idx = v & 0x1fu16
+    if idx >= 1u16 && idx <= 26u16 {
+        (64u16 + idx).to_u8()
+    } else {
+        63u8 // '?'
+    }
+}
+
+fn copy_descriptor_text(bytes: [u8], start: u64) -> ([u8; 13], u8) {
+    let buf: [u8; 13] = [0u8; 13]
+    let len: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let ch = bytes[start + i]
+        if ch == 0x0au8 || ch == 0x00u8 {
+            break
+        }
+        // Keep printable ASCII only (0x20..=0x7e) so downstream UTF-8 conversion cannot fail.
+        if ch >= 0x20u8 && ch <= 0x7eu8 {
+            buf[i] = ch
+            len = (i + 1u64).to_u8()
+        } else {
+            buf[i] = 0x20u8
+            len = (i + 1u64).to_u8()
+        }
+        i = i + 1u64
+    }
+    // Trim trailing ASCII spaces.
+    while len > 0u8 {
+        if buf[(len - 1u8).to_u64()] == 0x20u8 {
+            len = len - 1u8
+        } else {
+            break
+        }
+    }
+    (buf, len)
+}
+
+fn buf_has_digit(buf: [u8; 13], len: u8) -> bool {
+    let i: u64 = 0u64
+    while i < len.to_u64() {
+        let ch = buf[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Parses an EDID 1.4 base block and optional CEA-861 extension blocks with zero heap allocations.
+pub fn parse_edid_core(bytes: [u8]) -> EdidCore fails { EdidError } {
+    if bytes.len() < 128u64 {
+        fail EdidError.TooShort
+    }
+    if !check_magic_header(bytes) {
+        fail EdidError.BadHeader
+    }
+    if !block_checksum_ok(bytes, 0u64) {
+        fail EdidError.BadChecksum
+    }
+
+    let mfg_be: u16 = (bytes[8].to_u16() << 8u16) | bytes[9].to_u16()
+    let manufacturer: [u8; 3] = [
+        decode_pnp_letter(mfg_be >> 10u16),
+        decode_pnp_letter(mfg_be >> 5u16),
+        decode_pnp_letter(mfg_be),
+    ]
+    let product_code: u16 = bytes[10].to_u16() | (bytes[11].to_u16() << 8u16)
+    let version: u8 = bytes[18]
+    let revision: u8 = bytes[19]
+    let extension_count: u8 = bytes[126]
+
+    let has_preferred_timing = false
+    let preferred_width: u16 = 0u16
+    let preferred_height: u16 = 0u16
+    let preferred_refresh_hz_x100: u32 = 0u32
+    let has_range_limits = false
+    let vrr_min_hz: u16 = 0u16
+    let vrr_max_hz: u16 = 0u16
+    let has_monitor_name = false
+    let monitor_name: [u8; 13] = [0u8; 13]
+    let monitor_name_len: u8 = 0u8
+    let has_model_string = false
+    let model_string: [u8; 13] = [0u8; 13]
+    let model_string_len: u8 = 0u8
+    let model_has_digit = false
+
+    let d: u64 = 0u64
+    while d < 4u64 {
+        let off = 54u64 + d * 18u64
+        let px_clock_10khz: u64 = bytes[off].to_u64() | (bytes[off + 1u64].to_u64() << 8u64)
+        if px_clock_10khz != 0u64 {
+            if !has_preferred_timing {
+                let h_active = bytes[off + 2u64].to_u64() | (((bytes[off + 4u64].to_u64() & 0xf0u64) >> 4u64) << 8u64)
+                let h_blank = bytes[off + 3u64].to_u64() | ((bytes[off + 4u64].to_u64() & 0x0fu64) << 8u64)
+                let v_active = bytes[off + 5u64].to_u64() | (((bytes[off + 7u64].to_u64() & 0xf0u64) >> 4u64) << 8u64)
+                let v_blank = bytes[off + 6u64].to_u64() | ((bytes[off + 7u64].to_u64() & 0x0fu64) << 8u64)
+                let h_total = h_active + h_blank
+                let v_total = v_active + v_blank
+                let total_px = h_total * v_total
+                if h_active > 0u64 && v_active > 0u64 && total_px > 0u64 {
+                    let px_hz = px_clock_10khz * 10000u64
+                    let hz_x100 = (px_hz * 100u64 + (total_px / 2u64)) / total_px
+                    has_preferred_timing = true
+                    preferred_width = h_active.to_u16()
+                    preferred_height = v_active.to_u16()
+                    preferred_refresh_hz_x100 = if hz_x100 <= 0xffffffffu64 { hz_x100.to_u32() } else { 0u32 }
+                }
+            }
+        } else if bytes[off + 2u64] == 0u8 {
+            let tag = bytes[off + 3u64]
+            if tag == 0xfcu8 {
+                let (buf, len) = copy_descriptor_text(bytes, off + 5u64)
+                if len > 0u8 {
+                    has_monitor_name = true
+                    monitor_name = buf
+                    monitor_name_len = len
+                }
+            } else if tag == 0xfeu8 {
+                let (buf, len) = copy_descriptor_text(bytes, off + 5u64)
+                if len > 0u8 {
+                    let hd = buf_has_digit(buf, len)
+                    if !has_model_string || (hd && !model_has_digit) {
+                        has_model_string = true
+                        model_string = buf
+                        model_string_len = len
+                        model_has_digit = hd
+                    }
+                }
+            } else if tag == 0xfdu8 {
+                // VESA E-EDID 1.4 Table 3.29 range offset flags:
+                // bits 1..0 = 0b10 -> max V +255 Hz; bits 1..0 = 0b11 -> min V & max V +255 Hz.
+                let flags = bytes[off + 4u64] & 0x03u8
+                let v_min_off: u16 = if flags == 0x03u8 { 255u16 } else { 0u16 }
+                let v_max_off: u16 = if flags == 0x02u8 || flags == 0x03u8 { 255u16 } else { 0u16 }
+                let min_v = bytes[off + 5u64].to_u16() + v_min_off
+                let max_v = bytes[off + 6u64].to_u16() + v_max_off
+                if min_v > 0u16 && max_v >= min_v {
+                    has_range_limits = true
+                    vrr_min_hz = min_v
+                    vrr_max_hz = max_v
+                }
+            }
+        }
+        d = d + 1u64
+    }
+
+    let avail_exts_u64 = (bytes.len() - 128u64) / 128u64
+    let ext_to_scan_u64 = if extension_count.to_u64() < avail_exts_u64 {
+        extension_count.to_u64()
+    } else {
+        avail_exts_u64
+    }
+    let extensions_present = if ext_to_scan_u64 <= 255u64 { ext_to_scan_u64.to_u8() } else { 255u8 }
+    let ext_checksum_ok = true
+    let hdr_static_metadata_present = false
+    let hdr_eotf_flags: u8 = 0u8
+    let hdr_static_metadata_types: u8 = 0u8
+
+    let k: u64 = 0u64
+    while k < ext_to_scan_u64 {
+        let base = 128u64 + k * 128u64
+        if !block_checksum_ok(bytes, base) {
+            ext_checksum_ok = false
+            k = k + 1u64
+            continue
+        }
+        // CEA-861 extension block tag is 0x02. Other extensions (e.g. DisplayID 0x70) are skipped safely.
+        if bytes[base] == 0x02u8 {
+            let dtd_offset = bytes[base + 2u64].to_u64()
+            if dtd_offset > 127u64 {
+                fail EdidError.BadCeaBlock
+            }
+            if dtd_offset >= 4u64 {
+                let pos: u64 = 4u64
+                while pos < dtd_offset {
+                    let hdr = bytes[base + pos]
+                    let blk_tag = (hdr >> 5u8) & 0x07u8
+                    let blk_len = (hdr & 0x1fu8).to_u64()
+                    let next_pos = pos + 1u64 + blk_len
+                    if next_pos > dtd_offset {
+                        fail EdidError.BadCeaBlock
+                    }
+                    // Extended tag 0x07, sub-tag 0x06 = HDR Static Metadata Data Block (CTA-861-G).
+                    if blk_tag == 0x07u8 && blk_len >= 1u64 {
+                        let ext_tag = bytes[base + pos + 1u64]
+                        if ext_tag == 0x06u8 {
+                            hdr_static_metadata_present = true
+                            if blk_len >= 2u64 {
+                                hdr_eotf_flags = bytes[base + pos + 2u64]
+                            }
+                            if blk_len >= 3u64 {
+                                hdr_static_metadata_types = bytes[base + pos + 3u64]
+                            }
+                        }
+                    }
+                    pos = next_pos
+                }
+            }
+        }
+        k = k + 1u64
+    }
+
+    EdidCore {
+        manufacturer,
+        product_code,
+        version,
+        revision,
+        extension_count,
+        extensions_present,
+        ext_checksum_ok,
+        has_preferred_timing,
+        preferred_width,
+        preferred_height,
+        preferred_refresh_hz_x100,
+        has_range_limits,
+        vrr_min_hz,
+        vrr_max_hz,
+        has_monitor_name,
+        monitor_name,
+        monitor_name_len,
+        has_model_string,
+        model_string,
+        model_string_len,
+        hdr_static_metadata_present,
+        hdr_eotf_flags,
+        hdr_static_metadata_types,
+    }
+}
+
+fn fixed_ascii_to_str(buf: [u8; 13], len: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(len.to_u64())
+    let i: u64 = 0u64
+    while i < len.to_u64() {
+        out.push_byte(buf[i])
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn pnp_to_str(mfg: [u8; 3]) -> str {
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    out.push_byte(mfg[0])
+    out.push_byte(mfg[1])
+    out.push_byte(mfg[2])
+    out.into_str_lossy()
+}
+
+/// Converts a zero-alloc `EdidCore` into an owned JSON-serializable `EdidInfo`.
+pub fn core_to_info(c: EdidCore) -> EdidInfo {
+    let monitor_name: Option<str> = if c.has_monitor_name {
+        Option.Some(fixed_ascii_to_str(c.monitor_name, c.monitor_name_len))
+    } else {
+        Option.None
+    }
+    let model_string: Option<str> = if c.has_model_string {
+        Option.Some(fixed_ascii_to_str(c.model_string, c.model_string_len))
+    } else {
+        Option.None
+    }
+    let display_name: Option<str> = match monitor_name {
+        Option.Some(n) => Option.Some(n.clone()),
+        Option.None => model_string.clone(),
+    }
+    let preferred_timing: Option<PreferredTiming> = if c.has_preferred_timing {
+        Option.Some(PreferredTiming {
+            width: c.preferred_width,
+            height: c.preferred_height,
+            refresh_hz_x100: c.preferred_refresh_hz_x100,
+        })
+    } else {
+        Option.None
+    }
+    let vrr_min_hz: Option<u16> = if c.has_range_limits { Option.Some(c.vrr_min_hz) } else { Option.None }
+    let vrr_max_hz: Option<u16> = if c.has_range_limits { Option.Some(c.vrr_max_hz) } else { Option.None }
+    let hdr_eotf_flags: Option<u8> = if c.hdr_static_metadata_present { Option.Some(c.hdr_eotf_flags) } else { Option.None }
+    let hdr_static_metadata_types: Option<u8> = if c.hdr_static_metadata_present { Option.Some(c.hdr_static_metadata_types) } else { Option.None }
+
+    EdidInfo {
+        manufacturer: pnp_to_str(c.manufacturer),
+        product_code: c.product_code,
+        version: c.version,
+        revision: c.revision,
+        extension_count: c.extension_count,
+        extensions_present: c.extensions_present,
+        ext_checksum_ok: c.ext_checksum_ok,
+        monitor_name,
+        model_string,
+        display_name,
+        preferred_timing,
+        vrr_min_hz,
+        vrr_max_hz,
+        hdr_static_metadata_present: c.hdr_static_metadata_present,
+        hdr_eotf_flags,
+        hdr_static_metadata_types,
+    }
+}
+
+/// Parses raw EDID bytes into `EdidInfo`.
+pub fn parse_edid(bytes: [u8]) -> EdidInfo fails { EdidError } {
+    core_to_info(parse_edid_core(bytes)?)
+}
+
+fn describe_error(err: EdidError) -> str {
+    match err {
+        .TooShort => "edid too short (<128 bytes)",
+        .BadHeader => "invalid edid magic header",
+        .BadChecksum => "invalid edid base block checksum",
+        .BadExtensionCount => "invalid edid extension count",
+        .BadCeaBlock => "malformed cea-861 extension block",
+    }
+}
+
+fn list_sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try {
+        prana.sysfs.list_dir(dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => return Vec.new<str>(),
+    }
+    let names: Vec<str> = Vec.new()
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    std.sort.sort_by_key(mut names, |n| n.clone())
+    names
+}
+
+/// Probes connected DRM connector EDIDs under `<root>/sys/class/drm/*/edid`.
+/// Checks `<connector>/status == "connected"` BEFORE reading `edid` so disconnected ports
+/// (such as NVIDIA `card0-eDP-2`) are skipped without waking a suspended dGPU from D3cold.
+/// If `status` is absent (synthetic snapshots), falls back to reading `edid` cleanly.
+pub fn probe_connectors_at(root: str) -> Vec<ConnectorEdid> needs { std.sys.Fs } {
+    let drm_dir = std.path.join(root, "sys/class/drm")
+    let names = list_sorted_names(drm_dir)
+    let out: Vec<ConnectorEdid> = Vec.new()
+    for name in names {
+        if !name.starts_with("card") || !std.text.contains(name, "-") {
+            continue
+        }
+        let conn_dir = std.path.join(drm_dir, name)
+        let status_path = std.path.join(conn_dir, "status")
+        let skip_disconnected = try {
+            let st = prana.sysfs.read_trimmed(status_path)?
+            st != "connected"
+        } catch {
+            prana.sysfs.SysfsError.Missing { .. } => false,
+            prana.sysfs.SysfsError.NeedsRoot { .. }
+            | prana.sysfs.SysfsError.Malformed { .. }
+            | prana.sysfs.SysfsError.Io { .. } => true,
+        }
+        if skip_disconnected {
+            continue
+        }
+        let edid_path = std.path.join(conn_dir, "edid")
+        let raw = try {
+            prana.sysfs.read_bytes(edid_path)?
+        } catch {
+            prana.sysfs.SysfsError.Missing { .. }
+            | prana.sysfs.SysfsError.NeedsRoot { .. }
+            | prana.sysfs.SysfsError.Malformed { .. }
+            | prana.sysfs.SysfsError.Io { .. } => continue,
+        }
+        if raw.is_empty() {
+            continue
+        }
+        try {
+            let info = parse_edid(raw.view_of())?
+            out.push(ConnectorEdid {
+                connector: name.clone(),
+                edid: Option.Some(info),
+                error: Option.None,
+            })
+        } catch {
+            e => {
+                out.push(ConnectorEdid {
+                    connector: name.clone(),
+                    edid: Option.None,
+                    error: Option.Some(describe_error(e)),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Probes connected DRM connector EDIDs on the live system (`/`).
+pub fn probe_connectors() -> Vec<ConnectorEdid> needs { std.sys.Fs } {
+    probe_connectors_at("/")
+}

@@ -628,3 +628,326 @@ test "auto_power_udev_rules_text validates presets and targets root-owned /usr/l
         allowed: "quiet balanced performance",
     }
 }
+
+layer CountDmiReads(counter: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with("/sys/class/dmi/id/sys_vendor") {
+            std.sync.Shared.with_mutex(counter) { (mut n: u64) -> () => n = n + 1u64 }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "set_preset deduplicates DMI/CPU reads and enforces expect_previous CAS conflict" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 4u64)?
+        let dmi_reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move dmi_reads)
+
+        provide { SysfsWriteSemantics(), CountDmiReads(dmi_reads) } {
+            let applied = set_preset_checked(StrCtlReq {
+                root: "/m",
+                value: "quiet",
+                dry_run: false,
+                force: false,
+                expect_previous: Option.Some("performance"),
+            })?
+            assert applied.verified
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
+
+            let count = std.sync.Shared.with_mutex(dmi_reads) { (mut n: u64) -> u64 => n }
+            assert count == 1u64
+
+            // Conflicting expect_previous must fail StateConflict without mutating anything.
+            let conflict = try {
+                let _ = set_preset_checked(StrCtlReq {
+                    root: "/m",
+                    value: "performance",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("balanced"),
+                })?
+                CtlWriteError.StateConflict { knob: "", expected: "", actual: "" }
+            } catch {
+                e => e
+            }
+            assert conflict == CtlWriteError.StateConflict {
+                knob: "preset",
+                expected: "balanced",
+                actual: "quiet",
+            }
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
+        }
+    }
+}
+
+layer InstantClock(): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn sleep(d: std.time.Duration) { let _ = d }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+}
+
+layer RegressPowerOnSleep(bat_path: str, dgpu_path: str): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 0u64 }
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+        let _ = try {
+            std.sys.Fs.write(bat_path, std.bytes.of_str("25000000\n"))?
+            std.sys.Fs.write(dgpu_path, std.bytes.of_str("active\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+}
+
+test "apply_and_verify passes clean change and auto-rolls back on power/dGPU regression" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/power_now", "10000000\n")?
+        std.sys.Fs.make_dir_all("/m/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        provide { SysfsWriteSemantics(), InstantClock() } {
+            let clean = apply_and_verify(
+                "/m",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/m",
+                    value: "balanced",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("performance"),
+                },
+                5u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert !clean.rolled_back
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+        }
+
+        // Simulate regression during verify wait -> must automatically restore 'balanced'.
+        provide {
+            SysfsWriteSemantics(),
+            RegressPowerOnSleep(
+                "/m/sys/class/power_supply/BAT0/power_now",
+                "/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+            ),
+        } {
+            let rb = apply_and_verify(
+                "/m",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/m",
+                    value: "low-power",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("balanced"),
+                },
+                5u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert rb.rolled_back
+            assert rb.rollback_succeeded
+            assert rb.rollback_error == Option.None
+            assert rb.reason.contains("dGPU became active")
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+        }
+    }
+}
+
+layer ChargeTypesWriteSemantics(): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(bytes)
+        let wanted = buf.into_str_lossy().trim()
+        let rendered = match wanted {
+            "Fast" => "[Fast] Standard Long_Life\n",
+            "Standard" => "Fast [Standard] Long_Life\n",
+            "Long_Life" => "Fast Standard [Long_Life]\n",
+            _ => "$wanted\n",
+        }
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(rendered))?
+    }
+    ..
+}
+
+test "set_charge_type parses brackets, supports dry_run and CAS, and stays opt-in in udev rules" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
+
+        let st = probe_status_at("/m")
+        assert st.charge_type == Option.Some("Long_Life")
+        assert st.charge_type_choices == ["Fast", "Standard", "Long_Life"]
+        assert st.knobs.len() == 7u64
+        assert prana.ctl.format.format_status_text(st).contains("ChargeType : Long_Life")
+
+        provide { ChargeTypesWriteSemantics() } {
+            let dry = set_charge_type_checked(StrCtlReq {
+                root: "/m",
+                value: "Standard",
+                dry_run: true,
+                force: false,
+                expect_previous: Option.Some("Long_Life"),
+            })?
+            assert dry.dry_run
+            assert dry.previous == Option.Some("Long_Life")
+
+            let ok = set_charge_type_checked(StrCtlReq {
+                root: "/m",
+                value: "Standard",
+                dry_run: false,
+                force: false,
+                expect_previous: Option.Some("Long_Life"),
+            })?
+            assert ok.verified
+            assert ok.actual == Option.Some("Standard")
+
+            let bad_cas = try {
+                let _ = set_charge_type_checked(StrCtlReq {
+                    root: "/m",
+                    value: "Fast",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("Long_Life"),
+                })?
+                CtlWriteError.StateConflict { knob: "", expected: "", actual: "" }
+            } catch {
+                e => e
+            }
+            assert bad_cas == CtlWriteError.StateConflict {
+                knob: "charge_type",
+                expected: "Long_Life",
+                actual: "Standard",
+            }
+        }
+
+        let rules = udev_rules_text()
+        assert !rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/class/power_supply/BAT0/charge_types\"")
+        assert rules.contains("Optional (disabled by default)")
+    }
+}
+
+layer MutateKnobOnSleep(target_path: str, new_val: str): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 0u64 }
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+        let _ = try {
+            std.sys.Fs.write(target_path, std.bytes.of_str(new_val))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+}
+
+layer ChargeJumpOnSleep(bat_power_path: str, bat_status_path: str): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 0u64 }
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+        let _ = try {
+            std.sys.Fs.write(bat_status_path, std.bytes.of_str("Charging\n"))?
+            std.sys.Fs.write(bat_power_path, std.bytes.of_str("40000000\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+}
+
+test "apply_and_verify detects value drift and ignores AC charging power jumps; bool CAS accepts on/off" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        write_mem("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "1\n")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Not charging\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/power_now", "0\n")?
+        std.sys.Fs.make_dir_all("/m/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        // On AC power, turning conservation off (using boolean alias expect_previous="on")
+        // triggers battery charging (+40W) and must NOT false-positive rollback!
+        provide {
+            SysfsWriteSemantics(),
+            ChargeJumpOnSleep(
+                "/m/sys/class/power_supply/BAT0/power_now",
+                "/m/sys/class/power_supply/BAT0/status",
+            ),
+        } {
+            let ac_ok = apply_and_verify(
+                "/m",
+                "conservation_mode",
+                StrCtlReq {
+                    root: "/m",
+                    value: "off",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("on"),
+                },
+                5u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert !ac_ok.rolled_back
+            assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+        }
+
+        // If external daemon (e.g. PPD) overwrites platform_profile during verify wait,
+        // apply_and_verify must detect drift and roll back.
+        provide {
+            SysfsWriteSemantics(),
+            MutateKnobOnSleep("/m/sys/firmware/acpi/platform_profile", "performance\n"),
+        } {
+            let drifted = apply_and_verify(
+                "/m",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/m",
+                    value: "balanced",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("performance"),
+                },
+                5u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert drifted.rolled_back
+            assert drifted.reason.contains("drifted")
+        }
+    }
+}

@@ -1,0 +1,385 @@
+namespace prana.status
+
+/// Per-knob writability flags surfaced by `prana status --json`.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct CtlWritableSummary {
+    conservation: bool,
+    camera: bool,
+    fn_lock: bool,
+    usb_charging: bool,
+    profile: bool,
+    epp: bool,
+    kbd: bool,
+    charge_type: bool,
+}
+
+/// Secondary hardware control readings surfaced by `prana status --json`.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct CtlValuesSummary {
+    camera: Option<bool>,
+    fn_lock: Option<bool>,
+    usb_charging: Option<bool>,
+    kbd_level: Option<u64>,
+    kbd_max: Option<u64>,
+}
+
+/// Atomic v2 hardware status payload pinned jointly with `omarchy-prana` and agent clients.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StatusReport {
+    schema_version: u64,
+    ok: bool,
+    root: str,
+    model: str,
+    bios_version: str,
+    ac_online: Option<bool>,
+    battery_pct: Option<u64>,
+    battery_status: Option<str>,
+    battery_power_uw: Option<u64>,
+    battery_health_pct_x10: Option<u64>,
+    charge_type: Option<str>,
+    conservation_mode: Option<bool>,
+    pkg_temp_mc: Option<i64>,
+    effective_pl1_uw: Option<u64>,
+    thermald_clamp: bool,
+    fan1_rpm: Option<u64>,
+    fan2_rpm: Option<u64>,
+    platform_profile: Option<str>,
+    cpu_epp: Option<str>,
+    active_preset: Option<str>,
+    ppd_profile: Option<str>,
+    ppd_drift: bool,
+    dgpu_status: Option<str>,
+    dgpu_power_control: Option<str>,
+    dgpu_client_count: u64,
+    dgpu_unreadable_pids: u64,
+    audio_mode: Option<str>,
+    audio_available_modes: Vec<str>,
+    audio_quad_amp_ready: bool,
+    audio_restart_free: bool,
+    audio_ready: bool,
+    ctl_writable: CtlWritableSummary,
+    ctl_values: CtlValuesSummary,
+    summary: prana.doctor.DoctorSummary,
+    issues: Vec<prana.doctor.Finding>,
+}
+
+/// Options for probing `StatusReport` (allows injecting `$HOME` and audio XDG dirs in tests/CLI).
+@derive(std.Eq, std.Show)
+pub struct StatusProbeOpts {
+    root: str,
+    home_dir: Option<str> = Option.None,
+    assets_dir: Option<str> = Option.None,
+    config_dir: Option<str> = Option.None,
+}
+
+fn check_path_writable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn find_kbd_led(leds: Vec<prana.hw.power.LedInfo>) -> (Option<u64>, Option<u64>) {
+    for led in leds {
+        if led.name == "platform::kbd_backlight" {
+            return (led.brightness, led.max_brightness)
+        }
+    }
+    (Option.None, Option.None)
+}
+
+fn is_cpu_dir_name(name: str) -> bool {
+    if !name.starts_with("cpu") || name.len() <= 3u64 {
+        return false
+    }
+    let i: u64 = 3u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn scan_cpu_epp_once(base: str) -> (Option<str>, bool) needs { std.sys.Fs } {
+    let cpu_dir = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/devices/system/cpu")
+    let entries = try {
+        prana.sysfs.list_dir(cpu_dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => return (Option.None, false),
+    }
+    let found_any = false
+    let all_writable = true
+    let first_val: Option<str> = Option.None
+    let mixed = false
+    for e in entries {
+        if !is_cpu_dir_name(e.name) {
+            continue
+        }
+        let path = std.path.join_in(
+            std.path.PathFlavor.Posix,
+            std.path.join_in(std.path.PathFlavor.Posix, cpu_dir, e.name),
+            "cpufreq/energy_performance_preference",
+        )
+        let val_opt: Option<str> = try {
+            Option.Some(prana.sysfs.read_trimmed(path)?)
+        } catch {
+            prana.sysfs.SysfsError.Missing { .. } => continue,
+            prana.sysfs.SysfsError.NeedsRoot { .. }
+            | prana.sysfs.SysfsError.Malformed { .. }
+            | prana.sysfs.SysfsError.Io { .. } => Option.None,
+        }
+        found_any = true
+        if !check_path_writable(path) {
+            all_writable = false
+        }
+        if val_opt is .Some(v) {
+            match first_val {
+                .None => first_val = Option.Some(v),
+                .Some(fv) if fv != v => mixed = true,
+                _ => {}
+            }
+        }
+    }
+    if !found_any {
+        return (Option.None, false)
+    }
+    let summary: Option<str> = if mixed {
+        Option.Some("mixed")
+    } else {
+        first_val
+    }
+    (summary, all_writable)
+}
+
+fn build_model_str(dmi: prana.hw.dmi.DmiReport) -> str {
+    let vendor = if dmi.sys_vendor.is_empty() { "unknown" } else { dmi.sys_vendor.clone() }
+    let product = if dmi.product_name.is_empty() { "unknown" } else { dmi.product_name.clone() }
+    if dmi.product_family.is_empty() {
+        "$vendor $product"
+    } else {
+        "$vendor $product (${dmi.product_family})"
+    }
+}
+
+fn format_watts_uw(uw: u64) -> str {
+    let whole = uw / 1000000u64
+    let centi = (uw % 1000000u64) / 10000u64
+    if centi < 10u64 {
+        "${whole}.0${centi} W"
+    } else {
+        "${whole}.${centi} W"
+    }
+}
+
+fn format_tenths_pct(x10: u64) -> str {
+    let whole = x10 / 10u64
+    let frac = x10 % 10u64
+    "${whole}.${frac}%"
+}
+
+fn opt_str_or(o: Option<str>, fallback: str) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+/// Probes complete atomic hardware status under `opts.root`.
+pub fn probe_with_opts(opts: StatusProbeOpts) -> StatusReport needs { std.sys.Fs } {
+    let base = if opts.root.is_empty() { "/" } else { opts.root.clone() }
+    let doc = prana.doctor.probe_at_with_home(base, opts.home_dir)
+    let gpu_clients = prana.hw.gpu_clients.probe_at_opts(
+        base,
+        false,
+        Option.None,
+        doc.gpu.dgpu.runtime_status,
+    )
+
+    let (audio_mode, audio_available_modes, audio_quad_amp_ready, audio_restart_free, audio_ready):
+        (Option<str>, Vec<str>, bool, bool, bool) = match (opts.assets_dir, opts.config_dir) {
+        (.Some(assets), .Some(cfg)) => {
+            let aud = prana.audio.probe_status(prana.audio.AudioStatusReq {
+                assets_dir: assets.clone(),
+                config_dir: cfg.clone(),
+                sysroot: base.clone(),
+            })
+            (
+                aud.active_mode,
+                aud.available_modes,
+                aud.quad_amp_ready,
+                aud.restart_free,
+                aud.ready,
+            )
+        }
+        _ => (
+            Option.None,
+            [],
+            doc.audio.bypass_script_present && doc.audio.bypass_script_quad_amp,
+            false,
+            false,
+        ),
+    }
+
+    let vpc_dir = std.path.join_in(
+        std.path.PathFlavor.Posix,
+        base,
+        "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00",
+    )
+    let profile_path = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/firmware/acpi/platform_profile")
+    let kbd_path = std.path.join_in(
+        std.path.PathFlavor.Posix,
+        base,
+        "sys/class/leds/platform::kbd_backlight/brightness",
+    )
+    let charge_types_path = std.path.join_in(
+        std.path.PathFlavor.Posix,
+        base,
+        "sys/class/power_supply/BAT0/charge_types",
+    )
+    let (scanned_epp, epp_writable) = scan_cpu_epp_once(base)
+    let cpu_epp: Option<str> = match scanned_epp {
+        .Some(v) => Option.Some(v),
+        .None => doc.power.cpu_epp.epp_raw.clone(),
+    }
+    let epp_summary_for_preset = match cpu_epp {
+        .Some(v) => v.clone(),
+        .None => "missing",
+    }
+    let active_preset = prana.ctl.infer_active_preset(
+        doc.power.platform_profile.current,
+        epp_summary_for_preset,
+    )
+    let (kbd_level, kbd_max) = find_kbd_led(doc.power.leds)
+
+    let ctl_writable = CtlWritableSummary {
+        conservation: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "conservation_mode")),
+        camera: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "camera_power")),
+        fn_lock: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "fn_lock")),
+        usb_charging: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "usb_charging")),
+        profile: check_path_writable(profile_path),
+        epp: epp_writable,
+        kbd: check_path_writable(kbd_path),
+        charge_type: check_path_writable(charge_types_path),
+    }
+
+    let ctl_values = CtlValuesSummary {
+        camera: doc.power.ideapad_acpi.camera_power,
+        fn_lock: doc.power.ideapad_acpi.fn_lock,
+        usb_charging: doc.power.ideapad_acpi.usb_charging,
+        kbd_level,
+        kbd_max,
+    }
+
+    let charge_type: Option<str> = match doc.power.bat0.charge_types {
+        .Some(raw) => prana.hw.power.parse_charge_types(raw).active,
+        .None => Option.None,
+    }
+
+    let issues = prana.doctor.extract_issues(doc)
+
+    StatusReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: doc.summary.fail == 0u64,
+        root: base,
+        model: build_model_str(doc.dmi),
+        bios_version: doc.dmi.bios_version.clone(),
+        ac_online: doc.power.adp0.online,
+        battery_pct: doc.power.bat0.capacity_pct,
+        battery_status: doc.power.bat0.status,
+        battery_power_uw: doc.power.bat0.power_now_uw,
+        battery_health_pct_x10: doc.power.bat0.health_pct_x10,
+        charge_type,
+        conservation_mode: doc.power.ideapad_acpi.conservation_mode,
+        pkg_temp_mc: doc.thermal.coretemp.package_mc,
+        effective_pl1_uw: doc.thermal.rapl.effective_pl1_uw,
+        thermald_clamp: doc.thermal.thermald_clamp.active_clamp,
+        fan1_rpm: doc.power.fans.fan1_rpm,
+        fan2_rpm: doc.power.fans.fan2_rpm,
+        platform_profile: doc.power.platform_profile.current,
+        cpu_epp,
+        active_preset,
+        ppd_profile: doc.omarchy.power_profiles.ppd_profile,
+        ppd_drift: doc.omarchy.power_profiles.drift_detected,
+        dgpu_status: doc.gpu.dgpu.runtime_status,
+        dgpu_power_control: doc.gpu.dgpu.power_control,
+        dgpu_client_count: gpu_clients.clients.len(),
+        dgpu_unreadable_pids: gpu_clients.unreadable_pids,
+        audio_mode,
+        audio_available_modes,
+        audio_quad_amp_ready,
+        audio_restart_free,
+        audio_ready,
+        ctl_writable,
+        ctl_values,
+        summary: doc.summary,
+        issues,
+    }
+}
+
+/// Probes atomic hardware status deterministically under `root` (without consulting host `$HOME`).
+pub fn probe_at(root: str) -> StatusReport needs { std.sys.Fs } {
+    probe_with_opts(StatusProbeOpts { root: root.clone() })
+}
+
+/// Formats a `StatusReport` as crisp human-readable terminal text.
+pub fn format_status_text(r: StatusReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prana status\n")
+    if r.bios_version.is_empty() {
+        out.push_str("Model  : ${r.model}\n")
+    } else {
+        out.push_str("Model  : ${r.model} | BIOS: ${r.bios_version}\n")
+    }
+
+    let ac_txt = match r.ac_online { .Some(true) => "AC", .Some(false) => "BAT", .None => "?" }
+    let pct_txt = match r.battery_pct { .Some(v) => "$v%", .None => "?" }
+    let st_txt = opt_str_or(r.battery_status, "?")
+    let pw_txt = match r.battery_power_uw { .Some(uw) => format_watts_uw(uw), .None => "n/a" }
+    let hlth_txt = match r.battery_health_pct_x10 { .Some(h) => format_tenths_pct(h), .None => "?" }
+    let ct_txt = opt_str_or(r.charge_type, "n/a")
+    let cons_txt = match r.conservation_mode { .Some(true) => "on", .Some(false) => "off", .None => "n/a" }
+    out.push_str("Power  : $ac_txt | BAT0 $pct_txt ($st_txt, $pw_txt, health=$hlth_txt) | charge=$ct_txt | conserve=$cons_txt\n")
+
+    let temp_txt = match r.pkg_temp_mc { .Some(mc) => "${mc / 1000i64}C", .None => "n/a" }
+    let pl1_txt = match r.effective_pl1_uw { .Some(uw) => format_watts_uw(uw), .None => "n/a" }
+    let clamp_txt = if r.thermald_clamp { "CLAMPED" } else { "nominal" }
+    let fans_txt = match (r.fan1_rpm, r.fan2_rpm) {
+        (.Some(f1), .Some(f2)) => "$f1 / $f2 RPM",
+        _ => "n/a",
+    }
+    out.push_str("Thermal: pkg=$temp_txt | eff_pl1=$pl1_txt ($clamp_txt) | fans=$fans_txt\n")
+
+    let prof_txt = opt_str_or(r.platform_profile, "?")
+    let epp_txt = opt_str_or(r.cpu_epp, "?")
+    let preset_txt = opt_str_or(r.active_preset, "custom")
+    let ppd_txt = opt_str_or(r.ppd_profile, "n/a")
+    let drift_txt = if r.ppd_drift { " (DRIFT)" } else { "" }
+    out.push_str("Profile: preset=$preset_txt (profile=$prof_txt, epp=$epp_txt) | ppd=$ppd_txt$drift_txt\n")
+
+    let dgpu_txt = opt_str_or(r.dgpu_status, "?")
+    let ctrl_txt = opt_str_or(r.dgpu_power_control, "?")
+    out.push_str("dGPU   : $dgpu_txt (control=$ctrl_txt) | clients=${r.dgpu_client_count} (unreadable=${r.dgpu_unreadable_pids})\n")
+
+    let aud_mode = opt_str_or(r.audio_mode, "none")
+    let rf_txt = if r.audio_restart_free { "restart-free" } else { "full-restart" }
+    let qa_txt = if r.audio_quad_amp_ready { "4-amp" } else { "2-amp/unverified" }
+    out.push_str("Audio  : mode=$aud_mode | $qa_txt | $rf_txt | ready=${r.audio_ready}\n")
+
+    out.push_str("Summary: ${r.summary.ok} ok, ${r.summary.warn} warn, ${r.summary.fail} fail, ${r.summary.needs_root} needs_root\n")
+    if !r.issues.is_empty() {
+        out.push_str("\nIssues:\n")
+        for f in r.issues {
+            out.push_str("  [${f.severity}] ${f.id}: ${f.title} — ${f.detail}\n")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "prana status: formatting error\n" }
+}

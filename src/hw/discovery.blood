@@ -1,0 +1,514 @@
+namespace prana.hw.discovery
+
+/// Discovered PCI display device (class `0x03*`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct PciDisplayDevice {
+    bdf: str,
+    vendor: Option<str>,
+    device: Option<str>,
+    class_code: str,
+    driver: Option<str>,
+    boot_vga: Option<bool>,
+    is_igpu: bool,
+    is_dgpu: bool,
+}
+
+/// Discovered power supply entry under `sys/class/power_supply/`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PowerSupplyDevice {
+    name: str,
+    supply_type: Option<str>,
+    scope: Option<str>,
+    present: Option<bool>,
+    online: Option<bool>,
+}
+
+/// Detected platform EC / vendor WMI backend.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlatformBackend {
+    kind: str,
+    driver: Option<str>,
+    device_path: Option<str>,
+    platform_profile_present: bool,
+}
+
+/// Discovered backlight controller under `sys/class/backlight/`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct BacklightDevice {
+    name: str,
+    backlight_type: Option<str>,
+    brightness: Option<u64>,
+    max_brightness: Option<u64>,
+}
+
+/// Discovered PCI audio device (class `0x0401*` or `0x0403*`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct PciAudioDevice {
+    bdf: str,
+    vendor: Option<str>,
+    device: Option<str>,
+    class_code: str,
+    driver: Option<str>,
+}
+
+/// Combined multi-hardware sysfs discovery snapshot.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscoveryReport {
+    gpus: Vec<PciDisplayDevice>,
+    primary_igpu_bdf: Option<str>,
+    primary_dgpu_bdf: Option<str>,
+    power_supplies: Vec<PowerSupplyDevice>,
+    mains_supply: Option<str>,
+    battery_supply: Option<str>,
+    platform: PlatformBackend,
+    backlights: Vec<BacklightDevice>,
+    audio_devices: Vec<PciAudioDevice>,
+    primary_audio_bdf: Option<str>,
+    has_tas2781: bool,
+}
+
+fn opt_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_trimmed(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_u64(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_bool_01(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_bool_01(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_link_basename(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_link_basename(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        prana.sysfs.exists(path)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => false,
+    }
+}
+
+fn list_sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try {
+        prana.sysfs.list_dir(dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => return Vec.new<str>(),
+    }
+    let names: Vec<str> = Vec.new()
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    std.sort.sort_by_key(mut names, |n| n.clone())
+    names
+}
+
+fn is_ascii_driver_control_file(name: str) -> bool {
+    name == "bind" || name == "unbind" || name == "uevent" || name == "module"
+}
+
+fn is_nvidia_gpu(vendor: Option<str>, driver: Option<str>) -> bool {
+    let v_match = match vendor {
+        Option.Some(v) => v == "0x10de" || v == "0x10DE",
+        Option.None => false,
+    }
+    let d_match = match driver {
+        Option.Some(d) => d == "nvidia" || d == "nouveau",
+        Option.None => false,
+    }
+    v_match || d_match
+}
+
+fn classify_gpu(
+    bdf: str,
+    vendor: Option<str>,
+    driver: Option<str>,
+    boot_vga: Option<bool>,
+) -> (bool, bool) {
+    if is_nvidia_gpu(vendor, driver) {
+        return (false, true)
+    }
+    if bdf.starts_with("0000:00:") {
+        return (true, false)
+    }
+    if boot_vga == Option.Some(true) {
+        return (true, false)
+    }
+    (false, true)
+}
+
+/// Discovers PCI display devices (class `0x03*`) under `<root>/sys/bus/pci/devices/`.
+pub fn discover_display_devices_at(root: str) -> Vec<PciDisplayDevice> needs { std.sys.Fs } {
+    let pci_dir = std.path.join(root, "sys/bus/pci/devices")
+    let names = list_sorted_names(pci_dir)
+    let raw: Vec<PciDisplayDevice> = Vec.new()
+    for bdf in names {
+        let dir = std.path.join(pci_dir, bdf)
+        let class_code = match opt_trimmed(std.path.join(dir, "class")) {
+            Option.Some(c) => c,
+            Option.None => continue,
+        }
+        if !class_code.starts_with("0x03") && !class_code.starts_with("0X03") {
+            continue
+        }
+        let vendor = opt_trimmed(std.path.join(dir, "vendor"))
+        let device = opt_trimmed(std.path.join(dir, "device"))
+        let driver = opt_link_basename(std.path.join(dir, "driver"))
+        let boot_vga = opt_bool_01(std.path.join(dir, "boot_vga"))
+        let (is_igpu, is_dgpu) = classify_gpu(bdf, vendor, driver, boot_vga)
+        raw.push(PciDisplayDevice {
+            bdf: bdf.clone(),
+            vendor,
+            device,
+            class_code,
+            driver,
+            boot_vga,
+            is_igpu,
+            is_dgpu,
+        })
+    }
+    // Single non-NVIDIA display device on AMD/Intel systems acts as primary iGPU.
+    if raw.len() == 1u64 && !is_nvidia_gpu(raw[0u64].vendor, raw[0u64].driver) {
+        let only = raw[0u64]
+        let fixed: Vec<PciDisplayDevice> = Vec.new()
+        fixed.push(PciDisplayDevice {
+            bdf: only.bdf,
+            vendor: only.vendor,
+            device: only.device,
+            class_code: only.class_code,
+            driver: only.driver,
+            boot_vga: only.boot_vga,
+            is_igpu: true,
+            is_dgpu: false,
+        })
+        return fixed
+    }
+    raw
+}
+
+/// Returns the first iGPU BDF from `devices`, preferring `0000:00:02.0` if present.
+pub fn find_primary_igpu_bdf(devices: Vec<PciDisplayDevice>) -> Option<str> {
+    let first: Option<str> = Option.None
+    for d in devices {
+        if d.is_igpu {
+            if d.bdf == "0000:00:02.0" {
+                return Option.Some(d.bdf)
+            }
+            if first.is_none() {
+                first = Option.Some(d.bdf)
+            }
+        }
+    }
+    first
+}
+
+/// Returns the first dGPU BDF from `devices`, preferring `0000:01:00.0` if present.
+pub fn find_primary_dgpu_bdf(devices: Vec<PciDisplayDevice>) -> Option<str> {
+    let first: Option<str> = Option.None
+    for d in devices {
+        if d.is_dgpu {
+            if d.bdf == "0000:01:00.0" {
+                return Option.Some(d.bdf)
+            }
+            if first.is_none() {
+                first = Option.Some(d.bdf)
+            }
+        }
+    }
+    first
+}
+
+fn is_system_scope(scope: Option<str>) -> bool {
+    match scope {
+        Option.Some(s) => s != "Device",
+        Option.None => true,
+    }
+}
+
+/// Discovers system power supplies under `<root>/sys/class/power_supply/`, skipping `scope == Device`.
+pub fn discover_power_supplies_at(root: str) -> Vec<PowerSupplyDevice> needs { std.sys.Fs } {
+    let ps_dir = std.path.join(root, "sys/class/power_supply")
+    let names = list_sorted_names(ps_dir)
+    let out: Vec<PowerSupplyDevice> = Vec.new()
+    for name in names {
+        let dir = std.path.join(ps_dir, name)
+        let scope = opt_trimmed(std.path.join(dir, "scope"))
+        if !is_system_scope(scope) {
+            continue
+        }
+        out.push(PowerSupplyDevice {
+            name: name.clone(),
+            supply_type: opt_trimmed(std.path.join(dir, "type")),
+            scope,
+            present: opt_bool_01(std.path.join(dir, "present")),
+            online: opt_bool_01(std.path.join(dir, "online")),
+        })
+    }
+    out
+}
+
+/// Finds the primary AC mains power supply name (`ADP0` preferred, else first `Mains` with `scope != Device`).
+pub fn find_mains_supply_from(supplies: Vec<PowerSupplyDevice>) -> Option<str> {
+    let fallback: Option<str> = Option.None
+    for s in supplies {
+        if s.supply_type == Option.Some("Mains") {
+            if s.name == "ADP0" {
+                return Option.Some(s.name)
+            }
+            if fallback.is_none() {
+                fallback = Option.Some(s.name)
+            }
+        }
+    }
+    fallback
+}
+
+/// Finds the primary system battery name (`BAT0` preferred, else first `Battery` with `scope != Device`).
+pub fn find_battery_supply_from(supplies: Vec<PowerSupplyDevice>) -> Option<str> {
+    let fallback: Option<str> = Option.None
+    for s in supplies {
+        if s.supply_type == Option.Some("Battery") {
+            if s.name == "BAT0" {
+                return Option.Some(s.name)
+            }
+            if fallback.is_none() {
+                fallback = Option.Some(s.name)
+            }
+        }
+    }
+    fallback
+}
+
+/// Finds the primary AC mains supply under `root`.
+pub fn find_mains_supply_at(root: str) -> Option<str> needs { std.sys.Fs } {
+    find_mains_supply_from(discover_power_supplies_at(root))
+}
+
+/// Finds the primary system battery supply under `root`.
+pub fn find_battery_supply_at(root: str) -> Option<str> needs { std.sys.Fs } {
+    find_battery_supply_from(discover_power_supplies_at(root))
+}
+
+/// Finds the bound device path for `ideapad_acpi` (preferring `VPC2004:00`).
+pub fn find_ideapad_device_at(root: str) -> Option<str> needs { std.sys.Fs } {
+    let preferred = "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"
+    if path_exists(std.path.join(root, preferred)) {
+        return Option.Some(preferred)
+    }
+    let drv_rel = "sys/bus/platform/drivers/ideapad_acpi"
+    let drv_dir = std.path.join(root, drv_rel)
+    let names = list_sorted_names(drv_dir)
+    for name in names {
+        if is_ascii_driver_control_file(name) {
+            continue
+        }
+        return Option.Some(std.path.join(drv_rel, name))
+    }
+    Option.None
+}
+
+fn find_driver_device_rel(root: str, driver_name: str) -> Option<str> needs { std.sys.Fs } {
+    let drv_rel = std.path.join("sys/bus/platform/drivers", driver_name)
+    let drv_dir = std.path.join(root, drv_rel)
+    if path_exists(drv_dir) {
+        let names = list_sorted_names(drv_dir)
+        for name in names {
+            if !is_ascii_driver_control_file(name) {
+                return Option.Some(std.path.join(drv_rel, name))
+            }
+        }
+        return Option.Some(drv_rel)
+    }
+    let dev_rel = std.path.join("sys/devices/platform", driver_name)
+    if path_exists(std.path.join(root, dev_rel)) {
+        return Option.Some(dev_rel)
+    }
+    Option.None
+}
+
+/// Detects the platform EC / laptop vendor backend under `root`.
+pub fn detect_platform_backend_at(root: str) -> PlatformBackend needs { std.sys.Fs } {
+    let profile_present = path_exists(std.path.join(root, "sys/firmware/acpi/platform_profile"))
+    match find_ideapad_device_at(root) {
+        Option.Some(dev_rel) => {
+            return PlatformBackend {
+                kind: "ideapad_acpi",
+                driver: Option.Some("ideapad_acpi"),
+                device_path: Option.Some(dev_rel),
+                platform_profile_present: profile_present,
+            }
+        }
+        Option.None => {}
+    }
+    let known: Vec<str> = ["thinkpad_acpi", "asus-nb-wmi", "dell-laptop"]
+    for drv in known {
+        match find_driver_device_rel(root, drv) {
+            Option.Some(dev_rel) => {
+                return PlatformBackend {
+                    kind: drv.clone(),
+                    driver: Option.Some(drv.clone()),
+                    device_path: Option.Some(dev_rel),
+                    platform_profile_present: profile_present,
+                }
+            }
+            Option.None => {}
+        }
+    }
+    if profile_present {
+        return PlatformBackend {
+            kind: "platform-profile",
+            driver: Option.None,
+            device_path: Option.Some("sys/firmware/acpi/platform_profile"),
+            platform_profile_present: true,
+        }
+    }
+    PlatformBackend {
+        kind: "generic",
+        driver: Option.None,
+        device_path: Option.None,
+        platform_profile_present: false,
+    }
+}
+
+/// Discovers backlight devices under `<root>/sys/class/backlight/`.
+pub fn discover_backlights_at(root: str) -> Vec<BacklightDevice> needs { std.sys.Fs } {
+    let bl_dir = std.path.join(root, "sys/class/backlight")
+    let names = list_sorted_names(bl_dir)
+    let out: Vec<BacklightDevice> = Vec.new()
+    for name in names {
+        let dir = std.path.join(bl_dir, name)
+        out.push(BacklightDevice {
+            name: name.clone(),
+            backlight_type: opt_trimmed(std.path.join(dir, "type")),
+            brightness: opt_u64(std.path.join(dir, "brightness")),
+            max_brightness: opt_u64(std.path.join(dir, "max_brightness")),
+        })
+    }
+    out
+}
+
+/// Discovers PCI audio devices (class `0x0401*` or `0x0403*`) under `<root>/sys/bus/pci/devices/`.
+pub fn discover_audio_devices_at(root: str) -> Vec<PciAudioDevice> needs { std.sys.Fs } {
+    let pci_dir = std.path.join(root, "sys/bus/pci/devices")
+    let names = list_sorted_names(pci_dir)
+    let out: Vec<PciAudioDevice> = Vec.new()
+    for bdf in names {
+        let dir = std.path.join(pci_dir, bdf)
+        let class_code = match opt_trimmed(std.path.join(dir, "class")) {
+            Option.Some(c) => c,
+            Option.None => continue,
+        }
+        let is_audio = class_code.starts_with("0x0401")
+            || class_code.starts_with("0X0401")
+            || class_code.starts_with("0x0403")
+            || class_code.starts_with("0X0403")
+        if !is_audio {
+            continue
+        }
+        out.push(PciAudioDevice {
+            bdf: bdf.clone(),
+            vendor: opt_trimmed(std.path.join(dir, "vendor")),
+            device: opt_trimmed(std.path.join(dir, "device")),
+            class_code,
+            driver: opt_link_basename(std.path.join(dir, "driver")),
+        })
+    }
+    out
+}
+
+/// Returns the primary PCI audio BDF (`0000:00:1f.3` preferred, then `0x0401*`, then `0x0403*`).
+pub fn find_primary_audio_bdf_from(devices: Vec<PciAudioDevice>) -> Option<str> {
+    let first_0401: Option<str> = Option.None
+    let first_0403: Option<str> = Option.None
+    for d in devices {
+        if d.bdf == "0000:00:1f.3" {
+            return Option.Some(d.bdf)
+        }
+        if (d.class_code.starts_with("0x0401") || d.class_code.starts_with("0X0401")) && first_0401.is_none() {
+            first_0401 = Option.Some(d.bdf)
+        } else if first_0403.is_none() {
+            first_0403 = Option.Some(d.bdf)
+        }
+    }
+    match first_0401 {
+        Option.Some(b) => Option.Some(b),
+        Option.None => first_0403,
+    }
+}
+
+/// Returns the primary PCI audio BDF discovered under `root`.
+pub fn find_primary_audio_bdf_at(root: str) -> Option<str> needs { std.sys.Fs } {
+    find_primary_audio_bdf_from(discover_audio_devices_at(root))
+}
+
+/// Returns whether a TI TAS2781 smart-amp ACPI or I2C node exists under `root`.
+pub fn has_tas2781_at(root: str) -> bool needs { std.sys.Fs } {
+    path_exists(std.path.join(root, "sys/bus/acpi/devices/TIAS2781:00"))
+        || path_exists(std.path.join(root, "sys/bus/i2c/devices/i2c-TIAS2781:00"))
+}
+
+/// Runs full multi-hardware discovery under `root`.
+pub fn probe_at(root: str) -> DiscoveryReport needs { std.sys.Fs } {
+    let gpus = discover_display_devices_at(root)
+    let primary_igpu_bdf = find_primary_igpu_bdf(gpus)
+    let primary_dgpu_bdf = find_primary_dgpu_bdf(gpus)
+    let power_supplies = discover_power_supplies_at(root)
+    let mains_supply = find_mains_supply_from(power_supplies)
+    let battery_supply = find_battery_supply_from(power_supplies)
+    let audio_devices = discover_audio_devices_at(root)
+    let primary_audio_bdf = find_primary_audio_bdf_from(audio_devices)
+    DiscoveryReport {
+        gpus,
+        primary_igpu_bdf,
+        primary_dgpu_bdf,
+        power_supplies,
+        mains_supply,
+        battery_supply,
+        platform: detect_platform_backend_at(root),
+        backlights: discover_backlights_at(root),
+        audio_devices,
+        primary_audio_bdf,
+        has_tas2781: has_tas2781_at(root),
+    }
+}
+
+/// Runs multi-hardware discovery on the live system (`/`).
+pub fn probe() -> DiscoveryReport needs { std.sys.Fs } {
+    probe_at("/")
+}

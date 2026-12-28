@@ -1,13 +1,16 @@
 namespace prana
 
+const MAX_VERIFY_SECONDS: u64 = 300u64
+const DEFAULT_VERIFY_MAX_POWER_INC_UW: u64 = 5000000u64
+
 fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(text)?
-        0u8
+        prana.envelope.EXIT_OK
     } catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("prana: write failed on $path")
-            1u8
+            prana.envelope.EXIT_FAIL
         }
     }
 }
@@ -42,6 +45,20 @@ fn parse_bool_state(raw: str) -> Option<bool> {
         "false" => .Some(false),
         _ => .None,
     }
+}
+
+fn resolve_live_home(sysroot: str) -> Option<str> needs { std.sys.Env } {
+    let t = sysroot.trim()
+    if !t.is_empty() && t != "/" {
+        return Option.None
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(ht)
+        }
+    }
+    Option.None
 }
 
 fn resolve_fw_out_dir(raw: str) -> Option<str> needs { std.sys.Env } {
@@ -104,19 +121,34 @@ fn resolve_config_dir(raw: str) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-fn eprint_ctl_error(knob: str, err: prana.ctl.CtlError) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("prana ctl $knob: ${err.describe()}")
-    1u8
+fn opt_non_empty(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.is_empty() { Option.None } else { Option.Some(t) }
 }
 
-fn eprint_audio_error(sub: str, err: prana.audio.AudioError) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("prana audio $sub: ${err.describe()}")
-    1u8
+fn emit_ctl_write_error(knob: str, err: prana.ctl.CtlWriteError, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (env, rc) = prana.envelope.map_ctl_write_error("prana ctl $knob", err)
+    prana.envelope.emit_error(env, rc, json)
 }
 
-fn eprint_stage_error(sub: str, err: prana.fw.stage.StageError) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("prana fw $sub: ${err.describe()}")
-    1u8
+fn emit_ctl_error(knob: str, err: prana.ctl.CtlError, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (env, rc) = prana.envelope.map_ctl_error("prana ctl $knob", err)
+    prana.envelope.emit_error(env, rc, json)
+}
+
+fn emit_audio_error(sub: str, err: prana.audio.AudioError, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (env, rc) = prana.envelope.map_audio_error("prana audio $sub", err)
+    prana.envelope.emit_error(env, rc, json)
+}
+
+fn emit_stage_error(sub: str, err: prana.fw.stage.StageError, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (env, rc) = prana.envelope.map_stage_error("prana fw $sub", err)
+    prana.envelope.emit_error(env, rc, json)
+}
+
+fn emit_snapshot_error(cmd: str, err: prana.snapshot.SnapshotError, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (env, rc) = prana.snapshot.map_snapshot_error(cmd, err)
+    prana.envelope.emit_error(env, rc, json)
 }
 
 fn emit_ctl_action(report: prana.ctl.CtlActionReport, json: bool) -> u8 needs { std.sys.Stdio } {
@@ -128,122 +160,381 @@ fn emit_ctl_action(report: prana.ctl.CtlActionReport, json: bool) -> u8 needs { 
     write_stdout(out)
 }
 
+fn format_verify_outcome_text(o: prana.ctl.CtlVerifyOutcome) -> str {
+    let base_txt = prana.ctl.format.format_action_text(o.action)
+    let rb = if o.rolled_back {
+        if o.rollback_succeeded { "ROLLED BACK (succeeded)" } else { "ROLLED BACK (FAILED)" }
+    } else {
+        "verified (${o.verify_seconds}s window)"
+    }
+    "${base_txt}Verify : $rb — ${o.reason}\n"
+}
+
+fn emit_verify_outcome(o: prana.ctl.CtlVerifyOutcome, json: bool) -> u8 needs { std.sys.Stdio } {
+    let out = if json {
+        encode_pretty<prana.ctl.CtlVerifyOutcome>(o)
+    } else {
+        format_verify_outcome_text(o)
+    }
+    let io_rc = write_stdout(out)
+    if io_rc != 0u8 {
+        io_rc
+    } else if o.rolled_back {
+        prana.envelope.EXIT_FAIL
+    } else {
+        prana.envelope.EXIT_OK
+    }
+}
+
+fn default_verify_guard() -> prana.ctl.VerifyGuard {
+    prana.ctl.VerifyGuard {
+        max_battery_power_increase_uw: Option.Some(DEFAULT_VERIFY_MAX_POWER_INC_UW),
+        forbid_dgpu_active: true,
+    }
+}
+
+fn validate_verify_seconds(knob: str, verify_seconds: u64, json: bool) -> Option<u8> needs { std.sys.Stdio } {
+    if verify_seconds > MAX_VERIFY_SECONDS {
+        let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+            command: "prana ctl $knob",
+            code: "OUT_OF_RANGE",
+            message: "invalid --verify-seconds $verify_seconds (expected 0..=$MAX_VERIFY_SECONDS)",
+            detail: "verify_seconds=$verify_seconds, max=$MAX_VERIFY_SECONDS",
+        })
+        return Option.Some(prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json))
+    }
+    Option.None
+}
+
+/// Outcome of a `--verify-seconds` guarded `ctl preset` or `ctl auto-power` write.
+@derive(std.Eq, std.Show, std.Json)
+struct PresetVerifyOutcome {
+    schema_version: u64,
+    preset: str,
+    verify_seconds: u64,
+    baseline: prana.ctl.VerifySnapshot,
+    after: prana.ctl.VerifySnapshot,
+    action: prana.ctl.PresetActionReport,
+    rolled_back: bool,
+    rollback_succeeded: bool,
+    rollback_error: Option<str>,
+    reason: str,
+}
+
+fn check_verify_regression(
+    baseline: prana.ctl.VerifySnapshot,
+    after: prana.ctl.VerifySnapshot,
+    action: prana.ctl.PresetActionReport,
+    after_epp: Option<str>,
+) -> Option<str> {
+    if after.value != Option.Some(action.profile_target.clone()) {
+        let got = match after.value { .Some(v) => v, .None => "unreadable" }
+        return Option.Some("platform_profile drifted during verification window (expected '${action.profile_target}', actual '$got')")
+    }
+    let epp_expected = match action.epp.actual {
+        .Some(a) => a,
+        .None => action.epp_target.clone(),
+    }
+    if after_epp != Option.Some(epp_expected.clone()) {
+        let got_epp = match after_epp { .Some(v) => v, .None => "unreadable" }
+        return Option.Some("cpu_epp drifted during verification window (expected '$epp_expected', actual '$got_epp')")
+    }
+    if baseline.dgpu_status != Option.Some("active") && after.dgpu_status == Option.Some("active") {
+        return Option.Some("dGPU became active during verification window")
+    }
+    let discharging_only = match (baseline.battery_status, after.battery_status) {
+        (.Some(bs), .Some(as_)) => bs == "Discharging" && as_ == "Discharging",
+        (.None, .None) => true,
+        _ => false,
+    }
+    if discharging_only {
+        match (baseline.battery_power_uw, after.battery_power_uw) {
+            (.Some(b), .Some(a)) => {
+                if a > b && (a - b) > DEFAULT_VERIFY_MAX_POWER_INC_UW {
+                    let delta = a - b
+                    return Option.Some("battery power increased by $delta uW (limit $DEFAULT_VERIFY_MAX_POWER_INC_UW uW)")
+                }
+            }
+            _ => {}
+        }
+    }
+    Option.None
+}
+
+fn verify_and_maybe_rollback_preset(
+    root: str,
+    action: prana.ctl.PresetActionReport,
+    force: bool,
+    verify_seconds: u64,
+    baseline: prana.ctl.VerifySnapshot,
+) -> PresetVerifyOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if action.dry_run {
+        return PresetVerifyOutcome {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            preset: action.preset.clone(),
+            verify_seconds,
+            baseline: baseline.clone(),
+            after: baseline.clone(),
+            action: action.clone(),
+            rolled_back: false,
+            rollback_succeeded: false,
+            rollback_error: Option.None,
+            reason: "dry run: skipped wait and verification",
+        }
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: verify_seconds.to_i64() * 1000000000i64 })
+    let after = prana.ctl.snapshot_verify_state(root, "platform_profile")
+    let after_epp = prana.ctl.snapshot_verify_state(root, "cpu_epp").value
+    match check_verify_regression(baseline, after, action, after_epp) {
+        .None => PresetVerifyOutcome {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            preset: action.preset.clone(),
+            verify_seconds,
+            baseline: baseline.clone(),
+            after,
+            action: action.clone(),
+            rolled_back: false,
+            rollback_succeeded: false,
+            rollback_error: Option.None,
+            reason: "verified without regression",
+        },
+        .Some(reason) => {
+            let (rb_ok, rb_err): (bool, Option<str>) = try {
+                let missing_err: Option<str> = Option.None
+                match action.profile.previous {
+                    .Some(prev_prof) => {
+                        let _ = prana.ctl.set_profile_checked(prana.ctl.StrCtlReq {
+                            root: root.clone(),
+                            value: prev_prof.clone(),
+                            dry_run: false,
+                            force,
+                            expect_previous: Option.None,
+                        })?
+                    }
+                    .None => {
+                        missing_err = Option.Some("no previous platform_profile recorded for rollback")
+                    }
+                }
+                match action.epp.previous {
+                    .Some(prev_epp) if prev_epp != "mixed" => {
+                        let _ = prana.ctl.set_epp_checked(prana.ctl.StrCtlReq {
+                            root: root.clone(),
+                            value: prev_epp.clone(),
+                            dry_run: false,
+                            force,
+                            expect_previous: Option.None,
+                        })?
+                    }
+                    .Some(_) => {
+                        missing_err = Option.Some("cannot auto-rollback mixed per-CPU EPP state")
+                    }
+                    .None => {
+                        missing_err = Option.Some("no previous cpu_epp recorded for rollback")
+                    }
+                }
+                match missing_err {
+                    .Some(msg) => (false, Option.Some(msg)),
+                    .None => (true, Option.None),
+                }
+            } catch {
+                e => (false, Option.Some(e.describe())),
+            }
+            PresetVerifyOutcome {
+                schema_version: prana.envelope.SCHEMA_VERSION,
+                preset: action.preset.clone(),
+                verify_seconds,
+                baseline: baseline.clone(),
+                after,
+                action: action.clone(),
+                rolled_back: true,
+                rollback_succeeded: rb_ok,
+                rollback_error: rb_err,
+                reason,
+            }
+        }
+    }
+}
+
+fn emit_preset_verify_outcome(o: PresetVerifyOutcome, json: bool) -> u8 needs { std.sys.Stdio } {
+    let out = if json {
+        encode_pretty<PresetVerifyOutcome>(o)
+    } else {
+        let base_txt = prana.ctl.format.format_preset_text(o.action)
+        let rb = if o.rolled_back {
+            if o.rollback_succeeded { "ROLLED BACK (succeeded)" } else { "ROLLED BACK (FAILED)" }
+        } else {
+            "verified (${o.verify_seconds}s window)"
+        }
+        "${base_txt}Verify : $rb — ${o.reason}\n"
+    }
+    let io_rc = write_stdout(out)
+    if io_rc != 0u8 {
+        io_rc
+    } else if o.rolled_back {
+        prana.envelope.EXIT_FAIL
+    } else {
+        prana.envelope.EXIT_OK
+    }
+}
+
 struct BoolCtlDispatch {
     knob: str,
+    ctl_knob_name: str,
     state: str,
     sysroot: str,
     dry_run: bool,
     force: bool,
+    expect_previous: str,
+    verify_seconds: u64,
     json: bool,
 }
 
-fn run_bool_ctl(d: BoolCtlDispatch) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn run_bool_ctl(d: BoolCtlDispatch) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if validate_verify_seconds(d.knob, d.verify_seconds, d.json) is .Some(rc) {
+        return rc
+    }
     let value = match parse_bool_state(d.state) {
         .Some(v) => v,
         .None => {
-            std.sys.Stdio.eprintln("prana ctl ${d.knob}: invalid state '${d.state}' (expected on|off|1|0|true|false)")
-            return 2u8
+            let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                command: "prana ctl ${d.knob}",
+                code: "INVALID_VALUE",
+                message: "invalid state '${d.state}' (expected on|off|1|0|true|false)",
+                detail: "knob=${d.knob}, value='${d.state}', allowed='on off 1 0 true false'",
+            })
+            return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, d.json)
         }
     }
+    let exp = opt_non_empty(d.expect_previous)
+    if d.verify_seconds > 0u64 {
+        let sreq = prana.ctl.StrCtlReq {
+            root: d.sysroot.clone(),
+            value: if value { "1" } else { "0" },
+            dry_run: d.dry_run,
+            force: d.force,
+            expect_previous: exp,
+        }
+        let outcome = try {
+            prana.ctl.apply_and_verify(
+                d.sysroot,
+                d.ctl_knob_name,
+                sreq,
+                d.verify_seconds,
+                default_verify_guard(),
+            )?
+        } catch {
+            e => return emit_ctl_write_error(d.knob, e, d.json),
+        }
+        return emit_verify_outcome(outcome, d.json)
+    }
+
     let req = prana.ctl.BoolCtlReq {
         root: d.sysroot.clone(),
         value,
         dry_run: d.dry_run,
         force: d.force,
+        expect_previous: exp,
     }
     let report = try {
         match d.knob {
-            "conservation" => prana.ctl.set_conservation(req)?,
-            "camera" => prana.ctl.set_camera(req)?,
-            "fn-lock" => prana.ctl.set_fn_lock(req)?,
-            _ => prana.ctl.set_usb_charging(req)?,
+            "conservation" => prana.ctl.set_conservation_checked(req)?,
+            "camera" => prana.ctl.set_camera_checked(req)?,
+            "fn-lock" => prana.ctl.set_fn_lock_checked(req)?,
+            _ => prana.ctl.set_usb_charging_checked(req)?,
         }
     } catch {
-        prana.ctl.CtlError.NotTargetModel { vendor, product } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NotTargetModel { vendor, product })
-        }
-        prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
-        }
-        prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.OutOfRange { knob, value: v, max })
-        }
-        prana.ctl.CtlError.Missing { path } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Missing { path })
-        }
-        prana.ctl.CtlError.NeedsRoot { path } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NeedsRoot { path })
-        }
-        prana.ctl.CtlError.Malformed { path, detail } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Malformed { path, detail })
-        }
-        prana.ctl.CtlError.Io { path, detail } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Io { path, detail })
-        }
-        prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
-        }
-        prana.ctl.CtlError.NoCpusFound { path } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NoCpusFound { path })
-        }
+        e => return emit_ctl_write_error(d.knob, e, d.json),
     }
     emit_ctl_action(report, d.json)
 }
 
 struct StrCtlDispatch {
     knob: str,
+    ctl_knob_name: str,
     value: str,
     sysroot: str,
     dry_run: bool,
     force: bool,
+    expect_previous: str,
+    verify_seconds: u64,
     json: bool,
 }
 
-fn run_str_ctl(d: StrCtlDispatch) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn run_str_ctl(d: StrCtlDispatch) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if validate_verify_seconds(d.knob, d.verify_seconds, d.json) is .Some(rc) {
+        return rc
+    }
     let req = prana.ctl.StrCtlReq {
         root: d.sysroot.clone(),
         value: d.value.clone(),
         dry_run: d.dry_run,
         force: d.force,
+        expect_previous: opt_non_empty(d.expect_previous),
+    }
+    if d.verify_seconds > 0u64 {
+        let outcome = try {
+            prana.ctl.apply_and_verify(
+                d.sysroot,
+                d.ctl_knob_name,
+                req,
+                d.verify_seconds,
+                default_verify_guard(),
+            )?
+        } catch {
+            e => return emit_ctl_write_error(d.knob, e, d.json),
+        }
+        return emit_verify_outcome(outcome, d.json)
     }
     let report = try {
         match d.knob {
-            "profile" => prana.ctl.set_profile(req)?,
-            _ => prana.ctl.set_epp(req)?,
+            "profile" => prana.ctl.set_profile_checked(req)?,
+            "charge-type" => prana.ctl.set_charge_type_checked(req)?,
+            _ => prana.ctl.set_epp_checked(req)?,
         }
     } catch {
-        prana.ctl.CtlError.NotTargetModel { vendor, product } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NotTargetModel { vendor, product })
-        }
-        prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
-        }
-        prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.OutOfRange { knob, value: v, max })
-        }
-        prana.ctl.CtlError.Missing { path } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Missing { path })
-        }
-        prana.ctl.CtlError.NeedsRoot { path } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NeedsRoot { path })
-        }
-        prana.ctl.CtlError.Malformed { path, detail } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Malformed { path, detail })
-        }
-        prana.ctl.CtlError.Io { path, detail } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.Io { path, detail })
-        }
-        prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
-        }
-        prana.ctl.CtlError.NoCpusFound { path } => {
-            return eprint_ctl_error(d.knob, prana.ctl.CtlError.NoCpusFound { path })
-        }
+        e => return emit_ctl_write_error(d.knob, e, d.json),
     }
     emit_ctl_action(report, d.json)
 }
 
-fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn normalize_preset_name(raw: str) -> Option<str> {
+    match to_ascii_lower(raw.trim()) {
+        "quiet" => Option.Some("quiet"),
+        "balanced" => Option.Some("balanced"),
+        "performance" => Option.Some("performance"),
+        _ => Option.None,
+    }
+}
+
+fn detect_ac_online_for_auto_power(root: str) -> bool needs { std.sys.Fs } fails { prana.ctl.CtlError } {
+    let base = if root.is_empty() { "/" } else { root }
+    let adp_path = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/class/power_supply/ADP0/online")
+    let adp_opt: Option<bool> = try {
+        Option.Some(prana.sysfs.read_bool_01(adp_path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => Option.None,
+        prana.sysfs.SysfsError.NeedsRoot { path } => fail prana.ctl.CtlError.NeedsRoot { path },
+        prana.sysfs.SysfsError.Malformed { path, detail } => fail prana.ctl.CtlError.Malformed { path, detail },
+        prana.sysfs.SysfsError.Io { path, detail } => fail prana.ctl.CtlError.Io { path, detail },
+    }
+    match adp_opt {
+        .Some(v) => v,
+        .None => {
+            let bat_path = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/class/power_supply/BAT0/status")
+            let st = try {
+                prana.sysfs.read_trimmed(bat_path)?
+            } catch {
+                prana.sysfs.SysfsError.Missing { .. } => fail prana.ctl.CtlError.Missing { path: adp_path },
+                prana.sysfs.SysfsError.NeedsRoot { path } => fail prana.ctl.CtlError.NeedsRoot { path },
+                prana.sysfs.SysfsError.Malformed { path, detail } => fail prana.ctl.CtlError.Malformed { path, detail },
+                prana.sysfs.SysfsError.Io { path, detail } => fail prana.ctl.CtlError.Io { path, detail },
+            }
+            st != "Discharging"
+        }
+    }
+}
+
+fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     match ctl_cmd {
         .Status { json, sysroot } => {
             let report = prana.ctl.probe_status_at(sysroot)
@@ -254,101 +545,157 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys
             }
             write_stdout(out)
         }
-        .Conservation { state, dry_run, force, json, sysroot } => {
-            run_bool_ctl(BoolCtlDispatch { knob: "conservation", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        .Conservation { state, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch {
+                knob: "conservation",
+                ctl_knob_name: "conservation_mode",
+                state: state.clone(),
+                sysroot: sysroot.clone(),
+                dry_run,
+                force,
+                expect_previous: expect_previous.clone(),
+                verify_seconds,
+                json,
+            })
         }
-        .Camera { state, dry_run, force, json, sysroot } => {
-            run_bool_ctl(BoolCtlDispatch { knob: "camera", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        .Camera { state, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch {
+                knob: "camera",
+                ctl_knob_name: "camera_power",
+                state: state.clone(),
+                sysroot: sysroot.clone(),
+                dry_run,
+                force,
+                expect_previous: expect_previous.clone(),
+                verify_seconds,
+                json,
+            })
         }
-        .FnLock { state, dry_run, force, json, sysroot } => {
-            run_bool_ctl(BoolCtlDispatch { knob: "fn-lock", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        .FnLock { state, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch {
+                knob: "fn-lock",
+                ctl_knob_name: "fn_lock",
+                state: state.clone(),
+                sysroot: sysroot.clone(),
+                dry_run,
+                force,
+                expect_previous: expect_previous.clone(),
+                verify_seconds,
+                json,
+            })
         }
-        .UsbCharging { state, dry_run, force, json, sysroot } => {
-            run_bool_ctl(BoolCtlDispatch { knob: "usb-charging", state: state.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        .UsbCharging { state, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            run_bool_ctl(BoolCtlDispatch {
+                knob: "usb-charging",
+                ctl_knob_name: "usb_charging",
+                state: state.clone(),
+                sysroot: sysroot.clone(),
+                dry_run,
+                force,
+                expect_previous: expect_previous.clone(),
+                verify_seconds,
+                json,
+            })
         }
-        .Profile { value, dry_run, force, json, sysroot } => {
-            run_str_ctl(StrCtlDispatch { knob: "profile", value: value.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        .Profile { value, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            run_str_ctl(StrCtlDispatch {
+                knob: "profile",
+                ctl_knob_name: "platform_profile",
+                value: value.clone(),
+                sysroot: sysroot.clone(),
+                dry_run,
+                force,
+                expect_previous: expect_previous.clone(),
+                verify_seconds,
+                json,
+            })
         }
-        .Epp { value, dry_run, force, json, sysroot } => {
-            run_str_ctl(StrCtlDispatch { knob: "epp", value: value.clone(), sysroot: sysroot.clone(), dry_run, force, json })
+        .Epp { value, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            run_str_ctl(StrCtlDispatch {
+                knob: "epp",
+                ctl_knob_name: "cpu_epp",
+                value: value.clone(),
+                sysroot: sysroot.clone(),
+                dry_run,
+                force,
+                expect_previous: expect_previous.clone(),
+                verify_seconds,
+                json,
+            })
         }
-        .Kbd { level, dry_run, force, json, sysroot } => {
+        .ChargeType { value, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            run_str_ctl(StrCtlDispatch {
+                knob: "charge-type",
+                ctl_knob_name: "charge_type",
+                value: value.clone(),
+                sysroot: sysroot.clone(),
+                dry_run,
+                force,
+                expect_previous: expect_previous.clone(),
+                verify_seconds,
+                json,
+            })
+        }
+        .Kbd { level, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            if validate_verify_seconds("kbd", verify_seconds, json) is .Some(rc) {
+                return rc
+            }
+            let exp = opt_non_empty(expect_previous)
+            if verify_seconds > 0u64 {
+                let sreq = prana.ctl.StrCtlReq {
+                    root: sysroot.clone(),
+                    value: "$level",
+                    dry_run,
+                    force,
+                    expect_previous: exp,
+                }
+                let outcome = try {
+                    prana.ctl.apply_and_verify(
+                        sysroot,
+                        "kbd_backlight",
+                        sreq,
+                        verify_seconds,
+                        default_verify_guard(),
+                    )?
+                } catch {
+                    e => return emit_ctl_write_error("kbd", e, json),
+                }
+                return emit_verify_outcome(outcome, json)
+            }
             let req = prana.ctl.U64CtlReq {
                 root: sysroot.clone(),
                 value: level,
                 dry_run,
                 force,
+                expect_previous: exp,
             }
             let report = try {
-                prana.ctl.set_kbd_backlight(req)?
+                prana.ctl.set_kbd_backlight_checked(req)?
             } catch {
-                prana.ctl.CtlError.NotTargetModel { vendor, product } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.NotTargetModel { vendor, product })
-                }
-                prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
-                }
-                prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.OutOfRange { knob, value: v, max })
-                }
-                prana.ctl.CtlError.Missing { path } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.Missing { path })
-                }
-                prana.ctl.CtlError.NeedsRoot { path } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.NeedsRoot { path })
-                }
-                prana.ctl.CtlError.Malformed { path, detail } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.Malformed { path, detail })
-                }
-                prana.ctl.CtlError.Io { path, detail } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.Io { path, detail })
-                }
-                prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
-                }
-                prana.ctl.CtlError.NoCpusFound { path } => {
-                    return eprint_ctl_error("kbd", prana.ctl.CtlError.NoCpusFound { path })
-                }
+                e => return emit_ctl_write_error("kbd", e, json),
             }
             emit_ctl_action(report, json)
         }
-        .Preset { preset, dry_run, force, json, sysroot } => {
+        .Preset { preset, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            if validate_verify_seconds("preset", verify_seconds, json) is .Some(rc) {
+                return rc
+            }
+            let baseline = prana.ctl.snapshot_verify_state(sysroot, "platform_profile")
             let req = prana.ctl.StrCtlReq {
                 root: sysroot.clone(),
                 value: preset.clone(),
                 dry_run,
                 force,
+                expect_previous: opt_non_empty(expect_previous),
             }
             let report = try {
-                prana.ctl.set_preset(req)?
+                prana.ctl.set_preset_checked(req)?
             } catch {
-                prana.ctl.CtlError.NotTargetModel { vendor, product } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.NotTargetModel { vendor, product })
-                }
-                prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
-                }
-                prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.OutOfRange { knob, value: v, max })
-                }
-                prana.ctl.CtlError.Missing { path } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.Missing { path })
-                }
-                prana.ctl.CtlError.NeedsRoot { path } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.NeedsRoot { path })
-                }
-                prana.ctl.CtlError.Malformed { path, detail } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.Malformed { path, detail })
-                }
-                prana.ctl.CtlError.Io { path, detail } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.Io { path, detail })
-                }
-                prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
-                }
-                prana.ctl.CtlError.NoCpusFound { path } => {
-                    return eprint_ctl_error("preset", prana.ctl.CtlError.NoCpusFound { path })
-                }
+                e => return emit_ctl_write_error("preset", e, json),
+            }
+            if verify_seconds > 0u64 {
+                let vo = verify_and_maybe_rollback_preset(sysroot, report, force, verify_seconds, baseline)
+                return emit_preset_verify_outcome(vo, json)
             }
             let out = if json {
                 encode_pretty<prana.ctl.PresetActionReport>(report)
@@ -357,44 +704,68 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys
             }
             write_stdout(out)
         }
-        .AutoPower { ac, battery, dry_run, force, json, sysroot } => {
-            let req = prana.ctl.AutoPowerReq {
-                root: sysroot.clone(),
-                ac_preset: ac.clone(),
-                battery_preset: battery.clone(),
-                dry_run,
-                force,
+        .AutoPower { ac, battery, dry_run, force, expect_previous, verify_seconds, json, sysroot } => {
+            if validate_verify_seconds("auto-power", verify_seconds, json) is .Some(rc) {
+                return rc
             }
-            let report = try {
-                prana.ctl.auto_power(req)?
+            let ac_name = match normalize_preset_name(ac) {
+                .Some(n) => n,
+                .None => {
+                    return emit_ctl_error(
+                        "auto-power",
+                        prana.ctl.CtlError.InvalidValue {
+                            knob: "ac_preset",
+                            value: ac.trim(),
+                            allowed: "quiet balanced performance",
+                        },
+                        json,
+                    )
+                }
+            }
+            let bat_name = match normalize_preset_name(battery) {
+                .Some(n) => n,
+                .None => {
+                    return emit_ctl_error(
+                        "auto-power",
+                        prana.ctl.CtlError.InvalidValue {
+                            knob: "battery_preset",
+                            value: battery.trim(),
+                            allowed: "quiet balanced performance",
+                        },
+                        json,
+                    )
+                }
+            }
+            let ac_online = try {
+                detect_ac_online_for_auto_power(sysroot)?
             } catch {
-                prana.ctl.CtlError.NotTargetModel { vendor, product } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.NotTargetModel { vendor, product })
-                }
-                prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
-                }
-                prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.OutOfRange { knob, value: v, max })
-                }
-                prana.ctl.CtlError.Missing { path } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.Missing { path })
-                }
-                prana.ctl.CtlError.NeedsRoot { path } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.NeedsRoot { path })
-                }
-                prana.ctl.CtlError.Malformed { path, detail } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.Malformed { path, detail })
-                }
-                prana.ctl.CtlError.Io { path, detail } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.Io { path, detail })
-                }
-                prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
-                }
-                prana.ctl.CtlError.NoCpusFound { path } => {
-                    return eprint_ctl_error("auto-power", prana.ctl.CtlError.NoCpusFound { path })
-                }
+                e => return emit_ctl_error("auto-power", e, json),
+            }
+            let selected = if ac_online { ac_name.clone() } else { bat_name.clone() }
+            let power_source = if ac_online { "ac" } else { "battery" }
+            let baseline = prana.ctl.snapshot_verify_state(sysroot, "platform_profile")
+            let action = try {
+                prana.ctl.set_preset_checked(prana.ctl.StrCtlReq {
+                    root: sysroot.clone(),
+                    value: selected.clone(),
+                    dry_run,
+                    force,
+                    expect_previous: opt_non_empty(expect_previous),
+                })?
+            } catch {
+                e => return emit_ctl_write_error("auto-power", e, json),
+            }
+            if verify_seconds > 0u64 {
+                let vo = verify_and_maybe_rollback_preset(sysroot, action, force, verify_seconds, baseline)
+                return emit_preset_verify_outcome(vo, json)
+            }
+            let report = prana.ctl.AutoPowerReport {
+                power_source,
+                ac_online,
+                ac_preset: ac_name,
+                battery_preset: bat_name,
+                selected_preset: selected,
+                action,
             }
             let out = if json {
                 encode_pretty<prana.ctl.AutoPowerReport>(report)
@@ -408,33 +779,7 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys
             let text = try {
                 prana.ctl.auto_power_udev_rules_text(ac, battery)?
             } catch {
-                prana.ctl.CtlError.InvalidValue { knob, value: v, allowed } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.InvalidValue { knob, value: v, allowed })
-                }
-                prana.ctl.CtlError.NotTargetModel { vendor, product } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.NotTargetModel { vendor, product })
-                }
-                prana.ctl.CtlError.OutOfRange { knob, value: v, max } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.OutOfRange { knob, value: v, max })
-                }
-                prana.ctl.CtlError.Missing { path } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.Missing { path })
-                }
-                prana.ctl.CtlError.NeedsRoot { path } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.NeedsRoot { path })
-                }
-                prana.ctl.CtlError.Malformed { path, detail } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.Malformed { path, detail })
-                }
-                prana.ctl.CtlError.Io { path, detail } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.Io { path, detail })
-                }
-                prana.ctl.CtlError.VerifyMismatch { path, expected, actual } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.VerifyMismatch { path, expected, actual })
-                }
-                prana.ctl.CtlError.NoCpusFound { path } => {
-                    return eprint_ctl_error("auto-power-rules", prana.ctl.CtlError.NoCpusFound { path })
-                }
+                e => return emit_ctl_error("auto-power-rules", e, false),
             }
             write_stdout(text)
         }
@@ -448,15 +793,25 @@ fn dispatch_audio(audio_cmd: prana.cli.AudioCommand) -> u8 needs { std.sys.Fs, s
                 let assets = match resolve_audio_assets_dir(assets_dir) {
                     .Some(d) => d,
                     .None => {
-                        std.sys.Stdio.eprintln("prana audio status: neither XDG_DATA_HOME nor HOME is set; pass --assets-dir DIR")
-                        return 1u8
+                        let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana audio status",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_DATA_HOME nor HOME is set; pass --assets-dir DIR",
+                            detail: "XDG_DATA_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                     }
                 }
                 let cfg = match resolve_config_dir(config_dir) {
                     .Some(d) => d,
                     .None => {
-                        std.sys.Stdio.eprintln("prana audio status: neither XDG_CONFIG_HOME nor HOME is set; pass --config-dir DIR")
-                        return 1u8
+                        let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana audio status",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_CONFIG_HOME nor HOME is set; pass --config-dir DIR",
+                            detail: "XDG_CONFIG_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                     }
                 }
                 let report = prana.audio.probe_status(prana.audio.AudioStatusReq {
@@ -475,15 +830,25 @@ fn dispatch_audio(audio_cmd: prana.cli.AudioCommand) -> u8 needs { std.sys.Fs, s
                 let assets = match resolve_audio_assets_dir(assets_dir) {
                     .Some(d) => d,
                     .None => {
-                        std.sys.Stdio.eprintln("prana audio set: neither XDG_DATA_HOME nor HOME is set; pass --assets-dir DIR")
-                        return 1u8
+                        let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana audio set",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_DATA_HOME nor HOME is set; pass --assets-dir DIR",
+                            detail: "XDG_DATA_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                     }
                 }
                 let cfg = match resolve_config_dir(config_dir) {
                     .Some(d) => d,
                     .None => {
-                        std.sys.Stdio.eprintln("prana audio set: neither XDG_CONFIG_HOME nor HOME is set; pass --config-dir DIR")
-                        return 1u8
+                        let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana audio set",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_CONFIG_HOME nor HOME is set; pass --config-dir DIR",
+                            detail: "XDG_CONFIG_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                     }
                 }
                 let report = try {
@@ -495,22 +860,7 @@ fn dispatch_audio(audio_cmd: prana.cli.AudioCommand) -> u8 needs { std.sys.Fs, s
                         no_restart,
                     })?
                 } catch {
-                    prana.audio.AudioError.InvalidMode { mode: m, allowed } => {
-                        std.sys.Stdio.eprintln("prana audio set: ${prana.audio.AudioError.InvalidMode { mode: m, allowed }.describe()}")
-                        return 2u8
-                    }
-                    prana.audio.AudioError.MissingAsset { path, detail } => {
-                        return eprint_audio_error("set", prana.audio.AudioError.MissingAsset { path, detail })
-                    }
-                    prana.audio.AudioError.CommandFailed { program, detail } => {
-                        return eprint_audio_error("set", prana.audio.AudioError.CommandFailed { program, detail })
-                    }
-                    prana.audio.AudioError.VerifyFailed { path, expected, actual } => {
-                        return eprint_audio_error("set", prana.audio.AudioError.VerifyFailed { path, expected, actual })
-                    }
-                    prana.audio.AudioError.Io { path, detail } => {
-                        return eprint_audio_error("set", prana.audio.AudioError.Io { path, detail })
-                    }
+                    e => return emit_audio_error("set", e, json),
                 }
                 let out = if json {
                     encode_pretty<prana.audio.AudioSetReport>(report)
@@ -519,6 +869,7 @@ fn dispatch_audio(audio_cmd: prana.cli.AudioCommand) -> u8 needs { std.sys.Fs, s
                 }
                 write_stdout(out)
             }
+            .Unit => write_stdout(prana.audio.filter_unit_text()),
         }
     }
 }
@@ -537,6 +888,27 @@ fn dispatch_gpu(gpu_cmd: prana.cli.GpuCommand) -> u8 needs { std.sys.Fs, std.sys
     }
 }
 
+fn fail_dmi_missing(cmd: str, dmi: prana.hw.dmi.DmiReport, json: bool) -> u8 needs { std.sys.Stdio } {
+    let priv_hint: Option<prana.envelope.PrivilegeHint> = if dmi.status == "needs_root" {
+        Option.Some(prana.envelope.PrivilegeHint {
+            required: "root",
+            suggested_argv: ["sudo", "prana", "fw", "check"],
+            polkit_reason: Option.Some("Read /sys/class/dmi/id/product_name for firmware model matching"),
+            note: "DMI identity is unreadable without root",
+        })
+    } else {
+        Option.None
+    }
+    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+        command: cmd.clone(),
+        code: "DMI_MISSING",
+        message: "refusing firmware catalog lookup: DMI product_name is empty (fail-closed, no implicit model fallback)",
+        detail: "status=${dmi.status}, sys_vendor='${dmi.sys_vendor}', missing=${dmi.missing_count}, errors=${dmi.error_count}",
+        privilege: priv_hint,
+    })
+    prana.envelope.emit_error(env, prana.envelope.EXIT_GUARD, json)
+}
+
 fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     provide {
         prana.fw.transport.CurlTransport,
@@ -546,39 +918,53 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
         match fw_cmd {
             .Check { json, sysroot } => {
                 let dmi = prana.hw.dmi.probe_at(sysroot)
-                let model = if dmi.product_name.is_empty() { "83DN" } else { dmi.product_name }
+                if dmi.product_name.trim().is_empty() {
+                    return fail_dmi_missing("prana fw check", dmi, json)
+                }
                 let report = try {
-                    prana.fw.catalog.check_83dn_catalog(model, dmi.bios_version)?
+                    prana.fw.catalog.check_83dn_catalog(dmi.product_name, dmi.bios_version)?
                 } catch {
                     prana.fw.transport.TransportError.InvalidUrl { url, detail } => {
-                        let te = prana.fw.transport.TransportError.InvalidUrl { url, detail }
-                        std.sys.Stdio.eprintln("prana fw check: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw check",
+                            prana.fw.transport.TransportError.InvalidUrl { url, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.CommandFailed { program, detail } => {
-                        let te = prana.fw.transport.TransportError.CommandFailed { program, detail }
-                        std.sys.Stdio.eprintln("prana fw check: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw check",
+                            prana.fw.transport.TransportError.CommandFailed { program, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.ChecksumMismatch { expected, actual } => {
-                        let te = prana.fw.transport.TransportError.ChecksumMismatch { expected, actual }
-                        std.sys.Stdio.eprintln("prana fw check: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw check",
+                            prana.fw.transport.TransportError.ChecksumMismatch { expected, actual },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.Io { detail } => {
-                        let te = prana.fw.transport.TransportError.Io { detail }
-                        std.sys.Stdio.eprintln("prana fw check: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw check",
+                            prana.fw.transport.TransportError.Io { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.catalog.CatalogError.Parse { detail } => {
-                        let ce = prana.fw.catalog.CatalogError.Parse { detail }
-                        std.sys.Stdio.eprintln("prana fw check: ${ce.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_catalog_error(
+                            "prana fw check",
+                            prana.fw.catalog.CatalogError.Parse { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.catalog.CatalogError.NotFound { detail } => {
-                        let ce = prana.fw.catalog.CatalogError.NotFound { detail }
-                        std.sys.Stdio.eprintln("prana fw check: ${ce.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_catalog_error(
+                            "prana fw check",
+                            prana.fw.catalog.CatalogError.NotFound { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                 }
                 let out = if json {
@@ -593,59 +979,81 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                     prana.fw.inspect.inspect_file(path, sysroot)?
                 } catch {
                     prana.sysfs.SysfsError.Missing { path: ep } => {
-                        let se = prana.sysfs.SysfsError.Missing { path: ep }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${se.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_sysfs_error(
+                            "prana fw inspect",
+                            prana.sysfs.SysfsError.Missing { path: ep },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.sysfs.SysfsError.NeedsRoot { path: ep } => {
-                        let se = prana.sysfs.SysfsError.NeedsRoot { path: ep }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${se.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_sysfs_error(
+                            "prana fw inspect",
+                            prana.sysfs.SysfsError.NeedsRoot { path: ep },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.sysfs.SysfsError.Malformed { path: ep, detail } => {
-                        let se = prana.sysfs.SysfsError.Malformed { path: ep, detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${se.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_sysfs_error(
+                            "prana fw inspect",
+                            prana.sysfs.SysfsError.Malformed { path: ep, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.sysfs.SysfsError.Io { path: ep, detail } => {
-                        let se = prana.sysfs.SysfsError.Io { path: ep, detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${se.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_sysfs_error(
+                            "prana fw inspect",
+                            prana.sysfs.SysfsError.Io { path: ep, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.InvalidUrl { url, detail } => {
-                        let te = prana.fw.transport.TransportError.InvalidUrl { url, detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw inspect",
+                            prana.fw.transport.TransportError.InvalidUrl { url, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.CommandFailed { program, detail } => {
-                        let te = prana.fw.transport.TransportError.CommandFailed { program, detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw inspect",
+                            prana.fw.transport.TransportError.CommandFailed { program, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.ChecksumMismatch { expected, actual } => {
-                        let te = prana.fw.transport.TransportError.ChecksumMismatch { expected, actual }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw inspect",
+                            prana.fw.transport.TransportError.ChecksumMismatch { expected, actual },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.Io { detail } => {
-                        let te = prana.fw.transport.TransportError.Io { detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw inspect",
+                            prana.fw.transport.TransportError.Io { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.inspect.ArchiveError.Unsupported { detail } => {
-                        let ae = prana.fw.inspect.ArchiveError.Unsupported { detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${ae.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_archive_error(
+                            "prana fw inspect",
+                            prana.fw.inspect.ArchiveError.Unsupported { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.inspect.ArchiveError.ExtractFailed { detail } => {
-                        let ae = prana.fw.inspect.ArchiveError.ExtractFailed { detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${ae.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_archive_error(
+                            "prana fw inspect",
+                            prana.fw.inspect.ArchiveError.ExtractFailed { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.inspect.ArchiveError.Io { detail } => {
-                        let ae = prana.fw.inspect.ArchiveError.Io { detail }
-                        std.sys.Stdio.eprintln("prana fw inspect: ${ae.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_archive_error(
+                            "prana fw inspect",
+                            prana.fw.inspect.ArchiveError.Io { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                 }
                 let out = if json {
@@ -657,57 +1065,76 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                 if io_rc != 0u8 {
                     io_rc
                 } else if report.verdict == "blocked" {
-                    1u8
+                    prana.envelope.EXIT_FAIL
                 } else {
-                    0u8
+                    prana.envelope.EXIT_OK
                 }
             }
             .Download { out: raw_out, json, sysroot } => {
                 let out_dir = match resolve_fw_out_dir(raw_out) {
                     .Some(d) => d,
                     .None => {
-                        std.sys.Stdio.eprintln("prana fw download: neither XDG_CACHE_HOME nor HOME is set; pass --out DIR")
-                        return 1u8
+                        let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana fw download",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_CACHE_HOME nor HOME is set; pass --out DIR",
+                            detail: "XDG_CACHE_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                     }
                 }
                 let dmi = prana.hw.dmi.probe_at(sysroot)
-                let model = if dmi.product_name.is_empty() { "83DN" } else { dmi.product_name }
+                if dmi.product_name.trim().is_empty() {
+                    return fail_dmi_missing("prana fw download", dmi, json)
+                }
                 let report = try {
                     prana.fw.download.download_bios_package(prana.fw.download.DownloadRequest {
-                        model_id: model,
+                        model_id: dmi.product_name,
                         current_bios: dmi.bios_version,
                         out_dir,
                     })?
                 } catch {
                     prana.fw.transport.TransportError.InvalidUrl { url, detail } => {
-                        let te = prana.fw.transport.TransportError.InvalidUrl { url, detail }
-                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw download",
+                            prana.fw.transport.TransportError.InvalidUrl { url, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.CommandFailed { program, detail } => {
-                        let te = prana.fw.transport.TransportError.CommandFailed { program, detail }
-                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw download",
+                            prana.fw.transport.TransportError.CommandFailed { program, detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.ChecksumMismatch { expected, actual } => {
-                        let te = prana.fw.transport.TransportError.ChecksumMismatch { expected, actual }
-                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw download",
+                            prana.fw.transport.TransportError.ChecksumMismatch { expected, actual },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.transport.TransportError.Io { detail } => {
-                        let te = prana.fw.transport.TransportError.Io { detail }
-                        std.sys.Stdio.eprintln("prana fw download: ${te.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_transport_error(
+                            "prana fw download",
+                            prana.fw.transport.TransportError.Io { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.catalog.CatalogError.Parse { detail } => {
-                        let ce = prana.fw.catalog.CatalogError.Parse { detail }
-                        std.sys.Stdio.eprintln("prana fw download: ${ce.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_catalog_error(
+                            "prana fw download",
+                            prana.fw.catalog.CatalogError.Parse { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                     prana.fw.catalog.CatalogError.NotFound { detail } => {
-                        let ce = prana.fw.catalog.CatalogError.NotFound { detail }
-                        std.sys.Stdio.eprintln("prana fw download: ${ce.describe()}")
-                        return 1u8
+                        let (env, rc) = prana.envelope.map_catalog_error(
+                            "prana fw download",
+                            prana.fw.catalog.CatalogError.NotFound { detail },
+                        )
+                        return prana.envelope.emit_error(env, rc, json)
                     }
                 }
                 let out = if json {
@@ -719,8 +1146,13 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
             }
             .Stage { path, apply, dry_run, esp, json, sysroot } => {
                 if apply && dry_run {
-                    std.sys.Stdio.eprintln("prana fw stage: cannot combine --apply and --dry-run")
-                    return 2u8
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana fw stage",
+                        code: "INVALID_ARG",
+                        message: "cannot combine --apply and --dry-run",
+                        detail: "pass either --apply or --dry-run, not both",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
                 }
                 let report = try {
                     prana.fw.stage.stage_firmware(prana.fw.stage.StageRequest {
@@ -730,21 +1162,7 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                         apply,
                     })?
                 } catch {
-                    prana.fw.stage.StageError.NeedsRoot { path: ep, detail } => {
-                        return eprint_stage_error("stage", prana.fw.stage.StageError.NeedsRoot { path: ep, detail })
-                    }
-                    prana.fw.stage.StageError.CommandFailed { program, detail } => {
-                        return eprint_stage_error("stage", prana.fw.stage.StageError.CommandFailed { program, detail })
-                    }
-                    prana.fw.stage.StageError.InvalidState { detail } => {
-                        return eprint_stage_error("stage", prana.fw.stage.StageError.InvalidState { detail })
-                    }
-                    prana.fw.stage.StageError.VerifyFailed { detail } => {
-                        return eprint_stage_error("stage", prana.fw.stage.StageError.VerifyFailed { detail })
-                    }
-                    prana.fw.stage.StageError.Io { detail } => {
-                        return eprint_stage_error("stage", prana.fw.stage.StageError.Io { detail })
-                    }
+                    e => return emit_stage_error("stage", e, json),
                 }
                 let out = if json {
                     encode_pretty<prana.fw.stage.StageReport>(report)
@@ -755,15 +1173,20 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                 if io_rc != 0u8 {
                     io_rc
                 } else if report.verdict == "dry_run_ready" || report.verdict == "staged" {
-                    0u8
+                    prana.envelope.EXIT_OK
                 } else {
-                    1u8
+                    prana.envelope.EXIT_FAIL
                 }
             }
             .Unstage { apply, dry_run, esp, json, sysroot } => {
                 if apply && dry_run {
-                    std.sys.Stdio.eprintln("prana fw unstage: cannot combine --apply and --dry-run")
-                    return 2u8
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana fw unstage",
+                        code: "INVALID_ARG",
+                        message: "cannot combine --apply and --dry-run",
+                        detail: "pass either --apply or --dry-run, not both",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
                 }
                 let report = try {
                     prana.fw.stage.unstage_firmware(prana.fw.stage.UnstageRequest {
@@ -772,21 +1195,7 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                         apply,
                     })?
                 } catch {
-                    prana.fw.stage.StageError.NeedsRoot { path: ep, detail } => {
-                        return eprint_stage_error("unstage", prana.fw.stage.StageError.NeedsRoot { path: ep, detail })
-                    }
-                    prana.fw.stage.StageError.CommandFailed { program, detail } => {
-                        return eprint_stage_error("unstage", prana.fw.stage.StageError.CommandFailed { program, detail })
-                    }
-                    prana.fw.stage.StageError.InvalidState { detail } => {
-                        return eprint_stage_error("unstage", prana.fw.stage.StageError.InvalidState { detail })
-                    }
-                    prana.fw.stage.StageError.VerifyFailed { detail } => {
-                        return eprint_stage_error("unstage", prana.fw.stage.StageError.VerifyFailed { detail })
-                    }
-                    prana.fw.stage.StageError.Io { detail } => {
-                        return eprint_stage_error("unstage", prana.fw.stage.StageError.Io { detail })
-                    }
+                    e => return emit_stage_error("unstage", e, json),
                 }
                 let out = if json {
                     encode_pretty<prana.fw.stage.UnstageReport>(report)
@@ -797,20 +1206,184 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                 if io_rc != 0u8 {
                     io_rc
                 } else if report.verdict == "dry_run_ready" || report.verdict == "unstaged" || report.verdict == "nothing_staged" {
-                    0u8
+                    prana.envelope.EXIT_OK
                 } else {
-                    1u8
+                    prana.envelope.EXIT_FAIL
                 }
             }
         }
     }
 }
 
-fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    match cmd {
-        .Doctor { json, sysroot } => {
-            let report = prana.doctor.probe_at(sysroot)
+@derive(std.Eq, std.Show, std.Json)
+struct TraceRecordReport {
+    schema_version: u64,
+    ok: bool,
+    file: str,
+    model: str,
+    event_count: u64,
+    bytes_written: u64,
+    summary: prana.doctor.DoctorSummary,
+}
+
+fn format_tables_text(r: prana.hw.tables.TablesReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prana tables\n")
+    out.push_str("Status: ${r.status} | smbios=${r.smbios_status}, fadt=${r.fadt_status}, bgrt=${r.bgrt_status}\n")
+    if r.smbios is .Some(s) {
+        out.push_str("SMBIOS: bios=${s.bios_vendor} ${s.bios_version} (${s.bios_date}), system=${s.sys_manufacturer} ${s.sys_product}, mem_slots=${s.memory_slots.len()}\n")
+    }
+    if r.fadt is .Some(f) {
+        out.push_str("FADT  : oem=${f.oem_id}, pm_profile=${f.preferred_pm_profile}, low_power_s0_idle=${f.low_power_s0_idle_capable}\n")
+    }
+    if r.bgrt is .Some(b) {
+        out.push_str("BGRT  : version=${b.version}, status=${b.status}, offset=(${b.image_offset_x}, ${b.image_offset_y})\n")
+    }
+    if r.needs_root_count > 0u64 {
+        out.push_str("Hint: Run 'sudo prana tables' to inspect root-only SMBIOS/ACPI table files.\n")
+    }
+    out.into_str_lossy()
+}
+
+fn resolve_daemon_socket(raw: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = raw.trim()
+    if !trimmed.is_empty() {
+        return Option.Some(trimmed)
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(rt) {
+        let r = rt.trim()
+        if !r.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, r, "prana.sock"))
+        }
+    }
+    let state_dir: Option<str> = if std.sys.Env.var("XDG_STATE_HOME") is .Some(st) && !st.trim().is_empty() {
+        Option.Some(std.path.join_in(std.path.PathFlavor.Posix, st.trim(), "prana"))
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        Option.Some(std.path.join_in(std.path.PathFlavor.Posix, home.trim(), ".local/state/prana"))
+    } else {
+        Option.None
+    }
+    if state_dir is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, dir, "prana.sock"))
+    }
+    Option.None
+}
+
+fn dispatch_trace(trace_cmd: prana.cli.TraceCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match trace_cmd {
+        .Record { path, json, sysroot } => {
+            let rec = prana.flight.FsRecorder.new()
+            let report = provide { prana.flight.FsRecord(rec) } {
+                prana.doctor.probe_at(sysroot)
+            }
+            let model = if report.dmi.product_name.is_empty() { "unknown" } else { report.dmi.product_name }
+            let bundle = rec.into_bundle(model)
+            let event_count = bundle.events.len()
+            let bytes_written = try {
+                prana.flight.save_trace_file(path, bundle)?
+            } catch {
+                e => {
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace record",
+                        code: "TRACE_SAVE_FAILED",
+                        message: e.describe(),
+                        detail: "path=$path",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
             let out = if json {
+                encode_pretty<TraceRecordReport>(TraceRecordReport {
+                    schema_version: prana.envelope.SCHEMA_VERSION,
+                    ok: true,
+                    file: path.clone(),
+                    model: model.clone(),
+                    event_count,
+                    bytes_written,
+                    summary: report.summary,
+                })
+            } else {
+                "recorded $event_count events ($bytes_written bytes zstd) -> $path\n"
+            }
+            write_stdout(out)
+        }
+        .Replay { path, json, sysroot } => {
+            let bundle = try {
+                prana.flight.load_trace_file(path)?
+            } catch {
+                e => {
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace replay",
+                        code: "TRACE_LOAD_FAILED",
+                        message: e.describe(),
+                        detail: "path=$path",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let rep = prana.flight.FsReplayer.from_bundle(bundle)
+            let report = provide { std.sys.Fs.Empty } {
+                provide { prana.flight.FsReplay(rep) } {
+                    prana.doctor.probe_at(sysroot)
+                }
+            }
+            rep.close()
+            let out = if json {
+                encode_pretty<prana.doctor.DoctorReport>(report)
+            } else {
+                prana.doctor.format_doctor_text(report)
+            }
+            write_stdout(out)
+        }
+    }
+}
+
+fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net } {
+    match cmd {
+        .Status { json, sysroot, assets_dir, config_dir } => {
+            let home_dir = resolve_live_home(sysroot)
+            let resolved_assets: Option<str> = if !assets_dir.trim().is_empty() || home_dir.is_some() {
+                resolve_audio_assets_dir(assets_dir)
+            } else {
+                Option.None
+            }
+            let resolved_cfg: Option<str> = if !config_dir.trim().is_empty() || home_dir.is_some() {
+                resolve_config_dir(config_dir)
+            } else {
+                Option.None
+            }
+            let report = prana.status.probe_with_opts(prana.status.StatusProbeOpts {
+                root: sysroot.clone(),
+                home_dir,
+                assets_dir: resolved_assets,
+                config_dir: resolved_cfg,
+            })
+            let out = if json {
+                encode_pretty<prana.status.StatusReport>(report)
+            } else {
+                prana.status.format_status_text(report)
+            }
+            let io_rc = write_stdout(out)
+            if io_rc != 0u8 {
+                io_rc
+            } else if !report.ok {
+                prana.envelope.EXIT_FAIL
+            } else {
+                prana.envelope.EXIT_OK
+            }
+        }
+        .Doctor { json, only_issues, sysroot } => {
+            let home_dir = resolve_live_home(sysroot)
+            let report = prana.doctor.probe_at_with_home(sysroot, home_dir)
+            let out = if only_issues {
+                let compact = prana.doctor.to_issues_report(report)
+                if json {
+                    encode_pretty<prana.doctor.DoctorIssuesReport>(compact)
+                } else {
+                    prana.doctor.format_doctor_issues_text(compact)
+                }
+            } else if json {
                 encode_pretty<prana.doctor.DoctorReport>(report)
             } else {
                 prana.doctor.format_doctor_text(report)
@@ -819,10 +1392,149 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             if io_rc != 0u8 {
                 io_rc
             } else if report.summary.fail > 0u64 {
-                1u8
+                prana.envelope.EXIT_FAIL
             } else {
-                0u8
+                prana.envelope.EXIT_OK
             }
+        }
+        .Explain { json, sysroot } => {
+            let home_dir = resolve_live_home(sysroot)
+            let report = prana.explain.explain_at_with_home(sysroot, home_dir)
+            let out = if json {
+                encode_pretty<prana.explain.ExplainReport>(report)
+            } else {
+                prana.explain.format_explain_text(report)
+            }
+            let io_rc = write_stdout(out)
+            if io_rc != 0u8 {
+                io_rc
+            } else if !report.ok {
+                prana.envelope.EXIT_FAIL
+            } else {
+                prana.envelope.EXIT_OK
+            }
+        }
+        .ProbeBurst { seconds, json, sysroot } => {
+            if prana.explain.validate_probe_burst_seconds(seconds) is .Some(msg) {
+                let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                    command: "prana probe-burst",
+                    code: "OUT_OF_RANGE",
+                    message: msg,
+                    detail: "seconds=$seconds, allowed=${prana.explain.PROBE_BURST_MIN_SECONDS}..=${prana.explain.PROBE_BURST_MAX_SECONDS}",
+                })
+                return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+            }
+            let home_dir = resolve_live_home(sysroot)
+            let report = prana.explain.probe_burst(prana.explain.ProbeBurstReq {
+                root: sysroot.clone(),
+                seconds,
+                home_dir,
+            })
+            let out = if json {
+                encode_pretty<prana.explain.ProbeBurstReport>(report)
+            } else {
+                prana.explain.format_probe_burst_text(report)
+            }
+            let io_rc = write_stdout(out)
+            if io_rc != 0u8 {
+                io_rc
+            } else if !report.ok {
+                prana.envelope.EXIT_FAIL
+            } else {
+                prana.envelope.EXIT_OK
+            }
+        }
+        .Snapshot { out: out_dir, json, sysroot } => {
+            let meta = try {
+                prana.snapshot.create_snapshot(sysroot, out_dir)?
+            } catch {
+                e => return emit_snapshot_error("prana snapshot", e, json),
+            }
+            let out = if json {
+                encode_pretty<prana.snapshot.SnapshotMeta>(meta)
+            } else {
+                prana.snapshot.format_snapshot_text(meta)
+            }
+            write_stdout(out)
+        }
+        .Diff { base, cur, json } => {
+            let base_home = resolve_live_home(base)
+            let cur_home = resolve_live_home(cur)
+            let report = try {
+                prana.snapshot.diff_sysroots(base, cur, base_home, cur_home)?
+            } catch {
+                e => return emit_snapshot_error("prana diff", e, json),
+            }
+            let out = if json {
+                encode_pretty<prana.snapshot.DiffReport>(report)
+            } else {
+                prana.snapshot.format_diff_text(report)
+            }
+            write_stdout(out)
+        }
+        .Bundle { out: out_dir, json, sysroot, assets_dir, config_dir } => {
+            let home_dir = resolve_live_home(sysroot)
+            let resolved_assets: Option<str> = if !assets_dir.trim().is_empty() || home_dir.is_some() {
+                resolve_audio_assets_dir(assets_dir)
+            } else {
+                Option.None
+            }
+            let resolved_cfg: Option<str> = if !config_dir.trim().is_empty() || home_dir.is_some() {
+                resolve_config_dir(config_dir)
+            } else {
+                Option.None
+            }
+            let report = try {
+                prana.snapshot.create_bundle(prana.snapshot.BundleReq {
+                    root: sysroot.clone(),
+                    out_dir: out_dir.clone(),
+                    home_dir,
+                    assets_dir: resolved_assets,
+                    config_dir: resolved_cfg,
+                })?
+            } catch {
+                e => return emit_snapshot_error("prana bundle", e, json),
+            }
+            let out = if json {
+                encode_pretty<prana.snapshot.BundleReport>(report)
+            } else {
+                prana.snapshot.format_bundle_text(report)
+            }
+            write_stdout(out)
+        }
+        .Notify { bundle, dry_run, json } => {
+            let report = try {
+                prana.snapshot.run_notify(prana.snapshot.NotifyReq {
+                    bundle_dir: bundle.clone(),
+                    dry_run,
+                })?
+            } catch {
+                e => return emit_snapshot_error("prana notify", e, json),
+            }
+            let out = if json {
+                encode_pretty<prana.snapshot.NotifyReport>(report)
+            } else {
+                prana.snapshot.format_notify_text(report)
+            }
+            write_stdout(out)
+        }
+        .RebootVerify { bundle, register, dry_run, json, sysroot } => {
+            let report = try {
+                prana.snapshot.run_reboot_verify(prana.snapshot.RebootVerifyReq {
+                    root: sysroot.clone(),
+                    bundle_dir: bundle.clone(),
+                    register,
+                    dry_run,
+                })?
+            } catch {
+                e => return emit_snapshot_error("prana reboot-verify", e, json),
+            }
+            let out = if json {
+                encode_pretty<prana.snapshot.RebootVerifyReport>(report)
+            } else {
+                prana.snapshot.format_reboot_verify_text(report)
+            }
+            write_stdout(out)
         }
         .Esrt { json, sysroot } => {
             let report = prana.hw.esrt.probe_at(sysroot)
@@ -835,22 +1547,64 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             if io_rc != 0u8 {
                 io_rc
             } else if report.error_count > 0u64 || report.status == "error" {
-                1u8
+                prana.envelope.EXIT_FAIL
             } else {
-                0u8
+                prana.envelope.EXIT_OK
             }
         }
         .Fw(fw_cmd) => dispatch_fw(fw_cmd),
         .Ctl(ctl_cmd) => dispatch_ctl(ctl_cmd),
         .Audio(audio_cmd) => dispatch_audio(audio_cmd),
         .Gpu(gpu_cmd) => dispatch_gpu(gpu_cmd),
-        .Watch { interval_ms, count, json, no_clear, sysroot } => {
+        .Mcp { allow_write, sysroot, assets_dir, config_dir } => {
+            prana.mcp.run_mcp(prana.mcp.McpConfig {
+                sysroot: sysroot.clone(),
+                allow_write,
+                assets_dir: assets_dir.clone(),
+                config_dir: config_dir.clone(),
+            })
+        }
+        .Daemon { socket, interval_ms, ring, max_ticks, sysroot } => {
+            let sock = match resolve_daemon_socket(socket) {
+                .Some(s) => s,
+                .None => {
+                    std.sys.Stdio.eprintln("prana daemon: neither XDG_RUNTIME_DIR, XDG_STATE_HOME, nor HOME is set; pass --socket PATH")
+                    return prana.envelope.EXIT_INVALID
+                }
+            }
+            prana.daemon.run_daemon(prana.daemon.DaemonConfig {
+                socket_path: sock,
+                sysroot: sysroot.clone(),
+                interval_ms,
+                ring_size: ring,
+                max_ticks,
+            })
+        }
+        .Tables { json, sysroot } => {
+            let report = prana.hw.tables.probe_at(sysroot)
+            let out = if json {
+                encode_pretty<prana.hw.tables.TablesReport>(report)
+            } else {
+                format_tables_text(report)
+            }
+            let io_rc = write_stdout(out)
+            if io_rc != 0u8 {
+                io_rc
+            } else if report.error_count > 0u64 {
+                prana.envelope.EXIT_FAIL
+            } else {
+                prana.envelope.EXIT_OK
+            }
+        }
+        .Trace(trace_cmd) => dispatch_trace(trace_cmd),
+        .Watch { interval_ms, count, json, no_clear, ring, sysroot } => {
             prana.watch.run_watch(prana.watch.WatchReq {
                 root: sysroot.clone(),
                 interval_ms,
                 count,
                 json,
                 no_clear,
+                ring_size: ring,
             })
         }
     }

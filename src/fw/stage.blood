@@ -529,19 +529,182 @@ fn write_efivar_12(path: str, buf: [u8], existed: bool) -> () needs { std.sys.Fs
     }
 }
 
-fn hex_u32(v: u32) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("0x")
-    b.push_hex(v.to_u64(), 8u64, std.enc.Case.Lower)
-    b.into_str_lossy()
+/// Namespace-sealed linear capability permit proving every hard staging gate passed:
+/// DMI model match, mounted GPT EFI System Partition, live ESRT match, strict version
+/// monotonicity, OsIndicationsSupported (0x04 + 0x08), AC online, battery bound,
+/// ESP free space, and valid OsIndications state.
+/// Cannot be constructed outside `prana.fw.stage` (`priv` fields) or silently discarded.
+pub linear struct StagePermit {
+    priv cap_dir: str,
+    priv fw_class: str,
+    priv target_path: str,
+    priv capsule_bytes: Vec<u8>,
+    priv ind_path: str,
+    priv os_ind_existed: bool,
+    priv os_ind_attr: u32,
+    priv os_ind_before: u64,
+    priv os_ind_after: u64,
 }
 
-fn write_new_durable(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { StageError } {
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
-    } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+/// Explicitly consumes a `StagePermit` on dry-run paths without mutating ESP or efivars.
+pub fn StagePermit.discard(move p: StagePermit) {
+    let StagePermit { .. } = move p
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum StagedPhase {
+    TempFile,
+    RenamedFinal,
+}
+
+/// Compiler-enforced linear typestate handle for an in-flight capsule on the ESP.
+/// Every control-flow path must consume it via `commit_armed(move s)` (after OsIndications
+/// read-back verification succeeds) or `rollback(move s)` (removing the temp or final file).
+pub linear struct StagedCapsule {
+    priv cap_dir: str,
+    priv tmp_path: str,
+    priv target_path: str,
+    priv phase: StagedPhase,
+    priv cap_len: u64,
+    priv verified_sha256: str,
+}
+
+/// Consumes `StagedCapsule` once the renamed capsule is verified on the ESP AND
+/// `OsIndications` bit `0x04` read-back verification succeeded.
+fn commit_armed(move s: StagedCapsule) -> str {
+    let StagedCapsule { verified_sha256, .. } = move s
+    verified_sha256
+}
+
+/// Consumes `StagedCapsule` on any failure path, deleting the temp or renamed capsule
+/// artifact and syncing `EFI/UpdateCapsule` when unlinking a renamed capsule.
+fn rollback(move s: StagedCapsule) needs { std.sys.Fs } {
+    let StagedCapsule { cap_dir, tmp_path, target_path, phase, .. } = move s
+    match phase {
+        .TempFile => {
+            let removed = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = removed
+        }
+        .RenamedFinal => {
+            let removed = try {
+                std.sys.Fs.remove(target_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if removed {
+                let synced = try {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = synced
+            }
+        }
     }
+}
+
+struct PermitCandidate {
+    esp_dir: str,
+    fw_class: Option<str>,
+    target_path: Option<str>,
+    capsule_bytes: Vec<u8>,
+    has_capsule_bytes: bool,
+    ind_path: str,
+    os_ind_existed: bool,
+    os_ind_attr: Option<u32>,
+    os_ind_before: Option<u64>,
+    os_ind_after: Option<u64>,
+    is_insyde_fd: bool,
+}
+
+fn gate_passed(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> bool {
+    let found = false
+    for c in checks {
+        if c.name == name {
+            if c.severity != "ok" {
+                return false
+            }
+            found = true
+        }
+    }
+    found
+}
+
+/// Sole minting site for `StagePermit`. Verifies that every hard staging gate is present
+/// with `"ok"` severity (DMI model, mounted GPT-ESP, live ESRT match, strict version,
+/// OsIndicationsSupported, AC online, battery bound, ESP free space, OsIndications) and
+/// that zero checks failed, warned, or needed root.
+fn verify_and_mint_stage_permit(
+    checks: Vec<prana.fw.inspect.PreflightCheck>,
+    move cand: PermitCandidate,
+) -> Option<StagePermit> {
+    if compute_stage_verdict(checks, false) != "dry_run_ready" {
+        return .None
+    }
+    let all_hard_gates_ok = gate_passed(checks, "model")
+        && gate_passed(checks, "esp_mount")
+        && gate_passed(checks, "esrt_match")
+        && gate_passed(checks, "version")
+        && (!cand.is_insyde_fd || gate_passed(checks, "esrt_version"))
+        && gate_passed(checks, "capsule_on_disk")
+        && gate_passed(checks, "ac_power")
+        && gate_passed(checks, "battery")
+        && gate_passed(checks, "esp_space")
+        && gate_passed(checks, "os_indications")
+    if !all_hard_gates_ok || !cand.has_capsule_bytes || cand.capsule_bytes.is_empty() {
+        return .None
+    }
+    let fc = match cand.fw_class {
+        .Some(v) if !v.is_empty() => v,
+        _ => return .None,
+    }
+    let tp = match cand.target_path {
+        .Some(v) if !v.is_empty() => v,
+        _ => return .None,
+    }
+    let attr = match cand.os_ind_attr {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let before_val = match cand.os_ind_before {
+        .Some(v) => v,
+        .None => if cand.os_ind_existed { return .None } else { 0u64 },
+    }
+    let after_val = match cand.os_ind_after {
+        .Some(v) if (v & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64 => v,
+        _ => return .None,
+    }
+    let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, cand.esp_dir, "EFI/UpdateCapsule")
+    .Some(StagePermit {
+        cap_dir,
+        fw_class: fc,
+        target_path: tp,
+        capsule_bytes: move cand.capsule_bytes,
+        ind_path: cand.ind_path,
+        os_ind_existed: cand.os_ind_existed,
+        os_ind_attr: attr,
+        os_ind_before: before_val,
+        os_ind_after: after_val,
+    })
+}
+
+struct ArmedOutcome {
+    fw_class: str,
+    target_path: str,
+    capsule_len: u64,
+    final_sha256: str,
+    rb_attr: u32,
+    rb_val: u64,
+}
+
+fn write_and_sync_fd(move fd: std.os.Fd, bytes: [u8]) -> () needs { std.sys.Fs } fails { StageError } {
     defer std.sys.Fs.close_quiet(move fd)
     try {
         std.sys.Fs.write_all(fd, bytes)?
@@ -549,6 +712,235 @@ fn write_new_durable(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { 
     } catch {
         e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
     }
+}
+
+/// Consumes a verified `StagePermit`, writes and durably syncs the capsule to a temp file,
+/// verifies size + SHA-256, atomically renames to `EFI/UpdateCapsule/prana-<guid>.cap`,
+/// syncs the directory, re-verifies final size + post-rename SHA-256 on FAT32 ESP, and arms
+/// `OsIndications` bit `0x04` with read-back verification. Linear `StagedCapsule` guarantees
+/// cleanup via `rollback(move staged)` on every failure path.
+fn best_effort_disarm_efivar(
+    ind_path: str,
+    os_ind_existed: bool,
+    os_ind_attr: u32,
+    os_ind_before: u64,
+) needs { std.sys.Fs, EspHost } {
+    let disarmed_val = os_ind_before & 0xfffffffffffffffbu64
+    if !os_ind_existed && disarmed_val == 0u64 {
+        let removed = try {
+            EspHost.clear_immutable(ind_path)?
+            std.sys.Fs.remove(ind_path)?
+            true
+        } catch {
+            StageError.NeedsRoot { .. }
+            | StageError.InvalidState { .. }
+            | StageError.CommandFailed { .. }
+            | StageError.VerifyFailed { .. }
+            | StageError.Io { .. }
+            | std.sys.IoError { .. } => false,
+        }
+        if removed {
+            return
+        }
+    }
+    let restore_buf = encode_efivar_12(os_ind_attr, disarmed_val)
+    let _ = try {
+        write_efivar_12(ind_path, restore_buf.view_of(), true)?
+        true
+    } catch {
+        StageError.NeedsRoot { .. }
+        | StageError.InvalidState { .. }
+        | StageError.CommandFailed { .. }
+        | StageError.VerifyFailed { .. }
+        | StageError.Io { .. } => false,
+    }
+}
+
+fn apply_with_permit(move permit: StagePermit) -> ArmedOutcome needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    EspHost,
+} fails { StageError } {
+    let StagePermit {
+        cap_dir,
+        fw_class,
+        target_path,
+        capsule_bytes,
+        ind_path,
+        os_ind_existed,
+        os_ind_attr,
+        os_ind_before,
+        os_ind_after,
+    } = move permit
+
+    try {
+        std.sys.Fs.make_dir_all(cap_dir)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+
+    let cap_len = capsule_bytes.len()
+    let (pid, nonce) = std.sys.Fs.temp_seed("prana-cap")
+    let tmp_path = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, ".prana-$fw_class-$pid-$nonce.tmp")
+
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+    }
+
+    let staged = StagedCapsule {
+        cap_dir: cap_dir.clone(),
+        tmp_path: tmp_path.clone(),
+        target_path: target_path.clone(),
+        phase: StagedPhase.TempFile,
+        cap_len,
+        verified_sha256: "",
+    }
+
+    // Step 1: Write all bytes and durably sync the temp capsule file, closing fd before rename/rollback.
+    let write_res: Result<(), StageError> = try {
+        write_and_sync_fd(move fd, capsule_bytes.view_of())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match write_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            rollback(move staged)
+            fail err
+        }
+    }
+
+    // Step 2: Verify temp size + SHA-256, then atomically rename into final capsule path.
+    let tmp_sha_res: Result<str, StageError> = try {
+        let tmp_stat = try {
+            std.sys.Fs.stat(staged.tmp_path)?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        if tmp_stat.len != staged.cap_len {
+            fail StageError.VerifyFailed {
+                detail: "temp capsule size mismatch (expected ${staged.cap_len}, got ${tmp_stat.len})",
+            }
+        }
+        let h = try {
+            prana.fw.transport.Transport.sha256_file(staged.tmp_path)?
+        } catch {
+            e => fail StageError.VerifyFailed { detail: "hash temp capsule failed: ${e.describe()}" },
+        }
+        try {
+            std.sys.Fs.rename(staged.tmp_path, staged.target_path)?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        Result.Ok(h)
+    } catch {
+        e => Result.Err(e),
+    }
+    let tmp_sha = match tmp_sha_res {
+        .Ok(h) => h,
+        .Err(err) => {
+            rollback(move staged)
+            fail err
+        }
+    }
+
+    staged.phase = StagedPhase.RenamedFinal
+
+    // Step 3: Sync parent directory, verify final size, and KEEP post-rename sha256sum
+    // verification on FAT32 ESP.
+    let verify_final_res: Result<str, StageError> = try {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(staged.cap_dir))?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        let final_stat = try {
+            std.sys.Fs.stat(staged.target_path)?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        if final_stat.len != staged.cap_len {
+            fail StageError.VerifyFailed {
+                detail: "staged capsule size mismatch (expected ${staged.cap_len}, got ${final_stat.len})",
+            }
+        }
+        let final_sha = try {
+            prana.fw.transport.Transport.sha256_file(staged.target_path)?
+        } catch {
+            e => fail StageError.VerifyFailed { detail: "hash staged capsule failed: ${e.describe()}" },
+        }
+        if final_sha != tmp_sha {
+            fail StageError.VerifyFailed {
+                detail: "staged capsule SHA-256 changed after rename (expected $tmp_sha, got $final_sha)",
+            }
+        }
+        Result.Ok(final_sha)
+    } catch {
+        e => Result.Err(e),
+    }
+    match verify_final_res {
+        .Ok(final_sha) => {
+            staged.verified_sha256 = final_sha
+        }
+        .Err(err) => {
+            rollback(move staged)
+            fail err
+        }
+    }
+
+    // Step 4: Arm OsIndications bit 0x04 and verify read-back before committing.
+    let efivar_buf = encode_efivar_12(os_ind_attr, os_ind_after)
+    let wrote_efivar = false
+    let arm_res: Result<(u32, u64), StageError> = try {
+        write_efivar_12(ind_path, efivar_buf.view_of(), os_ind_existed)?
+        wrote_efivar = true
+        let rb_raw = try {
+            prana.sysfs.read_bytes(ind_path)?
+        } catch {
+            e => fail map_sysfs_err(e),
+        }
+        let (rb_attr, rb_val) = parse_os_indications_raw(ind_path, rb_raw.view_of())?
+        if rb_attr != os_ind_attr
+            || rb_val != os_ind_after
+            || (rb_val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) == 0u64 {
+            fail StageError.VerifyFailed {
+                detail: "OsIndications read-back mismatch (expected attr=$os_ind_attr val=$os_ind_after, got attr=$rb_attr val=$rb_val)",
+            }
+        }
+        Result.Ok((rb_attr, rb_val))
+    } catch {
+        e => Result.Err(e),
+    }
+    let (rb_attr, rb_val) = match arm_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            if wrote_efivar {
+                best_effort_disarm_efivar(ind_path, os_ind_existed, os_ind_attr, os_ind_before)
+            }
+            rollback(move staged)
+            fail err
+        }
+    }
+
+    let final_sha256 = commit_armed(move staged)
+    ArmedOutcome {
+        fw_class,
+        target_path,
+        capsule_len: cap_len,
+        final_sha256,
+        rb_attr,
+        rb_val,
+    }
+}
+
+fn hex_u32(v: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("0x")
+    b.push_hex(v.to_u64(), 8u64, std.enc.Case.Lower)
+    b.into_str_lossy()
 }
 
 fn compute_stage_verdict(checks: Vec<prana.fw.inspect.PreflightCheck>, apply: bool) -> str {
@@ -648,7 +1040,7 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
         })
     }
 
-    let esrt = prana.hw.esrt.probe_at(root)
+    let esrt = loaded.esrt
     try {
         let mount = EspHost.verify_esp_mount(esp)?
         esp = mount.mount_target.clone()
@@ -997,31 +1389,54 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
         }
     }
 
+    let is_insyde_fd = loaded.report.insyde_fd.is_some()
     let pre_verdict = compute_stage_verdict(checks, false)
-    if pre_verdict != "dry_run_ready" {
-        return StageReport {
-            source_path: req.path.clone(),
-            detected_format: loaded.report.detected_format,
-            apply: req.apply,
-            fw_class,
-            target_path,
-            capsule_size,
-            capsule_flags,
-            capsule_sha256: .None,
-            esp_free_bytes,
-            esp_required_bytes,
-            os_indications_attr: os_ind_attr,
-            os_indications_before: os_ind_before,
-            os_indications_after: os_ind_after,
-            staged: false,
-            armed: false,
-            checks,
-            notes,
-            verdict: pre_verdict,
+    let permit_opt = verify_and_mint_stage_permit(
+        checks,
+        PermitCandidate {
+            esp_dir: esp.clone(),
+            fw_class: fw_class.clone(),
+            target_path: target_path.clone(),
+            capsule_bytes: move capsule_bytes,
+            has_capsule_bytes,
+            ind_path: ind_path.clone(),
+            os_ind_existed,
+            os_ind_attr,
+            os_ind_before,
+            os_ind_after,
+            is_insyde_fd,
+        },
+    )
+
+    let permit = match move permit_opt {
+        .Some(p) => p,
+        .None => {
+            let eff_verdict = if pre_verdict == "dry_run_ready" { "blocked" } else { pre_verdict }
+            return StageReport {
+                source_path: req.path.clone(),
+                detected_format: loaded.report.detected_format,
+                apply: req.apply,
+                fw_class,
+                target_path,
+                capsule_size,
+                capsule_flags,
+                capsule_sha256: .None,
+                esp_free_bytes,
+                esp_required_bytes,
+                os_indications_attr: os_ind_attr,
+                os_indications_before: os_ind_before,
+                os_indications_after: os_ind_after,
+                staged: false,
+                armed: false,
+                checks,
+                notes,
+                verdict: eff_verdict,
+            }
         }
     }
 
     if !req.apply {
+        StagePermit.discard(move permit)
         notes.push("dry-run only: no files written and OsIndications not modified (pass --apply to stage)")
         return StageReport {
             source_path: req.path.clone(),
@@ -1045,145 +1460,23 @@ pub fn stage_firmware(req: StageRequest) -> StageReport needs {
         }
     }
 
-    if !has_capsule_bytes {
-        fail StageError.InvalidState { detail: "no capsule bytes prepared for staging" }
-    }
-    let fc = match fw_class {
-        .Some(v) => v,
-        .None => fail StageError.InvalidState { detail: "missing resolved fw_class GUID" },
-    }
-    let tp = match target_path {
-        .Some(v) => v,
-        .None => fail StageError.InvalidState { detail: "missing resolved capsule target path" },
-    }
-    let attr = match os_ind_attr {
-        .Some(v) => v,
-        .None => fail StageError.InvalidState { detail: "missing OsIndications attributes" },
-    }
-    let after_val = match os_ind_after {
-        .Some(v) => v,
-        .None => fail StageError.InvalidState { detail: "missing target OsIndications value" },
-    }
-
-    let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
-    try {
-        std.sys.Fs.make_dir_all(cap_dir)?
-    } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-    }
-
-    let cap_len = capsule_bytes.len()
-    let (pid, nonce) = std.sys.Fs.temp_seed("prana-cap")
-    let tmp_path = std.path.join_in(std.path.PathFlavor.Posix, cap_dir, ".prana-$fc-$pid-$nonce.tmp")
-    let renamed = false
-    let armed_ok = false
-    defer {
-        if !renamed {
-            let removed = try {
-                std.sys.Fs.remove(tmp_path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            let _ = removed
-        } else if !armed_ok {
-            let removed = try {
-                std.sys.Fs.remove(tp)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if removed {
-                let synced = try {
-                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                let _ = synced
-            }
-        }
-    }
-    write_new_durable(tmp_path, capsule_bytes.view_of())?
-    let tmp_stat = try {
-        std.sys.Fs.stat(tmp_path)?
-    } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-    }
-    if tmp_stat.len != cap_len {
-        fail StageError.VerifyFailed {
-            detail: "temp capsule size mismatch (expected $cap_len, got ${tmp_stat.len})",
-        }
-    }
-    let tmp_sha = try {
-        prana.fw.transport.Transport.sha256_file(tmp_path)?
-    } catch {
-        e => fail StageError.VerifyFailed { detail: "hash temp capsule failed: ${e.describe()}" },
-    }
-    try {
-        std.sys.Fs.rename(tmp_path, tp)?
-    } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-    }
-    renamed = true
-    try {
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
-    } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-    }
-
-    let final_stat = try {
-        std.sys.Fs.stat(tp)?
-    } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-    }
-    if final_stat.len != cap_len {
-        fail StageError.VerifyFailed {
-            detail: "staged capsule size mismatch (expected $cap_len, got ${final_stat.len})",
-        }
-    }
-    let final_sha = try {
-        prana.fw.transport.Transport.sha256_file(tp)?
-    } catch {
-        e => fail StageError.VerifyFailed { detail: "hash staged capsule failed: ${e.describe()}" },
-    }
-    if final_sha != tmp_sha {
-        fail StageError.VerifyFailed {
-            detail: "staged capsule SHA-256 changed after rename (expected $tmp_sha, got $final_sha)",
-        }
-    }
-
-    let efivar_buf = encode_efivar_12(attr, after_val)
-    write_efivar_12(ind_path, efivar_buf.view_of(), os_ind_existed)?
-
-    let rb_raw = try {
-        prana.sysfs.read_bytes(ind_path)?
-    } catch {
-        e => fail map_sysfs_err(e),
-    }
-    let (rb_attr, rb_val) = parse_os_indications_raw(ind_path, rb_raw.view_of())?
-    if rb_attr != attr || rb_val != after_val || (rb_val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) == 0u64 {
-        fail StageError.VerifyFailed {
-            detail: "OsIndications read-back mismatch (expected attr=$attr val=$after_val, got attr=$rb_attr val=$rb_val)",
-        }
-    }
-    armed_ok = true
-    notes.push("capsule written and SHA-256 verified at $tp; OsIndications bit 0x04 armed")
+    let armed = apply_with_permit(move permit)?
+    notes.push("capsule written and SHA-256 verified at ${armed.target_path}; OsIndications bit 0x04 armed")
 
     StageReport {
         source_path: req.path.clone(),
         detected_format: loaded.report.detected_format,
         apply: true,
-        fw_class: .Some(fc),
-        target_path: .Some(tp.clone()),
-        capsule_size: .Some(cap_len),
+        fw_class: .Some(armed.fw_class),
+        target_path: .Some(armed.target_path),
+        capsule_size: .Some(armed.capsule_len),
         capsule_flags,
-        capsule_sha256: .Some(final_sha),
+        capsule_sha256: .Some(armed.final_sha256),
         esp_free_bytes,
         esp_required_bytes,
-        os_indications_attr: .Some(rb_attr),
+        os_indications_attr: .Some(armed.rb_attr),
         os_indications_before: os_ind_before,
-        os_indications_after: .Some(rb_val),
+        os_indications_after: .Some(armed.rb_val),
         staged: true,
         armed: true,
         checks,
@@ -1385,23 +1678,8 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
         }
     }
 
-    let removed_files: Vec<str> = []
-    for p in found_files {
-        try {
-            std.sys.Fs.remove(p)?
-        } catch {
-            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-        }
-        removed_files.push(p.clone())
-    }
-    if !removed_files.is_empty() {
-        try {
-            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
-        } catch {
-            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
-        }
-    }
-
+    // Disarm OsIndications bit 0x04 BEFORE removing capsules so a failed efivar write/verify
+    // never leaves OsIndications armed with missing capsules on the ESP.
     let cleared = false
     if should_clear {
         let attr = match ind_attr {
@@ -1427,6 +1705,23 @@ pub fn unstage_firmware(req: UnstageRequest) -> UnstageReport needs {
         }
         ind_after = .Some(rb_val)
         cleared = true
+    }
+
+    let removed_files: Vec<str> = []
+    for p in found_files {
+        try {
+            std.sys.Fs.remove(p)?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        removed_files.push(p.clone())
+    }
+    if !removed_files.is_empty() {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cap_dir))?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
     }
 
     notes.push("unstaged ${removed_files.len()} capsule file(s); os_indications_cleared=$cleared")

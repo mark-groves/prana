@@ -346,3 +346,73 @@ test "doctor warns when 4 calibrated amps exist but 2pa-byps.sh only wakes 2 amp
         assert find_finding(r2.findings, "audio", "TAS2781 HDA I2C driver intentionally blacklisted") is .Some(_)
     }
 }
+
+fn find_finding_by_id(findings: Vec<Finding>, id: str) -> Option<Finding> {
+    for f in findings {
+        if f.id == id {
+            return Option.Some(f.clone())
+        }
+    }
+    Option.None
+}
+
+layer CountSleepHistoryReads(reads: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with("/var/lib/omarchy/sleep-history.tsv") {
+            std.sync.Shared.with_mutex<u64, ()>(reads, |mut n: u64| {
+                n = n + 1u64
+            })
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "probe_at_with_home detects live Omarchy PPD drift, assigns stable finding IDs, avoids double-reading sleep-history, and builds compact --only-issues" {
+    provide { std.sys.MemFs } {
+        seed_common_yoga("/home_snap", "LENOVO", "83DN", "Discharging", "9500000", "79140000", "suspended", "auto", "Enabled", true, true, "0", "4500000")?
+        write_mem("/home_snap/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\nCpuDriver=intel_pstate\nPlatformDriver=platform_profile\n")?
+        write_mem("/home/tester/.local/state/omarchy/powerprofiles/ac", "balanced\n")?
+        write_mem("/home/tester/.local/state/omarchy/powerprofiles/battery", "power-saver\n")?
+        write_mem("/home_snap/var/lib/omarchy/sleep-history.tsv", "1740000000\ts2idle\t3600\t100\t98\t2\t1800\t0.5\t91\n")?
+
+        let reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move reads)
+
+        let r = provide { CountSleepHistoryReads(reads) } {
+            probe_at_with_home("/home_snap", Option.Some("/home/tester"))
+        }
+        // sleep-history.tsv is read and parsed ONCE (reused across sleep + omarchy reports).
+        let read_count = std.sync.Shared.with_mutex<u64, u64>(reads, |mut n: u64| n)
+        assert read_count == 1u64
+        assert r.sleep.sleep_history is .Some(sh) && sh.latest_s0ix_pct == Option.Some(91u64)
+        assert r.omarchy.sleep_history.present && r.omarchy.sleep_history.latest_s0ix_pct == Option.Some(91u64)
+
+        // Omarchy PPD drift detected because battery expects power-saver while PPD is balanced.
+        assert r.omarchy.power_profiles.omarchy_battery_profile == Option.Some("power-saver")
+        assert r.omarchy.power_profiles.expected_omarchy_profile == Option.Some("power-saver")
+        assert r.omarchy.power_profiles.drift_detected
+        assert find_finding_by_id(r.findings, "DMI_TARGET_OK") is .Some(_)
+        assert find_finding_by_id(r.findings, "PWR_POWERPROFILESD_CONFLICT") is .Some(_)
+        assert find_finding_by_id(r.findings, "SLEEP_HISTORY_OK") is .Some(_)
+
+        // Every finding has a non-empty stable ID.
+        for f in r.findings {
+            assert !f.id.is_empty()
+        }
+
+        // Compact --only-issues report contains ONLY non-ok findings and schema_version=2.
+        let issues_rep = to_issues_report(r)
+        assert issues_rep.schema_version == 2u64
+        assert issues_rep.ok
+        assert issues_rep.findings.len() == 1u64
+        assert issues_rep.findings[0].id == "PWR_POWERPROFILESD_CONFLICT"
+        let issues_json = std.json.encode<DoctorIssuesReport>(issues_rep)
+        let decoded = std.json.decode<DoctorIssuesReport>(issues_json)?
+        assert decoded == issues_rep
+        assert issues_json.len() < 2048u64
+
+        let issues_txt = format_doctor_issues_text(issues_rep)
+        assert issues_txt.contains("PWR_POWERPROFILESD_CONFLICT")
+    }
+}

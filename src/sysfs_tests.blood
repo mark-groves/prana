@@ -183,3 +183,277 @@ test "read_bytes reads binary payload and maps missing" {
         assert err == SysfsError.Missing { path: "/sys/firmware/efi/efivars/absent" }
     }
 }
+
+layer DenyWritePrefixFs(prefix: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == std.sys.OpenHow.WriteOnly && path.starts_with(prefix) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "SysfsRead.FromFs and typed *_ro helpers support every read capability" {
+    provide { std.sys.MemFs, SysfsRead.FromFs } {
+        std.sys.Fs.make_dir_all("/sys/cap/sub")?
+        write_mem("/sys/cap/name", "  83DN \n")?
+        write_mem("/sys/cap/uval", "123456\n")?
+        write_mem("/sys/cap/ival", "-99\n")?
+        write_mem("/sys/cap/bval", "1\n")?
+        let raw: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        std.sys.Fs.write("/sys/cap/blob", raw)?
+        std.sys.Fs.symlink("../../drivers/nvidia", "/sys/cap/driver")?
+
+        assert read_trimmed_ro("/sys/cap/name")? == "83DN"
+        assert read_u64_ro("/sys/cap/uval")? == 123456u64
+        assert read_i64_ro("/sys/cap/ival")? == -99i64
+        assert read_bool_01_ro("/sys/cap/bval")?
+        assert read_bytes_ro("/sys/cap/blob")? == raw
+        assert read_link_basename_ro("/sys/cap/driver")? == "nvidia"
+        assert exists_ro("/sys/cap/name")?
+        assert !exists_ro("/sys/cap/nope")?
+        let entries = list_dir_ro("/sys/cap")?
+        assert entries.len() == 7u64
+    }
+}
+
+test "AccessProbe.FromFs distinguishes writable, denied, and missing paths" {
+    provide { std.sys.MemFs, AccessProbe.FromFs } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        std.sys.Fs.make_dir_all("/sys/locked")?
+        write_mem("/sys/ec/conservation_mode", "0")?
+        write_mem("/sys/locked/knob", "0")?
+
+        assert can_write_sysfs_cap("/sys/ec/conservation_mode")?
+
+        provide { DenyWritePrefixFs("/sys/locked"), AccessProbe.FromFs } {
+            assert can_write_sysfs_cap("/sys/ec/conservation_mode")?
+            assert !can_write_sysfs_cap("/sys/locked/knob")?
+        }
+
+        let err = try {
+            let _ = can_write_sysfs_cap("/sys/ec/missing")?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e
+        }
+        assert err == SysfsError.Missing { path: "/sys/ec/missing" }
+    }
+}
+
+test "SysfsWrite.DryRun intercepts writes without mutating underlying sysfs" {
+    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.FromFs, SysfsWrite.DryRun } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/conservation_mode", "0")?
+        write_mem("/sys/ec/fn_lock", "0")?
+
+        write_sysfs_cap("/sys/ec/conservation_mode", "1")?
+        write_sysfs_cap("/sys/ec/fn_lock", "1")?
+
+        // Underlying files remain untouched.
+        assert read_trimmed_ro("/sys/ec/conservation_mode")? == "0"
+        assert read_trimmed_ro("/sys/ec/fn_lock")? == "0"
+
+        let planned = SysfsWrite.DryRun.planned()
+        assert planned.len() == 2u64
+        assert planned[0] == PlannedWrite { path: "/sys/ec/conservation_mode", value: "1" }
+        assert planned[1] == PlannedWrite { path: "/sys/ec/fn_lock", value: "1" }
+
+        SysfsWrite.DryRun.clear()
+        assert SysfsWrite.DryRun.planned().is_empty()
+    }
+}
+
+test "SysfsWrite.Journal records prior values and rolls back multi-step writes in LIFO order" {
+    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.FromFs, SysfsWrite.Journal } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/conservation_mode", "0")?
+        write_mem("/sys/ec/profile", "mode-a")?
+
+        // Write the same knob twice and a second knob once to verify true LIFO rollback.
+        write_sysfs_cap("/sys/ec/profile", "mode-b")?
+        write_sysfs_cap("/sys/ec/conservation_mode", "1")?
+        write_sysfs_cap("/sys/ec/profile", "mode-c")?
+
+        assert read_trimmed_ro("/sys/ec/profile")? == "mode-c"
+        assert read_trimmed_ro("/sys/ec/conservation_mode")? == "1"
+
+        let entries = SysfsWrite.Journal.entries()
+        assert entries.len() == 3u64
+        assert entries[0] == JournalEntry { path: "/sys/ec/profile", previous: .Some("mode-a"), written: "mode-b" }
+        assert entries[1] == JournalEntry { path: "/sys/ec/conservation_mode", previous: .Some("0"), written: "1" }
+        assert entries[2] == JournalEntry { path: "/sys/ec/profile", previous: .Some("mode-b"), written: "mode-c" }
+
+        // A failing write must not pollute the journal.
+        let write_failed = try {
+            write_sysfs_cap("/sys/ec/does_not_exist", "1")?
+            false
+        } catch {
+            SysfsError.Missing { .. } => true,
+            other => fail other,
+        }
+        assert write_failed
+        assert SysfsWrite.Journal.entries().len() == 3u64
+
+        let restored = SysfsWrite.Journal.rollback()?
+        assert restored == 3u64
+        assert SysfsWrite.Journal.entries().is_empty()
+        assert read_trimmed_ro("/sys/ec/profile")? == "mode-a"
+        assert read_trimmed_ro("/sys/ec/conservation_mode")? == "0"
+
+        // Second rollback on empty journal is a clean no-op.
+        assert SysfsWrite.Journal.rollback()? == 0u64
+    }
+}
+
+test "SysfsRead.Audit records successful and failing reads transparently" {
+    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsRead.Audit } {
+        std.sys.Fs.make_dir_all("/sys/audit")?
+        write_mem("/sys/audit/val", "42\n")?
+        std.sys.Fs.write("/sys/audit/raw", [1u8, 2u8])?
+        std.sys.Fs.symlink("../target", "/sys/audit/lnk")?
+
+        assert read_u64_ro("/sys/audit/val")? == 42u64
+        assert read_bytes_ro("/sys/audit/raw")? == [1u8, 2u8]
+        assert read_link_basename_ro("/sys/audit/lnk")? == "target"
+        assert exists_ro("/sys/audit/val")?
+        let _ = list_dir_ro("/sys/audit")?
+
+        let missing_failed = try {
+            let _ = read_trimmed_ro("/sys/audit/missing")?
+            false
+        } catch {
+            SysfsError.Missing { .. } => true,
+            other => fail other,
+        }
+        assert missing_failed
+
+        assert SysfsRead.Audit.count() == 6u64
+        let recs = SysfsRead.Audit.records()
+        assert recs[0] == AuditRecord { op: "read_text", path: "/sys/audit/val", ok: true }
+        assert recs[1] == AuditRecord { op: "read_bytes", path: "/sys/audit/raw", ok: true }
+        assert recs[2] == AuditRecord { op: "read_link", path: "/sys/audit/lnk", ok: true }
+        assert recs[3] == AuditRecord { op: "exists", path: "/sys/audit/val", ok: true }
+        assert recs[4] == AuditRecord { op: "list_dir", path: "/sys/audit", ok: true }
+        assert recs[5] == AuditRecord { op: "read_text", path: "/sys/audit/missing", ok: false }
+
+        SysfsRead.Audit.clear()
+        assert SysfsRead.Audit.count() == 0u64
+    }
+}
+
+test "middleware stacking composes Audit, DryRun, and Journal in predictable order" {
+    // Stack 1: Journal over DryRun over FromFs -> Journal snapshots via Audit+FromFs, writes go to DryRun (not disk),
+    // and Journal.rollback() replays restores into DryRun too!
+    provide {
+        std.sys.MemFs,
+        SysfsRead.FromFs,
+        SysfsRead.Audit,
+        SysfsWrite.FromFs,
+        SysfsWrite.DryRun,
+        SysfsWrite.Journal,
+    } {
+        std.sys.Fs.make_dir_all("/sys/stack")?
+        write_mem("/sys/stack/knob", "0")?
+
+        write_sysfs_cap("/sys/stack/knob", "1")?
+        // Disk is untouched because DryRun sits below Journal.
+        assert read_trimmed_ro("/sys/stack/knob")? == "0"
+        assert SysfsWrite.Journal.entries() == [
+            JournalEntry { path: "/sys/stack/knob", previous: .Some("0"), written: "1" },
+        ]
+        assert SysfsWrite.DryRun.planned() == [
+            PlannedWrite { path: "/sys/stack/knob", value: "1" },
+        ]
+        // Audit observed both Journal's prior-value read_text and our verification read_trimmed_ro.
+        assert SysfsRead.Audit.count() == 2u64
+
+        let restored = SysfsWrite.Journal.rollback()?
+        assert restored == 1u64
+        assert SysfsWrite.DryRun.planned() == [
+            PlannedWrite { path: "/sys/stack/knob", value: "1" },
+            PlannedWrite { path: "/sys/stack/knob", value: "0" },
+        ]
+    }
+
+    // Stack 2: DryRun over Journal over FromFs -> DryRun intercepts closest to body; Journal sees 0 writes.
+    provide {
+        std.sys.MemFs,
+        SysfsRead.FromFs,
+        SysfsWrite.FromFs,
+        SysfsWrite.Journal,
+        SysfsWrite.DryRun,
+    } {
+        std.sys.Fs.make_dir_all("/sys/stack")?
+        write_mem("/sys/stack/knob", "0")?
+
+        write_sysfs_cap("/sys/stack/knob", "1")?
+        assert read_trimmed_ro("/sys/stack/knob")? == "0"
+        assert SysfsWrite.DryRun.planned().len() == 1u64
+        assert SysfsWrite.Journal.entries().is_empty()
+    }
+}
+
+layer DenyReadPathFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == blocked {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "SysfsWrite.Journal handles write-only attributes with previous=None gracefully" {
+    provide {
+        std.sys.MemFs,
+        DenyReadPathFs("/sys/ec/write_only"),
+        SysfsRead.FromFs,
+        SysfsWrite.FromFs,
+        SysfsWrite.Journal,
+    } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/write_only", "0")?
+        write_mem("/sys/ec/normal", "0")?
+
+        write_sysfs_cap("/sys/ec/normal", "1")?
+        write_sysfs_cap("/sys/ec/write_only", "1")?
+
+        let entries = SysfsWrite.Journal.entries()
+        assert entries.len() == 2u64
+        assert entries[0].previous == .Some("0")
+        assert entries[1].previous == .None
+
+        // Rollback restores readable entry and skips write-only entry cleanly.
+        let restored = SysfsWrite.Journal.rollback()?
+        assert restored == 1u64
+        assert SysfsWrite.Journal.entries().is_empty()
+        assert read_trimmed_ro("/sys/ec/normal")? == "0"
+    }
+}
+
+test "SysfsWrite.Journal.rollback still restores earlier entries when top entry restore fails" {
+    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.FromFs, SysfsWrite.Journal } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/first", "0")?
+        write_mem("/sys/ec/second", "0")?
+
+        write_sysfs_cap("/sys/ec/first", "1")?
+        write_sysfs_cap("/sys/ec/second", "1")?
+
+        // Remove the top-of-stack sysfs attribute so restoring it fails with Missing.
+        std.sys.Fs.remove("/sys/ec/second")?
+
+        let err = try {
+            let _ = SysfsWrite.Journal.rollback()?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert err == SysfsError.Missing { path: "/sys/ec/second" }
+        // Earlier entry was still restored and journal was drained cleanly.
+        assert read_trimmed_ro("/sys/ec/first")? == "0"
+        assert SysfsWrite.Journal.entries().is_empty()
+    }
+}

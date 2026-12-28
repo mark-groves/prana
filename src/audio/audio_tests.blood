@@ -23,29 +23,192 @@ layer MockAudioHost(succeeds: bool): AudioHost {
             fail AudioError.CommandFailed { program: "systemctl", detail: "mock restart failed" }
         }
     }
+    fn restart_unit(unit: str) -> () fails { AudioError } {
+        if !succeeds {
+            fail AudioError.CommandFailed { program: "systemctl", detail: "mock unit restart failed: $unit" }
+        }
+    }
 }
 
-test "probe_status reports available Dolby modes, active symlink, no-suspend, and quad-amp" {
+layer ForbidEfivars(): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path.contains("efivars") {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read(path)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.contains("efivars") {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+layer RecordingAudioHost(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): AudioHost {
+    fn restart_audio() -> () fails { AudioError } {
+        std.sync.Shared.with_mutex(log) { (mut xs: Vec<str>) -> () => xs.push("full") }
+    }
+    fn restart_unit(unit: str) -> () fails { AudioError } {
+        std.sync.Shared.with_mutex(log) { (mut xs: Vec<str>) -> () => xs.push("unit:$unit") }
+    }
+}
+
+test "probe_status reports available Dolby modes, active symlink, no-suspend, and quad-amp without reading efivars" {
     provide { std.sys.MemFs } {
         populate_audio_assets("/home/u/.local/share/prana/audio", "/sysroot")?
-        let r0 = probe_status(AudioStatusReq {
-            assets_dir: "/home/u/.local/share/prana/audio",
-            config_dir: "/home/u/.config",
-            sysroot: "/sysroot",
-        })
-        assert r0.active_mode == Option.None
-        assert r0.available_modes == ["music", "dynamic"]
-        assert !r0.no_suspend_installed
-        assert r0.quad_amp_ready
-        assert r0.ready
+        // Plant an efivar file and forbid reading it to prove CALI_DATA is never touched.
+        std.sys.Fs.make_dir_all("/sysroot/sys/firmware/efi/efivars")?
+        write_text_mem("/sysroot/sys/firmware/efi/efivars/CALI_DATA-1f52d2a1-bb3a-457d-bc09-43a3f4310a92", "boom")?
+        provide { ForbidEfivars() } {
+            let r0 = probe_status(AudioStatusReq {
+                assets_dir: "/home/u/.local/share/prana/audio",
+                config_dir: "/home/u/.config",
+                sysroot: "/sysroot",
+            })
+            assert r0.active_mode == Option.None
+            assert r0.available_modes == ["music", "dynamic"]
+            assert r0.filter_unit == Option.None
+            assert !r0.restart_free
+            assert !r0.no_suspend_installed
+            assert r0.quad_amp_ready
+            assert r0.ready
 
-        let encoded = std.json.encode<AudioStatusReport>(r0)
-        let decoded = std.json.decode<AudioStatusReport>(encoded)?
-        assert decoded == r0
+            let encoded = std.json.encode<AudioStatusReport>(r0)
+            let decoded = std.json.decode<AudioStatusReport>(encoded)?
+            assert decoded == r0
 
-        let txt = prana.audio.format.format_status_text(r0)
-        assert txt.contains("prana audio status")
-        assert txt.contains("4-amp ready")
+            let txt = prana.audio.format.format_status_text(r0)
+            assert txt.contains("prana audio status")
+            assert txt.contains("4-amp ready")
+            assert txt.contains("full PipeWire restart")
+        }
+    }
+}
+
+test "set_mode uses restart-free dedicated filter unit when installed and generates valid unit text" {
+    let unit = filter_unit_text()
+    assert unit.contains("After=pipewire.service wireplumber.service")
+    assert unit.contains("Wants=wireplumber.service")
+    assert unit.contains("PartOf=pipewire.service")
+    assert unit.contains("ExecStart=/usr/bin/pipewire -c ")
+
+    let custom = filter_unit_text_for("%h/.config/pipewire/omarchy-speaker-tuning.conf")?
+    assert custom.contains("After=pipewire.service wireplumber.service")
+    assert custom.contains("Wants=wireplumber.service")
+    assert custom.contains("PartOf=pipewire.service")
+    assert custom.contains("ExecStart=/usr/bin/pipewire -c %h/.config/pipewire/omarchy-speaker-tuning.conf")
+
+    let bad_unit = try {
+        let _ = filter_unit_text_for("/tmp/bad\nExecStart=/bin/sh")?
+        AudioError.Io { path: "", detail: "" }
+    } catch {
+        e => e
+    }
+    assert bad_unit is .InvalidMode { .. }
+
+    provide { std.sys.MemFs } {
+        populate_audio_assets("/assets", "/sysroot")?
+        let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+
+        // Without unit installed -> falls back to full PipeWire restart.
+        provide { RecordingAudioHost(log) } {
+            let full = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: false,
+            })?
+            assert !full.restart_free
+            assert full.restart_target == FULL_STACK_RESTART_TARGET
+        }
+
+        // Install omarchy-speaker-tuning.service -> restarts ONLY that unit.
+        std.sys.Fs.make_dir_all("/cfg/systemd/user")?
+        write_text_mem("/cfg/systemd/user/$OMARCHY_FILTER_UNIT", unit)?
+        let st_om = probe_status(AudioStatusReq { assets_dir: "/assets", config_dir: "/cfg", sysroot: "/sysroot" })
+        assert st_om.filter_unit == Option.Some(OMARCHY_FILTER_UNIT)
+        assert st_om.restart_free
+        assert prana.audio.format.format_status_text(st_om).contains("restart-free (omarchy-speaker-tuning.service)")
+
+        provide { RecordingAudioHost(log) } {
+            let rf = set_mode(AudioSetReq {
+                mode: "dynamic",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: false,
+            })?
+            assert rf.restart_free
+            assert rf.restart_target == OMARCHY_FILTER_UNIT
+            assert prana.audio.format.format_set_text(rf).contains("restart-free: omarchy-speaker-tuning.service")
+        }
+
+        // prana-speaker-tuning.service takes precedence when both exist, writes host config,
+        // links into prana-speaker-tuning.conf.d, and clears stale links from pipewire.conf.d.
+        write_text_mem("/cfg/systemd/user/$PRANA_FILTER_UNIT", unit)?
+        provide { RecordingAudioHost(log) } {
+            let rf2 = set_mode(AudioSetReq {
+                mode: "dynamic",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: false,
+            })?
+            assert rf2.restart_free
+            assert rf2.restart_target == PRANA_FILTER_UNIT
+            assert rf2.symlink_path == "/cfg/pipewire/${DEFAULT_FILTER_CONF}.d/$DYNAMIC_CONF"
+        }
+        assert path_exists_quiet("/cfg/pipewire/$DEFAULT_FILTER_CONF")
+        assert std.sys.Fs.read_link("/cfg/pipewire/${DEFAULT_FILTER_CONF}.d/$DYNAMIC_CONF")? == "/assets/$DYNAMIC_CONF"
+        assert !path_exists_quiet("/cfg/pipewire/pipewire.conf.d/$MUSIC_CONF")
+        let st_prana = probe_status(AudioStatusReq { assets_dir: "/assets", config_dir: "/cfg", sysroot: "/sysroot" })
+        assert st_prana.active_mode == Option.Some("dynamic")
+        assert st_prana.pipewire_dir == "/cfg/pipewire/${DEFAULT_FILTER_CONF}.d"
+
+        // First switch after migrating from pipewire.conf.d does a one-time full PipeWire restart
+        // to unload the stale daemon filter before starting the dedicated unit; subsequent switches
+        // restart ONLY the dedicated filter unit.
+        let calls = std.sync.Shared.with_mutex(log) { (mut xs: Vec<str>) -> Vec<str> => xs.clone() }
+        assert calls == ["full", "full", "unit:omarchy-speaker-tuning.service", "unit:prana-speaker-tuning.service"]
+
+        // Systemd ExecStart escaping/validation: reject whitespace, quotes, '$', ';', and leading '-'.
+        for bad_path in ["/tmp/a b.conf", "/tmp/$$HOME.conf", "-evil.conf", "/tmp/a;b.conf"] {
+            let rej = try {
+                let _ = filter_unit_text_for(bad_path)?
+                false
+            } catch {
+                AudioError.InvalidMode { .. } => true,
+                other => fail other,
+            }
+            assert rej
+        }
+
+        // Failed restart_unit rolls back a newly created host config and symlinks.
+        std.sys.Fs.remove("/cfg/pipewire/$DEFAULT_FILTER_CONF")?
+        std.sys.Fs.make_dir_all("/cfg/pipewire/pipewire.conf.d")?
+        std.sys.Fs.symlink("/assets/$MUSIC_CONF", "/cfg/pipewire/pipewire.conf.d/$MUSIC_CONF")?
+        provide { MockAudioHost(false) } {
+            let err = try {
+                let _ = set_mode(AudioSetReq {
+                    mode: "music",
+                    assets_dir: "/assets",
+                    config_dir: "/cfg",
+                    dry_run: false,
+                    no_restart: false,
+                })?
+                AudioError.Io { path: "", detail: "" }
+            } catch {
+                e => e,
+            }
+            assert err is .CommandFailed { .. }
+        }
+        assert !path_exists_quiet("/cfg/pipewire/$DEFAULT_FILTER_CONF")
+        assert std.sys.Fs.read_link("/cfg/pipewire/${DEFAULT_FILTER_CONF}.d/$DYNAMIC_CONF")? == "/assets/$DYNAMIC_CONF"
+        assert std.sys.Fs.read_link("/cfg/pipewire/pipewire.conf.d/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
     }
 }
 

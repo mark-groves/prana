@@ -436,3 +436,267 @@ test "parse_bsdtar_tv_entry parses regular files, non-files, and rejects malform
     }
     assert bad_size
 }
+
+test "parse_bsdtar_tv_line preserves spaces in filenames and handles year timestamps" {
+    let e1 = parse_bsdtar_tv_line("-rw-r--r--  0 1000   1000        512 Dec 28 18:04 sub/My Bios Image.fd\r")?
+    assert e1 == BsdtarTvEntry { mode_kind: 45u8, size: 512u64, name: "sub/My Bios Image.fd" }
+
+    let e2 = parse_bsdtar_tv_line("-rw-r--r--  0 0      0          42 Jan  2  2020 ./old.cap")?
+    assert e2 == BsdtarTvEntry { mode_kind: 45u8, size: 42u64, name: "./old.cap" }
+
+    let e3 = parse_bsdtar_tv_line("hrw-r--r--  0 1000   1000        0 Dec 28 18:04 a.fd link to b.fd")?
+    assert e3.mode_kind == 104u8
+    assert e3.size == 0u64
+}
+
+layer MmapFallbackFs: std.sys.Fs needs { std.sys.Fs } {
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.display_safe())
+    }
+    ..
+}
+
+layer NonRegularStatFs(target_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == target_path {
+            return std.sys.Stat {
+                kind: std.sys.FileKind.Other,
+                len: 0u64,
+                modified: st.modified,
+                inode: st.inode,
+                nlink: st.nlink,
+            }
+        }
+        st
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        if path.display_safe() == target_path {
+            // Non-regular stat must bypass mmap_ro_os completely.
+            fail std.sys.io(std.sys.IoKind.Denied, path.display_safe())
+        }
+        std.sys.Fs.mmap_ro_os(path)?
+    }
+    ..
+}
+
+test "inspect_file uses mmap_ro_os and falls back cleanly to read_bytes on non-regular or non-mappable files" {
+    provide { std.sys.MemFs, MockTransport, MockExtractor([]) } {
+        seed_sysroot("/sys", "NKCN32WW", "1", "80", "32", "30")?
+        std.sys.Fs.make_dir_all("/dl")?
+        let up = make_fmp_cap("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+        std.sys.Fs.write("/dl/up.cap", up)?
+
+        // Normal MemFs path uses mmap_ro_os.
+        let r_mmap = inspect_file("/dl/up.cap", "/sys")?
+        assert r_mmap.verdict == "ok"
+
+        // Simulated non-mappable file falls back cleanly to read_bytes when mmap_ro_os returns Invalid.
+        provide { MmapFallbackFs } {
+            let r_fb = inspect_file("/dl/up.cap", "/sys")?
+            assert r_fb == r_mmap
+        }
+
+        // Simulated non-regular file (e.g. FIFO/pipe) bypasses mmap_ro_os directly to read_bytes.
+        provide { NonRegularStatFs("/dl/up.cap") } {
+            let r_nonreg = inspect_file("/dl/up.cap", "/sys")?
+            assert r_nonreg == r_mmap
+        }
+    }
+}
+
+shareable service MockBsdtarLog {
+    fn record(args: Vec<str>);
+    fn calls() -> Vec<Vec<str>>;
+}
+
+layer MockBsdtarLogLayer: MockBsdtarLog {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>> =
+        std.sync.Shared.new_mutex<Vec<Vec<str>>>([])
+
+    fn record(args: Vec<str>) {
+        std.sync.Shared.with_mutex<Vec<Vec<str>>, ()>(log, |mut v: Vec<Vec<str>>| {
+            v.push(args.clone())
+        })
+    }
+    fn calls() -> Vec<Vec<str>> {
+        std.sync.Shared.with_mutex<Vec<Vec<str>>, Vec<Vec<str>>>(log, |mut v: Vec<Vec<str>>| {
+            v.clone()
+        })
+    }
+}
+
+layer MockBsdtarProcess(tv_stdout: str, extract_file_name: str, extract_bytes: Vec<u8>): std.sys.Process needs { std.sys.Process, std.sys.Fs, MockBsdtarLog } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let args = cmd.args.clone()
+        MockBsdtarLog.record(args)
+        let is_tv = args.len() >= 1u64 && args[0] == "-tvf"
+        let is_xf = args.len() >= 4u64 && args[0] == "-xf" && args[2] == "-C"
+        if is_tv {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: tv_stdout.clone(),
+                stderr: "",
+                timed_out: false,
+            }
+        }
+        if is_xf {
+            if !extract_file_name.is_empty() {
+                let out_path = std.path.join_in(std.path.PathFlavor.Posix, args[3], extract_file_name)
+                std.sys.Fs.write(out_path, extract_bytes)?
+            }
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "",
+                stderr: "",
+                timed_out: false,
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    ..
+}
+
+test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and blocks traversal and symlinks" {
+    let payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    provide {
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        MockBsdtarLogLayer,
+        MockBsdtarProcess(
+            "-rw-r--r--  0 0      0           4 Dec 24 16:00 WinNKCN35WW.fd\n",
+            "WinNKCN35WW.fd",
+            payload.clone(),
+        ),
+        BsdtarExtractor,
+    } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let members = ArchiveExtractor.extract_archive_bytes([0x37u8, 0x7au8], "7z")?
+        assert members.len() == 1u64
+        assert members[0].name == "WinNKCN35WW.fd"
+        assert members[0].bytes == payload
+
+        let calls = MockBsdtarLog.calls()
+        assert calls.len() == 2u64
+        assert calls[0][0] == "-tvf"
+        assert calls[0][2] == "--numeric-owner"
+        assert calls[1][0] == "-xf"
+        assert calls[1].len() >= 6u64
+        assert calls[1][4] == "--no-same-owner"
+        assert calls[1][5] == "--no-same-permissions"
+    }
+
+    // Reject path traversal before extraction (only 1 fork).
+    provide {
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        MockBsdtarLogLayer,
+        MockBsdtarProcess(
+            "-rw-r--r--  0 0      0           4 Dec 24 16:00 ../escape.fd\n",
+            "",
+            [],
+        ),
+        BsdtarExtractor,
+    } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let blocked = try {
+            let _ = ArchiveExtractor.extract_archive_bytes([0x37u8, 0x7au8], "7z")?
+            false
+        } catch {
+            ArchiveError.ExtractFailed { .. } => true,
+            other => fail other,
+        }
+        assert blocked
+        assert MockBsdtarLog.calls().len() == 1u64
+    }
+
+    // Reject symlinks before extraction (only 1 fork).
+    provide {
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        MockBsdtarLogLayer,
+        MockBsdtarProcess(
+            "lrwxrwxrwx  0 0      0          10 Dec 24 16:00 link.fd -> /etc/passwd\n",
+            "",
+            [],
+        ),
+        BsdtarExtractor,
+    } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let blocked = try {
+            let _ = ArchiveExtractor.extract_archive_bytes([0x37u8, 0x7au8], "7z")?
+            false
+        } catch {
+            ArchiveError.ExtractFailed { .. } => true,
+            other => fail other,
+        }
+        assert blocked
+        assert MockBsdtarLog.calls().len() == 1u64
+    }
+
+    // Reject oversized regular member before extraction (only 1 fork).
+    provide {
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        MockBsdtarLogLayer,
+        MockBsdtarProcess(
+            "-rw-r--r--  0 0      0    99999999 Dec 24 16:00 huge.fd\n",
+            "",
+            [],
+        ),
+        BsdtarExtractor,
+    } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let blocked = try {
+            let _ = ArchiveExtractor.extract_archive_bytes([0x37u8, 0x7au8], "7z")?
+            false
+        } catch {
+            ArchiveError.Io { .. } => true,
+            other => fail other,
+        }
+        assert blocked
+        assert MockBsdtarLog.calls().len() == 1u64
+    }
+
+    // Reject hardlinks before extraction (only 1 fork).
+    provide {
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        MockBsdtarLogLayer,
+        MockBsdtarProcess(
+            "hrw-r--r--  0 0      0           0 Dec 24 16:00 a.fd link to b.fd\n",
+            "",
+            [],
+        ),
+        BsdtarExtractor,
+    } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let blocked = try {
+            let _ = ArchiveExtractor.extract_archive_bytes([0x37u8, 0x7au8], "7z")?
+            false
+        } catch {
+            ArchiveError.ExtractFailed { .. } => true,
+            other => fail other,
+        }
+        assert blocked
+        assert MockBsdtarLog.calls().len() == 1u64
+    }
+
+    // Archive with no firmware members skips -xf completely (only 1 fork).
+    provide {
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        MockBsdtarLogLayer,
+        MockBsdtarProcess(
+            "-rw-r--r--  0 0      0          12 Dec 24 16:00 readme.txt\n",
+            "",
+            [],
+        ),
+        BsdtarExtractor,
+    } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let members = ArchiveExtractor.extract_archive_bytes([0x37u8, 0x7au8], "7z")?
+        assert members.is_empty()
+        assert MockBsdtarLog.calls().len() == 1u64
+    }
+}
