@@ -7,6 +7,7 @@ fn kbd_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/brightn
 fn kbd_max_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/max_brightness" }
 fn cpu_dir_rel() -> str { "sys/devices/system/cpu" }
 fn epp_choices_rel() -> str { "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences" }
+fn charge_types_rel() -> str { "sys/class/power_supply/BAT0/charge_types" }
 
 fn join_root(root: str, rel: str) -> str {
     let base = if root.is_empty() { "/" } else { root }
@@ -20,15 +21,17 @@ pub struct BoolCtlReq {
     value: bool,
     dry_run: bool,
     force: bool,
+    expect_previous: Option<str> = Option.None,
 }
 
-/// Request payload for string-valued controls (`platform_profile`, `cpu_epp`).
+/// Request payload for string-valued controls (`platform_profile`, `cpu_epp`, `charge_type`).
 @derive(std.Eq, std.Show, std.Json)
 pub struct StrCtlReq {
     root: str,
     value: str,
     dry_run: bool,
     force: bool,
+    expect_previous: Option<str> = Option.None,
 }
 
 /// Request payload for unsigned integer controls (`kbd_backlight`).
@@ -38,6 +41,7 @@ pub struct U64CtlReq {
     value: u64,
     dry_run: bool,
     force: bool,
+    expect_previous: Option<str> = Option.None,
 }
 
 /// Request payload for automatic AC/battery power preset selection.
@@ -48,6 +52,7 @@ pub struct AutoPowerReq {
     battery_preset: str,
     dry_run: bool,
     force: bool,
+    expect_previous: Option<str> = Option.None,
 }
 
 /// Typed error for hardware control validation, guards, and sysfs writes.
@@ -62,6 +67,53 @@ pub enum CtlError {
     Io { path: str, detail: str },
     VerifyMismatch { path: str, expected: str, actual: str },
     NoCpusFound { path: str },
+}
+
+/// Extended write error adding optimistic concurrency conflict (`StateConflict`) without
+/// breaking Wave 1 exhaustive `CtlError` matches in `src/main.blood`.
+@derive(std.Eq, std.Show)
+pub enum CtlWriteError {
+    Ctl(CtlError),
+    StateConflict { knob: str, expected: str, actual: str },
+}
+
+/// Formats a `CtlWriteError` into a human-readable message.
+pub fn CtlWriteError.describe(err: CtlWriteError) -> str {
+    match err {
+        .Ctl(inner) => inner.describe(),
+        .StateConflict { knob, expected, actual } => {
+            "state conflict on $knob: expected previous '$expected', actual '$actual'"
+        }
+    }
+}
+
+/// Baseline or post-change telemetry snapshot captured during `apply_and_verify`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct VerifySnapshot {
+    battery_power_uw: Option<u64>,
+    dgpu_status: Option<str>,
+    value: Option<str>,
+}
+
+/// Guard specification controlling automatic rollback during `apply_and_verify`.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct VerifyGuard {
+    max_battery_power_increase_uw: Option<u64> = Option.None,
+    forbid_dgpu_active: bool = false,
+}
+
+/// Outcome of a synchronous apply + wait + re-measure + auto-rollback Tier-1 write.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CtlVerifyOutcome {
+    knob: str,
+    baseline: VerifySnapshot,
+    after: VerifySnapshot,
+    verify_seconds: u64,
+    action: CtlActionReport,
+    rolled_back: bool,
+    rollback_succeeded: bool,
+    rollback_error: Option<str>,
+    reason: str,
 }
 
 /// Formats a `CtlError` into a human-readable message.
@@ -121,6 +173,8 @@ pub struct CtlStatusReport {
     dmi_vendor: str,
     dmi_product_name: str,
     conservation_mode: Option<bool>,
+    charge_type: Option<str>,
+    charge_type_choices: Vec<str>,
     camera_power: Option<bool>,
     fn_lock: Option<bool>,
     usb_charging: Option<bool>,
@@ -444,6 +498,11 @@ pub fn probe_status_at(root: str) -> CtlStatusReport needs { std.sys.Fs } {
     let knobs: Vec<KnobStatus> = []
 
     let conservation_mode = probe_bool_knob(root, "conservation_mode", "conservation_mode", mut knobs)
+    let (charge_type_raw, _, _) = read_opt_trimmed(join_root(root, charge_types_rel()))
+    let (charge_type, charge_type_choices): (Option<str>, Vec<str>) = match charge_type_raw {
+        .Some(raw) => parse_charge_types(raw),
+        .None => (Option.None, []),
+    }
     let camera_power = probe_bool_knob(root, "camera_power", "camera_power", mut knobs)
     let fn_lock = probe_bool_knob(root, "fn_lock", "fn_lock", mut knobs)
     let usb_charging = probe_bool_knob(root, "usb_charging", "usb_charging", mut knobs)
@@ -596,6 +655,8 @@ pub fn probe_status_at(root: str) -> CtlStatusReport needs { std.sys.Fs } {
         dmi_vendor: dmi.sys_vendor,
         dmi_product_name: dmi.product_name,
         conservation_mode,
+        charge_type,
+        charge_type_choices,
         camera_power,
         fn_lock,
         usb_charging,
@@ -647,10 +708,77 @@ fn write_sysfs_for_ctl(path: str, value: str) needs { std.sys.Fs } fails { CtlEr
     }
 }
 
-fn set_bool_knob(req: BoolCtlReq, knob: str, attr: str) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
-    ensure_target_model(req.root, req.force)?
+fn parse_charge_types(raw: str) -> (Option<str>, Vec<str>) {
+    let tokens = split_ws(raw)
+    let choices: Vec<str> = []
+    let active: Option<str> = Option.None
+    for tok in tokens {
+        if tok.starts_with("[") && tok.ends_with("]") && tok.len() > 2u64 {
+            let name = tok[1u64..(tok.len() - 1u64)].clone()
+            active = Option.Some(name.clone())
+            choices.push(name)
+        } else {
+            choices.push(tok.clone())
+        }
+    }
+    (active, choices)
+}
+
+fn is_allowed_charge_type(val: str) -> bool {
+    val == "Fast" || val == "Standard" || val == "Long_Life"
+}
+
+fn wrap_ctl_err(err: CtlError) -> CtlWriteError {
+    CtlWriteError.Ctl(err.clone())
+}
+
+fn unwrap_write_err_to_ctl(err: CtlWriteError, path: str) -> CtlError {
+    match err {
+        .Ctl(inner) => inner.clone(),
+        .StateConflict { knob: _, expected, actual } => CtlError.VerifyMismatch {
+            path: path.clone(),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        },
+    }
+}
+
+fn check_expect_previous(knob: str, expected_opt: Option<str>, actual: str) -> () fails { CtlWriteError } {
+    if expected_opt is .Some(raw_exp) {
+        let exp = raw_exp.trim()
+        if exp != actual {
+            fail CtlWriteError.StateConflict {
+                knob: knob.clone(),
+                expected: exp,
+                actual: actual.clone(),
+            }
+        }
+    }
+}
+
+fn check_writable_upfront(path: str) -> () needs { std.sys.Fs } fails { CtlError } {
+    let acc = check_write_access(path)
+    if !acc.writable {
+        if acc.needs_root {
+            fail CtlError.NeedsRoot { path: path.clone() }
+        }
+        fail CtlError.Io { path: path.clone(), detail: "target is not writable" }
+    }
+}
+
+fn set_bool_knob_checked(req: BoolCtlReq, knob: str, attr: str) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    try {
+        ensure_target_model(req.root, req.force)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
     let path = join_root(req.root, "${ideapad_dir_rel()}/$attr")
-    let previous = read_sysfs_for_ctl(path)?
+    let previous = try {
+        read_sysfs_for_ctl(path)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    check_expect_previous(knob, req.expect_previous, previous)?
     let requested = if req.value { "1" } else { "0" }
     let target_paths: Vec<str> = [path.clone()]
     if req.dry_run {
@@ -667,27 +795,45 @@ fn set_bool_knob(req: BoolCtlReq, knob: str, attr: str) -> CtlActionReport needs
             note: "dry run: would write '$requested'",
         }
     }
-    write_sysfs_for_ctl(path, requested)?
-    let actual = read_sysfs_for_ctl(path)?
-    if actual != requested {
-        fail CtlError.VerifyMismatch {
-            path,
-            expected: requested,
-            actual,
+    try {
+        write_sysfs_for_ctl(path, requested)?
+        let actual = read_sysfs_for_ctl(path)?
+        if actual != requested {
+            fail CtlError.VerifyMismatch {
+                path: path.clone(),
+                expected: requested.clone(),
+                actual,
+            }
         }
+        CtlActionReport {
+            knob: knob.clone(),
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
     }
-    CtlActionReport {
-        knob: knob.clone(),
-        path,
-        previous: Option.Some(previous),
-        requested,
-        actual: Option.Some(actual),
-        dry_run: false,
-        verified: true,
-        cpus_updated: 0,
-        target_paths,
-        note: "updated and verified",
+}
+
+fn set_bool_knob(req: BoolCtlReq, knob: str, attr: str) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let path = join_root(req.root, "${ideapad_dir_rel()}/$attr")
+    try {
+        set_bool_knob_checked(req, knob, attr)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
     }
+}
+
+/// CAS-checked variant of `set_conservation` returning `CtlWriteError.StateConflict` on mismatch.
+pub fn set_conservation_checked(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    set_bool_knob_checked(req, "conservation_mode", "conservation_mode")?
 }
 
 /// Enables or disables battery conservation mode (`VPC2004:00/conservation_mode`).
@@ -695,9 +841,19 @@ pub fn set_conservation(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs }
     set_bool_knob(req, "conservation_mode", "conservation_mode")?
 }
 
+/// CAS-checked variant of `set_camera` returning `CtlWriteError.StateConflict` on mismatch.
+pub fn set_camera_checked(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    set_bool_knob_checked(req, "camera_power", "camera_power")?
+}
+
 /// Enables or disables camera power (`VPC2004:00/camera_power`).
 pub fn set_camera(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
     set_bool_knob(req, "camera_power", "camera_power")?
+}
+
+/// CAS-checked variant of `set_fn_lock` returning `CtlWriteError.StateConflict` on mismatch.
+pub fn set_fn_lock_checked(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    set_bool_knob_checked(req, "fn_lock", "fn_lock")?
 }
 
 /// Enables or disables Fn-lock (`VPC2004:00/fn_lock`).
@@ -705,18 +861,111 @@ pub fn set_fn_lock(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fail
     set_bool_knob(req, "fn_lock", "fn_lock")?
 }
 
+/// CAS-checked variant of `set_usb_charging` returning `CtlWriteError.StateConflict` on mismatch.
+pub fn set_usb_charging_checked(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    set_bool_knob_checked(req, "usb_charging", "usb_charging")?
+}
+
 /// Enables or disables always-on USB charging (`VPC2004:00/usb_charging`).
 pub fn set_usb_charging(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
     set_bool_knob(req, "usb_charging", "usb_charging")?
 }
 
-/// Sets `/sys/firmware/acpi/platform_profile` after validating against `platform_profile_choices`.
-pub fn set_profile(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
-    ensure_target_model(req.root, req.force)?
-    let choices_path = join_root(req.root, platform_profile_choices_rel())
+/// CAS-checked opt-in control for `BAT0/charge_types` (`Fast`, `Standard`, or `Long_Life`).
+/// Note: `BAT0/charge_types` is NOT in the default `90-prana-yoga-83dn.rules` allowlist.
+pub fn set_charge_type_checked(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    try {
+        ensure_target_model(req.root, req.force)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    let path = join_root(req.root, charge_types_rel())
+    let raw = try {
+        read_sysfs_for_ctl(path)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    let (active_opt, choices) = parse_charge_types(raw)
+    let wanted = req.value.trim()
+    if !is_allowed_charge_type(wanted) || !choices.contains(wanted) {
+        let allowed_list = if choices.is_empty() {
+            "Fast Standard Long_Life"
+        } else {
+            std.text.join(choices, " ")
+        }
+        fail CtlWriteError.Ctl(CtlError.InvalidValue {
+            knob: "charge_type",
+            value: wanted,
+            allowed: allowed_list,
+        })
+    }
+    let previous = match active_opt {
+        .Some(a) => a,
+        .None => raw.clone(),
+    }
+    check_expect_previous("charge_type", req.expect_previous, previous)?
+    let target_paths: Vec<str> = [path.clone()]
+    if req.dry_run {
+        return CtlActionReport {
+            knob: "charge_type",
+            path,
+            previous: Option.Some(previous),
+            requested: wanted,
+            actual: Option.None,
+            dry_run: true,
+            verified: false,
+            cpus_updated: 0,
+            target_paths,
+            note: "dry run: would write '$wanted' (opt-in; not in default udev allowlist)",
+        }
+    }
+    try {
+        write_sysfs_for_ctl(path, wanted)?
+        let after_raw = read_sysfs_for_ctl(path)?
+        let (after_active, _) = parse_charge_types(after_raw)
+        let actual = match after_active {
+            .Some(a) => a,
+            .None => after_raw,
+        }
+        if actual != wanted {
+            fail CtlError.VerifyMismatch {
+                path: path.clone(),
+                expected: wanted.clone(),
+                actual,
+            }
+        }
+        CtlActionReport {
+            knob: "charge_type",
+            path,
+            previous: Option.Some(previous),
+            requested: wanted,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// Opt-in control for `BAT0/charge_types` (`Fast`, `Standard`, or `Long_Life`).
+pub fn set_charge_type(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let path = join_root(req.root, charge_types_rel())
+    try {
+        set_charge_type_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+fn prepare_profile(root: str, raw_value: str) -> (str, str, str) needs { std.sys.Fs } fails { CtlError } {
+    let choices_path = join_root(root, platform_profile_choices_rel())
     let choices_raw = read_sysfs_for_ctl(choices_path)?
     let choices = split_ws(choices_raw)
-    let wanted = req.value.trim()
+    let wanted = raw_value.trim()
     if wanted.is_empty() || !choices.contains(wanted) {
         fail CtlError.InvalidValue {
             knob: "platform_profile",
@@ -724,15 +973,19 @@ pub fn set_profile(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails
             allowed: std.text.join(choices, " "),
         }
     }
-    let path = join_root(req.root, platform_profile_rel())
+    let path = join_root(root, platform_profile_rel())
     let previous = read_sysfs_for_ctl(path)?
+    (path, wanted, previous)
+}
+
+fn apply_profile_prepared(path: str, wanted: str, previous: str, dry_run: bool) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
     let target_paths: Vec<str> = [path.clone()]
-    if req.dry_run {
+    if dry_run {
         return CtlActionReport {
             knob: "platform_profile",
-            path,
-            previous: Option.Some(previous),
-            requested: wanted,
+            path: path.clone(),
+            previous: Option.Some(previous.clone()),
+            requested: wanted.clone(),
             actual: Option.None,
             dry_run: true,
             verified: false,
@@ -745,22 +998,48 @@ pub fn set_profile(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails
     let actual = read_sysfs_for_ctl(path)?
     if actual != wanted {
         fail CtlError.VerifyMismatch {
-            path,
-            expected: wanted,
+            path: path.clone(),
+            expected: wanted.clone(),
             actual,
         }
     }
     CtlActionReport {
         knob: "platform_profile",
-        path,
-        previous: Option.Some(previous),
-        requested: wanted,
+        path: path.clone(),
+        previous: Option.Some(previous.clone()),
+        requested: wanted.clone(),
         actual: Option.Some(actual),
         dry_run: false,
         verified: true,
         cpus_updated: 0,
         target_paths,
         note: "updated and verified",
+    }
+}
+
+/// CAS-checked variant of `set_profile` returning `CtlWriteError.StateConflict` on mismatch.
+pub fn set_profile_checked(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    let (path, wanted, previous) = try {
+        ensure_target_model(req.root, req.force)?
+        prepare_profile(req.root, req.value)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    check_expect_previous("platform_profile", req.expect_previous, previous)?
+    try {
+        apply_profile_prepared(path, wanted, previous, req.dry_run)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// Sets `/sys/firmware/acpi/platform_profile` after validating against `platform_profile_choices`.
+pub fn set_profile(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let path = join_root(req.root, platform_profile_rel())
+    try {
+        set_profile_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
     }
 }
 
@@ -804,18 +1083,24 @@ fn epp_readback_matches(wanted: str, num_opt: Option<u64>, actual: str, choices:
     false
 }
 
-/// Sets `energy_performance_preference` on all `cpu[0-9]*` policies sorted numerically.
-/// Accepts either a value listed in `cpu0/cpufreq/energy_performance_available_preferences`
-/// or a decimal integer in `0..=255`.
-pub fn set_epp(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
-    ensure_target_model(req.root, req.force)?
-    let cpu_dir = join_root(req.root, cpu_dir_rel())
-    let targets = discover_cpu_epp_targets(req.root)?
+struct PreparedEpp {
+    cpu_dir: str,
+    targets: Vec<CpuEppTarget>,
+    target_paths: Vec<str>,
+    wanted: str,
+    num_opt: Option<u64>,
+    choices: Vec<str>,
+    previous: str,
+}
+
+fn prepare_epp(root: str, raw_value: str) -> PreparedEpp needs { std.sys.Fs } fails { CtlError } {
+    let cpu_dir = join_root(root, cpu_dir_rel())
+    let targets = discover_cpu_epp_targets(root)?
     if targets.is_empty() {
         fail CtlError.NoCpusFound { path: cpu_dir }
     }
 
-    let raw_wanted = req.value.trim()
+    let raw_wanted = raw_value.trim()
     let num_opt = parse_epp_numeric(raw_wanted)
     let numeric_ok = num_opt.is_some()
     let wanted = match num_opt {
@@ -823,9 +1108,9 @@ pub fn set_epp(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { C
         .None => raw_wanted.clone(),
     }
     let choices: Vec<str> = if numeric_ok {
-        read_opt_choices(join_root(req.root, epp_choices_rel()))
+        read_opt_choices(join_root(root, epp_choices_rel()))
     } else {
-        let raw = read_sysfs_for_ctl(join_root(req.root, epp_choices_rel()))?
+        let raw = read_sysfs_for_ctl(join_root(root, epp_choices_rel()))?
         split_ws(raw)
     }
     if !numeric_ok && (wanted.is_empty() || !choices.contains(wanted)) {
@@ -850,33 +1135,44 @@ pub fn set_epp(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { C
         }
     }
     let previous = if prev_mixed { "mixed" } else { prev_first }
-    let summary_path = "$cpu_dir/cpu*/cpufreq/energy_performance_preference"
+    PreparedEpp {
+        cpu_dir,
+        targets,
+        target_paths,
+        wanted,
+        num_opt,
+        choices,
+        previous,
+    }
+}
 
-    if req.dry_run {
+fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let summary_path = "${prep.cpu_dir}/cpu*/cpufreq/energy_performance_preference"
+    if dry_run {
         return CtlActionReport {
             knob: "cpu_epp",
             path: summary_path,
-            previous: Option.Some(previous),
-            requested: wanted,
+            previous: Option.Some(prep.previous.clone()),
+            requested: prep.wanted.clone(),
             actual: Option.None,
             dry_run: true,
             verified: false,
             cpus_updated: 0,
-            target_paths,
-            note: "dry run: would write '$wanted' to ${targets.len()} CPUs",
+            target_paths: prep.target_paths.clone(),
+            note: "dry run: would write '${prep.wanted}' to ${prep.targets.len()} CPUs",
         }
     }
 
     let updated: u64 = 0
     let actual_first = ""
     let actual_mixed = false
-    for t in targets {
-        write_sysfs_for_ctl(t.path, wanted)?
+    for t in prep.targets {
+        write_sysfs_for_ctl(t.path, prep.wanted)?
         let actual = read_sysfs_for_ctl(t.path)?
-        if !epp_readback_matches(wanted, num_opt, actual, choices) {
+        if !epp_readback_matches(prep.wanted, prep.num_opt, actual, prep.choices) {
             fail CtlError.VerifyMismatch {
                 path: t.path.clone(),
-                expected: wanted.clone(),
+                expected: prep.wanted.clone(),
                 actual,
             }
         }
@@ -892,35 +1188,69 @@ pub fn set_epp(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { C
     CtlActionReport {
         knob: "cpu_epp",
         path: summary_path,
-        previous: Option.Some(previous),
-        requested: wanted.clone(),
+        previous: Option.Some(prep.previous.clone()),
+        requested: prep.wanted.clone(),
         actual: Option.Some(actual_summary),
         dry_run: false,
         verified: true,
         cpus_updated: updated,
-        target_paths,
+        target_paths: prep.target_paths.clone(),
         note: "updated and verified $updated CPUs",
     }
 }
 
-/// Sets keyboard backlight brightness (`0..=max_brightness`).
-pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
-    ensure_target_model(req.root, req.force)?
-    let max_path = join_root(req.root, kbd_max_brightness_rel())
-    let max_b = try {
-        prana.sysfs.read_u64(max_path)?
+/// CAS-checked variant of `set_epp` returning `CtlWriteError.StateConflict` on mismatch.
+pub fn set_epp_checked(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    let prep = try {
+        ensure_target_model(req.root, req.force)?
+        prepare_epp(req.root, req.value)?
     } catch {
-        e => fail map_sysfs_error(e),
+        e => fail wrap_ctl_err(e),
     }
-    if req.value > max_b {
-        fail CtlError.OutOfRange {
-            knob: "kbd_backlight",
-            value: req.value,
-            max: max_b,
+    check_expect_previous("cpu_epp", req.expect_previous, prep.previous)?
+    try {
+        apply_epp_prepared(prep, req.dry_run)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// Sets `energy_performance_preference` on all `cpu[0-9]*` policies sorted numerically.
+/// Accepts either a value listed in `cpu0/cpufreq/energy_performance_available_preferences`
+/// or a decimal integer in `0..=255`.
+pub fn set_epp(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let summary_path = "${join_root(req.root, cpu_dir_rel())}/cpu*/cpufreq/energy_performance_preference"
+    try {
+        set_epp_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, summary_path),
+    }
+}
+
+/// CAS-checked variant of `set_kbd_backlight` returning `CtlWriteError.StateConflict` on mismatch.
+pub fn set_kbd_backlight_checked(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    let (max_b, path, previous) = try {
+        ensure_target_model(req.root, req.force)?
+        let max_path = join_root(req.root, kbd_max_brightness_rel())
+        let mb = try {
+            prana.sysfs.read_u64(max_path)?
+        } catch {
+            e => fail map_sysfs_error(e),
         }
+        if req.value > mb {
+            fail CtlError.OutOfRange {
+                knob: "kbd_backlight",
+                value: req.value,
+                max: mb,
+            }
+        }
+        let p = join_root(req.root, kbd_brightness_rel())
+        let prev = read_sysfs_for_ctl(p)?
+        (mb, p, prev)
+    } catch {
+        e => fail wrap_ctl_err(e),
     }
-    let path = join_root(req.root, kbd_brightness_rel())
-    let previous = read_sysfs_for_ctl(path)?
+    check_expect_previous("kbd_backlight", req.expect_previous, previous)?
     let requested = "${req.value}"
     let target_paths: Vec<str> = [path.clone()]
     if req.dry_run {
@@ -937,63 +1267,87 @@ pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs }
             note: "dry run: would write '$requested' (max $max_b)",
         }
     }
-    write_sysfs_for_ctl(path, requested)?
-    let actual_u64 = try {
-        prana.sysfs.read_u64(path)?
-    } catch {
-        e => fail map_sysfs_error(e),
-    }
-    let actual = "$actual_u64"
-    if actual_u64 != req.value {
-        fail CtlError.VerifyMismatch {
-            path,
-            expected: requested,
-            actual,
+    try {
+        write_sysfs_for_ctl(path, requested)?
+        let actual_u64 = try {
+            prana.sysfs.read_u64(path)?
+        } catch {
+            e => fail map_sysfs_error(e),
         }
-    }
-    CtlActionReport {
-        knob: "kbd_backlight",
-        path,
-        previous: Option.Some(previous),
-        requested,
-        actual: Option.Some(actual),
-        dry_run: false,
-        verified: true,
-        cpus_updated: 0,
-        target_paths,
-        note: "updated and verified",
+        let actual = "$actual_u64"
+        if actual_u64 != req.value {
+            fail CtlError.VerifyMismatch {
+                path: path.clone(),
+                expected: requested.clone(),
+                actual,
+            }
+        }
+        CtlActionReport {
+            knob: "kbd_backlight",
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
     }
 }
 
-/// Applies a unified power preset (`quiet`, `balanced`, or `performance`), updating both
-/// `/sys/firmware/acpi/platform_profile` and all CPUs' `energy_performance_preference`.
-/// Pre-validates both knobs and their write access before mutating either one.
-pub fn set_preset(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fails { CtlError } {
-    ensure_target_model(req.root, req.force)?
-    let spec = match resolve_preset(req.value) {
-        .Some(s) => s,
-        .None => fail CtlError.InvalidValue {
-            knob: "preset",
-            value: req.value.trim(),
-            allowed: "quiet balanced performance",
-        },
+/// Sets keyboard backlight brightness (`0..=max_brightness`).
+pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let path = join_root(req.root, kbd_brightness_rel())
+    try {
+        set_kbd_backlight_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+/// CAS-checked unified power preset application (`quiet`, `balanced`, or `performance`).
+/// Resolves DMI, `platform_profile_choices`, CPU EPP targets, and previous values ONCE per call,
+/// verifies `expect_previous` against the active preset (or `"custom"`), and checks write access
+/// across ALL target files up front before mutating anything.
+pub fn set_preset_checked(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    let (spec, prof_path, prof_wanted, prof_prev, epp_prep) = try {
+        ensure_target_model(req.root, req.force)?
+        let sp = match resolve_preset(req.value) {
+            .Some(s) => s,
+            .None => fail CtlError.InvalidValue {
+                knob: "preset",
+                value: req.value.trim(),
+                allowed: "quiet balanced performance",
+            },
+        }
+        let (pp, pw, pprev) = prepare_profile(req.root, sp.profile)?
+        let ep = prepare_epp(req.root, sp.epp)?
+        (sp, pp, pw, pprev, ep)
+    } catch {
+        e => fail wrap_ctl_err(e),
     }
 
-    // Fail-closed validation of both target knobs before writing anything.
-    let prof_dry = set_profile(StrCtlReq {
-        root: req.root.clone(),
-        value: spec.profile.clone(),
-        dry_run: true,
-        force: req.force,
-    })?
-    let epp_dry = set_epp(StrCtlReq {
-        root: req.root.clone(),
-        value: spec.epp.clone(),
-        dry_run: true,
-        force: req.force,
-    })?
+    let current_preset = match infer_active_preset(Option.Some(prof_prev.clone()), epp_prep.previous) {
+        .Some(name) => name,
+        .None => "custom",
+    }
+    check_expect_previous("preset", req.expect_previous, current_preset)?
 
     if req.dry_run {
+        let prof_dry = try {
+            apply_profile_prepared(prof_path, prof_wanted, prof_prev, true)?
+        } catch {
+            e => fail wrap_ctl_err(e),
+        }
+        let epp_dry = try {
+            apply_epp_prepared(epp_prep, true)?
+        } catch {
+            e => fail wrap_ctl_err(e),
+        }
         return PresetActionReport {
             preset: spec.name.clone(),
             profile_target: spec.profile.clone(),
@@ -1006,49 +1360,38 @@ pub fn set_preset(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fai
         }
     }
 
-    // Verify write permission on both platform_profile and every CPU EPP file up front
-    // so a permission failure on CPU EPP never leaves platform_profile half-applied.
-    for p in prof_dry.target_paths {
-        let acc = check_write_access(p)
-        if !acc.writable {
-            if acc.needs_root {
-                fail CtlError.NeedsRoot { path: p.clone() }
-            }
-            fail CtlError.Io { path: p.clone(), detail: "target is not writable" }
+    // Fail-closed upfront write-access checks across BOTH knobs before mutating either one.
+    try {
+        check_writable_upfront(prof_path)?
+        for p in epp_prep.target_paths {
+            check_writable_upfront(p)?
         }
-    }
-    for p in epp_dry.target_paths {
-        let acc = check_write_access(p)
-        if !acc.writable {
-            if acc.needs_root {
-                fail CtlError.NeedsRoot { path: p.clone() }
-            }
-            fail CtlError.Io { path: p.clone(), detail: "target is not writable" }
+        let prof_res = apply_profile_prepared(prof_path, prof_wanted, prof_prev, false)?
+        let epp_res = apply_epp_prepared(epp_prep, false)?
+        PresetActionReport {
+            preset: spec.name.clone(),
+            profile_target: spec.profile.clone(),
+            epp_target: spec.epp.clone(),
+            profile: prof_res,
+            epp: epp_res,
+            dry_run: false,
+            verified: true,
+            note: "applied preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
         }
+    } catch {
+        e => fail wrap_ctl_err(e),
     }
+}
 
-    let prof_res = set_profile(StrCtlReq {
-        root: req.root.clone(),
-        value: spec.profile.clone(),
-        dry_run: false,
-        force: req.force,
-    })?
-    let epp_res = set_epp(StrCtlReq {
-        root: req.root.clone(),
-        value: spec.epp.clone(),
-        dry_run: false,
-        force: req.force,
-    })?
-
-    PresetActionReport {
-        preset: spec.name.clone(),
-        profile_target: spec.profile.clone(),
-        epp_target: spec.epp.clone(),
-        profile: prof_res,
-        epp: epp_res,
-        dry_run: false,
-        verified: true,
-        note: "applied preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
+/// Applies a unified power preset (`quiet`, `balanced`, or `performance`), updating both
+/// `/sys/firmware/acpi/platform_profile` and all CPUs' `energy_performance_preference`.
+/// Resolves DMI, choices, CPU targets, and previous values once and fails closed up front.
+pub fn set_preset(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fails { CtlError } {
+    let path = join_root(req.root, platform_profile_rel())
+    try {
+        set_preset_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
     }
 }
 
@@ -1102,6 +1445,7 @@ pub fn auto_power(req: AutoPowerReq) -> AutoPowerReport needs { std.sys.Fs } fai
         value: selected.clone(),
         dry_run: req.dry_run,
         force: req.force,
+        expect_previous: req.expect_previous.clone(),
     })?
     AutoPowerReport {
         power_source,
@@ -1113,11 +1457,244 @@ pub fn auto_power(req: AutoPowerReq) -> AutoPowerReport needs { std.sys.Fs } fai
     }
 }
 
+fn parse_bool_str(raw: str) -> Option<bool> {
+    match ascii_lower_str(raw.trim()) {
+        "on" | "1" | "true" => Option.Some(true),
+        "off" | "0" | "false" => Option.Some(false),
+        _ => Option.None,
+    }
+}
+
+fn opt_read_u64_quiet(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_u64(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn opt_read_trimmed_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_trimmed(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn read_knob_value_quiet(root: str, knob: str) -> Option<str> needs { std.sys.Fs } {
+    match knob {
+        "conservation_mode" => opt_read_trimmed_quiet(join_root(root, "${ideapad_dir_rel()}/conservation_mode")),
+        "camera_power" => opt_read_trimmed_quiet(join_root(root, "${ideapad_dir_rel()}/camera_power")),
+        "fn_lock" => opt_read_trimmed_quiet(join_root(root, "${ideapad_dir_rel()}/fn_lock")),
+        "usb_charging" => opt_read_trimmed_quiet(join_root(root, "${ideapad_dir_rel()}/usb_charging")),
+        "platform_profile" => opt_read_trimmed_quiet(join_root(root, platform_profile_rel())),
+        "cpu_epp" => opt_read_trimmed_quiet(join_root(root, "${cpu_dir_rel()}/cpu0/cpufreq/energy_performance_preference")),
+        "kbd_backlight" => opt_read_trimmed_quiet(join_root(root, kbd_brightness_rel())),
+        "charge_type" => match opt_read_trimmed_quiet(join_root(root, charge_types_rel())) {
+            .Some(raw) => {
+                let (active, _) = parse_charge_types(raw)
+                active
+            }
+            .None => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+/// Captures battery power draw, dGPU runtime status, and current value for `knob`.
+pub fn snapshot_verify_state(root: str, knob: str) -> VerifySnapshot needs { std.sys.Fs } {
+    VerifySnapshot {
+        battery_power_uw: opt_read_u64_quiet(join_root(root, "sys/class/power_supply/BAT0/power_now")),
+        dgpu_status: opt_read_trimmed_quiet(join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/runtime_status")),
+        value: read_knob_value_quiet(root, knob),
+    }
+}
+
+fn apply_named_knob_checked(knob: str, req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    match knob {
+        "conservation_mode" | "camera_power" | "fn_lock" | "usb_charging" => {
+            let val = match parse_bool_str(req.value) {
+                .Some(b) => b,
+                .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                    knob: knob.clone(),
+                    value: req.value.trim(),
+                    allowed: "on off 1 0 true false",
+                }),
+            }
+            set_bool_knob_checked(BoolCtlReq {
+                root: req.root.clone(),
+                value: val,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            }, knob, knob)?
+        }
+        "platform_profile" => set_profile_checked(req)?,
+        "cpu_epp" => set_epp_checked(req)?,
+        "charge_type" => set_charge_type_checked(req)?,
+        "kbd_backlight" => {
+            let trimmed = req.value.trim()
+            let level = match parse_opt_u64(Option.Some(trimmed.clone())) {
+                .Some(n) => n,
+                .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                    knob: "kbd_backlight",
+                    value: trimmed,
+                    allowed: "0..=max_brightness",
+                }),
+            }
+            set_kbd_backlight_checked(U64CtlReq {
+                root: req.root.clone(),
+                value: level,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        _ => fail CtlWriteError.Ctl(CtlError.InvalidValue {
+            knob: "knob",
+            value: knob.clone(),
+            allowed: "conservation_mode camera_power fn_lock usb_charging platform_profile cpu_epp kbd_backlight charge_type",
+        }),
+    }
+}
+
+fn evaluate_verify_guard(baseline: VerifySnapshot, after: VerifySnapshot, guard: VerifyGuard) -> Option<str> {
+    if guard.forbid_dgpu_active
+        && baseline.dgpu_status != Option.Some("active")
+        && after.dgpu_status == Option.Some("active")
+    {
+        return Option.Some("dGPU became active during verification window")
+    }
+    if guard.max_battery_power_increase_uw is .Some(max_inc) {
+        match (baseline.battery_power_uw, after.battery_power_uw) {
+            (.Some(base_uw), .Some(after_uw)) => {
+                if after_uw > base_uw && (after_uw - base_uw) > max_inc {
+                    let delta = after_uw - base_uw
+                    return Option.Some("battery power increased by $delta uW (limit $max_inc uW)")
+                }
+            }
+            _ => {}
+        }
+    }
+    Option.None
+}
+
+/// Applies a Tier-1 control write, waits `verify_seconds` via `std.sys.Clock`, re-measures
+/// battery power and dGPU runtime status, and automatically rolls back to `action.previous`
+/// if `guard` detects a regression.
+pub fn apply_and_verify(
+    root: str,
+    knob: str,
+    req: StrCtlReq,
+    verify_seconds: u64,
+    guard: VerifyGuard,
+) -> CtlVerifyOutcome needs { std.sys.Fs, std.sys.Clock } fails { CtlWriteError } {
+    let baseline = snapshot_verify_state(root, knob)
+    let action = apply_named_knob_checked(knob, StrCtlReq {
+        root: root.clone(),
+        value: req.value.clone(),
+        dry_run: req.dry_run,
+        force: req.force,
+        expect_previous: req.expect_previous.clone(),
+    })?
+    if req.dry_run {
+        return CtlVerifyOutcome {
+            knob: knob.clone(),
+            baseline: baseline.clone(),
+            after: baseline,
+            verify_seconds,
+            action,
+            rolled_back: false,
+            rollback_succeeded: false,
+            rollback_error: Option.None,
+            reason: "dry run: skipped wait and verification",
+        }
+    }
+
+    if verify_seconds > 0u64 {
+        std.sys.Clock.sleep(std.time.Duration { ns: verify_seconds.to_i64() * 1000000000i64 })
+    }
+    let after = snapshot_verify_state(root, knob)
+    match evaluate_verify_guard(baseline, after, guard) {
+        .None => CtlVerifyOutcome {
+            knob: knob.clone(),
+            baseline,
+            after,
+            verify_seconds,
+            action,
+            rolled_back: false,
+            rollback_succeeded: false,
+            rollback_error: Option.None,
+            reason: "verified without regression",
+        },
+        .Some(reason) => {
+            let prev_val = match action.previous {
+                .Some(p) => p.clone(),
+                .None => {
+                    return CtlVerifyOutcome {
+                        knob: knob.clone(),
+                        baseline,
+                        after,
+                        verify_seconds,
+                        action,
+                        rolled_back: true,
+                        rollback_succeeded: false,
+                        rollback_error: Option.Some("no previous value recorded"),
+                        reason,
+                    }
+                }
+            }
+            if knob == "cpu_epp" && prev_val == "mixed" {
+                return CtlVerifyOutcome {
+                    knob: knob.clone(),
+                    baseline,
+                    after,
+                    verify_seconds,
+                    action,
+                    rolled_back: true,
+                    rollback_succeeded: false,
+                    rollback_error: Option.Some("cannot auto-rollback mixed per-CPU EPP state"),
+                    reason,
+                }
+            }
+            let (rb_ok, rb_err): (bool, Option<str>) = try {
+                let _ = apply_named_knob_checked(knob, StrCtlReq {
+                    root: root.clone(),
+                    value: prev_val,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: Option.None,
+                })?
+                (true, Option.None)
+            } catch {
+                e => (false, Option.Some(e.describe())),
+            }
+            CtlVerifyOutcome {
+                knob: knob.clone(),
+                baseline,
+                after,
+                verify_seconds,
+                action,
+                rolled_back: true,
+                rollback_succeeded: rb_ok,
+                rollback_error: rb_err,
+                reason,
+            }
+        }
+    }
+}
+
 /// Emits the minimal `90-prana-yoga-83dn.rules` file granting group `wheel`
 /// mode `0664` ONLY on the Yoga Pro 9 16IMH9 sysfs attributes managed by `prana`.
 /// Uses `chgrp`/`chmod` because udev `GROUP=`/`MODE=` only affect `/dev` nodes.
 pub fn udev_rules_text() -> str {
-    "# /etc/udev/rules.d/90-prana-yoga-83dn.rules\n# Minimal privilege boundary for prana on Lenovo Yoga Pro 9 16IMH9 (LENOVO / 83DN).\n# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\nACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"VPC2004:00\", DRIVER==\"ideapad_acpi\", RUN+=\"/usr/bin/chgrp wheel /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\", RUN+=\"/usr/bin/chmod 0664 /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\"\n\n# ACPI platform profile\nACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"ideapad-laptop\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\nACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"platform::kbd_backlight\", TEST==\"/sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chgrp wheel /sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chmod 0664 /sys/class/leds/platform::kbd_backlight/brightness\"\n\n# CPU energy_performance_preference (all cpu[0-9]* policies)\nACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n"
+    "# /etc/udev/rules.d/90-prana-yoga-83dn.rules\n# Minimal privilege boundary for prana on Lenovo Yoga Pro 9 16IMH9 (LENOVO / 83DN).\n# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\nACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"VPC2004:00\", DRIVER==\"ideapad_acpi\", RUN+=\"/usr/bin/chgrp wheel /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\", RUN+=\"/usr/bin/chmod 0664 /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\"\n\n# ACPI platform profile\nACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"ideapad-laptop\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\nACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"platform::kbd_backlight\", TEST==\"/sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chgrp wheel /sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chmod 0664 /sys/class/leds/platform::kbd_backlight/brightness\"\n\n# CPU energy_performance_preference (all cpu[0-9]* policies)\nACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n\n# Optional (disabled by default): /sys/class/power_supply/BAT0/charge_types (Fast/Standard/Long_Life)\n# Add a scoped power_supply rule manually only if you opt in to non-root charge_types writes.\n"
 }
 
 /// Emits `/etc/udev/rules.d/91-prana-auto-power.rules` to switch presets automatically

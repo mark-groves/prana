@@ -6,6 +6,10 @@ pub const DYNAMIC_CONF: str = "Dolby_Dynamic_Balanced.conf"
 pub const DYNAMIC_IRS: str = "Dolby_Dynamic_Balanced.irs"
 pub const NO_SUSPEND_CONF: str = "53-speaker-no-suspend.conf"
 pub const LEGACY_EQ_CONF: str = "yoga-speaker-eq.conf"
+pub const PRANA_FILTER_UNIT: str = "prana-speaker-tuning.service"
+pub const OMARCHY_FILTER_UNIT: str = "omarchy-speaker-tuning.service"
+pub const DEFAULT_FILTER_CONF: str = "%h/.config/pipewire/prana-speaker-tuning.conf"
+pub const FULL_STACK_RESTART_TARGET: str = "pipewire pipewire-pulse wireplumber"
 pub const AUDIO_RESTART_TIMEOUT_NS: u64 = 15000000000u64
 
 /// Typed error for PipeWire Dolby speaker profile inspection and switching.
@@ -32,6 +36,26 @@ pub fn AudioError.describe(err: AudioError) -> str {
 /// Capability service for reloading user PipeWire/WirePlumber services after switching speaker profiles.
 pub service AudioHost {
     fn restart_audio() -> () fails { AudioError };
+    fn restart_unit(unit: str) -> () fails { AudioError };
+}
+
+fn is_allowed_filter_unit(unit: str) -> bool {
+    unit == PRANA_FILTER_UNIT || unit == OMARCHY_FILTER_UNIT
+}
+
+fn run_systemctl_restart(args: Vec<str>) -> () needs { std.sys.Process } fails { AudioError } {
+    let cmd = std.sys.command("systemctl")
+    cmd.args = args.clone()
+    cmd.timeout_ns = AUDIO_RESTART_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail AudioError.CommandFailed { program: "systemctl", detail: e.path.clone() },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => {}
+        _ => fail format_exit_failure("systemctl", out),
+    }
 }
 
 fn format_exit_failure(program: str, out: std.sys.Output) -> AudioError {
@@ -52,24 +76,48 @@ fn format_exit_failure(program: str, out: std.sys.Output) -> AudioError {
     }
 }
 
-/// Live `AudioHost` backed by `systemctl --user restart pipewire pipewire-pulse wireplumber`.
-/// Because the Dolby configs are WirePlumber smart filters targeting the speaker sink,
-/// restarting PipeWire/WirePlumber reloads the active filter without hijacking headphones/Bluetooth.
+/// Live `AudioHost` backed by `systemctl --user restart`.
+/// When a dedicated speaker-tuning filter-chain unit (`prana-speaker-tuning.service` or
+/// `omarchy-speaker-tuning.service`) is installed, `restart_unit` reloads ONLY that lightweight
+/// `pipewire -c` process (zero Spotify/PulseAudio client dropouts). Otherwise `restart_audio`
+/// falls back to `pipewire pipewire-pulse wireplumber`.
 pub layer SystemdAudioHost: AudioHost needs { std.sys.Process } {
     fn restart_audio() -> () fails { AudioError } {
-        let cmd = std.sys.command("systemctl")
-        cmd.args = ["--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
-        cmd.timeout_ns = AUDIO_RESTART_TIMEOUT_NS
-        let out = try {
-            std.sys.Process.run_status(cmd)?
-        } catch {
-            e => fail AudioError.CommandFailed { program: "systemctl", detail: e.path.clone() },
-        }
-        match out.status {
-            .Code { code } if code == 0u8 && !out.timed_out => {}
-            _ => fail format_exit_failure("systemctl", out),
-        }
+        run_systemctl_restart(["--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"])?
     }
+    fn restart_unit(unit: str) -> () fails { AudioError } {
+        if !is_allowed_filter_unit(unit) {
+            fail AudioError.CommandFailed {
+                program: "systemctl",
+                detail: "disallowed filter unit '$unit'",
+            }
+        }
+        run_systemctl_restart(["--user", "restart", unit.clone()])?
+    }
+}
+
+/// Generates a restart-free systemd user unit hosting a dedicated `pipewire -c` filter-chain instance.
+/// Uses `PartOf=pipewire.service` so PipeWire lifecycle events propagate while switching speaker
+/// profiles restarts only this lightweight filter process (zero client dropouts).
+pub fn filter_unit_text() -> str {
+    "[Unit]\nDescription=Prana speaker tuning filter-chain (restart-free)\nAfter=pipewire.service\nRequires=pipewire.service\nPartOf=pipewire.service\n\n[Service]\nType=simple\nExecStart=/usr/bin/pipewire -c $DEFAULT_FILTER_CONF\nRestart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=pipewire.service\n"
+}
+
+/// Generates a restart-free systemd user unit referencing a validated custom `pipewire -c` config path.
+pub fn filter_unit_text_for(conf_path: str) -> str fails { AudioError } {
+    let trimmed = conf_path.trim()
+    if trimmed.is_empty() {
+        fail AudioError.InvalidMode { mode: "", allowed: "non-empty config path" }
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail AudioError.InvalidMode { mode: trimmed, allowed: "path without control characters" }
+        }
+        i = i + 1u64
+    }
+    "[Unit]\nDescription=Prana speaker tuning filter-chain (restart-free)\nAfter=pipewire.service\nRequires=pipewire.service\nPartOf=pipewire.service\n\n[Service]\nType=simple\nExecStart=/usr/bin/pipewire -c $trimmed\nRestart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=pipewire.service\n"
 }
 
 /// Request payload for `prana audio status`.
@@ -88,6 +136,8 @@ pub struct AudioStatusReport {
     assets_dir: str,
     pipewire_dir: str,
     wireplumber_dir: str,
+    filter_unit: Option<str>,
+    restart_free: bool,
     no_suspend_installed: bool,
     quad_amp_ready: bool,
     ready: bool,
@@ -112,6 +162,8 @@ pub struct AudioSetReport {
     symlink_path: str,
     target_path: str,
     no_suspend_linked: bool,
+    restart_target: str,
+    restart_free: bool,
     restarted: bool,
     dry_run: bool,
     verified: bool,
@@ -227,8 +279,52 @@ fn resolve_assets_dir(raw: str) -> str needs { std.sys.Fs } fails { AudioError }
     }
 }
 
+fn detect_filter_unit(config_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let unit_dir = join_posix(config_dir, "systemd/user")
+    if file_present_non_dir(join_posix(unit_dir, PRANA_FILTER_UNIT)) {
+        Option.Some(PRANA_FILTER_UNIT)
+    } else if file_present_non_dir(join_posix(unit_dir, OMARCHY_FILTER_UNIT)) {
+        Option.Some(OMARCHY_FILTER_UNIT)
+    } else {
+        Option.None
+    }
+}
+
+/// Checks `<sysroot>/usr/local/bin/2pa-byps.sh` directly without calling `prana.hw.audio.probe_at`
+/// (avoiding the ~2.3 ms UEFI `CALI_DATA` efivar read and unrelated PCI/ALSA/modprobe probes).
+fn probe_bypass_script_fast(sysroot: str) -> (bool, bool) needs { std.sys.Fs } {
+    let base = if sysroot.is_empty() { "/" } else { sysroot }
+    let path = join_posix(base, "usr/local/bin/2pa-byps.sh")
+    let text = try {
+        prana.sysfs.read_trimmed(path)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => return (false, false),
+        prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => return (true, false),
+    }
+    let has_3e = false
+    let has_3d = false
+    for line in text.lines() {
+        let stripped = try {
+            let hash_idx = std.text.find(line, "#")?
+            line[0u64..hash_idx]
+        } catch {
+            NotFound {} => line,
+        }
+        if std.text.contains(stripped, "0x3e") || std.text.contains(stripped, "0x3E") {
+            has_3e = true
+        }
+        if std.text.contains(stripped, "0x3d") || std.text.contains(stripped, "0x3D") {
+            has_3d = true
+        }
+    }
+    (true, has_3e && has_3d)
+}
+
 /// Probes available Lenovo Dolby speaker assets, active PipeWire drop-in mode,
-/// WirePlumber no-suspend rule, and quad-amp script readiness (read-only).
+/// dedicated restart-free filter unit presence, WirePlumber no-suspend rule,
+/// and quad-amp script readiness (read-only, without touching UEFI efivars).
 pub fn probe_status(req: AudioStatusReq) -> AudioStatusReport needs { std.sys.Fs } {
     let resolved_assets = try {
         resolve_assets_dir(req.assets_dir)?
@@ -255,9 +351,11 @@ pub fn probe_status(req: AudioStatusReq) -> AudioStatusReport needs { std.sys.Fs
     }
 
     let active_mode = detect_active_mode(pipewire_dir)
+    let filter_unit = detect_filter_unit(req.config_dir)
+    let restart_free = filter_unit.is_some()
     let no_suspend_installed = path_exists_quiet(join_posix(wireplumber_dir, NO_SUSPEND_CONF))
-    let hw_audio = prana.hw.audio.probe_at(req.sysroot)
-    let quad_amp_ready = hw_audio.bypass_script_present && hw_audio.bypass_script_quad_amp
+    let (bypass_present, bypass_quad_amp) = probe_bypass_script_fast(req.sysroot)
+    let quad_amp_ready = bypass_present && bypass_quad_amp
 
     AudioStatusReport {
         active_mode,
@@ -265,6 +363,8 @@ pub fn probe_status(req: AudioStatusReq) -> AudioStatusReport needs { std.sys.Fs
         assets_dir: resolved_assets,
         pipewire_dir,
         wireplumber_dir,
+        filter_unit,
+        restart_free,
         no_suspend_installed,
         quad_amp_ready,
         ready: !available_modes.is_empty(),
@@ -334,13 +434,21 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
     let no_suspend_link = join_posix(wireplumber_dir, NO_SUSPEND_CONF)
 
     let previous = detect_active_mode(pipewire_dir)
+    let filter_unit = detect_filter_unit(req.config_dir)
+    let restart_free = filter_unit.is_some()
+    let restart_target = match filter_unit {
+        .Some(u) => u.clone(),
+        .None => FULL_STACK_RESTART_TARGET,
+    }
     let prev_symlink_target = read_link_opt(symlink_path)
     let prev_other_target = read_link_opt(other_link)
     let prev_no_suspend_target = read_link_opt(no_suspend_link)
 
     if req.dry_run {
         let note = if req.no_restart {
-            "dry run: would link '${spec.name}' (PipeWire restart skipped via --no-restart)"
+            "dry run: would link '${spec.name}' (reload skipped via --no-restart)"
+        } else if restart_free {
+            "dry run: would link '${spec.name}' and restart dedicated filter unit '$restart_target' (restart-free)"
         } else {
             "dry run: would link '${spec.name}' and restart PipeWire/WirePlumber"
         }
@@ -351,6 +459,8 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
             symlink_path,
             target_path: target_conf,
             no_suspend_linked: has_no_suspend,
+            restart_target,
+            restart_free,
             restarted: false,
             dry_run: true,
             verified: false,
@@ -410,7 +520,10 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
     let restarted = false
     if !req.no_restart {
         try {
-            AudioHost.restart_audio()?
+            match filter_unit {
+                .Some(unit) => AudioHost.restart_unit(unit)?,
+                .None => AudioHost.restart_audio()?,
+            }
         } catch {
             e => {
                 // Roll back symlinks so a failed reload never leaves disk claiming a mode PipeWire did not load.
@@ -426,9 +539,13 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
     }
 
     let note = if restarted {
-        "switched to '${spec.name}' and restarted PipeWire/WirePlumber"
+        if restart_free {
+            "switched to '${spec.name}' and restarted '$restart_target' (restart-free)"
+        } else {
+            "switched to '${spec.name}' and restarted PipeWire/WirePlumber"
+        }
     } else {
-        "switched to '${spec.name}' (PipeWire restart skipped via --no-restart)"
+        "switched to '${spec.name}' (reload skipped via --no-restart)"
     }
 
     AudioSetReport {
@@ -438,6 +555,8 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
         symlink_path,
         target_path: target_conf,
         no_suspend_linked: has_no_suspend,
+        restart_target,
+        restart_free,
         restarted,
         dry_run: false,
         verified: true,
