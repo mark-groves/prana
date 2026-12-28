@@ -61,6 +61,10 @@ pub struct DoctorReport {
     audio: prana.hw.audio.AudioReport,
     sleep: prana.hw.sleep.SleepReport,
     efivars: prana.hw.efivars.EfivarsReport,
+    thermal: prana.hw.thermal.ThermalReport,
+    omarchy: prana.hw.omarchy.OmarchyReport,
+    edid: Vec<prana.hw.edid.ConnectorEdid>,
+    discovery: prana.hw.discovery.DiscoveryReport,
 }
 
 struct FindingSpec {
@@ -348,6 +352,18 @@ fn eval_power(
             title: "Battery power state",
             detail: "$state ($watts)",
         })
+    }
+
+    if power.bat0.charge_types is .Some(raw_ct) {
+        let ct = prana.hw.power.parse_charge_types(raw_ct)
+        if prana.hw.power.charge_types_warning(ct) is .Some(msg) {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "power",
+                title: "Battery Rapid Charge (Fast) active",
+                detail: "charge_types=$raw_ct",
+                hint: msg,
+            })
+        }
     }
 
     if power.ideapad_acpi.conservation_mode is .Some(cm) {
@@ -649,6 +665,30 @@ fn eval_sleep(
         })
     }
 
+    let sleep_hist_ok = match sleep.sleep_history {
+        .Some(h) if h.present && h.s2idle_count > 0u64 => {
+            let latest_txt = match h.latest_s0ix_pct { .Some(v) => "$v%", .None => "?" }
+            let avg_txt = match h.avg_s0ix_pct_x10 { .Some(v) => format_tenths_pct(v), .None => "?" }
+            let drain_txt = match h.latest_drain_w_mw { .Some(mw) => format_watts_uw(mw * 1000u64), .None => "n/a" }
+            if h.latest_s0ix_pct is .Some(lp) && lp < 50u64 {
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    category: "sleep",
+                    title: "Recent s2idle sleep had low S0ix residency",
+                    detail: "latest=$latest_txt, avg=$avg_txt across ${h.s2idle_count} s2idle sleeps (drain=$drain_txt)",
+                    hint: "Inspect wakeup devices, dGPU D3cold, and NVIDIA S0ix settings",
+                })
+            } else {
+                push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                    category: "sleep",
+                    title: "Omarchy sleep history healthy",
+                    detail: "latest_s0ix=$latest_txt, avg=$avg_txt across ${h.s2idle_count} s2idle sleeps (drain=$drain_txt)",
+                })
+            }
+            true
+        }
+        _ => false,
+    }
+
     match sleep.low_power_idle_system_residency_us {
         .Some(res) => {
             if success_count > 0u64 && res == 0u64 {
@@ -664,7 +704,7 @@ fn eval_sleep(
                     title: "S0ix residency accumulating",
                     detail: "low_power_idle_system_residency_us=$res us",
                 })
-            } else {
+            } else if !sleep_hist_ok {
                 push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
                     category: "sleep",
                     title: "S0ix residency idle (no suspends yet)",
@@ -781,6 +821,93 @@ fn eval_efivars(
     }
 }
 
+fn eval_thermal(
+    thermal: prana.hw.thermal.ThermalReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    if thermal.coretemp.package_mc is .Some(pkg_mc) {
+        let pkg_c = pkg_mc / 1000i64
+        if pkg_mc >= 90000i64 {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "thermal",
+                title: "CPU package temperature elevated",
+                detail: "coretemp package=${pkg_c}C",
+                hint: "Check workload, fan RPM, and thermald/PL1 throttling",
+            })
+        } else {
+            push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                category: "thermal",
+                title: "CPU package temperature nominal",
+                detail: "coretemp package=${pkg_c}C",
+            })
+        }
+    }
+    if thermal.thermald_clamp.active_clamp {
+        let reasons = if thermal.thermald_clamp.reasons.is_empty() {
+            "msr_pl1_below_mmio"
+        } else {
+            std.text.join(thermal.thermald_clamp.reasons, ", ")
+        }
+        let eff_txt = match thermal.rapl.effective_pl1_uw {
+            .Some(uw) => format_watts_uw(uw),
+            .None => "?",
+        }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "thermal",
+            title: "Active thermal or power clamp detected",
+            detail: "effective_pl1=$eff_txt ($reasons)",
+            hint: "Read-only diagnostic; thermald and power-limits scripts manage PL1/TCC",
+        })
+    }
+    for gt in thermal.i915_gts {
+        if gt.any_throttling {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "thermal",
+                title: "i915 GT throttle flag active",
+                detail: "${gt.card}/${gt.gt} reported active throttle_reason_*",
+                hint: "Inspect 'prana doctor --json' thermal.i915_gts for exact reason flags",
+            })
+        }
+    }
+}
+
+fn eval_omarchy(
+    omarchy: prana.hw.omarchy.OmarchyReport,
+    mut findings: Vec<Finding>,
+    mut summary: DoctorSummary,
+) {
+    if omarchy.power_profiles.drift_detected {
+        let reasons = if omarchy.power_profiles.drift_reasons.is_empty() {
+            "live profile differs from Omarchy/PPD state"
+        } else {
+            std.text.join(omarchy.power_profiles.drift_reasons, "; ")
+        }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            category: "omarchy",
+            title: "Power profile drift vs power-profiles-daemon / Omarchy",
+            detail: reasons,
+            hint: "Avoid running conflicting auto-switchers (power-profiles-daemon vs 91-prana-auto-power.rules)",
+        })
+    }
+    if omarchy.tas2781_i2c_pm.present {
+        match omarchy.tas2781_i2c_pm.control {
+            .Some("on") => push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                category: "audio",
+                title: "TAS2781 I2C controller pinned on",
+                detail: "0000:00:15.2/power/control=on",
+            }),
+            .Some(other) => push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                category: "audio",
+                title: "TAS2781 I2C controller not pinned on",
+                detail: "0000:00:15.2/power/control=$other",
+                hint: "Runtime suspend on 0000:00:15.2 can wipe TAS2781 amp bypass state",
+            }),
+            .None => {}
+        }
+    }
+}
+
 /// Probes all hardware subsystems under `root` and evaluates health checks.
 pub fn probe_at(root: str) -> DoctorReport needs { std.sys.Fs } {
     let base = if root.is_empty() { "/" } else { root }
@@ -791,6 +918,10 @@ pub fn probe_at(root: str) -> DoctorReport needs { std.sys.Fs } {
     let audio = prana.hw.audio.probe_at(base)
     let sleep = prana.hw.sleep.probe_at(base)
     let efivars = prana.hw.efivars.probe_at(base)
+    let thermal = prana.hw.thermal.probe_at(base)
+    let omarchy = prana.hw.omarchy.probe_at(base)
+    let edid = prana.hw.edid.probe_connectors_at(base)
+    let discovery = prana.hw.discovery.probe_at(base)
 
     let findings: Vec<Finding> = []
     let summary = DoctorSummary { ok: 0, warn: 0, fail: 0, needs_root: 0 }
@@ -802,6 +933,8 @@ pub fn probe_at(root: str) -> DoctorReport needs { std.sys.Fs } {
     eval_gpu(gpu, power, mut findings, mut summary)
     eval_audio(audio, mut findings, mut summary)
     eval_sleep(sleep, mut findings, mut summary)
+    eval_thermal(thermal, mut findings, mut summary)
+    eval_omarchy(omarchy, mut findings, mut summary)
 
     DoctorReport {
         root: base.clone(),
@@ -814,6 +947,10 @@ pub fn probe_at(root: str) -> DoctorReport needs { std.sys.Fs } {
         audio,
         sleep,
         efivars,
+        thermal,
+        omarchy,
+        edid,
+        discovery,
     }
 }
 
@@ -864,6 +1001,12 @@ pub fn format_doctor_text(r: DoctorReport) -> str {
     out.push_str("  Sleep : mode=${opt_str_or(r.sleep.mem_sleep.active, "?")}, pmc_core=${r.sleep.pmc_core_status}, wakeup=[$wake_list]\n")
     let last_cap = opt_str_or(r.efivars.capsule_last, "none")
     out.push_str("  Efivar: status=${r.efivars.status}, cod=${r.efivars.file_capsule_delivery_supported}, fmp=${r.efivars.fmp_capsule_supported}, armed=${r.efivars.capsule_delivery_armed}, last=$last_cap\n")
+    let pkg_temp = match r.thermal.coretemp.package_mc { .Some(mc) => "${mc / 1000i64}C", .None => "n/a" }
+    let eff_pl1 = match r.thermal.rapl.effective_pl1_uw { .Some(uw) => format_watts_uw(uw), .None => "n/a" }
+    out.push_str("  Therm : pkg=$pkg_temp, eff_pl1=$eff_pl1, thermald_clamp=${r.thermal.thermald_clamp.active_clamp}, sentinels_filtered=${r.thermal.filtered_sentinels.len()}\n")
+    let ppd_txt = opt_str_or(r.omarchy.power_profiles.ppd_profile, "n/a")
+    let aspm_txt = opt_str_or(r.omarchy.pcie_aspm.active, "n/a")
+    out.push_str("  Omarch: ppd=$ppd_txt, drift=${r.omarchy.power_profiles.drift_detected}, aspm=$aspm_txt, edid_panels=${r.edid.len()}\n")
 
     out.push_str("\nSummary: ${r.summary.ok} ok, ${r.summary.warn} warn, ${r.summary.fail} fail, ${r.summary.needs_root} needs_root\n")
     if r.summary.needs_root > 0u64 {
