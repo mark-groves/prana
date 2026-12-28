@@ -876,3 +876,469 @@ test "stage_firmware reports needs_root for multi-payload FMP capsule with parti
         }
     }
 }
+
+fn expected_wrapped_capsule_bytes(fd_bytes: [u8]) -> Vec<u8> fails { prana.sysfs.SysfsError, prana.fw.capsule.CapsuleError } {
+    let guid = prana.hw.esrt.EfiGuid.parse(SYS_FW_GUID)?
+    prana.fw.capsule.wrap_capsule_header(guid, DEFAULT_CAPSULE_FLAGS, fd_bytes)?
+}
+
+layer StageCutSweepLayer(
+    os_ind_initial: Option<u64>,
+    fd_bytes: Vec<u8>,
+    expected_cap_bytes: Vec<u8>,
+    expected_cap_sha: str,
+): std.sim.CutSweepTarget needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    prana.fw.inspect.ArchiveExtractor,
+    EspHost,
+} {
+    fn setup() fails { std.sys.IoError } {
+        seed_stage_sysroot("/sys", "1", "80", os_ind_initial, "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", fd_bytes)?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let staged_ok = try {
+            let r = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            r.verdict == "staged" && r.staged && r.armed
+        } catch {
+            StageError.NeedsRoot { .. }
+            | StageError.CommandFailed { .. }
+            | StageError.InvalidState { .. }
+            | StageError.VerifyFailed { .. }
+            | StageError.Io { .. } => {
+                fail std.sys.io(std.sys.IoKind.Other { code: std.sim.CUT_ERRNO }, "stage_firmware")
+            }
+        }
+        if !staged_ok {
+            fail std.sys.io(std.sys.IoKind.Invalid, "stage_firmware")
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+        let cap_path = "/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"
+
+        let armed = false
+        let ind_touched = false
+        if std.sys.Fs.exists(ind_path)? {
+            let ind_raw = std.sys.Fs.read(ind_path)?
+            if ind_raw.len() == 12u64 {
+                let r = std.bytes.Reader.new(ind_raw.view_of())
+                let attr = r.u32_le() ?? 0u32
+                let val = r.u64_le() ?? 0u64
+                if attr != DEFAULT_EFI_VAR_ATTR {
+                    return false
+                }
+                if os_ind_initial is .Some(init_v) {
+                    if (val & init_v) != init_v {
+                        return false
+                    }
+                    ind_touched = val != init_v
+                } else {
+                    ind_touched = true
+                }
+                armed = (val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64
+            } else {
+                // Only possible on SimFs when creating OsIndications from scratch and cutting
+                // before the new 12-byte efivar flushes; never allowed if OsIndications existed
+                // before, and never allowed unless the final capsule is already durable & intact.
+                if os_ind_initial.is_some() {
+                    return false
+                }
+                ind_touched = true
+            }
+        }
+
+        let cap_exists = std.sys.Fs.exists(cap_path)?
+        if cap_exists {
+            // Whenever the final capsule path exists (whether armed yet or cut between sync_dir and arm),
+            // it must be 100% intact with matching length, bytes, hash, and valid EFI_CAPSULE_HEADER.
+            let got = std.sys.Fs.read(cap_path)?
+            if got.len() != expected_cap_bytes.len() || got != expected_cap_bytes {
+                return false
+            }
+            if fnv_hex_64(got.view_of()) != expected_cap_sha {
+                return false
+            }
+            let parsed_ok = try {
+                let c = prana.fw.capsule.parse_uefi_capsule(got.view_of())?
+                c.capsule_guid == SYS_FW_GUID && c.capsule_image_size.to_u64() == expected_cap_bytes.len()
+            } catch {
+                prana.fw.capsule.CapsuleError.Truncated { .. }
+                | prana.fw.capsule.CapsuleError.InvalidHeader { .. }
+                | prana.fw.capsule.CapsuleError.InvalidFmp { .. } => false,
+            }
+            if !parsed_ok {
+                return false
+            }
+        }
+
+        // Core fail-closed invariant: OsIndications must never be armed (or even touched)
+        // unless the final prana-<guid>.cap already exists durably intact with matching hash.
+        (!armed && !ind_touched) || cap_exists
+    }
+}
+
+test "stage_firmware survives exhaustive power-loss cut sweep across every barrier (existing OsIndications)" {
+    let fd_bytes = make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?
+    let expected_cap = expected_wrapped_capsule_bytes(fd_bytes.view_of())?
+    let expected_sha = fnv_hex_64(expected_cap.view_of())
+
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+        StageCutSweepLayer(.Some(0x01u64), fd_bytes, expected_cap, expected_sha),
+    } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline_ok
+        assert sweep.passed
+        assert sweep.edges >= 6u64
+        assert sweep.checks > 0u64
+    }
+}
+
+test "stage_firmware survives exhaustive power-loss cut sweep when creating OsIndications from scratch" {
+    let fd_bytes = make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?
+    let expected_cap = expected_wrapped_capsule_bytes(fd_bytes.view_of())?
+    let expected_sha = fnv_hex_64(expected_cap.view_of())
+
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+        StageCutSweepLayer(.None, fd_bytes, expected_cap, expected_sha),
+    } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline_ok
+        assert sweep.passed
+        assert sweep.edges >= 6u64
+        assert sweep.checks > 0u64
+    }
+}
+
+fn dir_has_no_prana_artifacts(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        return true
+    }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if is_prana_capsule_artifact(e.name) {
+            return false
+        }
+    }
+    true
+}
+
+test "stage_firmware handles SimFsFaults eio_at across every write and sync op with clean rollback" {
+    let fd_bytes = make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_dir = "/esp/EFI/UpdateCapsule"
+    let cap_path = "$cap_dir/prana-$SYS_FW_GUID.cap"
+
+    // seed_stage_sysroot + firmware fixture perform 19 SimOp.Write ops before stage_firmware runs;
+    // SimDisk op counters persist across Disk.faults(), so sweeping 19..=28 hits every write/sync
+    // inside stage_firmware (temp write_all, temp sync, dir sync_dir_os, OsIndications write_all).
+    let faulted_count: u64 = 0u64
+    let succeeded_once = false
+    let k: u64 = 19u64
+    while k <= 28u64 {
+        provide {
+            std.sim.SimDisk(),
+            std.sys.SimFs,
+            MockStageTransport,
+            MockExtractor,
+            MockEspHost(906313728u64, false, true),
+        } {
+            seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+            std.sys.Fs.make_dir_all("/dl")?
+            std.sys.Fs.make_dir_all("/esp")?
+            std.sys.Fs.write("/dl/WinNKCN35WW.fd", fd_bytes)?
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0u64 })
+            let ok = try {
+                let r = stage_firmware(StageRequest {
+                    path: "/dl/WinNKCN35WW.fd",
+                    sysroot: "/sys",
+                    esp_dir: "/esp",
+                    apply: true,
+                })?
+                r.verdict == "staged" && r.staged && r.armed
+            } catch {
+                StageError.Io { .. } | StageError.VerifyFailed { .. } => false,
+                other => fail other,
+            }
+
+            // Clear faults to inspect post-failure/post-success disk state cleanly.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            if !ok {
+                faulted_count += 1u64
+                assert !std.sys.Fs.exists(cap_path)?
+                assert dir_has_no_prana_artifacts(cap_dir)?
+                let ind_raw = std.sys.Fs.read(ind_path)?
+                let r = std.bytes.Reader.new(ind_raw.view_of())
+                assert r.u32_le() == .Some(0x07u32)
+                assert r.u64_le() == .Some(0x01u64)
+            } else {
+                succeeded_once = true
+                assert std.sys.Fs.exists(cap_path)?
+            }
+        }
+        k += 1u64
+    }
+    assert faulted_count >= 3u64
+    assert succeeded_once
+}
+
+test "stage_firmware handles SimFsFaults short_write_at and ENOSPC space exhaustion cleanly" {
+    let fd_bytes = make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_dir = "/esp/EFI/UpdateCapsule"
+    let cap_path = "$cap_dir/prana-$SYS_FW_GUID.cap"
+
+    // 1. short_write_at: 1 faults the temporary capsule write on the ESP -> temp file removed,
+    //    no final capsule created, OsIndications untouched.
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", fd_bytes)?
+
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, short_write_at: 1u64 })
+        let failed = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            false
+        } catch {
+            StageError.Io { .. } => true,
+            other => fail other,
+        }
+        assert failed
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        assert !std.sys.Fs.exists(cap_path)?
+        assert dir_has_no_prana_artifacts(cap_dir)?
+        let ind_raw = std.sys.Fs.read(ind_path)?
+        let r = std.bytes.Reader.new(ind_raw.view_of())
+        assert r.u32_le() == .Some(0x07u32)
+        assert r.u64_le() == .Some(0x01u64)
+    }
+
+    // 2. short_write_at: 2 faults the OsIndications write after capsule rename -> linear
+    //    StagedCapsule rollback removes the renamed final capsule from EFI/UpdateCapsule.
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", fd_bytes)?
+
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, short_write_at: 2u64 })
+        let failed = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            false
+        } catch {
+            StageError.Io { .. } => true,
+            other => fail other,
+        }
+        assert failed
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        assert !std.sys.Fs.exists(cap_path)?
+        assert dir_has_no_prana_artifacts(cap_dir)?
+    }
+
+    // 3. SimFsFaults.space (ENOSPC) exhausts space during temp capsule write -> clean rollback,
+    //    no leftover temp or final capsule, OsIndications untouched.
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", fd_bytes)?
+
+        // Cap total SimFs storage below existing files + wrapped capsule size so write_all hits ENOSPC.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 100u64 })
+        let failed = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            false
+        } catch {
+            StageError.Io { .. } => true,
+            other => fail other,
+        }
+        assert failed
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        assert !std.sys.Fs.exists(cap_path)?
+        assert dir_has_no_prana_artifacts(cap_dir)?
+        let ind_raw = std.sys.Fs.read(ind_path)?
+        let r = std.bytes.Reader.new(ind_raw.view_of())
+        assert r.u32_le() == .Some(0x07u32)
+        assert r.u64_le() == .Some(0x01u64)
+    }
+}
+
+test "verify_and_mint_stage_permit refuses to mint when any required hard gate is missing" {
+    let full_checks: Vec<prana.fw.inspect.PreflightCheck> = [
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "model", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esp_mount", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esrt_match", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "version", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esrt_version", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "capsule_on_disk", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "ac_power", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "battery", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esp_space", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "os_indications", detail: "ok", hint: "" },
+    ]
+    let minted = verify_and_mint_stage_permit(
+        full_checks,
+        PermitCandidate {
+            esp_dir: "/esp",
+            fw_class: .Some(SYS_FW_GUID),
+            target_path: .Some("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"),
+            capsule_bytes: [1u8, 2u8, 3u8],
+            has_capsule_bytes: true,
+            ind_path: "/sys/sys/firmware/efi/efivars/OsIndications",
+            os_ind_existed: true,
+            os_ind_attr: .Some(DEFAULT_EFI_VAR_ATTR),
+            os_ind_after: .Some(0x05u64),
+            is_insyde_fd: true,
+        },
+    )
+    match move minted {
+        .Some(p) => StagePermit.discard(move p),
+        .None => assert false,
+    }
+
+    // Omitting any single hard gate (e.g., esp_mount, ac_power, esrt_version) must refuse to mint.
+    let drop_idx: u64 = 0u64
+    while drop_idx < full_checks.len() {
+        let partial: Vec<prana.fw.inspect.PreflightCheck> = []
+        let j: u64 = 0u64
+        while j < full_checks.len() {
+            if j != drop_idx {
+                partial.push(full_checks[j].clone())
+            }
+            j += 1u64
+        }
+        let refused = verify_and_mint_stage_permit(
+            partial,
+            PermitCandidate {
+                esp_dir: "/esp",
+                fw_class: .Some(SYS_FW_GUID),
+                target_path: .Some("/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"),
+                capsule_bytes: [1u8, 2u8, 3u8],
+                has_capsule_bytes: true,
+                ind_path: "/sys/sys/firmware/efi/efivars/OsIndications",
+                os_ind_existed: true,
+                os_ind_attr: .Some(DEFAULT_EFI_VAR_ATTR),
+                os_ind_after: .Some(0x05u64),
+                is_insyde_fd: true,
+            },
+        )
+        match move refused {
+            .Some(p) => {
+                StagePermit.discard(move p)
+                assert false
+            }
+            .None => {}
+        }
+        drop_idx += 1u64
+    }
+}
+
+shareable service EsrtReadCounter {
+    fn bump();
+    fn count() -> u64;
+}
+
+layer EsrtReadCounterLayer: EsrtReadCounter {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn bump() {
+        std.sync.Shared.with_mutex<u64, ()>(n, |mut c: u64| {
+            c += 1u64
+        })
+    }
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(n, |mut c: u64| {
+            c
+        })
+    }
+}
+
+layer CountingEsrtFs: std.sys.Fs needs { std.sys.Fs, EsrtReadCounter } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with("/esrt/fw_resource_count") {
+            EsrtReadCounter.bump()
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "stage_firmware reuses loaded ESRT snapshot instead of re-probing ESRT sysfs" {
+    provide {
+        std.sys.MemFs,
+        EsrtReadCounterLayer,
+        CountingEsrtFs,
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let dry = stage_firmware(StageRequest {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: false,
+        })?
+        assert dry.verdict == "dry_run_ready"
+        assert EsrtReadCounter.count() == 1u64
+    }
+}

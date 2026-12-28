@@ -43,10 +43,11 @@ pub struct PreflightCheck {
     hint: str,
 }
 
-/// Loaded firmware image paired with its read-only inspection report.
+/// Loaded firmware image paired with its read-only inspection report and live ESRT snapshot.
 pub struct LoadedFirmware {
     report: InspectReport,
     payload_bytes: Vec<u8>,
+    esrt: prana.hw.esrt.EsrtReport,
 }
 /// Unified read-only inspection report for `.exe` (7z-SFX), `.cab`, `.fd`, or `.cap` firmware files.
 @derive(std.Eq, std.Show, std.Json)
@@ -120,46 +121,122 @@ fn format_bsdtar_failure(out: std.sys.Output) -> ArchiveError {
     }
 }
 
+/// Parsed mode kind, declared size, and member path from one line of `bsdtar -tvf <archive> --numeric-owner`.
+@derive(std.Eq, std.Show)
+pub struct BsdtarTvEntry {
+    mode_kind: u8,
+    size: u64,
+    name: str,
+}
+
+fn strip_trailing_cr(line: str) -> str {
+    let end = line.len()
+    while end > 0u64 && line.byte(end - 1u64) == 13u8 {
+        end -= 1u64
+    }
+    if end == line.len() { line.clone() } else { line[0u64..end].clone() }
+}
+
+/// Parses mode kind byte, declared regular-file size, and exact member path from one line of
+/// `bsdtar -tvf <archive> --numeric-owner` (preserving spaces inside member filenames).
+pub fn parse_bsdtar_tv_line(line: str) -> BsdtarTvEntry fails { ArchiveError } {
+    let raw = strip_trailing_cr(line)
+    let len = raw.len()
+    let i: u64 = 0u64
+    while i < len && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i >= len {
+        fail ArchiveError.ExtractFailed { detail: "empty bsdtar -tvf entry" }
+    }
+
+    // Read mode, nlink, uid, gid (4 tokens).
+    let head_tokens: Vec<str> = []
+    while head_tokens.len() < 4u64 && i < len {
+        while i < len && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < len && raw.byte(i) != 32u8 && raw.byte(i) != 9u8 {
+            i += 1u64
+        }
+        if i > start {
+            head_tokens.push(raw[start..i].clone())
+        }
+    }
+    if head_tokens.len() < 4u64 || head_tokens[0].is_empty() {
+        fail ArchiveError.ExtractFailed {
+            detail: "malformed bsdtar -tvf entry '$raw'",
+        }
+    }
+    let mode_kind = head_tokens[0].byte(0u64)
+    let is_dev = mode_kind == 98u8 || mode_kind == 99u8
+
+    // Read size token (or major, minor for block/char devices), then Month, Day, Time/Year.
+    let meta_needed: u64 = if is_dev { 5u64 } else { 4u64 }
+    let meta_tokens: Vec<str> = []
+    while meta_tokens.len() < meta_needed && i < len {
+        while i < len && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < len && raw.byte(i) != 32u8 && raw.byte(i) != 9u8 {
+            i += 1u64
+        }
+        if i > start {
+            meta_tokens.push(raw[start..i].clone())
+        }
+    }
+    if meta_tokens.len() < meta_needed {
+        fail ArchiveError.ExtractFailed {
+            detail: "malformed bsdtar -tvf entry '$raw'",
+        }
+    }
+
+    // bsdtar prints a single space separator between the date/time field and the member path.
+    if i >= len || (raw.byte(i) != 32u8 && raw.byte(i) != 9u8) {
+        fail ArchiveError.ExtractFailed {
+            detail: "missing member path in bsdtar -tvf entry '$raw'",
+        }
+    }
+    let name_start = i + 1u64
+    if name_start >= len {
+        fail ArchiveError.ExtractFailed {
+            detail: "empty member path in bsdtar -tvf entry '$raw'",
+        }
+    }
+    let name = raw[name_start..len].clone()
+
+    let size: u64 = if mode_kind == 45u8 {
+        try {
+            std.num.parse_u64(meta_tokens[0])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                fail ArchiveError.ExtractFailed {
+                    detail: "invalid file size '${meta_tokens[0]}' in bsdtar -tvf entry '$raw'",
+                }
+            }
+        }
+    } else {
+        0u64
+    }
+
+    BsdtarTvEntry {
+        mode_kind,
+        size,
+        name,
+    }
+}
+
 /// Parses the entry mode kind byte (e.g. `'-'`/`45u8` for regular files) and declared byte size
 /// from one line of `bsdtar -tvf <archive> --numeric-owner`.
 pub fn parse_bsdtar_tv_entry(line: str) -> (u8, u64) fails { ArchiveError } {
-    let t = line.trim()
-    let tokens: Vec<str> = []
-    let i: u64 = 0
-    while i < t.len() {
-        while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) {
-            i += 1
-        }
-        let start = i
-        while i < t.len() && t.byte(i) != 32u8 && t.byte(i) != 9u8 {
-            i += 1
-        }
-        if i > start {
-            tokens.push(t[start..i].clone())
-        }
-    }
-    if tokens.len() < 5u64 {
-        fail ArchiveError.ExtractFailed {
-            detail: "malformed bsdtar -tvf entry '$t'",
-        }
-    }
-    let mode_kind = tokens[0].byte(0u64)
-    if mode_kind != 45u8 {
-        return (mode_kind, 0u64)
-    }
-    let size = try {
-        std.num.parse_u64(tokens[4])?
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => {
-            fail ArchiveError.ExtractFailed {
-                detail: "invalid file size '${tokens[4]}' in bsdtar -tvf entry '$t'",
-            }
-        }
-    }
-    (mode_kind, size)
+    let entry = parse_bsdtar_tv_line(line)?
+    (entry.mode_kind, entry.size)
 }
 
 /// Live `ArchiveExtractor` backed by already-installed host `bsdtar` (`libarchive`).
+/// Uses a single `-tvf --numeric-owner` inspection pass before `-xf` (2 forks instead of 3).
 pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs } {
     fn extract_archive_bytes(archive_bytes: [u8], kind: str) -> Vec<ExtractedMember> fails { ArchiveError } {
         let ext = match kind {
@@ -189,53 +266,15 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs 
         }
 
         let arc_path = "$tmp_dir/archive.$ext"
-        let owned_arc = Vec.with_capacity<u8>(archive_bytes.len())
-        let i: u64 = 0
-        while i < archive_bytes.len() {
-            owned_arc.push(archive_bytes[i])
-            i += 1
-        }
+        let owned_arc = std.slice.to_vec(archive_bytes)
         try {
             std.sys.Fs.write(arc_path, owned_arc)?
         } catch {
             e => fail ArchiveError.Io { detail: "write temp archive ${e.path}" },
         }
 
-        // First list members to reject path traversal and excessive entry counts.
-        let list_cmd = std.sys.command("bsdtar")
-        list_cmd.args = ["-tf", arc_path.clone()]
-        list_cmd.timeout_ns = BSDTAR_TIMEOUT_NS
-        let list_out = try {
-            std.sys.Process.run_status(list_cmd)?
-        } catch {
-            e => fail ArchiveError.ExtractFailed { detail: "spawn bsdtar failed on ${e.path}" },
-        }
-        match list_out.status {
-            .Code { code } if code == 0u8 && !list_out.timed_out => {}
-            _ => fail format_bsdtar_failure(list_out),
-        }
-        let listed_count: u64 = 0
-        let has_fw_member = false
-        let lines = list_out.stdout.lines()
-        for raw_line in lines {
-            let line = raw_line.trim()
-            if line.is_empty() {
-                continue
-            }
-            if !is_safe_archive_member_path(line) {
-                fail ArchiveError.ExtractFailed { detail: "unsafe archive member path '$line'" }
-            }
-            has_fw_member = has_fw_member || is_firmware_member(line)
-            listed_count += 1
-            if listed_count > MAX_ARCHIVE_MEMBERS {
-                fail ArchiveError.ExtractFailed { detail: "archive exceeds $MAX_ARCHIVE_MEMBERS members" }
-            }
-        }
-        if !has_fw_member {
-            return []
-        }
-
-        // Check declared member and total sizes before unpacking to /tmp.
+        // Single `-tvf --numeric-owner` pass: validates member paths, rejects symlinks/hardlinks/
+        // special nodes, bounds entry count and declared sizes, and checks for firmware members.
         let tv_cmd = std.sys.command("bsdtar")
         tv_cmd.args = ["-tvf", arc_path.clone(), "--numeric-owner"]
         tv_cmd.timeout_ns = BSDTAR_TIMEOUT_NS
@@ -248,30 +287,44 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs 
             .Code { code } if code == 0u8 && !tv_out.timed_out => {}
             _ => fail format_bsdtar_failure(tv_out),
         }
-        let tv_count: u64 = 0
-        let declared_total: u64 = 0
+        let listed_count: u64 = 0u64
+        let declared_total: u64 = 0u64
+        let has_fw_member = false
         let tv_lines = tv_out.stdout.lines()
         for raw_tv in tv_lines {
-            let tv_line = raw_tv.trim()
-            if tv_line.is_empty() {
+            if raw_tv.trim().is_empty() {
                 continue
             }
-            let (mode_kind, size) = parse_bsdtar_tv_entry(tv_line)?
-            tv_count += 1
-            if mode_kind == 45u8 {
-                if size > MAX_MEMBER_BYTES {
+            let entry = parse_bsdtar_tv_line(raw_tv)?
+            listed_count += 1u64
+            if listed_count > MAX_ARCHIVE_MEMBERS {
+                fail ArchiveError.ExtractFailed { detail: "archive exceeds $MAX_ARCHIVE_MEMBERS members" }
+            }
+            if entry.mode_kind == 108u8 {
+                fail ArchiveError.ExtractFailed { detail: "refusing symlink archive member '${entry.name}'" }
+            }
+            if entry.mode_kind == 104u8 {
+                fail ArchiveError.ExtractFailed { detail: "refusing hardlink archive member '${entry.name}'" }
+            }
+            if entry.mode_kind != 45u8 && entry.mode_kind != 100u8 {
+                fail ArchiveError.ExtractFailed { detail: "refusing non-regular archive member '${entry.name}'" }
+            }
+            if !is_safe_archive_member_path(entry.name) {
+                fail ArchiveError.ExtractFailed { detail: "unsafe archive member path '${entry.name}'" }
+            }
+            if entry.mode_kind == 45u8 {
+                has_fw_member = has_fw_member || is_firmware_member(entry.name)
+                if entry.size > MAX_MEMBER_BYTES {
                     fail ArchiveError.Io { detail: "archive member exceeds $MAX_MEMBER_BYTES bytes before extraction" }
                 }
-                if declared_total > MAX_ARCHIVE_TOTAL_BYTES - size {
+                if declared_total > MAX_ARCHIVE_TOTAL_BYTES - entry.size {
                     fail ArchiveError.Io { detail: "archive total size exceeds $MAX_ARCHIVE_TOTAL_BYTES bytes before extraction" }
                 }
-                declared_total += size
+                declared_total += entry.size
             }
         }
-        if tv_count != listed_count {
-            fail ArchiveError.ExtractFailed {
-                detail: "bsdtar entry count mismatch (-tf=$listed_count, -tvf=$tv_count)",
-            }
+        if !has_fw_member {
+            return []
         }
 
         try {
@@ -895,32 +948,43 @@ fn compute_verdict(checks: Vec<PreflightCheck>) -> str {
     }
 }
 
-/// Inspects a local firmware file (`.exe` 7z-SFX, `.cab`, `.fd`, or `.cap`) read-only
-/// against the system snapshot under `sysroot` and returns both the report and extracted payload bytes.
-pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
-    std.sys.Fs,
-    prana.fw.transport.Transport,
+fn close_read_map_quiet(move m: std.ReadMap) {
+    let _ = try {
+        std.ReadMap.close(move m)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+struct ParsedImage {
+    file_size: u64,
+    detected_format: str,
+    container_note: str,
+    sfx_7z: Option<prana.fw.insyde.Sfx7zInfo>,
+    uefi_capsule: Option<prana.fw.capsule.UefiCapsuleInfo>,
+    insyde_fd: Option<prana.fw.insyde.InsydeFdInfo>,
+    platform_ini: Option<prana.fw.insyde.PlatformIniSummary>,
+    payload_bytes: Vec<u8>,
+}
+
+fn parse_firmware_slice(
+    path: str,
+    bytes: [u8],
+    include_payload: bool,
+) -> ParsedImage needs {
     ArchiveExtractor,
 } fails {
     prana.sysfs.SysfsError,
-    prana.fw.transport.TransportError,
     ArchiveError,
 } {
-    let st = try {
-        std.sys.Fs.stat(path)?
-    } catch {
-        e => fail prana.sysfs.map_io_error(e),
-    }
-    if st.len > MAX_INPUT_BYTES {
+    let raw_len = bytes.len()
+    if raw_len > MAX_INPUT_BYTES {
         fail prana.sysfs.SysfsError.Malformed {
             path: path.clone(),
-            detail: "input file size ${st.len} exceeds $MAX_INPUT_BYTES byte limit",
+            detail: "input file size $raw_len exceeds $MAX_INPUT_BYTES byte limit",
         }
     }
-    let raw = prana.sysfs.read_bytes(path)?
-    let raw_len = raw.len()
-    let sha256 = prana.fw.transport.Transport.sha256_file(path)?
-    let root = if sysroot.is_empty() { "/" } else { sysroot }
 
     let detected_format = ""
     let container_note = ""
@@ -930,13 +994,12 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
     let platform_ini: Option<prana.fw.insyde.PlatformIniSummary> = .None
     let payload_bytes: Vec<u8> = []
 
-    let bytes = raw.view_of()
-    let is_cab = bytes.len() >= 4u64
+    let is_cab = raw_len >= 4u64
         && bytes[0u64] == 0x4du8
         && bytes[1u64] == 0x53u8
         && bytes[2u64] == 0x43u8
         && bytes[3u64] == 0x46u8
-    let is_mz = bytes.len() >= 2u64 && bytes[0u64] == 0x4du8 && bytes[1u64] == 0x5au8
+    let is_mz = raw_len >= 2u64 && bytes[0u64] == 0x4du8 && bytes[1u64] == 0x5au8
 
     if is_cab {
         let members = ArchiveExtractor.extract_archive_bytes(bytes, "cab")?
@@ -951,7 +1014,9 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
                 detected_format = "cab_uefi_capsule"
                 container_note = "CAB member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
                 uefi_capsule = .Some(parsed)
-                payload_bytes = move cap_m.bytes
+                if include_payload {
+                    payload_bytes = move cap_m.bytes
+                }
             }
             .None => match find_member_by_ext(members, ".fd") {
                 .Some(fd_m) => {
@@ -963,7 +1028,9 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
                     detected_format = "cab_insyde_fd"
                     container_note = "CAB member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
                     insyde_fd = .Some(parsed)
-                    payload_bytes = move fd_m.bytes
+                    if include_payload {
+                        payload_bytes = move fd_m.bytes
+                    }
                 }
                 .None => fail ArchiveError.ExtractFailed { detail: "CAB archive contains no .cap or .fd member" },
             },
@@ -971,7 +1038,7 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
     } else if is_mz {
         match prana.fw.insyde.detect_7z_sfx(bytes) {
             .Some(sfx) => {
-                let arc_slice = bytes[sfx.archive_offset..bytes.len()]
+                let arc_slice = bytes[sfx.archive_offset..raw_len]
                 let members = ArchiveExtractor.extract_archive_bytes(arc_slice, "7z")?
                 platform_ini = find_platform_ini(members)
                 sfx_7z = .Some(sfx)
@@ -985,7 +1052,9 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
                         detected_format = "sfx7z_uefi_capsule"
                         container_note = "7z-SFX member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
                         uefi_capsule = .Some(parsed)
-                        payload_bytes = move cap_m.bytes
+                        if include_payload {
+                            payload_bytes = move cap_m.bytes
+                        }
                     }
                     .None => match find_member_by_ext(members, ".fd") {
                         .Some(fd_m) => {
@@ -997,7 +1066,9 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
                             detected_format = "sfx7z_insyde_fd"
                             container_note = "7z-SFX member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
                             insyde_fd = .Some(parsed)
-                            payload_bytes = move fd_m.bytes
+                            if include_payload {
+                                payload_bytes = move fd_m.bytes
+                            }
                         }
                         .None => fail ArchiveError.ExtractFailed { detail: "7z-SFX archive contains no .cap or .fd member" },
                     },
@@ -1012,7 +1083,9 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
                 detected_format = "insyde_fd"
                 container_note = "Direct Insyde PE32+ SecureFlash image"
                 insyde_fd = .Some(parsed)
-                payload_bytes = move raw
+                if include_payload {
+                    payload_bytes = std.slice.to_vec(bytes)
+                }
             }
         }
     } else {
@@ -1024,8 +1097,82 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
         detected_format = "uefi_capsule"
         container_note = "Direct UEFI capsule file"
         uefi_capsule = .Some(parsed)
-        payload_bytes = move raw
+        if include_payload {
+            payload_bytes = std.slice.to_vec(bytes)
+        }
     }
+
+    ParsedImage {
+        file_size: raw_len,
+        detected_format,
+        container_note,
+        sfx_7z,
+        uefi_capsule,
+        insyde_fd,
+        platform_ini,
+        payload_bytes,
+    }
+}
+
+fn load_and_parse_image(
+    path: str,
+    include_payload: bool,
+) -> ParsedImage needs {
+    std.sys.Fs,
+    ArchiveExtractor,
+} fails {
+    prana.sysfs.SysfsError,
+    ArchiveError,
+} {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail prana.sysfs.map_io_error(e),
+    }
+    if st.kind == std.sys.FileKind.File && st.len > MAX_INPUT_BYTES {
+        fail prana.sysfs.SysfsError.Malformed {
+            path: path.clone(),
+            detail: "input file size ${st.len} exceeds $MAX_INPUT_BYTES byte limit",
+        }
+    }
+
+    // Zero-copy read-only mmap fast path for regular files, with clean fallback to read_bytes
+    // for non-regular files or filesystems that decline mmap (`IoKind.Invalid`).
+    if st.kind == std.sys.FileKind.File {
+        let mapped_res: Result<std.ReadMap, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match mapped_res {
+            .Ok(map) => {
+                defer close_read_map_quiet(move map)
+                return parse_firmware_slice(path, map.view_of(), include_payload)?
+            }
+            .Err(err) => {
+                if err.kind != std.sys.IoKind.Invalid {
+                    fail prana.sysfs.map_io_error(err)
+                }
+            }
+        }
+    }
+
+    let raw = prana.sysfs.read_bytes(path)?
+    parse_firmware_slice(path, raw.view_of(), include_payload)?
+}
+
+fn inspect_file_inner(path: str, sysroot: str, include_payload: bool) -> LoadedFirmware needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    ArchiveExtractor,
+} fails {
+    prana.sysfs.SysfsError,
+    prana.fw.transport.TransportError,
+    ArchiveError,
+} {
+    let img = load_and_parse_image(path, include_payload)?
+    let sha256 = prana.fw.transport.Transport.sha256_file(path)?
+    let root = if sysroot.is_empty() { "/" } else { sysroot }
 
     let dmi = prana.hw.dmi.probe_at(root)
     let esrt = prana.hw.esrt.probe_at(root)
@@ -1033,36 +1180,52 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
     let power = prana.hw.power.probe_at(root)
 
     let preflight: Vec<PreflightCheck> = []
-    eval_model_checks(dmi, insyde_fd, mut preflight)
-    if uefi_capsule is .Some(cap) {
+    eval_model_checks(dmi, img.insyde_fd, mut preflight)
+    if img.uefi_capsule is .Some(cap) {
         eval_capsule_checks(cap, esrt, mut preflight)
     }
-    if insyde_fd is .Some(fd) {
+    if img.insyde_fd is .Some(fd) {
         eval_insyde_checks(fd, dmi, esrt, mut preflight)
     }
-    eval_efivars_and_power(efivars, power, platform_ini, mut preflight)
+    eval_efivars_and_power(efivars, power, img.platform_ini, mut preflight)
     let verdict = compute_verdict(preflight)
 
     LoadedFirmware {
         report: InspectReport {
             path: path.clone(),
-            file_size: raw_len,
+            file_size: img.file_size,
             sha256,
-            detected_format,
-            container_note,
-            sfx_7z,
-            uefi_capsule,
-            insyde_fd,
-            platform_ini,
+            detected_format: img.detected_format,
+            container_note: img.container_note,
+            sfx_7z: img.sfx_7z,
+            uefi_capsule: img.uefi_capsule,
+            insyde_fd: img.insyde_fd,
+            platform_ini: img.platform_ini,
             preflight,
             verdict,
         },
-        payload_bytes,
+        payload_bytes: img.payload_bytes,
+        esrt,
     }
 }
 
 /// Inspects a local firmware file (`.exe` 7z-SFX, `.cab`, `.fd`, or `.cap`) read-only
-/// against the system snapshot under `sysroot`.
+/// against the system snapshot under `sysroot` and returns both the report, extracted payload bytes,
+/// and the live ESRT snapshot.
+pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    ArchiveExtractor,
+} fails {
+    prana.sysfs.SysfsError,
+    prana.fw.transport.TransportError,
+    ArchiveError,
+} {
+    inspect_file_inner(path, sysroot, true)?
+}
+
+/// Inspects a local firmware file (`.exe` 7z-SFX, `.cab`, `.fd`, or `.cap`) read-only
+/// against the system snapshot under `sysroot` without copying direct file payloads to heap.
 pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
     std.sys.Fs,
     prana.fw.transport.Transport,
@@ -1072,5 +1235,5 @@ pub fn inspect_file(path: str, sysroot: str) -> InspectReport needs {
     prana.fw.transport.TransportError,
     ArchiveError,
 } {
-    inspect_and_load_file(path, sysroot)?.report
+    inspect_file_inner(path, sysroot, false)?.report
 }
