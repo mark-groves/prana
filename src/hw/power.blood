@@ -1,5 +1,65 @@
 namespace prana.hw.power
 
+/// Parsed `BAT0/charge_types` active and available modes, with `Fast` rapid-charge warning flag.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChargeTypesInfo {
+    raw: str,
+    active: Option<str>,
+    available: Vec<str>,
+    fast_charge_active: bool,
+    rapid_charge_warning: bool,
+}
+
+/// Lightweight telemetry sample for `watch` fast ticks (skips `fan_mode`, `camera_power`, LEDs, USB-PD).
+@derive(std.Json, std.Eq, std.Show)
+pub struct WatchFastSample {
+    adp0_online: Option<bool>,
+    bat0_status: Option<str>,
+    bat0_capacity_pct: Option<u64>,
+    bat0_power_now_uw: Option<u64>,
+    conservation_mode: Option<bool>,
+    platform_profile: Option<str>,
+    cpu0_epp: Option<str>,
+    fan1_rpm: Option<u64>,
+    fan2_rpm: Option<u64>,
+    rapl_energy_uj: Option<u64>,
+    rapl_energy_status: str,
+    rapl_max_energy_range_uj: Option<u64>,
+}
+
+/// Parses a `BAT0/charge_types` string such as `"Fast Standard [Long_Life]"`.
+pub fn parse_charge_types(raw: str) -> ChargeTypesInfo {
+    let trimmed = raw.trim()
+    let available: Vec<str> = Vec.new()
+    let active: Option<str> = Option.None
+    for tok in std.text.split_whitespace(trimmed) {
+        if tok.starts_with("[") && std.text.ends_with(tok, "]") && tok.len() >= 2u64 {
+            let mode = tok[1u64..(tok.len() - 1u64)].clone()
+            active = Option.Some(mode.clone())
+            available.push(mode)
+        } else {
+            available.push(tok.clone())
+        }
+    }
+    let fast_charge_active = (active == Option.Some("Fast"))
+    ChargeTypesInfo {
+        raw: trimmed,
+        active,
+        available,
+        fast_charge_active,
+        rapid_charge_warning: fast_charge_active,
+    }
+}
+
+/// Returns a warning message when `Fast` (rapid charge) is active on the battery.
+pub fn charge_types_warning(info: ChargeTypesInfo) -> Option<str> {
+    if info.fast_charge_active {
+        Option.Some("Fast rapid-charge mode is active; prefer Long_Life or Standard for daily battery longevity")
+    } else {
+        Option.None
+    }
+}
+
 /// AC mains adapter (`ADP0`) power supply state.
 @derive(std.Copy, std.Json, std.Eq, std.Show)
 pub struct AdapterInfo {
@@ -132,6 +192,32 @@ fn opt_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
     }
 }
 
+fn opt_i64(path: str) -> Option<i64> needs { std.sys.Fs } {
+    try {
+        Option.Some(prana.sysfs.read_i64(path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+}
+
+fn abs_i64_to_u64(v: i64) -> u64 {
+    if v < 0i64 {
+        ((0i64 - (v + 1i64)).to_u64()) + 1u64
+    } else {
+        v.to_u64()
+    }
+}
+
+fn opt_u64_abs(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match opt_i64(path) {
+        Option.Some(v) => Option.Some(abs_i64_to_u64(v)),
+        Option.None => Option.None,
+    }
+}
+
 fn opt_bool_01(path: str) -> Option<bool> needs { std.sys.Fs } {
     try {
         Option.Some(prana.sysfs.read_bool_01(path)?)
@@ -214,10 +300,10 @@ fn mul_div_u64(a: u64, b: u64, denom: u64) -> Option<u64> {
     Option.Some(q)
 }
 
-fn power_from_vi(voltage_uv: Option<u64>, current_ua: Option<u64>) -> Option<u64> {
+fn power_from_vi(voltage_uv: Option<u64>, current_ua: Option<i64>) -> Option<u64> {
     match voltage_uv {
         Option.Some(v) => match current_ua {
-            Option.Some(c) => mul_div_u64(v, c, 1000000u64),
+            Option.Some(c) => mul_div_u64(v, abs_i64_to_u64(c), 1000000u64),
             Option.None => Option.None,
         },
         Option.None => Option.None,
@@ -260,19 +346,36 @@ fn list_sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 fn probe_adp0(root: str) -> AdapterInfo needs { std.sys.Fs } {
-    let p = std.path.join(root, "sys/class/power_supply/ADP0/online")
+    let preferred = std.path.join(root, "sys/class/power_supply/ADP0")
+    let dir = if path_exists(preferred) {
+        preferred
+    } else {
+        match prana.hw.discovery.find_mains_supply_at(root) {
+            Option.Some(name) => std.path.join(std.path.join(root, "sys/class/power_supply"), name),
+            Option.None => preferred,
+        }
+    }
+    let p = std.path.join(dir, "online")
     AdapterInfo { online: opt_bool_01(p) }
 }
 
 fn probe_bat0(root: str) -> BatteryInfo needs { std.sys.Fs } {
-    let dir = std.path.join(root, "sys/class/power_supply/BAT0")
+    let preferred = std.path.join(root, "sys/class/power_supply/BAT0")
+    let dir = if path_exists(preferred) {
+        preferred
+    } else {
+        match prana.hw.discovery.find_battery_supply_at(root) {
+            Option.Some(name) => std.path.join(std.path.join(root, "sys/class/power_supply"), name),
+            Option.None => preferred,
+        }
+    }
     let present = opt_bool_01(std.path.join(dir, "present"))
     let status = opt_trimmed(std.path.join(dir, "status"))
     let capacity_pct = opt_u64(std.path.join(dir, "capacity"))
     let voltage_now_uv = opt_u64(std.path.join(dir, "voltage_now"))
-    let power_now_uw = match opt_u64(std.path.join(dir, "power_now")) {
+    let power_now_uw = match opt_u64_abs(std.path.join(dir, "power_now")) {
         Option.Some(p) => Option.Some(p),
-        Option.None => power_from_vi(voltage_now_uv, opt_u64(std.path.join(dir, "current_now"))),
+        Option.None => power_from_vi(voltage_now_uv, opt_i64(std.path.join(dir, "current_now"))),
     }
     let energy_now_uwh = opt_u64(std.path.join(dir, "energy_now"))
     let energy_full_uwh = opt_u64(std.path.join(dir, "energy_full"))
@@ -315,7 +418,11 @@ fn probe_usb_pd(root: str) -> Vec<UsbPdPort> needs { std.sys.Fs } {
             continue
         }
         let dir = std.path.join(ps_dir, name)
-        let current_now_ua = opt_u64(std.path.join(dir, "current_now"))
+        let current_now_i64 = opt_i64(std.path.join(dir, "current_now"))
+        let current_now_ua: Option<u64> = match current_now_i64 {
+            Option.Some(c) => Option.Some(abs_i64_to_u64(c)),
+            Option.None => Option.None,
+        }
         let voltage_now_uv = opt_u64(std.path.join(dir, "voltage_now"))
         ports.push(UsbPdPort {
             name: name.clone(),
@@ -324,7 +431,7 @@ fn probe_usb_pd(root: str) -> Vec<UsbPdPort> needs { std.sys.Fs } {
             usb_type: opt_trimmed(std.path.join(dir, "usb_type")),
             current_now_ua,
             voltage_now_uv,
-            power_now_uw: power_from_vi(voltage_now_uv, current_now_ua),
+            power_now_uw: power_from_vi(voltage_now_uv, current_now_i64),
         })
     }
     ports
@@ -363,7 +470,15 @@ fn probe_rapl(root: str) -> Vec<RaplDomain> needs { std.sys.Fs } {
 }
 
 fn probe_ideapad_acpi(root: str) -> IdeapadAcpiInfo needs { std.sys.Fs } {
-    let dir = std.path.join(root, "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00")
+    let preferred = std.path.join(root, "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00")
+    let dir = if path_exists(preferred) {
+        preferred
+    } else {
+        match prana.hw.discovery.find_ideapad_device_at(root) {
+            Option.Some(rel) => std.path.join(root, rel),
+            Option.None => preferred,
+        }
+    }
     let present = path_exists(dir)
     IdeapadAcpiInfo {
         present,
@@ -443,6 +558,84 @@ fn probe_cpu_epp(root: str) -> CpuEppInfo needs { std.sys.Fs } {
         epp_raw,
         epp_numeric,
         epp_choices: read_words(std.path.join(dir, "energy_performance_available_preferences")),
+    }
+}
+
+/// Finds the `yogafan` hwmon entry name (e.g. `"hwmon6"`) once so `watch` can cache it.
+pub fn find_yogafan_hwmon_at(root: str) -> Option<str> needs { std.sys.Fs } {
+    let hwmon_dir = std.path.join(root, "sys/class/hwmon")
+    let names = list_sorted_names(hwmon_dir)
+    for entry in names {
+        if !entry.starts_with("hwmon") {
+            continue
+        }
+        let dir = std.path.join(hwmon_dir, entry)
+        match opt_trimmed(std.path.join(dir, "name")) {
+            Option.Some(sensor_name) => {
+                if sensor_name == "yogafan" {
+                    return Option.Some(entry.clone())
+                }
+            }
+            Option.None => {}
+        }
+    }
+    Option.None
+}
+
+/// Reads `intel-rapl:0/max_energy_range_uj` once so `watch` can cache it.
+pub fn read_rapl_max_energy_at(root: str) -> Option<u64> needs { std.sys.Fs } {
+    opt_u64(std.path.join(root, "sys/class/powercap/intel-rapl:0/max_energy_range_uj"))
+}
+
+/// Lightweight read-only probe for `watch` fast ticks.
+/// Reads ONLY `ADP0/online`, `BAT0/{status,capacity,power_now}`, `conservation_mode`,
+/// `platform_profile`, `cpu0/epp`, cached `yogafan` `fan{1,2}_input`, and `intel-rapl:0/energy_uj`.
+/// Intentionally skips `fan_mode`, `camera_power`, LEDs, USB-PD, and hwmon/powercap scans.
+pub fn probe_watch_fast_at(
+    root: str,
+    cached_yogafan_hwmon: Option<str>,
+    cached_rapl_max: Option<u64>,
+) -> WatchFastSample needs { std.sys.Fs } {
+    let adp0_online = opt_bool_01(std.path.join(root, "sys/class/power_supply/ADP0/online"))
+    let bat_dir = std.path.join(root, "sys/class/power_supply/BAT0")
+    let bat0_status = opt_trimmed(std.path.join(bat_dir, "status"))
+    let bat0_capacity_pct = opt_u64(std.path.join(bat_dir, "capacity"))
+    let bat0_power_now_uw = opt_u64_abs(std.path.join(bat_dir, "power_now"))
+    let conservation_mode = opt_bool_01(std.path.join(root, "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode"))
+    let platform_profile = opt_trimmed(std.path.join(root, "sys/firmware/acpi/platform_profile"))
+    let cpu0_epp = opt_trimmed(std.path.join(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
+    let fan1_rpm: Option<u64> = Option.None
+    let fan2_rpm: Option<u64> = Option.None
+    match cached_yogafan_hwmon {
+        Option.Some(hwmon) => {
+            if !hwmon.is_empty() {
+                let fan_dir = if std.text.contains(hwmon, "/") {
+                    hwmon
+                } else {
+                    std.path.join(std.path.join(root, "sys/class/hwmon"), hwmon)
+                }
+                fan1_rpm = opt_u64(std.path.join(fan_dir, "fan1_input"))
+                fan2_rpm = opt_u64(std.path.join(fan_dir, "fan2_input"))
+            }
+        }
+        Option.None => {}
+    }
+    let (rapl_energy_uj, rapl_energy_status) = read_u64_with_status(
+        std.path.join(root, "sys/class/powercap/intel-rapl:0/energy_uj")
+    )
+    WatchFastSample {
+        adp0_online,
+        bat0_status,
+        bat0_capacity_pct,
+        bat0_power_now_uw,
+        conservation_mode,
+        platform_profile,
+        cpu0_epp,
+        fan1_rpm,
+        fan2_rpm,
+        rapl_energy_uj,
+        rapl_energy_status,
+        rapl_max_energy_range_uj: cached_rapl_max,
     }
 }
 
