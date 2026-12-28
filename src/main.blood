@@ -1176,7 +1176,120 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
     }
 }
 
-fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
+@derive(std.Eq, std.Show, std.Json)
+struct TraceRecordReport {
+    schema_version: u64,
+    ok: bool,
+    file: str,
+    model: str,
+    event_count: u64,
+    bytes_written: u64,
+    summary: prana.doctor.DoctorSummary,
+}
+
+fn format_tables_text(r: prana.hw.tables.TablesReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prana tables\n")
+    out.push_str("Status: ${r.status} | smbios=${r.smbios_status}, fadt=${r.fadt_status}, bgrt=${r.bgrt_status}\n")
+    if r.smbios is .Some(s) {
+        out.push_str("SMBIOS: bios=${s.bios_vendor} ${s.bios_version} (${s.bios_date}), system=${s.sys_manufacturer} ${s.sys_product}, mem_slots=${s.memory_slots.len()}\n")
+    }
+    if r.fadt is .Some(f) {
+        out.push_str("FADT  : oem=${f.oem_id}, pm_profile=${f.preferred_pm_profile}, low_power_s0_idle=${f.low_power_s0_idle_capable}\n")
+    }
+    if r.bgrt is .Some(b) {
+        out.push_str("BGRT  : version=${b.version}, status=${b.status}, offset=(${b.image_offset_x}, ${b.image_offset_y})\n")
+    }
+    if r.needs_root_count > 0u64 {
+        out.push_str("Hint: Run 'sudo prana tables' to inspect root-only SMBIOS/ACPI table files.\n")
+    }
+    out.into_str_lossy()
+}
+
+fn resolve_daemon_socket(raw: str) -> str needs { std.sys.Env } {
+    let trimmed = raw.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(rt) {
+        let r = rt.trim()
+        if !r.is_empty() {
+            return std.path.join_in(std.path.PathFlavor.Posix, r, "prana.sock")
+        }
+    }
+    "/tmp/prana.sock"
+}
+
+fn dispatch_trace(trace_cmd: prana.cli.TraceCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match trace_cmd {
+        .Record { path, json, sysroot } => {
+            let rec = prana.flight.FsRecorder.new()
+            let report = provide { prana.flight.FsRecord(rec) } {
+                prana.doctor.probe_at(sysroot)
+            }
+            let model = if report.dmi.product_name.is_empty() { "unknown" } else { report.dmi.product_name }
+            let bundle = rec.into_bundle(model)
+            let event_count = bundle.events.len()
+            let bytes_written = try {
+                prana.flight.save_trace_file(path, bundle)?
+            } catch {
+                e => {
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace record",
+                        code: "TRACE_SAVE_FAILED",
+                        message: e.describe(),
+                        detail: "path=$path",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let out = if json {
+                encode_pretty<TraceRecordReport>(TraceRecordReport {
+                    schema_version: prana.envelope.SCHEMA_VERSION,
+                    ok: true,
+                    file: path.clone(),
+                    model: model.clone(),
+                    event_count,
+                    bytes_written,
+                    summary: report.summary,
+                })
+            } else {
+                "recorded $event_count events ($bytes_written bytes zstd) -> $path\n"
+            }
+            write_stdout(out)
+        }
+        .Replay { path, json, sysroot } => {
+            let bundle = try {
+                prana.flight.load_trace_file(path)?
+            } catch {
+                e => {
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace replay",
+                        code: "TRACE_LOAD_FAILED",
+                        message: e.describe(),
+                        detail: "path=$path",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let rep = prana.flight.FsReplayer.from_bundle(bundle)
+            let report = provide { std.sys.Fs.Empty } {
+                provide { prana.flight.FsReplay(rep) } {
+                    prana.doctor.probe_at(sysroot)
+                }
+            }
+            rep.close()
+            let out = if json {
+                encode_pretty<prana.doctor.DoctorReport>(report)
+            } else {
+                prana.doctor.format_doctor_text(report)
+            }
+            write_stdout(out)
+        }
+    }
+}
+
+fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net } {
     match cmd {
         .Status { json, sysroot, assets_dir, config_dir } => {
             let home_dir = resolve_live_home(sysroot)
@@ -1393,6 +1506,41 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         .Ctl(ctl_cmd) => dispatch_ctl(ctl_cmd),
         .Audio(audio_cmd) => dispatch_audio(audio_cmd),
         .Gpu(gpu_cmd) => dispatch_gpu(gpu_cmd),
+        .Mcp { allow_write, sysroot, assets_dir, config_dir } => {
+            prana.mcp.run_mcp(prana.mcp.McpConfig {
+                sysroot: sysroot.clone(),
+                allow_write,
+                assets_dir: assets_dir.clone(),
+                config_dir: config_dir.clone(),
+            })
+        }
+        .Daemon { socket, interval_ms, ring, max_ticks, sysroot } => {
+            let sock = resolve_daemon_socket(socket)
+            prana.daemon.run_daemon(prana.daemon.DaemonConfig {
+                socket_path: sock,
+                sysroot: sysroot.clone(),
+                interval_ms,
+                ring_size: ring,
+                max_ticks,
+            })
+        }
+        .Tables { json, sysroot } => {
+            let report = prana.hw.tables.probe_at(sysroot)
+            let out = if json {
+                encode_pretty<prana.hw.tables.TablesReport>(report)
+            } else {
+                format_tables_text(report)
+            }
+            let io_rc = write_stdout(out)
+            if io_rc != 0u8 {
+                io_rc
+            } else if report.error_count > 0u64 {
+                prana.envelope.EXIT_FAIL
+            } else {
+                prana.envelope.EXIT_OK
+            }
+        }
+        .Trace(trace_cmd) => dispatch_trace(trace_cmd),
         .Watch { interval_ms, count, json, no_clear, ring, sysroot } => {
             prana.watch.run_watch(prana.watch.WatchReq {
                 root: sysroot.clone(),
