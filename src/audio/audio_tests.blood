@@ -1,0 +1,182 @@
+namespace prana.audio
+
+fn write_text_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn populate_audio_assets(assets_dir: str, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(assets_dir)?
+    write_text_mem("$assets_dir/$MUSIC_CONF", "# music conf\n")?
+    write_text_mem("$assets_dir/$MUSIC_IRS", "RIFF-music")?
+    write_text_mem("$assets_dir/$DYNAMIC_CONF", "# dynamic conf\n")?
+    write_text_mem("$assets_dir/$DYNAMIC_IRS", "RIFF-dynamic")?
+    write_text_mem("$assets_dir/$NO_SUSPEND_CONF", "# no suspend\n")?
+
+    let byps_dir = "$root/usr/local/bin"
+    std.sys.Fs.make_dir_all(byps_dir)?
+    write_text_mem("$byps_dir/2pa-byps.sh", "#!/bin/sh\naddrs='0x3f 0x38 0x3e 0x3d'\n")?
+}
+
+layer MockAudioHost(succeeds: bool): AudioHost {
+    fn restart_audio() -> () fails { AudioError } {
+        if !succeeds {
+            fail AudioError.CommandFailed { program: "systemctl", detail: "mock restart failed" }
+        }
+    }
+}
+
+test "probe_status reports available Dolby modes, active symlink, no-suspend, and quad-amp" {
+    provide { std.sys.MemFs } {
+        populate_audio_assets("/home/u/.local/share/prana/audio", "/sysroot")?
+        let r0 = probe_status(AudioStatusReq {
+            assets_dir: "/home/u/.local/share/prana/audio",
+            config_dir: "/home/u/.config",
+            sysroot: "/sysroot",
+        })
+        assert r0.active_mode == Option.None
+        assert r0.available_modes == ["music", "dynamic"]
+        assert !r0.no_suspend_installed
+        assert r0.quad_amp_ready
+        assert r0.ready
+
+        let encoded = std.json.encode<AudioStatusReport>(r0)
+        let decoded = std.json.decode<AudioStatusReport>(encoded)?
+        assert decoded == r0
+
+        let txt = prana.audio.format.format_status_text(r0)
+        assert txt.contains("prana audio status")
+        assert txt.contains("4-amp ready")
+    }
+}
+
+test "set_mode switches between music and dynamic, removes legacy eq, and is idempotent" {
+    provide { std.sys.MemFs, MockAudioHost(true) } {
+        let assets = "/home/u/.local/share/prana/audio"
+        let cfg = "/home/u/.config"
+        populate_audio_assets(assets, "/sysroot")?
+
+        // Seed a leftover legacy EQ config to confirm switching removes it cleanly.
+        let pw_dir = "$cfg/pipewire/pipewire.conf.d"
+        std.sys.Fs.make_dir_all(pw_dir)?
+        write_text_mem("$pw_dir/$LEGACY_EQ_CONF", "# old eq\n")?
+
+        let dry = set_mode(AudioSetReq {
+            mode: "music",
+            assets_dir: assets.clone(),
+            config_dir: cfg.clone(),
+            dry_run: true,
+            no_restart: false,
+        })?
+        assert dry.dry_run
+        assert !dry.restarted
+        assert dry.requested == "music"
+        assert !path_exists_quiet("$pw_dir/$MUSIC_CONF")
+        assert path_exists_quiet("$pw_dir/$LEGACY_EQ_CONF")
+
+        // Apply music (also accepts dolby-music alias).
+        let applied = set_mode(AudioSetReq {
+            mode: "dolby-music",
+            assets_dir: assets.clone(),
+            config_dir: cfg.clone(),
+            dry_run: false,
+            no_restart: false,
+        })?
+        assert !applied.dry_run
+        assert applied.verified
+        assert applied.restarted
+        assert applied.active == Option.Some("music")
+        assert applied.no_suspend_linked
+        assert !path_exists_quiet("$pw_dir/$LEGACY_EQ_CONF")
+        assert std.sys.Fs.read_link("$pw_dir/$MUSIC_CONF")? == "$assets/$MUSIC_CONF"
+        assert std.sys.Fs.read_link("$cfg/wireplumber/wireplumber.conf.d/$NO_SUSPEND_CONF")? == "$assets/$NO_SUSPEND_CONF"
+
+        let st_music = probe_status(AudioStatusReq { assets_dir: assets.clone(), config_dir: cfg.clone(), sysroot: "/sysroot" })
+        assert st_music.active_mode == Option.Some("music")
+        assert st_music.no_suspend_installed
+
+        // Idempotent second call skips restart.
+        let again = set_mode(AudioSetReq {
+            mode: "music",
+            assets_dir: assets.clone(),
+            config_dir: cfg.clone(),
+            dry_run: false,
+            no_restart: false,
+        })?
+        assert again.verified
+        assert !again.restarted
+        assert again.note.contains("already active")
+
+        // Switch to dynamic removes music symlink and links dynamic.
+        let dyn_res = set_mode(AudioSetReq {
+            mode: "dynamic",
+            assets_dir: assets.clone(),
+            config_dir: cfg.clone(),
+            dry_run: false,
+            no_restart: true,
+        })?
+        assert dyn_res.verified
+        assert !dyn_res.restarted
+        assert dyn_res.previous == Option.Some("music")
+        assert dyn_res.active == Option.Some("dynamic")
+        assert !path_exists_quiet("$pw_dir/$MUSIC_CONF")
+        assert std.sys.Fs.read_link("$pw_dir/$DYNAMIC_CONF")? == "$assets/$DYNAMIC_CONF"
+
+        let txt = prana.audio.format.format_set_text(dyn_res)
+        assert txt.contains("prana audio set dynamic (applied)")
+        assert txt.contains("Before  : music")
+    }
+}
+
+test "set_mode rejects legacy or unknown modes and missing assets" {
+    provide { std.sys.MemFs, MockAudioHost(true) } {
+        let bad = try {
+            let _ = set_mode(AudioSetReq {
+                mode: "legacy",
+                assets_dir: "/missing",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: true,
+            })?
+            AudioError.Io { path: "", detail: "" }
+        } catch {
+            e => e
+        }
+        assert bad == AudioError.InvalidMode { mode: "legacy", allowed: "music dynamic" }
+
+        let missing = try {
+            let _ = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: "/missing",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: true,
+            })?
+            AudioError.Io { path: "", detail: "" }
+        } catch {
+            e => e
+        }
+        assert missing == AudioError.MissingAsset {
+            path: "/missing/Dolby_Music_Balanced.conf",
+            detail: "Dolby PipeWire config not found",
+        }
+    }
+}
+
+test "set_mode propagates PipeWire restart failure cleanly" {
+    provide { std.sys.MemFs, MockAudioHost(false) } {
+        populate_audio_assets("/assets", "/sysroot")?
+        let err = try {
+            let _ = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: false,
+            })?
+            AudioError.Io { path: "", detail: "" }
+        } catch {
+            e => e
+        }
+        assert err == AudioError.CommandFailed { program: "systemctl", detail: "mock restart failed" }
+    }
+}
