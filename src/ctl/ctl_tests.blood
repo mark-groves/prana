@@ -481,3 +481,150 @@ test "udev_rules_text is strictly scoped to the seven managed sysfs paths" {
     assert !rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fan_mode")
     assert !rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/class/leds/platform::kbd_backlight/trigger")
 }
+
+test "set_preset updates platform_profile and all CPU EPPs together and fails closed" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 4u64)?
+        provide { SysfsWriteSemantics() } {
+            let st0 = probe_status_at("/m")
+            assert st0.active_preset == Option.Some("performance")
+            assert st0.preset_choices == ["quiet", "balanced", "performance"]
+
+            let dry = set_preset(StrCtlReq { root: "/m", value: "quiet", dry_run: true, force: false })?
+            assert dry.dry_run
+            assert !dry.verified
+            assert dry.preset == "quiet"
+            assert dry.profile_target == "low-power"
+            assert dry.epp_target == "power"
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+
+            let applied = set_preset(StrCtlReq { root: "/m", value: "Quiet", dry_run: false, force: false })?
+            assert !applied.dry_run
+            assert applied.verified
+            assert applied.preset == "quiet"
+            assert applied.epp.cpus_updated == 4u64
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference")? == "power"
+
+            let st1 = probe_status_at("/m")
+            assert st1.active_preset == Option.Some("quiet")
+
+            let bal = set_preset(StrCtlReq { root: "/m", value: "balanced", dry_run: false, force: false })?
+            assert bal.verified
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "balance_performance"
+            assert probe_status_at("/m").active_preset == Option.Some("balanced")
+
+            // Mismatched manual EPP reports custom (None) active_preset.
+            let _ = set_epp(StrCtlReq { root: "/m", value: "performance", dry_run: false, force: false })?
+            assert probe_status_at("/m").active_preset == Option.None
+
+            // Invalid preset rejected cleanly.
+            let bad = try {
+                let _ = set_preset(StrCtlReq { root: "/m", value: "turbo", dry_run: false, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert bad == CtlError.InvalidValue {
+                knob: "preset",
+                value: "turbo",
+                allowed: "quiet balanced performance",
+            }
+
+            // Fail-closed: if CPU EPP is NeedsRoot, platform_profile must NOT be half-mutated.
+            provide { DenyWriteOpen("/m/sys/devices/system/cpu/") } {
+                let denied = try {
+                    let _ = set_preset(StrCtlReq { root: "/m", value: "quiet", dry_run: false, force: false })?
+                    CtlError.NoCpusFound { path: "" }
+                } catch {
+                    e => e
+                }
+                assert denied == CtlError.NeedsRoot {
+                    path: "/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
+                }
+                assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+            }
+
+            let txt = prana.ctl.format.format_preset_text(bal)
+            assert txt.contains("prana ctl preset balanced (applied)")
+            assert txt.contains("4 CPUs verified")
+        }
+    }
+}
+
+test "auto_power selects AC vs battery preset and falls back to BAT0 status" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/ADP0")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/ADP0/online", "0\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Discharging\n")?
+
+        provide { SysfsWriteSemantics() } {
+            let bat_res = auto_power(AutoPowerReq {
+                root: "/m",
+                ac_preset: "balanced",
+                battery_preset: "quiet",
+                dry_run: false,
+                force: false,
+            })?
+            assert bat_res.power_source == "battery"
+            assert !bat_res.ac_online
+            assert bat_res.selected_preset == "quiet"
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+
+            write_mem("/m/sys/class/power_supply/ADP0/online", "1\n")?
+            let ac_res = auto_power(AutoPowerReq {
+                root: "/m",
+                ac_preset: "balanced",
+                battery_preset: "quiet",
+                dry_run: false,
+                force: false,
+            })?
+            assert ac_res.power_source == "ac"
+            assert ac_res.ac_online
+            assert ac_res.selected_preset == "balanced"
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_performance"
+
+            // Fallback when ADP0/online is absent.
+            std.sys.Fs.remove("/m/sys/class/power_supply/ADP0/online")?
+            let fb_res = auto_power(AutoPowerReq {
+                root: "/m",
+                ac_preset: "performance",
+                battery_preset: "quiet",
+                dry_run: true,
+                force: false,
+            })?
+            assert fb_res.power_source == "battery"
+            assert fb_res.selected_preset == "quiet"
+            assert fb_res.action.dry_run
+
+            let txt = prana.ctl.format.format_auto_power_text(ac_res)
+            assert txt.contains("prana ctl auto-power (applied)")
+            assert txt.contains("Source : ac")
+        }
+    }
+}
+
+test "auto_power_udev_rules_text validates presets and targets root-owned /usr/local/bin/prana" {
+    let rules = auto_power_udev_rules_text("balanced", "quiet")?
+    assert rules.contains("ACTION==\"change\", SUBSYSTEM==\"power_supply\", KERNEL==\"ADP0\"")
+    assert rules.contains("TEST==\"/usr/local/bin/prana\"")
+    assert rules.contains("RUN+=\"/usr/local/bin/prana ctl auto-power --ac balanced --battery quiet\"")
+
+    let bad = try {
+        let _ = auto_power_udev_rules_text("balanced;id", "quiet")?
+        CtlError.NoCpusFound { path: "" }
+    } catch {
+        e => e
+    }
+    assert bad == CtlError.InvalidValue {
+        knob: "ac_preset",
+        value: "balanced;id",
+        allowed: "quiet balanced performance",
+    }
+}

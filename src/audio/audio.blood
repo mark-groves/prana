@@ -1,0 +1,446 @@
+namespace prana.audio
+
+pub const MUSIC_CONF: str = "Dolby_Music_Balanced.conf"
+pub const MUSIC_IRS: str = "Dolby_Music_Balanced.irs"
+pub const DYNAMIC_CONF: str = "Dolby_Dynamic_Balanced.conf"
+pub const DYNAMIC_IRS: str = "Dolby_Dynamic_Balanced.irs"
+pub const NO_SUSPEND_CONF: str = "53-speaker-no-suspend.conf"
+pub const LEGACY_EQ_CONF: str = "yoga-speaker-eq.conf"
+pub const AUDIO_RESTART_TIMEOUT_NS: u64 = 15000000000u64
+
+/// Typed error for PipeWire Dolby speaker profile inspection and switching.
+@derive(std.Eq, std.Show)
+pub enum AudioError {
+    InvalidMode { mode: str, allowed: str },
+    MissingAsset { path: str, detail: str },
+    CommandFailed { program: str, detail: str },
+    VerifyFailed { path: str, expected: str, actual: str },
+    Io { path: str, detail: str },
+}
+
+/// Formats an `AudioError` into a human-readable message.
+pub fn AudioError.describe(err: AudioError) -> str {
+    match err {
+        .InvalidMode { mode, allowed } => "invalid audio mode '$mode' (allowed: $allowed)",
+        .MissingAsset { path, detail } => "missing audio asset $path: $detail",
+        .CommandFailed { program, detail } => "$program failed: $detail",
+        .VerifyFailed { path, expected, actual } => "symlink verification failed at $path: expected '$expected', got '$actual'",
+        .Io { path, detail } => "audio I/O error $path: $detail",
+    }
+}
+
+/// Capability service for reloading user PipeWire/WirePlumber services after switching speaker profiles.
+pub service AudioHost {
+    fn restart_audio() -> () fails { AudioError };
+}
+
+fn format_exit_failure(program: str, out: std.sys.Output) -> AudioError {
+    if out.timed_out {
+        return AudioError.CommandFailed { program: program.clone(), detail: "timed out" }
+    }
+    let err_txt = out.stderr.trim()
+    match out.status {
+        .Code { code } => {
+            if err_txt.is_empty() {
+                AudioError.CommandFailed { program: program.clone(), detail: "exit $code" }
+            } else {
+                AudioError.CommandFailed { program: program.clone(), detail: "exit $code: $err_txt" }
+            }
+        }
+        .Signal { number } => AudioError.CommandFailed { program: program.clone(), detail: "killed by signal $number" },
+        .Unknown => AudioError.CommandFailed { program: program.clone(), detail: "unknown exit status" },
+    }
+}
+
+/// Live `AudioHost` backed by `systemctl --user restart pipewire pipewire-pulse wireplumber`.
+/// Because the Dolby configs are WirePlumber smart filters targeting the speaker sink,
+/// restarting PipeWire/WirePlumber reloads the active filter without hijacking headphones/Bluetooth.
+pub layer SystemdAudioHost: AudioHost needs { std.sys.Process } {
+    fn restart_audio() -> () fails { AudioError } {
+        let cmd = std.sys.command("systemctl")
+        cmd.args = ["--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"]
+        cmd.timeout_ns = AUDIO_RESTART_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail AudioError.CommandFailed { program: "systemctl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {}
+            _ => fail format_exit_failure("systemctl", out),
+        }
+    }
+}
+
+/// Request payload for `prana audio status`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioStatusReq {
+    assets_dir: str,
+    config_dir: str,
+    sysroot: str,
+}
+
+/// Read-only status of installed Lenovo Dolby PipeWire speaker profiles and quad-amp readiness.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioStatusReport {
+    active_mode: Option<str>,
+    available_modes: Vec<str>,
+    assets_dir: str,
+    pipewire_dir: str,
+    wireplumber_dir: str,
+    no_suspend_installed: bool,
+    quad_amp_ready: bool,
+    ready: bool,
+}
+
+/// Request payload for `prana audio set <music|dynamic>`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioSetReq {
+    mode: str,
+    assets_dir: str,
+    config_dir: str,
+    dry_run: bool,
+    no_restart: bool,
+}
+
+/// Result of switching (or dry-running) the active Lenovo Dolby PipeWire speaker profile.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioSetReport {
+    previous: Option<str>,
+    requested: str,
+    active: Option<str>,
+    symlink_path: str,
+    target_path: str,
+    no_suspend_linked: bool,
+    restarted: bool,
+    dry_run: bool,
+    verified: bool,
+    note: str,
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+struct ModeSpec {
+    name: str,
+    conf_file: str,
+    irs_file: str,
+    other_conf_file: str,
+}
+
+fn resolve_mode(raw: str) -> Option<ModeSpec> {
+    match ascii_lower_str(raw.trim()) {
+        "music" | "dolby-music" => Option.Some(ModeSpec {
+            name: "music",
+            conf_file: MUSIC_CONF,
+            irs_file: MUSIC_IRS,
+            other_conf_file: DYNAMIC_CONF,
+        }),
+        "dynamic" | "dolby-dynamic" => Option.Some(ModeSpec {
+            name: "dynamic",
+            conf_file: DYNAMIC_CONF,
+            irs_file: DYNAMIC_IRS,
+            other_conf_file: MUSIC_CONF,
+        }),
+        _ => Option.None,
+    }
+}
+
+fn join_posix(base: str, leaf: str) -> str {
+    std.path.join_in(std.path.PathFlavor.Posix, base, leaf)
+}
+
+fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn file_present_non_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.File || st.kind == std.sys.FileKind.Symlink
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn read_link_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_link(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+fn remove_if_exists(path: str) -> () needs { std.sys.Fs } fails { AudioError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => {}
+            _ => fail AudioError.Io { path: ep, detail: "failed to remove existing entry" },
+        },
+    }
+}
+
+fn detect_active_mode(pipewire_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let music_on = path_exists_quiet(join_posix(pipewire_dir, MUSIC_CONF))
+    let dynamic_on = path_exists_quiet(join_posix(pipewire_dir, DYNAMIC_CONF))
+    if music_on && dynamic_on {
+        Option.Some("mixed")
+    } else if music_on {
+        Option.Some("music")
+    } else if dynamic_on {
+        Option.Some("dynamic")
+    } else {
+        Option.None
+    }
+}
+
+fn resolve_assets_dir(raw: str) -> str needs { std.sys.Fs } fails { AudioError } {
+    let resolved = try {
+        std.sys.Fs.resolve(raw)?
+    } catch {
+        e => fail AudioError.Io { path: e.path.clone(), detail: "failed to resolve assets directory" },
+    }
+    if resolved.starts_with("/") {
+        resolved
+    } else {
+        fail AudioError.Io {
+            path: raw.clone(),
+            detail: "resolved assets directory is not absolute: '$resolved'",
+        }
+    }
+}
+
+/// Probes available Lenovo Dolby speaker assets, active PipeWire drop-in mode,
+/// WirePlumber no-suspend rule, and quad-amp script readiness (read-only).
+pub fn probe_status(req: AudioStatusReq) -> AudioStatusReport needs { std.sys.Fs } {
+    let resolved_assets = try {
+        resolve_assets_dir(req.assets_dir)?
+    } catch {
+        AudioError.InvalidMode { .. }
+        | AudioError.MissingAsset { .. }
+        | AudioError.CommandFailed { .. }
+        | AudioError.VerifyFailed { .. }
+        | AudioError.Io { .. } => req.assets_dir.clone(),
+    }
+    let pipewire_dir = join_posix(req.config_dir, "pipewire/pipewire.conf.d")
+    let wireplumber_dir = join_posix(req.config_dir, "wireplumber/wireplumber.conf.d")
+
+    let available_modes: Vec<str> = []
+    if file_present_non_dir(join_posix(resolved_assets, MUSIC_CONF))
+        && file_present_non_dir(join_posix(resolved_assets, MUSIC_IRS))
+    {
+        available_modes.push("music")
+    }
+    if file_present_non_dir(join_posix(resolved_assets, DYNAMIC_CONF))
+        && file_present_non_dir(join_posix(resolved_assets, DYNAMIC_IRS))
+    {
+        available_modes.push("dynamic")
+    }
+
+    let active_mode = detect_active_mode(pipewire_dir)
+    let no_suspend_installed = path_exists_quiet(join_posix(wireplumber_dir, NO_SUSPEND_CONF))
+    let hw_audio = prana.hw.audio.probe_at(req.sysroot)
+    let quad_amp_ready = hw_audio.bypass_script_present && hw_audio.bypass_script_quad_amp
+
+    AudioStatusReport {
+        active_mode,
+        available_modes: available_modes.clone(),
+        assets_dir: resolved_assets,
+        pipewire_dir,
+        wireplumber_dir,
+        no_suspend_installed,
+        quad_amp_ready,
+        ready: !available_modes.is_empty(),
+    }
+}
+
+fn restore_symlink_best_effort(link_path: str, prev_target: Option<str>) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(link_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    match prev_target {
+        .Some(t) => {
+            let _ = try {
+                std.sys.Fs.symlink(t, link_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Switches the active Lenovo Dolby PipeWire speaker profile between `music` and `dynamic`.
+/// Resolves relative `assets_dir` paths to absolute targets before symlinking, and rolls back
+/// symlink changes if `AudioHost.restart_audio()` fails so disk state never drifts from runtime.
+pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHost } fails { AudioError } {
+    let spec = match resolve_mode(req.mode) {
+        .Some(s) => s,
+        .None => fail AudioError.InvalidMode {
+            mode: req.mode.trim(),
+            allowed: "music dynamic",
+        },
+    }
+
+    let resolved_assets = if file_present_non_dir(join_posix(req.assets_dir, spec.conf_file)) {
+        resolve_assets_dir(req.assets_dir)?
+    } else {
+        req.assets_dir.clone()
+    }
+    let target_conf = join_posix(resolved_assets, spec.conf_file)
+    let target_irs = join_posix(resolved_assets, spec.irs_file)
+    if !file_present_non_dir(target_conf) {
+        fail AudioError.MissingAsset {
+            path: target_conf,
+            detail: "Dolby PipeWire config not found",
+        }
+    }
+    if !file_present_non_dir(target_irs) {
+        fail AudioError.MissingAsset {
+            path: target_irs,
+            detail: "Dolby convolver IRS impulse file not found",
+        }
+    }
+
+    let pipewire_dir = join_posix(req.config_dir, "pipewire/pipewire.conf.d")
+    let wireplumber_dir = join_posix(req.config_dir, "wireplumber/wireplumber.conf.d")
+    let symlink_path = join_posix(pipewire_dir, spec.conf_file)
+    let other_link = join_posix(pipewire_dir, spec.other_conf_file)
+    let legacy_link = join_posix(pipewire_dir, LEGACY_EQ_CONF)
+
+    let no_suspend_src = join_posix(resolved_assets, NO_SUSPEND_CONF)
+    let has_no_suspend = file_present_non_dir(no_suspend_src)
+    let no_suspend_link = join_posix(wireplumber_dir, NO_SUSPEND_CONF)
+
+    let previous = detect_active_mode(pipewire_dir)
+    let prev_symlink_target = read_link_opt(symlink_path)
+    let prev_other_target = read_link_opt(other_link)
+    let prev_no_suspend_target = read_link_opt(no_suspend_link)
+
+    if req.dry_run {
+        let note = if req.no_restart {
+            "dry run: would link '${spec.name}' (PipeWire restart skipped via --no-restart)"
+        } else {
+            "dry run: would link '${spec.name}' and restart PipeWire/WirePlumber"
+        }
+        return AudioSetReport {
+            previous,
+            requested: spec.name,
+            active: Option.None,
+            symlink_path,
+            target_path: target_conf,
+            no_suspend_linked: has_no_suspend,
+            restarted: false,
+            dry_run: true,
+            verified: false,
+            note,
+        }
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(pipewire_dir)?
+    } catch {
+        e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create PipeWire config dir" },
+    }
+
+    remove_if_exists(symlink_path)?
+    remove_if_exists(other_link)?
+    remove_if_exists(legacy_link)?
+
+    try {
+        std.sys.Fs.symlink(target_conf, symlink_path)?
+    } catch {
+        e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create PipeWire filter symlink" },
+    }
+
+    if has_no_suspend {
+        try {
+            std.sys.Fs.make_dir_all(wireplumber_dir)?
+        } catch {
+            e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create WirePlumber config dir" },
+        }
+        remove_if_exists(no_suspend_link)?
+        try {
+            std.sys.Fs.symlink(no_suspend_src, no_suspend_link)?
+        } catch {
+            e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create WirePlumber no-suspend symlink" },
+        }
+    }
+
+    let actual_target = match read_link_opt(symlink_path) {
+        .Some(t) => t,
+        .None => "",
+    }
+    if actual_target != target_conf {
+        fail AudioError.VerifyFailed {
+            path: symlink_path,
+            expected: target_conf,
+            actual: actual_target,
+        }
+    }
+    if path_exists_quiet(other_link) {
+        fail AudioError.VerifyFailed {
+            path: other_link,
+            expected: "removed",
+            actual: "present",
+        }
+    }
+
+    let restarted = false
+    if !req.no_restart {
+        try {
+            AudioHost.restart_audio()?
+        } catch {
+            e => {
+                // Roll back symlinks so a failed reload never leaves disk claiming a mode PipeWire did not load.
+                restore_symlink_best_effort(symlink_path, prev_symlink_target)
+                restore_symlink_best_effort(other_link, prev_other_target)
+                if has_no_suspend {
+                    restore_symlink_best_effort(no_suspend_link, prev_no_suspend_target)
+                }
+                fail e
+            }
+        }
+        restarted = true
+    }
+
+    let note = if restarted {
+        "switched to '${spec.name}' and restarted PipeWire/WirePlumber"
+    } else {
+        "switched to '${spec.name}' (PipeWire restart skipped via --no-restart)"
+    }
+
+    AudioSetReport {
+        previous,
+        requested: spec.name.clone(),
+        active: Option.Some(spec.name),
+        symlink_path,
+        target_path: target_conf,
+        no_suspend_linked: has_no_suspend,
+        restarted,
+        dry_run: false,
+        verified: true,
+        note,
+    }
+}

@@ -40,6 +40,16 @@ pub struct U64CtlReq {
     force: bool,
 }
 
+/// Request payload for automatic AC/battery power preset selection.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AutoPowerReq {
+    root: str,
+    ac_preset: str,
+    battery_preset: str,
+    dry_run: bool,
+    force: bool,
+}
+
 /// Typed error for hardware control validation, guards, and sysfs writes.
 @derive(std.Eq, std.Show)
 pub enum CtlError {
@@ -116,6 +126,8 @@ pub struct CtlStatusReport {
     usb_charging: Option<bool>,
     platform_profile: Option<str>,
     profile_choices: Vec<str>,
+    active_preset: Option<str>,
+    preset_choices: Vec<str>,
     cpu_count: u64,
     epp_summary: str,
     epp_values: Vec<CpuEppValue>,
@@ -138,6 +150,30 @@ pub struct CtlActionReport {
     cpus_updated: u64,
     target_paths: Vec<str>,
     note: str,
+}
+
+/// Result of applying (or dry-running) a unified power preset (`platform_profile` + CPU EPP).
+@derive(std.Eq, std.Show, std.Json)
+pub struct PresetActionReport {
+    preset: str,
+    profile_target: str,
+    epp_target: str,
+    profile: CtlActionReport,
+    epp: CtlActionReport,
+    dry_run: bool,
+    verified: bool,
+    note: str,
+}
+
+/// Result of automatic AC/battery power preset selection.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AutoPowerReport {
+    power_source: str,
+    ac_online: bool,
+    ac_preset: str,
+    battery_preset: str,
+    selected_preset: str,
+    action: PresetActionReport,
 }
 
 @derive(Copy)
@@ -166,6 +202,67 @@ fn check_write_access(path: str) -> WriteAccess needs { std.sys.Fs } {
             | .UnexpectedEof
             | .WouldBlock => WriteAccess { writable: false, needs_root: false },
         },
+    }
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+struct PresetSpec {
+    name: str,
+    profile: str,
+    epp: str,
+}
+
+fn resolve_preset(raw: str) -> Option<PresetSpec> {
+    match ascii_lower_str(raw.trim()) {
+        "quiet" => Option.Some(PresetSpec { name: "quiet", profile: "low-power", epp: "power" }),
+        "balanced" => Option.Some(PresetSpec { name: "balanced", profile: "balanced", epp: "balance_performance" }),
+        "performance" => Option.Some(PresetSpec { name: "performance", profile: "performance", epp: "performance" }),
+        _ => Option.None,
+    }
+}
+
+/// Infers the active unified preset from `platform_profile` and `epp_summary`,
+/// returning `None` when the two knobs are customized or mismatched.
+pub fn infer_active_preset(profile: Option<str>, epp_summary: str) -> Option<str> {
+    match profile {
+        .Some(p) => match p {
+            "low-power" => {
+                if epp_summary == "power" || epp_summary == "balance_power" {
+                    Option.Some("quiet")
+                } else {
+                    Option.None
+                }
+            }
+            "balanced" => {
+                if epp_summary == "balance_performance" || epp_summary == "balance_power" {
+                    Option.Some("balanced")
+                } else {
+                    Option.None
+                }
+            }
+            "performance" => {
+                if epp_summary == "performance" {
+                    Option.Some("performance")
+                } else {
+                    Option.None
+                }
+            }
+            _ => Option.None,
+        },
+        .None => Option.None,
     }
 }
 
@@ -491,6 +588,9 @@ pub fn probe_status_at(root: str) -> CtlStatusReport needs { std.sys.Fs } {
         needs_root: epp_any_needs_root,
     })
 
+    let active_preset = infer_active_preset(platform_profile, epp_summary)
+    let preset_choices: Vec<str> = ["quiet", "balanced", "performance"]
+
     CtlStatusReport {
         is_target_model: dmi.is_target_model,
         dmi_vendor: dmi.sys_vendor,
@@ -501,6 +601,8 @@ pub fn probe_status_at(root: str) -> CtlStatusReport needs { std.sys.Fs } {
         usb_charging,
         platform_profile,
         profile_choices,
+        active_preset,
+        preset_choices,
         cpu_count,
         epp_summary,
         epp_values,
@@ -863,9 +965,179 @@ pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs }
     }
 }
 
+/// Applies a unified power preset (`quiet`, `balanced`, or `performance`), updating both
+/// `/sys/firmware/acpi/platform_profile` and all CPUs' `energy_performance_preference`.
+/// Pre-validates both knobs and their write access before mutating either one.
+pub fn set_preset(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fails { CtlError } {
+    ensure_target_model(req.root, req.force)?
+    let spec = match resolve_preset(req.value) {
+        .Some(s) => s,
+        .None => fail CtlError.InvalidValue {
+            knob: "preset",
+            value: req.value.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+
+    // Fail-closed validation of both target knobs before writing anything.
+    let prof_dry = set_profile(StrCtlReq {
+        root: req.root.clone(),
+        value: spec.profile.clone(),
+        dry_run: true,
+        force: req.force,
+    })?
+    let epp_dry = set_epp(StrCtlReq {
+        root: req.root.clone(),
+        value: spec.epp.clone(),
+        dry_run: true,
+        force: req.force,
+    })?
+
+    if req.dry_run {
+        return PresetActionReport {
+            preset: spec.name.clone(),
+            profile_target: spec.profile.clone(),
+            epp_target: spec.epp.clone(),
+            profile: prof_dry,
+            epp: epp_dry,
+            dry_run: true,
+            verified: false,
+            note: "dry run: would apply preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
+        }
+    }
+
+    // Verify write permission on both platform_profile and every CPU EPP file up front
+    // so a permission failure on CPU EPP never leaves platform_profile half-applied.
+    for p in prof_dry.target_paths {
+        let acc = check_write_access(p)
+        if !acc.writable {
+            if acc.needs_root {
+                fail CtlError.NeedsRoot { path: p.clone() }
+            }
+            fail CtlError.Io { path: p.clone(), detail: "target is not writable" }
+        }
+    }
+    for p in epp_dry.target_paths {
+        let acc = check_write_access(p)
+        if !acc.writable {
+            if acc.needs_root {
+                fail CtlError.NeedsRoot { path: p.clone() }
+            }
+            fail CtlError.Io { path: p.clone(), detail: "target is not writable" }
+        }
+    }
+
+    let prof_res = set_profile(StrCtlReq {
+        root: req.root.clone(),
+        value: spec.profile.clone(),
+        dry_run: false,
+        force: req.force,
+    })?
+    let epp_res = set_epp(StrCtlReq {
+        root: req.root.clone(),
+        value: spec.epp.clone(),
+        dry_run: false,
+        force: req.force,
+    })?
+
+    PresetActionReport {
+        preset: spec.name.clone(),
+        profile_target: spec.profile.clone(),
+        epp_target: spec.epp.clone(),
+        profile: prof_res,
+        epp: epp_res,
+        dry_run: false,
+        verified: true,
+        note: "applied preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
+    }
+}
+
+fn detect_ac_online(root: str) -> bool needs { std.sys.Fs } fails { CtlError } {
+    let adp_path = join_root(root, "sys/class/power_supply/ADP0/online")
+    let adp_res: Option<bool> = try {
+        Option.Some(prana.sysfs.read_bool_01(adp_path)?)
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => Option.None,
+        e => fail map_sysfs_error(e),
+    }
+    match adp_res {
+        .Some(v) => v,
+        .None => {
+            let bat_path = join_root(root, "sys/class/power_supply/BAT0/status")
+            let st = try {
+                prana.sysfs.read_trimmed(bat_path)?
+            } catch {
+                prana.sysfs.SysfsError.Missing { .. } => fail CtlError.Missing { path: adp_path },
+                e => fail map_sysfs_error(e),
+            }
+            st != "Discharging"
+        }
+    }
+}
+
+/// Applies the configured AC or battery power preset based on live power supply state (`ADP0/online`,
+/// falling back to `BAT0/status`).
+pub fn auto_power(req: AutoPowerReq) -> AutoPowerReport needs { std.sys.Fs } fails { CtlError } {
+    let ac_spec = match resolve_preset(req.ac_preset) {
+        .Some(s) => s,
+        .None => fail CtlError.InvalidValue {
+            knob: "ac_preset",
+            value: req.ac_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    let bat_spec = match resolve_preset(req.battery_preset) {
+        .Some(s) => s,
+        .None => fail CtlError.InvalidValue {
+            knob: "battery_preset",
+            value: req.battery_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    let ac_online = detect_ac_online(req.root)?
+    let selected = if ac_online { ac_spec.name.clone() } else { bat_spec.name.clone() }
+    let power_source = if ac_online { "ac" } else { "battery" }
+    let action = set_preset(StrCtlReq {
+        root: req.root.clone(),
+        value: selected.clone(),
+        dry_run: req.dry_run,
+        force: req.force,
+    })?
+    AutoPowerReport {
+        power_source,
+        ac_online,
+        ac_preset: ac_spec.name,
+        battery_preset: bat_spec.name,
+        selected_preset: selected,
+        action,
+    }
+}
+
 /// Emits the minimal `90-prana-yoga-83dn.rules` file granting group `wheel`
 /// mode `0664` ONLY on the Yoga Pro 9 16IMH9 sysfs attributes managed by `prana`.
 /// Uses `chgrp`/`chmod` because udev `GROUP=`/`MODE=` only affect `/dev` nodes.
 pub fn udev_rules_text() -> str {
     "# /etc/udev/rules.d/90-prana-yoga-83dn.rules\n# Minimal privilege boundary for prana on Lenovo Yoga Pro 9 16IMH9 (LENOVO / 83DN).\n# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\nACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"VPC2004:00\", DRIVER==\"ideapad_acpi\", RUN+=\"/usr/bin/chgrp wheel /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\", RUN+=\"/usr/bin/chmod 0664 /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\"\n\n# ACPI platform profile\nACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"ideapad-laptop\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\nACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"platform::kbd_backlight\", TEST==\"/sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chgrp wheel /sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chmod 0664 /sys/class/leds/platform::kbd_backlight/brightness\"\n\n# CPU energy_performance_preference (all cpu[0-9]* policies)\nACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n"
+}
+
+/// Emits `/etc/udev/rules.d/91-prana-auto-power.rules` to switch presets automatically
+/// on AC plug/unplug (`ADP0` change events). Both preset names are strictly validated.
+pub fn auto_power_udev_rules_text(ac_preset: str, battery_preset: str) -> str fails { CtlError } {
+    let ac_spec = match resolve_preset(ac_preset) {
+        .Some(s) => s,
+        .None => fail CtlError.InvalidValue {
+            knob: "ac_preset",
+            value: ac_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    let bat_spec = match resolve_preset(battery_preset) {
+        .Some(s) => s,
+        .None => fail CtlError.InvalidValue {
+            knob: "battery_preset",
+            value: battery_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    "# /etc/udev/rules.d/91-prana-auto-power.rules\n# Automatic AC/battery power preset switching for Lenovo Yoga Pro 9 16IMH9 (LENOVO / 83DN).\n# Security: /usr/local/bin/prana MUST be a root-owned 0755 binary (never a symlink\n# to a user-writable path), because udev RUN+= executes as root.\nACTION==\"change\", SUBSYSTEM==\"power_supply\", KERNEL==\"ADP0\", TEST==\"/usr/local/bin/prana\", RUN+=\"/usr/local/bin/prana ctl auto-power --ac ${ac_spec.name} --battery ${bat_spec.name}\"\n"
 }
