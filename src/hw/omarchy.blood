@@ -18,13 +18,16 @@ pub struct SleepHistorySummary {
     drain_sample_count: u64,
 }
 
-/// `power-profiles-daemon` and Omarchy AC/battery saved profile drift audit.
+/// `power-profiles-daemon`, `tuned-ppd`, `tlp`, and Omarchy AC/battery saved profile drift audit.
 @derive(std.Json, std.Eq, std.Show)
 pub struct PowerProfilesInfo {
     ppd_state_present: bool,
     ppd_profile: Option<str>,
     ppd_cpu_driver: Option<str>,
     ppd_platform_driver: Option<str>,
+    tuned_ppd_detected: bool = false,
+    tuned_active_profile: Option<str> = Option.None,
+    tlp_detected: bool = false,
     omarchy_ac_profile: Option<str>,
     omarchy_battery_profile: Option<str>,
     expected_omarchy_profile: Option<str>,
@@ -42,19 +45,31 @@ pub struct PcieAspmInfo {
     available: Vec<str>,
 }
 
-/// Read-only NVMe PM state from `sys/class/nvme/nvme0/power/` (NOT `nvme0/device/power/`).
+/// Per-controller NVMe PM state from `sys/class/nvme/<dev>/power/` (NOT `<dev>/device/power/`).
 @derive(std.Json, std.Eq, std.Show)
-pub struct NvmePmInfo {
+pub struct NvmeDevicePmInfo {
+    name: str,
     control: Option<str>,
     pm_qos_latency_tolerance_us: Option<i64>,
     pm_qos_raw: Option<str>,
 }
 
-/// Read-only TAS2781 I2C controller runtime PM audit (`0000:00:15.2/power/control`).
+/// Read-only NVMe PM state across `sys/class/nvme/nvme*/power/` (NOT `nvme*/device/power/`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct NvmePmInfo {
+    control: Option<str>,
+    pm_qos_latency_tolerance_us: Option<i64>,
+    pm_qos_raw: Option<str>,
+    devices: Vec<NvmeDevicePmInfo> = [],
+}
+
+/// Read-only TAS2781 I2C controller runtime PM audit (resolved dynamically from `i2c-TIAS2781:00`
+/// parent PCI device, falling back to `0000:00:15.2` when sysfs symlink metadata is absent).
 @derive(std.Json, std.Eq, std.Show)
 pub struct Tas2781I2cPmInfo {
     present: bool,
     control: Option<str>,
+    pci_bdf: Option<str> = Option.None,
 }
 
 /// Read-only `zram0` compression algorithm and disksize.
@@ -498,11 +513,36 @@ fn probe_power_profiles(root: str, home_dir: Option<str>) -> PowerProfilesInfo n
         Option.None => {}
     }
 
+    let tuned_active_profile = match opt_trimmed(std.path.join(root, "etc/tuned/active_profile")) {
+        Option.Some(p) => Option.Some(p),
+        Option.None => opt_trimmed(std.path.join(root, "var/lib/tuned/active_profile")),
+    }
+    let tuned_ppd_detected = tuned_active_profile.is_some()
+        || path_exists(std.path.join(root, "etc/tuned/ppd.conf"))
+        || path_exists(std.path.join(root, "run/tuned/tuned.pid"))
+        || path_exists(std.path.join(root, "usr/sbin/tuned-ppd"))
+        || path_exists(std.path.join(root, "usr/bin/tuned-ppd"))
+    let tlp_detected = path_exists(std.path.join(root, "etc/tlp.conf"))
+        || path_exists(std.path.join(root, "run/tlp/last_pwr"))
+        || path_exists(std.path.join(root, "var/lib/tlp/rfkill-saved"))
+        || path_exists(std.path.join(root, "usr/sbin/tlp"))
+        || path_exists(std.path.join(root, "usr/bin/tlp"))
+
+    let active_daemons: u64 = (if ppd_state_present { 1u64 } else { 0u64 })
+        + (if tuned_ppd_detected { 1u64 } else { 0u64 })
+        + (if tlp_detected { 1u64 } else { 0u64 })
+    if active_daemons >= 2u64 {
+        drift_reasons.push("conflicting_power_daemons")
+    }
+
     PowerProfilesInfo {
         ppd_state_present,
         ppd_profile,
         ppd_cpu_driver,
         ppd_platform_driver,
+        tuned_ppd_detected,
+        tuned_active_profile,
+        tlp_detected,
         omarchy_ac_profile,
         omarchy_battery_profile,
         expected_omarchy_profile,
@@ -547,27 +587,156 @@ fn probe_pcie_aspm(root: str) -> PcieAspmInfo needs { std.sys.Fs } {
     }
 }
 
-fn probe_nvme_pm(root: str) -> NvmePmInfo needs { std.sys.Fs } {
-    // Strictly read `nvme0/power/*`, never `nvme0/device/power/*`.
-    let power_dir = std.path.join(root, "sys/class/nvme/nvme0/power")
-    let control = opt_trimmed(std.path.join(power_dir, "control"))
-    let pm_qos_raw = opt_trimmed(std.path.join(power_dir, "pm_qos_latency_tolerance_us"))
-    let pm_qos_latency_tolerance_us: Option<i64> = match pm_qos_raw {
-        Option.Some(s) => parse_i64_opt(s),
-        Option.None => Option.None,
+fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+fn is_pci_bdf(seg: str) -> bool {
+    if seg.len() != 12u64 {
+        return false
     }
-    NvmePmInfo {
-        control,
-        pm_qos_latency_tolerance_us,
-        pm_qos_raw,
+    if seg.byte(4u64) != 58u8 || seg.byte(7u64) != 58u8 || seg.byte(10u64) != 46u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if i != 4u64 && i != 7u64 && i != 10u64 && !is_hex_byte(seg.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn extract_pci_bdf_from_path(target: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    for seg in std.text.split(target, "/") {
+        if is_pci_bdf(seg) {
+            found = Option.Some(seg.clone())
+        }
+    }
+    found
+}
+
+fn opt_read_link(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_link(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
     }
 }
 
+fn probe_nvme_pm(root: str) -> NvmePmInfo needs { std.sys.Fs } {
+    let nvme_root = std.path.join(root, "sys/class/nvme")
+    let entries: Vec<std.sys.DirEntry> = try {
+        prana.sysfs.list_dir(nvme_root)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => [],
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("nvme") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+
+    let devices: Vec<NvmeDevicePmInfo> = []
+    for name in names {
+        // Strictly read `<dev>/power/*`, never `<dev>/device/power/*`.
+        let power_dir = std.path.join(std.path.join(nvme_root, name), "power")
+        let control = opt_trimmed(std.path.join(power_dir, "control"))
+        let pm_qos_raw = opt_trimmed(std.path.join(power_dir, "pm_qos_latency_tolerance_us"))
+        let pm_qos_latency_tolerance_us: Option<i64> = match pm_qos_raw {
+            Option.Some(s) => parse_i64_opt(s),
+            Option.None => Option.None,
+        }
+        devices.push(NvmeDevicePmInfo {
+            name: name.clone(),
+            control,
+            pm_qos_latency_tolerance_us,
+            pm_qos_raw,
+        })
+    }
+
+    if devices.is_empty() {
+        return NvmePmInfo {
+            control: Option.None,
+            pm_qos_latency_tolerance_us: Option.None,
+            pm_qos_raw: Option.None,
+            devices,
+        }
+    }
+    let primary = devices[0u64].clone()
+    for d in devices {
+        if d.name == "nvme0" {
+            primary = d.clone()
+            break
+        }
+    }
+    NvmePmInfo {
+        control: primary.control,
+        pm_qos_latency_tolerance_us: primary.pm_qos_latency_tolerance_us,
+        pm_qos_raw: primary.pm_qos_raw,
+        devices,
+    }
+}
+
+fn resolve_tas2781_pci_bdf(root: str) -> Option<str> needs { std.sys.Fs } {
+    if opt_read_link(std.path.join(root, "sys/bus/i2c/devices/i2c-TIAS2781:00")) is .Some(target) {
+        if extract_pci_bdf_from_path(target) is .Some(bdf) {
+            return Option.Some(bdf)
+        }
+    }
+    if opt_read_link(std.path.join(root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")) is .Some(target) {
+        if extract_pci_bdf_from_path(target) is .Some(bdf) {
+            return Option.Some(bdf)
+        }
+    }
+    let i2c_dir = std.path.join(root, "sys/bus/i2c/devices")
+    let entries: Vec<std.sys.DirEntry> = try {
+        prana.sysfs.list_dir(i2c_dir)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.NeedsRoot { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => [],
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if std.text.contains(e.name, "TIAS2781") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        if opt_read_link(std.path.join(i2c_dir, name)) is .Some(target) {
+            if extract_pci_bdf_from_path(target) is .Some(bdf) {
+                return Option.Some(bdf)
+            }
+        }
+    }
+    Option.None
+}
+
 fn probe_tas2781_i2c_pm(root: str) -> Tas2781I2cPmInfo needs { std.sys.Fs } {
-    let dir = std.path.join(root, "sys/bus/pci/devices/0000:00:15.2")
+    let bdf = match resolve_tas2781_pci_bdf(root) {
+        Option.Some(b) => b,
+        Option.None => "0000:00:15.2",
+    }
+    let dir = std.path.join(std.path.join(root, "sys/bus/pci/devices"), bdf)
     let present = path_exists(dir)
     let control = opt_trimmed(std.path.join(dir, "power/control"))
-    Tas2781I2cPmInfo { present, control }
+    Tas2781I2cPmInfo {
+        present,
+        control,
+        pci_bdf: if present { Option.Some(bdf) } else { Option.None },
+    }
 }
 
 fn probe_zram0(root: str) -> ZramInfo needs { std.sys.Fs } {
@@ -610,13 +779,4 @@ pub fn probe_at_with_home(root: str, home_dir: Option<str>) -> OmarchyReport nee
 /// Deterministic sysroot probe under `root` without consulting host `$HOME`.
 pub fn probe_at(root: str) -> OmarchyReport needs { std.sys.Fs } {
     probe_at_with_home(root, Option.None)
-}
-
-/// Probes Omarchy state on the live system (`/`), reading `$HOME/.local/state/omarchy/powerprofiles/`.
-pub fn probe() -> OmarchyReport needs { std.sys.Fs, std.sys.Env } {
-    let home: Option<str> = match std.sys.Env.var("HOME") {
-        Option.Some(h) => if h.is_empty() { Option.None } else { Option.Some(h) },
-        Option.None => Option.None,
-    }
-    probe_at_with_home("/", home)
 }

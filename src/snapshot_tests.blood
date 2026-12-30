@@ -125,10 +125,14 @@ test "create_snapshot redacts GPU UUID, BAT0 serial, DMI serial/UUID, and raw ED
     }
 }
 
-test "diff_sysroots detects added/resolved issues, BIOS, profile, thermal clamp, dGPU, and S0ix deltas" {
+test "diff_sysroots detects added/resolved issues, BIOS, EC, charge_type, profile, thermal clamp, dGPU, and split S0ix deltas" {
     provide { std.sys.MemFs, FixedSnapClock } {
         seed_snapshot_source("/base_s", "NKCN32WW", "balanced", "15000000", "active", "40")?
+        write_mem("/base_s/sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
         seed_snapshot_source("/cur_s", "NKCN34WW", "low-power", "80000000", "suspended", "90")?
+        write_mem("/cur_s/sys/class/dmi/id/ec_firmware_release", "1.34\n")?
+        write_mem("/cur_s/sys/class/power_supply/BAT0/charge_types", "[Fast] Standard Long_Life\n")?
+        write_mem("/cur_s/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "125000\n")?
         write_mem("/cur_s/sys/firmware/efi/esrt/entries/entry0/fw_version", "34\n")?
 
         let diff = diff_sysroots("/base_s", "/cur_s", Option.None, Option.None)?
@@ -137,18 +141,28 @@ test "diff_sysroots detects added/resolved issues, BIOS, profile, thermal clamp,
         assert diff.bios_changed.changed
         assert diff.bios_changed.before == Option.Some("NKCN32WW")
         assert diff.bios_changed.after == Option.Some("NKCN34WW")
+        assert diff.ec_firmware_changed.changed
+        assert diff.ec_firmware_changed.before == Option.Some("1.29")
+        assert diff.ec_firmware_changed.after == Option.Some("1.34")
+        assert diff.charge_type_changed.changed
+        assert diff.charge_type_changed.before == Option.Some("Long_Life")
+        assert diff.charge_type_changed.after == Option.Some("Fast")
         assert diff.esrt_changed.changed
         assert diff.profile_changed.changed
         assert diff.thermal_clamp_changed.changed
         assert diff.dgpu_changed.changed
-        // S0ix improved from 40% -> 90% (+50)
-        assert diff.sleep_s0ix_delta == Option.Some(50i64)
+        // Unambiguous S0ix deltas: pct (+50%) and residency (+75000us) tracked independently!
+        assert diff.sleep_s0ix_pct_delta == Option.Some(50i64)
+        assert diff.sleep_residency_us_delta == Option.Some(75000i64)
         // Clamped thermal + active dGPU + low S0ix resolved!
         assert !diff.resolved_issues.is_empty()
 
         let txt = format_diff_text(diff)
         assert txt.contains("NKCN32WW -> NKCN34WW")
-        assert txt.contains("delta=50")
+        assert txt.contains("1.29 -> 1.34")
+        assert txt.contains("Long_Life -> Fast")
+        assert txt.contains("pct_delta=50%")
+        assert txt.contains("residency_us_delta=75000us")
     }
 }
 
@@ -335,5 +349,40 @@ test "diff_sysroots suppresses unprivileged needs_root vs missing observability 
             assert diff.added_issues.is_empty()
             assert diff.resolved_issues.is_empty()
         }
+    }
+}
+
+layer CountReadsFs(
+    target_suffix: str,
+    counter: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with(target_suffix) {
+            std.sync.Shared.with_mutex<u64, ()>(counter, |mut c: u64| {
+                c = c + 1u64
+            })
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "create_bundle runs doctor.probe_at_with_home once instead of 3 separate times" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        seed_snapshot_source("/b1", "NKCN34WW", "balanced", "80000000", "suspended", "88")?
+        let reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move reads)
+
+        // Count reads of `low_power_idle_system_residency_us` (read once by doctor's sleep probe
+        // and once by create_snapshot copy — NOT re-read by status.from_doctor or explain.from_doctor!).
+        let _ = provide { CountReadsFs("low_power_idle_system_residency_us", reads) } {
+            create_bundle(BundleReq {
+                root: "/b1",
+                out_dir: "/b1_out",
+            })?
+        }
+        let n = std.sync.Shared.with_mutex<u64, u64>(reads, |mut c: u64| c)
+        // 1 read from the single doctor probe + 1 read from create_snapshot copy = 2 (was 4 before sharing DoctorReport!).
+        assert n == 2u64
     }
 }
