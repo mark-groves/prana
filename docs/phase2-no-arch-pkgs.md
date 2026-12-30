@@ -53,21 +53,21 @@ This note documents how `prana` inspects, validates, downloads, and stages UEFI 
 
 ## Verified Live ESRT & `$ESRT` Match (2026-12-24)
 
-Live `sudo ./prana esrt` reports 14/14 readable entries, all `last_attempt_status=Success`:
+Live `sudo prana esrt` reported 14/14 readable entries prior to the update, all `last_attempt_status=Success`:
 - `entry3` `[SystemFirmware]`: `be248459-caf2-4b09-af02-69b6a49974c1`, `ver=0x72055032` (`1912950834`, BCD `32` = `NKCN32WW`), `min=0x52430000` (`1380122624`), `flags=0x00000000`.
 - `entry6` `[DeviceFirmware]`: `993bd1ce-03d4-7747-8565-7ebb67b714fe`, `ver=0x72055032`, `min=0x52430000`, `flags=0x00000000`.
 - Inside `WinNKCN35WW.fd` at offset `0x6d0d14` (within `$BVDT..$ENDOFBVDT`), the `$ESRT` record carries `fw_version=0x72055035` (`NKCN35WW`) and mixed-endian `EfiGuid` `be248459-caf2-4b09-af02-69b6a49974c1`.
 - For UEFI Capsule-on-Disk, `prana.fw.capsule.wrap_capsule_header` prepends a standard 28-byte `EFI_CAPSULE_HEADER` (`capsule_guid = be248459-caf2-4b09-af02-69b6a49974c1`, `header_size = 28`, effective `flags = 0x00050000` `PERSIST_ACROSS_RESET | INITIATE_RESET` when ESRT `capsule_flags == 0`, `capsule_image_size = 28 + payload.len()`) directly ahead of the unmodified Authenticode-signed `WinNKCN35WW.fd`.
 
-## Phase 2B Implemented (Dry-Run Default; Live Reboot Flash Not Executed)
+## Phase 2B Implemented & Live-Verified (2026-12-29)
 
 - `prana.fw.insyde`: parses `$ESRT` (`fw_version`, `fw_class`) inside `$BVDT..$ENDOFBVDT` into `BvdtInfo`.
 - `prana.fw.capsule`: adds `wrap_capsule_header` with overflow bounds check (`payload.len() <= u32::MAX - 28`) and `std.Tape` round-trip tests.
 - `prana.fw.transport`: extends `Transport` with `download_verified_file` (`curl --proto =https --tlsv1.2 --max-time 120 --max-filesize <max_bytes> -fsSL` + `sha256sum` + atomic move; reuses existing file if SHA-256 already matches).
 - `prana.fw.inspect`: adds `inspect_and_load_file` and cross-checks Insyde `$ESRT` `fw_class` + `fw_version` against live ESRT (`esrt_match`, `esrt_version`, `needs_root`).
 - `prana.fw.download`: downloads and SHA-256-verifies both installer and readme into `<out_dir>/<version>/` (`prana fw download [--out DIR] [--json] [--sysroot DIR]`).
-- `prana.fw.stage`: adds `EspHost` (`LiveEspHost` backed by `findmnt`, `lsblk`, `df`, `lsattr`, `chattr`), `stage_firmware` (all hard gates including DMI, mounted GPT ESP verification, live ESRT match, strict version, `OsIndicationsSupported` `0x04|0x08`, AC online, battery bound, ESP free space `capsule_size + 64 MiB`; dry-run default; `--apply` stages `.tmp` -> hash -> rename -> re-hash to `<esp>/EFI/UpdateCapsule/prana-<fw_class>.cap` and arms `OsIndications` bit `0x04` with read-back check and rollback on post-rename failure), and `unstage_firmware` (`prana fw unstage [--apply] [--esp DIR] [--json] [--sysroot DIR]`, validating the ESP mount, cleaning `prana-*.cap` and leftover `.prana-*.tmp`, syncing `EFI/UpdateCapsule`, and preserving `OsIndications` bit `0x04` when unrelated files remain).
-- **Status note:** Live Capsule-on-Disk `--apply` staging to `/boot` and the actual reboot flash itself have **not** been executed on hardware. Never invoke `/home/grovr/omarchy/bin/omarchy-update-firmware` (it runs `omarchy-pkg-add fwupd`).
+- `prana.fw.stage`: adds `EspHost` (`LiveEspHost` backed by `findmnt`, `lsblk`, `df`, `lsattr`, `chattr`), `stage_firmware` (all hard gates including DMI, mounted GPT ESP verification, live ESRT match, strict version, `OsIndicationsSupported` `0x04|0x08`, AC online, battery bound, ESP free space `capsule_size + 64 MiB`; dry-run default; `--apply` stages `.tmp` -> hash -> rename -> re-hash to `<esp>/EFI/UpdateCapsule/prana-<fw_class>.cap` and arms `OsIndications` bit `0x04` with read-back check and rollback on post-rename failure), and `unstage_firmware` (`prana fw unstage [--apply] [--esp DIR] [--json] [--sysroot DIR]`, validating the ESP mount, disarming `OsIndications` first when no unrelated files remain, cleaning `prana-*.cap` and leftover `.prana-*.tmp`, and syncing `EFI/UpdateCapsule`).
+- **Live verification record (2026-12-29):** Executed end-to-end on real hardware (`LENOVO` / `83DN`) via `prana reboot-verify --register` + `sudo prana fw stage --apply`. On reboot, UEFI flashed BIOS `NKCN32WW` (`0x72055032`) → **`NKCN35WW`** (`0x72055035`) and EC `1.29` → **`1.30`**, recorded `Capsule0000` `status_code=0` (`Success`), consumed the capsule cleanly, and disarmed `OsIndications` (`armed=false`). Post-reboot `prana diff` and `omarchy agent resume` confirmed clean recovery and flagged EC `BAT0/charge_types` resetting to `Fast`. Never invoke `omarchy-update-firmware` (it installs `fwupd` via `omarchy-pkg-add`).
 
 ## Related Companion Docs (Phase 3 Implemented)
 

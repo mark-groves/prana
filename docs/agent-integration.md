@@ -6,7 +6,7 @@ architecture.
 
 ## Hard Invariants
 
-1. **Pure safe Blood (`v0.0.23`):** zero `unsafe` blocks across the codebase.
+1. **Pure safe Blood (`v0.0.26`):** zero `unsafe` blocks across the codebase.
 2. **Zero Arch package dependencies:** never installs or invokes `pacman`,
    `yay`, `paru`, `fwupd`, `innoextract`, `cabextract`, or `7z`. Firmware
    transport and extraction reuse only pre-installed `curl`, `sha256sum`,
@@ -84,6 +84,8 @@ Omarchy bar widget (replacing the legacy 4-subprocess fan-out):
 | `prana notify --bundle DIR [--dry-run] [--json]` | Strict-argv `omarchy-notification-send` command (up to 3 safe `--action` buttons, zero shell interpolation) |
 | `prana reboot-verify --bundle DIR [--register] [--json]` | Captures pre-reboot snapshot and writes `<bundle>/post-reboot.md` for strictly read-only `omarchy agent resume` checks (`fw unstage --apply` stays human-gated!) |
 | `prana tables [--json]` | Zero-alloc pure-Blood SMBIOS (Types 0/1/4/17, omitting serial/UUID) & ACPI (`FACP`/`FADT` `low_power_s0_idle_capable`, `BGRT`) reader |
+| `prana trace record <FILE> [--json]` | Capture a `doctor` probe session into a zstd-compressed `.prana-trace` flight-recorder bundle |
+| `prana trace replay <FILE> [--json]` | Deterministically replay a `.prana-trace` bundle on `std.sys.Fs.Empty` with zero host access |
 
 ## Control Safety Flags
 
@@ -165,6 +167,4 @@ ln -sfn "$PWD/skill" ~/.agents/skills/prana
   sysfs sessions into zstd-compressed `PRNT` trace bundles (`bind.Pack` +
   `std.compress.zstd`) that replay deterministically on `std.sys.Fs.Empty` via
   `SysfsRead.Replay`.
-- **Release build optimization:** `blood build --opt z -o ./prana` reduces the
-  compiled binary from `2.22 MB` to `1.69 MB` (`-23.8%`) without requiring
-  `ld.lld`.
+- **Release build optimization:** `blood build --opt z -o prana` produces a compact, self-contained release binary without requiring `ld.lld`.
