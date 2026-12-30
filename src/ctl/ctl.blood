@@ -465,6 +465,7 @@ fn probe_bool_knob(root: str, name: str, attr: str, mut knobs: Vec<KnobStatus>) 
 }
 
 /// Probes all control knobs under `root` via `SysfsRead` and `AccessProbe` (never writes or truncates).
+/// Probes all control knobs under `root` via `SysfsRead` + `AccessProbe` (never writes).
 pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let dmi = prana.hw.dmi.probe_at_ro(root)
     let knobs: Vec<KnobStatus> = []
@@ -643,13 +644,6 @@ pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.Sys
         kbd_brightness,
         kbd_max_brightness,
         knobs,
-    }
-}
-
-/// Probes all control knobs under `root` using strictly `SysfsRead` (`AccessProbe.ReadOnly`).
-pub fn probe_status_at_ro(root: str) -> CtlStatusReport needs { prana.sysfs.SysfsRead } {
-    provide { prana.sysfs.AccessProbe.ReadOnly } {
-        probe_status_at_cap(root)
     }
 }
 
@@ -1241,7 +1235,7 @@ fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> CtlActionReport needs
     }
 }
 
-fn set_epp_checked_cap(req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+fn set_epp_checked_in_journal_cap(req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe, prana.sysfs.SysfsWrite.JournalControl } fails { CtlWriteError } {
     let prep = try {
         ensure_target_model(req.root, req.force)?
         prepare_epp(req.root, req.value)?
@@ -1260,20 +1254,24 @@ fn set_epp_checked_cap(req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.Sy
         for p in prep.target_paths {
             check_writable_upfront(p)?
         }
-        provide { prana.sysfs.SysfsWrite.Journal } {
-            let res = try {
-                apply_epp_prepared(prep, false)?
-            } catch {
-                err => {
-                    rollback_journal_best_effort()
-                    fail err
-                }
+        try {
+            apply_epp_prepared(prep, false)?
+        } catch {
+            err => {
+                rollback_journal_best_effort()
+                fail err
             }
-            prana.sysfs.SysfsWrite.Journal.clear()
-            res
         }
     } catch {
         e => fail wrap_ctl_err(e),
+    }
+}
+
+fn set_epp_checked_cap(req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+    provide { prana.sysfs.SysfsWrite.Journal } {
+        let res = set_epp_checked_in_journal_cap(req)?
+        prana.sysfs.SysfsWrite.Journal.clear()
+        res
     }
 }
 
@@ -1393,7 +1391,11 @@ pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs }
     }
 }
 
-fn set_preset_checked_cap(req: StrCtlReq) -> PresetActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+/// Applies a unified power preset (`quiet`, `balanced`, or `performance`) inside an active
+/// caller-owned `SysfsWrite.Journal`, rolling back automatically on any mid-flight error and
+/// leaving the journal populated on success so `--verify-seconds` can roll back all written
+/// paths (including mixed per-CPU EPP states) in LIFO order.
+pub fn set_preset_checked_in_journal_cap(req: StrCtlReq) -> PresetActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe, prana.sysfs.SysfsWrite.JournalControl } fails { CtlWriteError } {
     let (spec, prof_path, prof_wanted, prof_prev, epp_prep) = try {
         ensure_target_model(req.root, req.force)?
         let sp = match resolve_preset(req.value) {
@@ -1441,37 +1443,42 @@ fn set_preset_checked_cap(req: StrCtlReq) -> PresetActionReport needs { prana.sy
     }
 
     // Fail-closed upfront write-access checks across BOTH knobs before mutating either one,
-    // then run both mutations inside `SysfsWrite.Journal` so any mid-flight failure automatically
-    // rolls back both `platform_profile` and all already-updated CPUs in LIFO order.
+    // then run both mutations inside the caller's `SysfsWrite.Journal` so any mid-flight failure
+    // automatically rolls back both `platform_profile` and all already-updated CPUs in LIFO order.
     try {
         check_writable_upfront(prof_path)?
         for p in epp_prep.target_paths {
             check_writable_upfront(p)?
         }
-        provide { prana.sysfs.SysfsWrite.Journal } {
-            let prof_res = apply_profile_prepared(prof_path, prof_wanted, prof_prev, false)?
-            let epp_res = try {
-                apply_epp_prepared(epp_prep, false)?
-            } catch {
-                err => {
-                    rollback_journal_best_effort()
-                    fail err
-                }
+        let prof_res = apply_profile_prepared(prof_path, prof_wanted, prof_prev, false)?
+        let epp_res = try {
+            apply_epp_prepared(epp_prep, false)?
+        } catch {
+            err => {
+                rollback_journal_best_effort()
+                fail err
             }
-            prana.sysfs.SysfsWrite.Journal.clear()
-            PresetActionReport {
-                preset: spec.name.clone(),
-                profile_target: spec.profile.clone(),
-                epp_target: spec.epp.clone(),
-                profile: prof_res,
-                epp: epp_res,
-                dry_run: false,
-                verified: true,
-                note: "applied preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
-            }
+        }
+        PresetActionReport {
+            preset: spec.name.clone(),
+            profile_target: spec.profile.clone(),
+            epp_target: spec.epp.clone(),
+            profile: prof_res,
+            epp: epp_res,
+            dry_run: false,
+            verified: true,
+            note: "applied preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
         }
     } catch {
         e => fail wrap_ctl_err(e),
+    }
+}
+
+fn set_preset_checked_cap(req: StrCtlReq) -> PresetActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+    provide { prana.sysfs.SysfsWrite.Journal } {
+        let res = set_preset_checked_in_journal_cap(req)?
+        prana.sysfs.SysfsWrite.Journal.clear()
+        res
     }
 }
 
@@ -1605,7 +1612,7 @@ pub fn snapshot_verify_state(root: str, knob: str) -> VerifySnapshot needs { std
     }
 }
 
-fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe, prana.sysfs.SysfsWrite.JournalControl } fails { CtlWriteError } {
     match knob {
         "conservation_mode" | "camera_power" | "fn_lock" | "usb_charging" => {
             let val = match parse_bool_str(req.value) {
@@ -1625,7 +1632,7 @@ fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport ne
             }, knob, knob)?
         }
         "platform_profile" => set_profile_checked_cap(req)?,
-        "cpu_epp" => set_epp_checked_cap(req)?,
+        "cpu_epp" => set_epp_checked_in_journal_cap(req)?,
         "charge_type" => set_charge_type_checked_cap(req)?,
         "kbd_backlight" => {
             let trimmed = req.value.trim()
@@ -1695,6 +1702,67 @@ fn evaluate_verify_guard(
         }
     }
     Option.None
+}
+
+/// Rolls back every write recorded in the active `SysfsWrite.Journal` in LIFO order and
+/// verifies via `SysfsRead` readback that every unique written path matches its earliest
+/// recorded prior value. Any written path lacking a prior value or failing readback fails
+/// verification (`(false, Some(detail))`).
+pub fn rollback_journal_and_verify() -> (bool, Option<str>) needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite.JournalControl } {
+    let recorded = prana.sysfs.SysfsWrite.Journal.entries()
+    if recorded.is_empty() {
+        return (false, Option.Some("no journaled writes to roll back"))
+    }
+    try {
+        let restored = prana.sysfs.SysfsWrite.Journal.rollback()?
+        let checked_paths: Vec<str> = []
+        let mismatch: Option<str> = Option.None
+        for entry in recorded {
+            let seen = for p in checked_paths {
+                if p == entry.path {
+                    break true
+                }
+            } else {
+                false
+            }
+            if seen {
+                continue
+            }
+            checked_paths.push(entry.path.clone())
+            match entry.previous {
+                Option.Some(prev) => {
+                    let expected = prev.trim()
+                    let actual = prana.sysfs.read_trimmed_ro(entry.path)?
+                    if actual != expected {
+                        mismatch = Option.Some(
+                            CtlError.VerifyMismatch {
+                                path: entry.path.clone(),
+                                expected,
+                                actual,
+                            }.describe()
+                        )
+                        break
+                    }
+                }
+                Option.None => {
+                    mismatch = Option.Some("no previous value was readable for rollback at ${entry.path}")
+                    break
+                }
+            }
+        }
+        match mismatch {
+            Option.Some(msg) => (false, Option.Some(msg)),
+            Option.None => {
+                if restored == 0u64 {
+                    (false, Option.Some("no previous values were readable for journal rollback"))
+                } else {
+                    (true, Option.None)
+                }
+            }
+        }
+    } catch {
+        e => (false, Option.Some(e.describe())),
+    }
 }
 
 /// Applies a Tier-1 control write under `SysfsWrite.Journal`, waits `verify_seconds` via
@@ -1806,65 +1874,9 @@ pub fn apply_and_verify(
                 }
 
                 // For all standard sysfs knobs (including mixed per-CPU `cpu_epp`), roll back
-                // every written path to its exact prior value in LIFO order via `SysfsWrite.Journal`.
-                let recorded = prana.sysfs.SysfsWrite.Journal.entries()
-                if recorded.is_empty() {
-                    return CtlVerifyOutcome {
-                        knob: knob.clone(),
-                        baseline,
-                        after,
-                        verify_seconds,
-                        action,
-                        rolled_back: true,
-                        rollback_succeeded: false,
-                        rollback_error: Option.Some("no journaled writes to roll back"),
-                        reason,
-                    }
-                }
-                let (rb_ok, rb_err): (bool, Option<str>) = try {
-                    let restored = prana.sysfs.SysfsWrite.Journal.rollback()?
-                    if restored == 0u64 {
-                        (false, Option.Some("no previous values were readable for journal rollback"))
-                    } else {
-                        // Verify every restored sysfs path readback matches its recorded prior value
-                        // (using the earliest recorded prior value per unique path, matching LIFO rollback).
-                        let checked_paths: Vec<str> = []
-                        let mismatch: Option<str> = Option.None
-                        for entry in recorded {
-                            let seen = for p in checked_paths {
-                                if p == entry.path {
-                                    break true
-                                }
-                            } else {
-                                false
-                            }
-                            if seen {
-                                continue
-                            }
-                            checked_paths.push(entry.path.clone())
-                            if entry.previous is .Some(prev) {
-                                let expected = prev.trim()
-                                let actual = prana.sysfs.read_trimmed_ro(entry.path)?
-                                if actual != expected {
-                                    mismatch = Option.Some(
-                                        CtlError.VerifyMismatch {
-                                            path: entry.path.clone(),
-                                            expected,
-                                            actual,
-                                        }.describe()
-                                    )
-                                    break
-                                }
-                            }
-                        }
-                        match mismatch {
-                            Option.None => (true, Option.None),
-                            Option.Some(msg) => (false, Option.Some(msg)),
-                        }
-                    }
-                } catch {
-                    e => (false, Option.Some(e.describe())),
-                }
+                // every written path to its exact prior value in LIFO order via `SysfsWrite.Journal`
+                // and verify every unique restored path via readback.
+                let (rb_ok, rb_err) = rollback_journal_and_verify()
                 CtlVerifyOutcome {
                     knob: knob.clone(),
                     baseline,
