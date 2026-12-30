@@ -56,7 +56,8 @@ prana ctl status
 To automatically switch power presets (`platform_profile` + CPU `epp`) whenever the AC adapter (`ADP0`) is plugged or unplugged, install `prana` as a **root-owned `0755` binary** at `/usr/local/bin/prana` (never a symlink to a user-writable path, since udev `RUN+=` executes as root) and install `91-prana-auto-power.rules`:
 
 ```sh
-sudo install -m 755 -o root -g root ./prana /usr/local/bin/prana
+blood build --opt z -o prana
+sudo install -Dm755 -o root -g root prana /usr/local/bin/prana
 prana ctl auto-power-rules --ac balanced --battery quiet \
   | sudo tee /etc/udev/rules.d/91-prana-auto-power.rules >/dev/null
 sudo udevadm control --reload-rules

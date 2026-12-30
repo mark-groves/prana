@@ -10,9 +10,10 @@ Invoked automatically by `omarchy-hook battery-low <percentage>` when placed in
 `~/.config/omarchy/hooks/battery-low.d/`. It runs with `set -euo pipefail`,
 strict argv arrays, and zero unquoted expansions:
 
-1. Applies `power-saver` via `omarchy-powerprofiles-set battery power-saver`
-   (if `powerprofilesctl` is active; set `PRANA_BATTERY_HOOK_NO_PPD=1` to skip)
-   and runs `prana ctl preset quiet --json`.
+1. Applies `power-saver` temporarily via `powerprofilesctl set power-saver`
+   (if `powerprofilesctl` is active, without overwriting your saved Omarchy
+   battery preference; set `PRANA_BATTERY_HOOK_NO_PPD=1` to skip) and runs
+   `prana ctl preset quiet --json`.
 2. Drops `eDP-1` to `60Hz` via `hyprctl keyword monitor` while honoring saved
    position, scale, and transform from
    `${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/settings`.
@@ -41,18 +42,18 @@ reads `${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/settings`
 read-only (never overwriting it or `hypr/monitors.lua`) and skips cleanly if
 the target refresh rate is not listed in `availableModes`.
 
-Preview without changing your display:
-
-```sh
-./hooks/prana-display-ac.sh battery --dry-run
-./hooks/prana-display-ac.sh ac --dry-run
-./hooks/prana-display-ac.sh auto --dry-run
-```
-
 Install into `~/.local/bin/` (opt-in):
 
 ```sh
-install -m 0755 hooks/prana-display-ac.sh ~/.local/bin/prana-display-ac
+install -Dm755 hooks/prana-display-ac.sh ~/.local/bin/prana-display-ac
+```
+
+Preview without changing your display:
+
+```sh
+prana-display-ac battery --dry-run
+prana-display-ac ac --dry-run
+prana-display-ac auto --dry-run
 ```
 
 Environment overrides:
@@ -87,7 +88,7 @@ absent and exiting `0` with a warning on offline/transient failures.
 
 ## 5. Companion Bar Widget (`omarchy-prana`)
 
-The `markgroves.prana` widget (`feat/prana-v2`) fetches state via one atomic
+The `markgroves.prana` widget (`v0.2.0`) fetches state via one atomic
 `prana status --json` call (falling back to the legacy 4 probes automatically if
 an older `prana` exits `2`), renders package temperature, `thermald` PL1 clamp,
 battery `charge_type`, and PPD drift badges, surfaces structured `error.code` /
