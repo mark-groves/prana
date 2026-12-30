@@ -268,7 +268,7 @@ pub layer SysfsWrite.FromFs: SysfsWrite needs { std.sys.Fs } {
 }
 
 /// Live `AccessProbe` layer backed by `std.sys.Fs`.
-/// Returns `true` when `open(O_WRONLY)` succeeds, `false` on `PermissionDenied`,
+/// Returns `true` when `open(O_WRONLY)` succeeds, `false` on `Denied`/`NotPermitted`,
 /// and fails `SysfsError.Missing`/`Io` when absent or broken.
 pub layer AccessProbe.FromFs: AccessProbe needs { std.sys.Fs } {
     fn can_write_sysfs(path: str) -> bool fails { SysfsError } {
@@ -282,6 +282,15 @@ pub layer AccessProbe.FromFs: AccessProbe needs { std.sys.Fs } {
                 other => fail map_io_error(std.sys.IoError { kind: other, path: err_path }),
             },
         }
+    }
+}
+
+/// Read-only `AccessProbe` layer that reports every path as non-writable (`false`)
+/// without requiring `std.sys.Fs` (used in `SysfsRead`-only contexts such as MCP).
+pub layer AccessProbe.ReadOnly: AccessProbe {
+    fn can_write_sysfs(path: str) -> bool fails { SysfsError } {
+        let _ = path
+        false
     }
 }
 
@@ -345,6 +354,7 @@ pub struct JournalEntry {
 /// Control service paired with `SysfsWrite.Journal`.
 pub service SysfsWrite.JournalControl {
     fn entries() -> Vec<JournalEntry>;
+    fn clear();
     fn rollback() -> u64 fails { SysfsError };
 }
 
@@ -377,6 +387,12 @@ pub layer SysfsWrite.Journal: SysfsWrite, SysfsWrite.JournalControl needs { Sysf
     fn entries() -> Vec<JournalEntry> {
         std.sync.Shared.with_mutex<Vec<JournalEntry>, Vec<JournalEntry>>(state, |mut log: Vec<JournalEntry>| {
             log.clone()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<JournalEntry>, ()>(state, |mut log: Vec<JournalEntry>| {
+            log.clear()
         })
     }
 
@@ -416,6 +432,11 @@ pub layer SysfsWrite.Journal: SysfsWrite, SysfsWrite.JournalControl needs { Sysf
 /// Returns all journaled writes recorded by the active `SysfsWrite.Journal` layer.
 pub fn SysfsWrite.Journal.entries() -> Vec<JournalEntry> needs { SysfsWrite.JournalControl } {
     SysfsWrite.JournalControl.entries()
+}
+
+/// Clears the active `SysfsWrite.Journal` without restoring prior values.
+pub fn SysfsWrite.Journal.clear() needs { SysfsWrite.JournalControl } {
+    SysfsWrite.JournalControl.clear()
 }
 
 /// Restores all journaled writes in reverse (LIFO) order through the underlying `SysfsWrite`,
@@ -620,4 +641,196 @@ pub fn write_sysfs_cap(path: str, value: str) -> () needs { SysfsWrite } fails {
 /// Probes whether `path` can be opened for writing via `AccessProbe`.
 pub fn can_write_sysfs_cap(path: str) -> bool needs { AccessProbe } fails { SysfsError } {
     AccessProbe.can_write_sysfs(path)?
+}
+
+// -----------------------------------------------------------------------------
+// Centralized read-only `SysfsRead` convenience helpers (shared by `src/hw/*` & `src/ctl/*`)
+// -----------------------------------------------------------------------------
+
+/// Converts a signed 64-bit integer to its unsigned magnitude without overflowing on `i64::MIN`.
+pub fn abs_i64_to_u64(v: i64) -> u64 {
+    if v < 0i64 {
+        ((0i64 - (v + 1i64)).to_u64()) + 1u64
+    } else {
+        v.to_u64()
+    }
+}
+
+/// Parses a kernel bracketed-choice list (e.g. `"Fast Standard [Long_Life]"` or `"[s2idle] deep"`)
+/// into `(active, available)`.
+pub fn parse_bracketed_list(raw: str) -> (Option<str>, Vec<str>) {
+    let available: Vec<str> = []
+    let active: Option<str> = Option.None
+    for tok in std.text.split_whitespace(raw) {
+        if tok.starts_with("[") && tok.ends_with("]") && tok.len() >= 2u64 {
+            let val = tok[1u64..(tok.len() - 1u64)].clone()
+            active = Option.Some(val.clone())
+            available.push(val)
+        } else {
+            available.push(tok.clone())
+        }
+    }
+    (active, available)
+}
+
+/// Reads raw UTF-8 text via `SysfsRead`, returning `None` on any `SysfsError`.
+pub fn opt_text_ro(path: str) -> Option<str> needs { SysfsRead } {
+    try {
+        Option.Some(SysfsRead.read_text(path)?)
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => Option.None,
+    }
+}
+
+/// Reads trimmed UTF-8 text via `SysfsRead`, returning `None` on any `SysfsError`.
+pub fn opt_trimmed_ro(path: str) -> Option<str> needs { SysfsRead } {
+    try {
+        Option.Some(read_trimmed_ro(path)?)
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => Option.None,
+    }
+}
+
+/// Reads non-empty trimmed UTF-8 text via `SysfsRead`, returning `None` if empty or unreadable.
+pub fn opt_nonempty_ro(path: str) -> Option<str> needs { SysfsRead } {
+    match opt_trimmed_ro(path) {
+        Option.Some(s) => if s.is_empty() { Option.None } else { Option.Some(s) },
+        Option.None => Option.None,
+    }
+}
+
+/// Reads a trimmed `u64` via `SysfsRead`, returning `None` on any `SysfsError`.
+pub fn opt_u64_ro(path: str) -> Option<u64> needs { SysfsRead } {
+    try {
+        Option.Some(read_u64_ro(path)?)
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => Option.None,
+    }
+}
+
+/// Reads a trimmed `i64` via `SysfsRead`, returning `None` on any `SysfsError`.
+pub fn opt_i64_ro(path: str) -> Option<i64> needs { SysfsRead } {
+    try {
+        Option.Some(read_i64_ro(path)?)
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => Option.None,
+    }
+}
+
+/// Reads a signed integer via `SysfsRead` and returns its unsigned magnitude, or `None` on error.
+pub fn opt_u64_abs_ro(path: str) -> Option<u64> needs { SysfsRead } {
+    match opt_i64_ro(path) {
+        Option.Some(v) => Option.Some(abs_i64_to_u64(v)),
+        Option.None => Option.None,
+    }
+}
+
+/// Reads a `"0"`/`"1"` boolean attribute via `SysfsRead`, returning `None` on any `SysfsError`.
+pub fn opt_bool_01_ro(path: str) -> Option<bool> needs { SysfsRead } {
+    try {
+        Option.Some(read_bool_01_ro(path)?)
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => Option.None,
+    }
+}
+
+/// Reads a symlink basename via `SysfsRead`, returning `None` on any `SysfsError`.
+pub fn opt_link_basename_ro(path: str) -> Option<str> needs { SysfsRead } {
+    try {
+        Option.Some(read_link_basename_ro(path)?)
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => Option.None,
+    }
+}
+
+/// Reads raw bytes via `SysfsRead`, returning `None` on any `SysfsError`.
+pub fn opt_bytes_ro(path: str) -> Option<Vec<u8>> needs { SysfsRead } {
+    try {
+        Option.Some(read_bytes_ro(path)?)
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => Option.None,
+    }
+}
+
+/// Returns whether `path` exists via `SysfsRead`, returning `false` on any `SysfsError`.
+pub fn exists_quiet_ro(path: str) -> bool needs { SysfsRead } {
+    try {
+        exists_ro(path)?
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => false,
+    }
+}
+
+/// Lists entry names in `dir` sorted lexicographically via `SysfsRead`, returning `[]` on error.
+pub fn list_sorted_names_ro(dir: str) -> Vec<str> needs { SysfsRead } {
+    let entries = try {
+        list_dir_ro(dir)?
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => return [],
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    names
+}
+
+/// Counts entries in `dir` via `SysfsRead`, returning `0` on any `SysfsError`.
+pub fn count_dir_entries_ro(dir: str) -> u64 needs { SysfsRead } {
+    try {
+        list_dir_ro(dir)?.len()
+    } catch {
+        SysfsError.Missing { .. }
+        | SysfsError.NeedsRoot { .. }
+        | SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => 0u64,
+    }
+}
+
+/// Reads a `u64` via `SysfsRead` together with a status string (`"ok"`, `"needs_root"`, `"missing"`, `"error"`).
+pub fn read_u64_with_status_ro(path: str) -> (Option<u64>, str) needs { SysfsRead } {
+    try {
+        (Option.Some(read_u64_ro(path)?), "ok")
+    } catch {
+        SysfsError.NeedsRoot { .. } => (Option.None, "needs_root"),
+        SysfsError.Missing { .. } => (Option.None, "missing"),
+        SysfsError.Malformed { .. }
+        | SysfsError.Io { .. } => (Option.None, "error"),
+    }
+}
+
+/// Reads whitespace-separated tokens from `path` via `SysfsRead`, returning `[]` on error.
+pub fn read_words_ro(path: str) -> Vec<str> needs { SysfsRead } {
+    match opt_trimmed_ro(path) {
+        Option.Some(text) => std.text.split_whitespace(text),
+        Option.None => [],
+    }
 }

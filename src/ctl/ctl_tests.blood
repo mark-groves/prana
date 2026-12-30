@@ -951,3 +951,251 @@ test "apply_and_verify detects value drift and ignores AC charging power jumps; 
         }
     }
 }
+
+layer FailWriteOnPath(fail_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == std.sys.OpenHow.WriteOnly && path == fail_path {
+            fail std.sys.io(std.sys.IoKind.Other { code: 5 }, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+layer FailNthWriteOpen(fail_path: str, fail_on_call: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == std.sys.OpenHow.WriteOnly && path == fail_path {
+            let n = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| {
+                c = c + 1u64
+                c
+            })
+            if n == fail_on_call {
+                fail std.sys.io(std.sys.IoKind.Other { code: 5 }, path)
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "apply_and_verify rolls back mixed per-CPU EPP state to exact distinct values via SysfsWrite.Journal" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 4u64)?
+        write_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", "balance_power\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference", "balance_performance\n")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/power_now", "10000000\n")?
+        std.sys.Fs.make_dir_all("/m/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        // During verification wait, dGPU wakes up -> guard triggers rollback.
+        provide {
+            SysfsWriteSemantics(),
+            MutateKnobOnSleep("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n"),
+        } {
+            let outcome = apply_and_verify(
+                "/m",
+                "cpu_epp",
+                StrCtlReq {
+                    root: "/m",
+                    value: "power",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("mixed"),
+                },
+                3u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert outcome.action.previous == Option.Some("mixed")
+            assert outcome.action.cpus_updated == 4u64
+            assert outcome.rolled_back
+            assert outcome.rollback_succeeded
+            assert outcome.rollback_error == Option.None
+            assert outcome.reason.contains("dGPU became active")
+
+            // Every single CPU must be restored to its exact pre-change distinct EPP value!
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "balance_power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference")? == "balance_performance"
+        }
+    }
+}
+
+test "set_preset_checked rolls back platform_profile and earlier CPUs via SysfsWrite.Journal on mid-flight failure" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 3u64)?
+        write_mem("/m/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_power\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", "balance_performance\n")?
+
+        // Call 1 to open(WriteOnly) on cpu2 is check_writable_upfront (succeeds);
+        // Call 2 is the actual write to cpu2 (fails with EIO) -> Journal must restore cpu1, cpu0, and platform_profile!
+        provide {
+            SysfsWriteSemantics(),
+            FailNthWriteOpen("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", 2u64),
+        } {
+            let err = try {
+                let _ = set_preset_checked(StrCtlReq {
+                    root: "/m",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.None,
+                })?
+                CtlWriteError.StateConflict { knob: "", expected: "", actual: "" }
+            } catch {
+                e => e
+            }
+            assert err is CtlWriteError.Ctl(CtlError.Io { .. })
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "balance_performance"
+        }
+    }
+}
+
+test "ctl dry_run routes through SysfsWrite.DryRun without opening sysfs for writing" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 3u64)?
+        // Forbid ALL WriteOnly opens under /m/sys/ — if dry_run ever bypassed SysfsWrite.DryRun
+        // and touched SysfsWrite.FromFs, this would fail!
+        provide { FailWriteOnPath("/m/sys/firmware/acpi/platform_profile") } {
+            let preset_dry = set_preset_checked(StrCtlReq {
+                root: "/m",
+                value: "quiet",
+                dry_run: true,
+                force: false,
+                expect_previous: Option.Some("performance"),
+            })?
+            assert preset_dry.dry_run
+            assert !preset_dry.verified
+            assert preset_dry.profile.target_paths == ["/m/sys/firmware/acpi/platform_profile"]
+            assert preset_dry.epp.target_paths.len() == 3u64
+            assert preset_dry.epp.target_paths[0].ends_with("/cpu0/cpufreq/energy_performance_preference")
+            assert preset_dry.epp.target_paths[2].ends_with("/cpu2/cpufreq/energy_performance_preference")
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        }
+    }
+}
+
+layer SilentIgnoreNthWrite(target_path: str, ignore_nth: u64): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target_path && how == std.sys.OpenHow.WriteOnly {
+            let n = std.sync.Shared.with_mutex(count) { (mut c: u64) -> u64 =>
+                c = c + 1u64
+                c
+            }
+            if n == ignore_nth {
+                // Redirect the ignored rollback write into a scratch sink so the write succeeds
+                // with zero error while leaving `target_path` unchanged (simulating a driver
+                // that accepts writes without applying the restored value).
+                let _ = try {
+                    std.sys.Fs.make_dir_all("/tmp")?
+                    std.sys.Fs.write("/tmp/ignored_rollback_sink", std.bytes.of_str(""))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                return std.sys.Fs.open("/tmp/ignored_rollback_sink", std.sys.OpenHow.WriteOnly)?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "apply_and_verify reports rollback_succeeded=false when a driver silently ignores journal rollback write" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        write_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_power\n")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/power_now", "10000000\n")?
+        std.sys.Fs.make_dir_all("/m/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        // Open #1 on cpu1: check_writable_upfront; #2: forward apply ("power"); #3: journal rollback
+        // ("balance_power") silently ignored by the driver -> readback still sees "power".
+        provide {
+            SysfsWriteSemantics(),
+            SilentIgnoreNthWrite("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", 3u64),
+            MutateKnobOnSleep("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n"),
+        } {
+            let outcome = apply_and_verify(
+                "/m",
+                "cpu_epp",
+                StrCtlReq {
+                    root: "/m",
+                    value: "power",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("mixed"),
+                },
+                3u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert outcome.rolled_back
+            assert !outcome.rollback_succeeded
+            let err_msg = match outcome.rollback_error {
+                Option.Some(s) => s,
+                Option.None => "",
+            }
+            assert err_msg.contains("read-back mismatch")
+            assert err_msg.contains("cpu1")
+            assert err_msg.contains("expected 'balance_power', got 'power'")
+            // cpu0 still rolled back cleanly even though cpu1 failed readback verification.
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        }
+    }
+}
+
+layer DenyReadOnPath(deny_path: str): prana.sysfs.SysfsRead needs { prana.sysfs.SysfsRead } {
+    fn read_text(path: str) -> str fails { prana.sysfs.SysfsError } {
+        if path == deny_path {
+            fail prana.sysfs.SysfsError.NeedsRoot { path: path.clone() }
+        }
+        prana.sysfs.SysfsRead.read_text(path)?
+    }
+    ..
+}
+
+test "rollback_journal_and_verify fails when any unique journaled path had previous=None" {
+    provide { std.sys.MemFs, SysfsWriteSemantics } {
+        std.sys.Fs.make_dir_all("/m")?
+        write_mem("/m/a", "orig_a\n")?
+        write_mem("/m/b", "orig_b\n")?
+
+        provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsWrite.FromFs, DenyReadOnPath("/m/b"), prana.sysfs.SysfsWrite.Journal } {
+            prana.sysfs.SysfsWrite.write_sysfs("/m/a", "new_a\n")?
+            prana.sysfs.SysfsWrite.write_sysfs("/m/b", "new_b\n")?
+            let (ok, err) = rollback_journal_and_verify()
+            assert !ok
+            let msg = match err {
+                Option.Some(s) => s,
+                Option.None => "",
+            }
+            assert msg.contains("/m/b")
+            assert msg.contains("no previous value")
+        }
+        // /m/a was still restored in LIFO order even though /m/b had no prior value.
+        assert prana.sysfs.read_trimmed("/m/a")? == "orig_a"
+    }
+}

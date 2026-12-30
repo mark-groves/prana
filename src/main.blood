@@ -247,95 +247,69 @@ fn check_verify_regression(
     Option.None
 }
 
-fn verify_and_maybe_rollback_preset(
+fn apply_and_verify_preset(
     root: str,
-    action: prana.ctl.PresetActionReport,
-    force: bool,
+    req: prana.ctl.StrCtlReq,
     verify_seconds: u64,
-    baseline: prana.ctl.VerifySnapshot,
-) -> PresetVerifyOutcome needs { std.sys.Fs, std.sys.Clock } {
-    if action.dry_run {
-        return PresetVerifyOutcome {
-            schema_version: prana.envelope.SCHEMA_VERSION,
-            preset: action.preset.clone(),
-            verify_seconds,
-            baseline: baseline.clone(),
-            after: baseline.clone(),
-            action: action.clone(),
-            rolled_back: false,
-            rollback_succeeded: false,
-            rollback_error: Option.None,
-            reason: "dry run: skipped wait and verification",
-        }
-    }
-    std.sys.Clock.sleep(std.time.Duration { ns: verify_seconds.to_i64() * 1000000000i64 })
-    let after = prana.ctl.snapshot_verify_state(root, "platform_profile")
-    let after_epp = prana.ctl.snapshot_verify_state(root, "cpu_epp").value
-    match check_verify_regression(baseline, after, action, after_epp) {
-        .None => PresetVerifyOutcome {
-            schema_version: prana.envelope.SCHEMA_VERSION,
-            preset: action.preset.clone(),
-            verify_seconds,
-            baseline: baseline.clone(),
-            after,
-            action: action.clone(),
-            rolled_back: false,
-            rollback_succeeded: false,
-            rollback_error: Option.None,
-            reason: "verified without regression",
-        },
-        .Some(reason) => {
-            let (rb_ok, rb_err): (bool, Option<str>) = try {
-                let missing_err: Option<str> = Option.None
-                match action.profile.previous {
-                    .Some(prev_prof) => {
-                        let _ = prana.ctl.set_profile_checked(prana.ctl.StrCtlReq {
-                            root: root.clone(),
-                            value: prev_prof.clone(),
-                            dry_run: false,
-                            force,
-                            expect_previous: Option.None,
-                        })?
-                    }
-                    .None => {
-                        missing_err = Option.Some("no previous platform_profile recorded for rollback")
-                    }
-                }
-                match action.epp.previous {
-                    .Some(prev_epp) if prev_epp != "mixed" => {
-                        let _ = prana.ctl.set_epp_checked(prana.ctl.StrCtlReq {
-                            root: root.clone(),
-                            value: prev_epp.clone(),
-                            dry_run: false,
-                            force,
-                            expect_previous: Option.None,
-                        })?
-                    }
-                    .Some(_) => {
-                        missing_err = Option.Some("cannot auto-rollback mixed per-CPU EPP state")
-                    }
-                    .None => {
-                        missing_err = Option.Some("no previous cpu_epp recorded for rollback")
-                    }
-                }
-                match missing_err {
-                    .Some(msg) => (false, Option.Some(msg)),
-                    .None => (true, Option.None),
-                }
-            } catch {
-                e => (false, Option.Some(e.describe())),
-            }
-            PresetVerifyOutcome {
+) -> PresetVerifyOutcome needs { std.sys.Fs, std.sys.Clock } fails { prana.ctl.CtlWriteError } {
+    provide {
+        prana.sysfs.SysfsRead.FromFs,
+        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+        prana.sysfs.SysfsWrite.Journal,
+    } {
+        let baseline = prana.ctl.snapshot_verify_state(root, "platform_profile")
+        let action = prana.ctl.set_preset_checked_in_journal_cap(req)?
+        if action.dry_run {
+            return PresetVerifyOutcome {
                 schema_version: prana.envelope.SCHEMA_VERSION,
                 preset: action.preset.clone(),
                 verify_seconds,
                 baseline: baseline.clone(),
-                after,
-                action: action.clone(),
-                rolled_back: true,
-                rollback_succeeded: rb_ok,
-                rollback_error: rb_err,
-                reason,
+                after: baseline,
+                action,
+                rolled_back: false,
+                rollback_succeeded: false,
+                rollback_error: Option.None,
+                reason: "dry run: skipped wait and verification",
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: verify_seconds.to_i64() * 1000000000i64 })
+        let after = prana.ctl.snapshot_verify_state(root, "platform_profile")
+        let after_epp = prana.ctl.snapshot_verify_state(root, "cpu_epp").value
+        match check_verify_regression(baseline, after, action, after_epp) {
+            .None => {
+                prana.sysfs.SysfsWrite.Journal.clear()
+                PresetVerifyOutcome {
+                    schema_version: prana.envelope.SCHEMA_VERSION,
+                    preset: action.preset.clone(),
+                    verify_seconds,
+                    baseline,
+                    after,
+                    action,
+                    rolled_back: false,
+                    rollback_succeeded: false,
+                    rollback_error: Option.None,
+                    reason: "verified without regression",
+                }
+            }
+            .Some(reason) => {
+                // Roll back both `platform_profile` and every individual CPU's EPP (including
+                // mixed per-CPU EPP states) in LIFO order via `SysfsWrite.Journal`, and verify
+                // every restored path via readback.
+                let (rb_ok, rb_err) = prana.ctl.rollback_journal_and_verify()
+                PresetVerifyOutcome {
+                    schema_version: prana.envelope.SCHEMA_VERSION,
+                    preset: action.preset.clone(),
+                    verify_seconds,
+                    baseline,
+                    after,
+                    action,
+                    rolled_back: true,
+                    rollback_succeeded: rb_ok,
+                    rollback_error: rb_err,
+                    reason,
+                }
             }
         }
     }
@@ -666,7 +640,6 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys
             if validate_verify_seconds("preset", verify_seconds, json) is .Some(rc) {
                 return rc
             }
-            let baseline = prana.ctl.snapshot_verify_state(sysroot, "platform_profile")
             let req = prana.ctl.StrCtlReq {
                 root: sysroot.clone(),
                 value: preset.clone(),
@@ -674,14 +647,18 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys
                 force,
                 expect_previous: opt_non_empty(expect_previous),
             }
+            if verify_seconds > 0u64 {
+                let vo = try {
+                    apply_and_verify_preset(sysroot, req, verify_seconds)?
+                } catch {
+                    e => return emit_ctl_write_error("preset", e, json),
+                }
+                return emit_preset_verify_outcome(vo, json)
+            }
             let report = try {
                 prana.ctl.set_preset_checked(req)?
             } catch {
                 e => return emit_ctl_write_error("preset", e, json),
-            }
-            if verify_seconds > 0u64 {
-                let vo = verify_and_maybe_rollback_preset(sysroot, report, force, verify_seconds, baseline)
-                return emit_preset_verify_outcome(vo, json)
             }
             let out = if json {
                 encode_pretty<prana.ctl.PresetActionReport>(report)
@@ -729,21 +706,25 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys
             }
             let selected = if ac_online { ac_name.clone() } else { bat_name.clone() }
             let power_source = if ac_online { "ac" } else { "battery" }
-            let baseline = prana.ctl.snapshot_verify_state(sysroot, "platform_profile")
-            let action = try {
-                prana.ctl.set_preset_checked(prana.ctl.StrCtlReq {
-                    root: sysroot.clone(),
-                    value: selected.clone(),
-                    dry_run,
-                    force,
-                    expect_previous: opt_non_empty(expect_previous),
-                })?
-            } catch {
-                e => return emit_ctl_write_error("auto-power", e, json),
+            let req = prana.ctl.StrCtlReq {
+                root: sysroot.clone(),
+                value: selected.clone(),
+                dry_run,
+                force,
+                expect_previous: opt_non_empty(expect_previous),
             }
             if verify_seconds > 0u64 {
-                let vo = verify_and_maybe_rollback_preset(sysroot, action, force, verify_seconds, baseline)
+                let vo = try {
+                    apply_and_verify_preset(sysroot, req, verify_seconds)?
+                } catch {
+                    e => return emit_ctl_write_error("auto-power", e, json),
+                }
                 return emit_preset_verify_outcome(vo, json)
+            }
+            let action = try {
+                prana.ctl.set_preset_checked(req)?
+            } catch {
+                e => return emit_ctl_write_error("auto-power", e, json),
             }
             let report = prana.ctl.AutoPowerReport {
                 power_source,
@@ -1259,13 +1240,16 @@ fn resolve_daemon_socket(raw: str) -> Option<str> needs { std.sys.Env, std.sys.F
 fn dispatch_trace(trace_cmd: prana.cli.TraceCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     match trace_cmd {
         .Record { path, json, sysroot } => {
-            let rec = prana.flight.FsRecorder.new()
-            let report = provide { prana.flight.FsRecord(rec) } {
-                prana.doctor.probe_at(sysroot)
+            let (report, bundle, model, event_count) = provide {
+                prana.sysfs.SysfsRead.FromFs,
+                prana.sysfs.SysfsRead.Record,
+            } {
+                let doc = prana.doctor.probe_at_ro(sysroot)
+                let mdl = if doc.dmi.product_name.is_empty() { "unknown" } else { doc.dmi.product_name.clone() }
+                let count = prana.sysfs.SysfsRead.Record.count()
+                let b = prana.sysfs.SysfsRead.Record.bundle(mdl)
+                (doc, b, mdl, count)
             }
-            let model = if report.dmi.product_name.is_empty() { "unknown" } else { report.dmi.product_name }
-            let bundle = rec.into_bundle(model)
-            let event_count = bundle.events.len()
             let bytes_written = try {
                 prana.flight.save_trace_file(path, bundle)?
             } catch {
@@ -1308,13 +1292,15 @@ fn dispatch_trace(trace_cmd: prana.cli.TraceCommand) -> u8 needs { std.sys.Fs, s
                     return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                 }
             }
-            let rep = prana.flight.FsReplayer.from_bundle(bundle)
-            let report = provide { std.sys.Fs.Empty } {
-                provide { prana.flight.FsReplay(rep) } {
-                    prana.doctor.probe_at(sysroot)
-                }
+            let (report, remaining) = provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+                prana.sysfs.SysfsRead.Replay.load(bundle)
+                let doc = prana.doctor.probe_at_ro(sysroot)
+                let rem = prana.sysfs.SysfsRead.Replay.remaining()
+                (doc, rem)
             }
-            rep.close()
+            if !json && remaining > 0u64 {
+                std.sys.Stdio.eprintln("note: $remaining recorded trace event(s) were not consumed during replay")
+            }
             let out = if json {
                 encode_pretty<prana.doctor.DoctorReport>(report)
             } else {

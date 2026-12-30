@@ -15,6 +15,7 @@ pub struct McpConfig {
     allow_write: bool = false,
     assets_dir: str = "",
     config_dir: str = "",
+    home_dir: Option<str> = Option.None,
 }
 
 /// Structured non-executing approval plan returned whenever a Tier-2 mutation is requested.
@@ -93,756 +94,57 @@ struct McpToolCallResult {
 }
 
 // -----------------------------------------------------------------------------
-// Static capability isolation: MemFs snapshot hydrated strictly via `SysfsRead`
+// Static capability isolation: direct execution strictly under `SysfsRead`
 // -----------------------------------------------------------------------------
-
-struct SnapFile {
-    path: str,
-    data: Vec<u8>,
-}
-
-struct SnapLink {
-    path: str,
-    target: str,
-}
-
-struct MemSnapshot {
-    files: Vec<SnapFile>,
-    links: Vec<SnapLink>,
-    dirs: Vec<str>,
-    denied: Vec<str>,
-    skipped: u64,
-}
-
-fn empty_snapshot() -> MemSnapshot {
-    MemSnapshot {
-        files: [],
-        links: [],
-        dirs: [],
-        denied: [],
-        skipped: 0u64,
-    }
-}
-
-fn join_root(root: str, rel: str) -> str {
-    let base = if root.is_empty() { "/" } else { root }
-    std.path.join_in(std.path.PathFlavor.Posix, base, rel)
-}
 
 fn join_posix(a: str, b: str) -> str {
     std.path.join_in(std.path.PathFlavor.Posix, a, b)
 }
 
-fn snap_file_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead } {
-    try {
-        let data = prana.sysfs.SysfsRead.read_bytes(path)?
-        snap.files.push(SnapFile { path: path.clone(), data })
-    } catch {
-        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
-            snap.denied.push(p)
-        }
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => {
-            snap.skipped = snap.skipped + 1u64
-        }
-    }
-}
-
-fn snap_link_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead } {
-    try {
-        let target = prana.sysfs.SysfsRead.read_link(path)?
-        snap.links.push(SnapLink { path: path.clone(), target })
-    } catch {
-        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
-            snap.denied.push(p)
-        }
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => {
-            snap.skipped = snap.skipped + 1u64
-        }
-    }
-}
-
-fn snap_exists_marker_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead } {
-    try {
-        if prana.sysfs.SysfsRead.exists(path)? {
-            snap.files.push(SnapFile { path: path.clone(), data: [] })
-        }
-    } catch {
-        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
-            snap.denied.push(p)
-        }
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => {
-            snap.skipped = snap.skipped + 1u64
-        }
-    }
-}
-
-fn snap_dir_exists_ro(mut snap: MemSnapshot, dir: str) needs { prana.sysfs.SysfsRead } {
-    try {
-        if prana.sysfs.SysfsRead.exists(dir)? {
-            snap.dirs.push(dir.clone())
-        }
-    } catch {
-        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
-            snap.denied.push(p)
-        }
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => {
-            snap.skipped = snap.skipped + 1u64
-        }
-    }
-}
-
-fn snap_list_ro(mut snap: MemSnapshot, dir: str) -> Vec<std.sys.DirEntry> needs { prana.sysfs.SysfsRead } {
-    try {
-        let entries = prana.sysfs.SysfsRead.list_dir(dir)?
-        snap.dirs.push(dir.clone())
-        entries
-    } catch {
-        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
-            snap.denied.push(p)
-            []
-        }
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => [],
-    }
-}
-
-fn snap_named_files_ro(mut snap: MemSnapshot, dir: str, names: Vec<str>) needs { prana.sysfs.SysfsRead } {
-    for n in names {
-        snap_file_ro(mut snap, join_posix(dir, n))
-    }
-}
-
-fn hydrate_dmi_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
-    let dir = join_root(root, "sys/class/dmi/id")
-    snap_named_files_ro(mut snap, dir, [
-        "sys_vendor",
-        "product_name",
-        "product_family",
-        "board_name",
-        "bios_version",
-        "bios_date",
-        "ec_firmware_release",
-    ])
-}
-
-fn hydrate_edid_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
-    let drm_dir = join_root(root, "sys/class/drm")
-    let entries = snap_list_ro(mut snap, drm_dir)
-    for e in entries {
-        if e.name.starts_with("card") && std.text.contains(e.name, "-") {
-            let cdir = join_posix(drm_dir, e.name)
-            snap.dirs.push(cdir.clone())
-            snap_file_ro(mut snap, join_posix(cdir, "status"))
-            snap_file_ro(mut snap, join_posix(cdir, "edid"))
-        }
-    }
-}
-
-fn hydrate_omarchy_ro(mut snap: MemSnapshot, root: str, home_dir: Option<str>) needs { prana.sysfs.SysfsRead } {
-    snap_file_ro(mut snap, join_root(root, "var/lib/omarchy/sleep-history.tsv"))
-    snap_file_ro(mut snap, join_root(root, "var/lib/power-profiles-daemon/state.ini"))
-    snap_link_ro(mut snap, join_root(root, "run/systemd/units/invocation:power-profiles-daemon.service"))
-    snap_link_ro(mut snap, join_root(root, "run/systemd/units/invocation:tuned-ppd.service"))
-    snap_link_ro(mut snap, join_root(root, "run/systemd/units/invocation:tlp.service"))
-    snap_file_ro(mut snap, join_root(root, "etc/tuned/active_profile"))
-    snap_file_ro(mut snap, join_root(root, "var/lib/tuned/active_profile"))
-    snap_file_ro(mut snap, join_root(root, "etc/tuned/ppd.conf"))
-    snap_file_ro(mut snap, join_root(root, "run/tuned/tuned.pid"))
-    snap_file_ro(mut snap, join_root(root, "run/tuned/tuned-ppd.pid"))
-    snap_file_ro(mut snap, join_root(root, "etc/tlp.conf"))
-    snap_file_ro(mut snap, join_root(root, "run/tlp/last_pwr"))
-    snap_file_ro(mut snap, join_root(root, "run/tlp/enabled"))
-    snap_exists_marker_ro(mut snap, join_root(root, "var/lib/tlp/rfkill-saved"))
-    snap_exists_marker_ro(mut snap, join_root(root, "usr/sbin/tuned-ppd"))
-    snap_exists_marker_ro(mut snap, join_root(root, "usr/bin/tuned-ppd"))
-    snap_exists_marker_ro(mut snap, join_root(root, "usr/sbin/tlp"))
-    snap_exists_marker_ro(mut snap, join_root(root, "usr/bin/tlp"))
-    if home_dir is .Some(home) && !home.trim().is_empty() {
-        let pp_dir = join_posix(home.trim(), ".local/state/omarchy/powerprofiles")
-        snap_file_ro(mut snap, join_posix(pp_dir, "ac"))
-        snap_file_ro(mut snap, join_posix(pp_dir, "battery"))
-    }
-    snap_file_ro(mut snap, join_root(root, "sys/class/power_supply/ADP0/online"))
-    snap_file_ro(mut snap, join_root(root, "sys/firmware/acpi/platform_profile"))
-    snap_file_ro(mut snap, join_root(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
-    snap_file_ro(mut snap, join_root(root, "sys/module/pcie_aspm/parameters/policy"))
-    let nvme_root = join_root(root, "sys/class/nvme")
-    for e in snap_list_ro(mut snap, nvme_root) {
-        if e.name.starts_with("nvme") {
-            let pdir = join_posix(join_posix(nvme_root, e.name), "power")
-            snap_file_ro(mut snap, join_posix(pdir, "control"))
-            snap_file_ro(mut snap, join_posix(pdir, "pm_qos_latency_tolerance_us"))
-        }
-    }
-    let tas_i2c_link = join_root(root, "sys/bus/i2c/devices/i2c-TIAS2781:00")
-    let tas_acpi_link = join_root(root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")
-    snap_link_ro(mut snap, tas_i2c_link)
-    snap_link_ro(mut snap, tas_acpi_link)
-    let resolved_bdf: Option<str> = Option.None
-    for link in snap.links {
-        if link.path == tas_i2c_link {
-            if prana.hw.omarchy.extract_pci_bdf_from_path(link.target) is .Some(bdf) {
-                resolved_bdf = Option.Some(bdf)
-                break
-            }
-        }
-    }
-    if resolved_bdf.is_none() {
-        for link in snap.links {
-            if link.path == tas_acpi_link {
-                if prana.hw.omarchy.extract_pci_bdf_from_path(link.target) is .Some(bdf) {
-                    resolved_bdf = Option.Some(bdf)
-                    break
-                }
-            }
-        }
-    }
-    let i2c_dir = join_root(root, "sys/bus/i2c/devices")
-    let tas_names: Vec<str> = []
-    for e in snap_list_ro(mut snap, i2c_dir) {
-        if std.text.contains(e.name, "TIAS2781") {
-            tas_names.push(e.name.clone())
-        }
-    }
-    tas_names.sort()
-    for name in tas_names {
-        let p = join_posix(i2c_dir, name)
-        snap_link_ro(mut snap, p)
-        if resolved_bdf.is_none() {
-            for link in snap.links {
-                if link.path == p {
-                    if prana.hw.omarchy.extract_pci_bdf_from_path(link.target) is .Some(bdf) {
-                        resolved_bdf = Option.Some(bdf)
-                        break
-                    }
-                }
-            }
-        }
-    }
-    let tas_bdf = match resolved_bdf {
-        Option.Some(bdf) => bdf,
-        Option.None => "0000:00:15.2",
-    }
-    let tas_pci_dir = join_root(root, "sys/bus/pci/devices/$tas_bdf")
-    snap_dir_exists_ro(mut snap, tas_pci_dir)
-    snap_file_ro(mut snap, join_posix(tas_pci_dir, "power/control"))
-    snap_dir_exists_ro(mut snap, join_root(root, "sys/block/zram0"))
-    snap_file_ro(mut snap, join_root(root, "sys/block/zram0/comp_algorithm"))
-    snap_file_ro(mut snap, join_root(root, "sys/block/zram0/disksize"))
-    snap_file_ro(mut snap, join_root(root, "sys/module/usbcore/parameters/autosuspend"))
-}
-
-fn hydrate_thermal_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
-    let hwmon_dir = join_root(root, "sys/class/hwmon")
-    for e in snap_list_ro(mut snap, hwmon_dir) {
-        if !e.name.starts_with("hwmon") {
-            continue
-        }
-        let dir = join_posix(hwmon_dir, e.name)
-        let name_path = join_posix(dir, "name")
-        let hwmon_name: Option<str> = try {
-            Option.Some(prana.sysfs.read_trimmed_ro(name_path)?)
-        } catch {
-            prana.sysfs.SysfsError.Missing { .. }
-            | prana.sysfs.SysfsError.NeedsRoot { .. }
-            | prana.sysfs.SysfsError.Malformed { .. }
-            | prana.sysfs.SysfsError.Io { .. } => Option.None,
-        }
-        snap_file_ro(mut snap, name_path)
-        if hwmon_name == Option.Some("acpitz") {
-            // Never read blocking ACPI thermal zone temp sensors.
-            continue
-        }
-        for f in snap_list_ro(mut snap, dir) {
-            if (f.name.starts_with("temp") && (f.name.ends_with("_input") || f.name.ends_with("_label")))
-                || (f.name.starts_with("fan") && f.name.ends_with("_input"))
-            {
-                snap_file_ro(mut snap, join_posix(dir, f.name))
-            }
-        }
-    }
-    let tz_dir = join_root(root, "sys/class/thermal")
-    for e in snap_list_ro(mut snap, tz_dir) {
-        if e.name.starts_with("thermal_zone") {
-            let dir = join_posix(tz_dir, e.name)
-            snap.dirs.push(dir.clone())
-            let type_path = join_posix(dir, "type")
-            let tz_type: Option<str> = try {
-                Option.Some(prana.sysfs.read_trimmed_ro(type_path)?)
-            } catch {
-                prana.sysfs.SysfsError.Missing { .. }
-                | prana.sysfs.SysfsError.NeedsRoot { .. }
-                | prana.sysfs.SysfsError.Malformed { .. }
-                | prana.sysfs.SysfsError.Io { .. } => Option.None,
-            }
-            snap_file_ro(mut snap, type_path)
-            if tz_type != Option.Some("acpitz") {
-                snap_file_ro(mut snap, join_posix(dir, "temp"))
-            }
-        }
-    }
-    let cap_dir = join_root(root, "sys/class/powercap")
-    for e in snap_list_ro(mut snap, cap_dir) {
-        if e.name.starts_with("intel-rapl") {
-            let dir = join_posix(cap_dir, e.name)
-            snap.dirs.push(dir.clone())
-            snap_named_files_ro(mut snap, dir, [
-                "name",
-                "enabled",
-                "energy_uj",
-                "max_energy_range_uj",
-                "constraint_0_power_limit_uw",
-                "constraint_0_max_power_uw",
-                "constraint_0_time_window_us",
-                "constraint_1_power_limit_uw",
-                "constraint_1_time_window_us",
-                "constraint_2_power_limit_uw",
-                "constraint_2_time_window_us",
-            ])
-        }
-    }
-    let pstate = join_root(root, "sys/devices/system/cpu/intel_pstate")
-    snap_named_files_ro(mut snap, pstate, ["max_perf_pct", "min_perf_pct", "no_turbo"])
-    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius"))
-
-    let drm_dir = join_root(root, "sys/class/drm")
-    for c in snap_list_ro(mut snap, drm_dir) {
-        if c.name.starts_with("card") && !std.text.contains(c.name, "-") {
-            let gt_root = join_posix(join_posix(drm_dir, c.name), "gt")
-            for g in snap_list_ro(mut snap, gt_root) {
-                if g.name.starts_with("gt") {
-                    let gdir = join_posix(gt_root, g.name)
-                    snap.dirs.push(gdir.clone())
-                    snap_named_files_ro(mut snap, gdir, [
-                        "slpc_power_profile",
-                        "rc6_residency_ms",
-                        "throttle_reason_pl1",
-                        "throttle_reason_pl2",
-                        "throttle_reason_pl4",
-                        "throttle_reason_prochot",
-                        "throttle_reason_ratl",
-                        "throttle_reason_status",
-                        "throttle_reason_thermal",
-                        "throttle_reason_vr_tdc",
-                        "throttle_reason_vr_thermalert",
-                    ])
-                }
-            }
-        }
-    }
-    snap_file_ro(mut snap, join_root(root, "sys/devices/cpu_core/cpus"))
-    snap_file_ro(mut snap, join_root(root, "sys/devices/cpu_atom/cpus"))
-}
-
-fn is_ascii_digits(s: str) -> bool {
-    if s.is_empty() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < 48u8 || b > 57u8 {
-            return false
-        }
-        i = i + 1u64
-    }
-    true
-}
-
-fn hydrate_gpu_clients_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
-    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/runtime_status"))
-    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/control"))
-    snap_link_ro(mut snap, join_root(root, "dev/dri/by-path/pci-0000:01:00.0-card"))
-    snap_link_ro(mut snap, join_root(root, "dev/dri/by-path/pci-0000:01:00.0-render"))
-
-    let proc_dir = join_root(root, "proc")
-    for pe in snap_list_ro(mut snap, proc_dir) {
-        if !is_ascii_digits(pe.name) {
-            continue
-        }
-        let pid_dir = join_posix(proc_dir, pe.name)
-        let fd_dir = join_posix(pid_dir, "fd")
-        snap.dirs.push(pid_dir.clone())
-        let fds = snap_list_ro(mut snap, fd_dir)
-        let saw_entry = false
-        for fe in fds {
-            saw_entry = true
-            snap_link_ro(mut snap, join_posix(fd_dir, fe.name))
-        }
-        if saw_entry {
-            snap_file_ro(mut snap, join_posix(pid_dir, "comm"))
-            snap_file_ro(mut snap, join_posix(pid_dir, "cmdline"))
-        }
-    }
-}
-
-fn hydrate_ctl_status_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
-    hydrate_dmi_ro(mut snap, root)
-    let ideapad = join_root(root, "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00")
-    snap_named_files_ro(mut snap, ideapad, [
-        "conservation_mode",
-        "camera_power",
-        "fn_lock",
-        "usb_charging",
-        "fan_mode",
-    ])
-    snap_file_ro(mut snap, join_root(root, "sys/class/power_supply/BAT0/charge_types"))
-    snap_file_ro(mut snap, join_root(root, "sys/firmware/acpi/platform_profile"))
-    snap_file_ro(mut snap, join_root(root, "sys/firmware/acpi/platform_profile_choices"))
-    snap_file_ro(mut snap, join_root(root, "sys/class/leds/platform::kbd_backlight/brightness"))
-    snap_file_ro(mut snap, join_root(root, "sys/class/leds/platform::kbd_backlight/max_brightness"))
-
-    let cpu_dir = join_root(root, "sys/devices/system/cpu")
-    snap_file_ro(mut snap, join_posix(cpu_dir, "cpu0/cpufreq/energy_performance_available_preferences"))
-    for e in snap_list_ro(mut snap, cpu_dir) {
-        if e.name.starts_with("cpu") && e.name.len() > 3u64 {
-            let suffix = e.name[3u64..e.name.len()]
-            if is_ascii_digits(suffix) {
-                let cdir = join_posix(join_posix(cpu_dir, e.name), "cpufreq")
-                snap_file_ro(mut snap, join_posix(cdir, "energy_performance_preference"))
-            }
-        }
-    }
-}
-
-fn snap_link_or_file_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead } {
-    let is_link = try {
-        let target = prana.sysfs.SysfsRead.read_link(path)?
-        snap.links.push(SnapLink { path: path.clone(), target })
-        true
-    } catch {
-        prana.sysfs.SysfsError.NeedsRoot { .. } => {
-            snap.denied.push(path.clone())
-            true
-        }
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => false,
-    }
-    if !is_link {
-        snap_file_ro(mut snap, path)
-    }
-}
-
-fn hydrate_audio_status_ro(
-    mut snap: MemSnapshot,
-    sysroot: str,
-    assets_dir: str,
-    config_dir: str,
-) needs { prana.sysfs.SysfsRead } {
-    if !assets_dir.is_empty() {
-        snap_named_files_ro(mut snap, assets_dir, [
-            prana.audio.MUSIC_CONF,
-            prana.audio.MUSIC_IRS,
-            prana.audio.DYNAMIC_CONF,
-            prana.audio.DYNAMIC_IRS,
-            prana.audio.NO_SUSPEND_CONF,
-        ])
-    }
-    if !config_dir.is_empty() {
-        let pw_dirs: Vec<str> = [
-            join_posix(config_dir, "pipewire/pipewire.conf.d"),
-            join_posix(config_dir, "pipewire/${prana.audio.DEFAULT_FILTER_CONF}.d"),
-            join_posix(config_dir, "pipewire/${prana.audio.OMARCHY_FILTER_CONF}.d"),
-        ]
-        for pw_dir in pw_dirs {
-            snap_link_or_file_ro(mut snap, join_posix(pw_dir, prana.audio.MUSIC_CONF))
-            snap_link_or_file_ro(mut snap, join_posix(pw_dir, prana.audio.DYNAMIC_CONF))
-        }
-        let wp_dir = join_posix(config_dir, "wireplumber/wireplumber.conf.d")
-        snap_link_or_file_ro(mut snap, join_posix(wp_dir, prana.audio.NO_SUSPEND_CONF))
-        let unit_dir = join_posix(config_dir, "systemd/user")
-        snap_named_files_ro(mut snap, unit_dir, [
-            prana.audio.PRANA_FILTER_UNIT,
-            prana.audio.OMARCHY_FILTER_UNIT,
-        ])
-    }
-    snap_file_ro(mut snap, join_root(sysroot, "usr/local/bin/2pa-byps.sh"))
-}
-
-fn hydrate_doctor_ro(mut snap: MemSnapshot, root: str, home_dir: Option<str>) needs { prana.sysfs.SysfsRead } {
-    hydrate_dmi_ro(mut snap, root)
-    hydrate_ctl_status_ro(mut snap, root)
-    hydrate_thermal_ro(mut snap, root)
-    hydrate_omarchy_ro(mut snap, root, home_dir)
-    hydrate_edid_ro(mut snap, root)
-
-    // ESRT
-    let esrt_dir = join_root(root, "sys/firmware/efi/esrt")
-    snap_named_files_ro(mut snap, esrt_dir, [
-        "fw_resource_count",
-        "fw_resource_count_max",
-        "fw_resource_version",
-    ])
-    let esrt_entries = join_posix(esrt_dir, "entries")
-    for e in snap_list_ro(mut snap, esrt_entries) {
-        let edir = join_posix(esrt_entries, e.name)
-        snap.dirs.push(edir.clone())
-        snap_named_files_ro(mut snap, edir, [
-            "fw_class",
-            "fw_type",
-            "fw_version",
-            "lowest_supported_fw_version",
-            "capsule_flags",
-            "last_attempt_version",
-            "last_attempt_status",
-        ])
-    }
-
-    // Power supply
-    let ps_dir = join_root(root, "sys/class/power_supply")
-    for e in snap_list_ro(mut snap, ps_dir) {
-        let pdir = join_posix(ps_dir, e.name)
-        snap.dirs.push(pdir.clone())
-        snap_named_files_ro(mut snap, pdir, [
-            "type",
-            "online",
-            "present",
-            "status",
-            "capacity",
-            "power_now",
-            "energy_now",
-            "energy_full",
-            "energy_full_design",
-            "cycle_count",
-            "charge_types",
-            "voltage_now",
-            "current_now",
-        ])
-    }
-    let cpu0_dir = join_root(root, "sys/devices/system/cpu/cpu0/cpufreq")
-    snap_named_files_ro(mut snap, cpu0_dir, [
-        "scaling_driver",
-        "scaling_governor",
-        "energy_performance_preference",
-        "energy_performance_available_preferences",
-    ])
-
-    // PCI devices (GPU, audio, discovery)
-    let pci_dir = join_root(root, "sys/bus/pci/devices")
-    for e in snap_list_ro(mut snap, pci_dir) {
-        let ddir = join_posix(pci_dir, e.name)
-        snap.dirs.push(ddir.clone())
-        snap_named_files_ro(mut snap, ddir, ["vendor", "device", "class"])
-        snap_link_ro(mut snap, join_posix(ddir, "driver"))
-        let pdir = join_posix(ddir, "power")
-        snap_named_files_ro(mut snap, pdir, [
-            "control",
-            "runtime_status",
-            "runtime_active_time",
-            "runtime_suspended_time",
-        ])
-    }
-    snap_file_ro(mut snap, join_root(root, "proc/driver/nvidia/params"))
-    snap_file_ro(mut snap, join_root(root, "proc/driver/nvidia/gpus/0000:01:00.0/power"))
-    snap_file_ro(mut snap, join_root(root, "proc/driver/nvidia/gpus/0000:01:00.0/information"))
-
-    // Audio & Sleep & Efivars
-    snap_file_ro(mut snap, join_root(root, "proc/asound/cards"))
-    snap_file_ro(mut snap, join_root(root, "sys/bus/acpi/devices/TIAS2781:00/status"))
-    snap_dir_exists_ro(mut snap, join_root(root, "sys/bus/i2c/devices/i2c-TIAS2781:00"))
-    snap_link_ro(mut snap, join_root(root, "sys/bus/i2c/devices/i2c-TIAS2781:00/driver"))
-    snap_file_ro(mut snap, join_root(root, "usr/local/bin/2pa-byps.sh"))
-    let fw_dirs: Vec<str> = [join_root(root, "usr/lib/firmware"), join_root(root, "lib/firmware")]
-    for fdir in fw_dirs {
-        for e in snap_list_ro(mut snap, fdir) {
-            if e.name.starts_with("TIAS2781") || e.name.starts_with("TAS2XXX38D6") {
-                snap.files.push(SnapFile { path: join_posix(fdir, e.name), data: [] })
-            }
-        }
-    }
-    let mp_dirs: Vec<str> = [join_root(root, "etc/modprobe.d"), join_root(root, "usr/lib/modprobe.d")]
-    for mdir in mp_dirs {
-        for e in snap_list_ro(mut snap, mdir) {
-            if e.name.ends_with(".conf") {
-                snap_file_ro(mut snap, join_posix(mdir, e.name))
-            }
-        }
-    }
-    let tas_holders = join_root(root, "sys/module/snd_hda_scodec_tas2781/holders")
-    for e in snap_list_ro(mut snap, tas_holders) {
-        snap.dirs.push(join_posix(tas_holders, e.name))
-    }
-    snap_file_ro(mut snap, join_root(root, "sys/power/mem_sleep"))
-    let ss_dir = join_root(root, "sys/power/suspend_stats")
-    snap_named_files_ro(mut snap, ss_dir, [
-        "success",
-        "fail",
-        "last_failed_errno",
-        "last_failed_dev",
-        "last_failed_step",
-    ])
-    snap_dir_exists_ro(mut snap, join_root(root, "sys/kernel/debug/pmc_core"))
-    snap_file_ro(mut snap, join_root(root, "proc/acpi/wakeup"))
-    snap_file_ro(mut snap, join_root(root, "sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us"))
-    snap_file_ro(mut snap, join_root(root, "sys/devices/system/cpu/cpuidle/low_power_idle_cpu_residency_us"))
-
-    let efi_dir = join_root(root, "sys/firmware/efi/efivars")
-    for e in snap_list_ro(mut snap, efi_dir) {
-        if e.name.starts_with("OsIndications")
-            || e.name.starts_with("Capsule")
-            || e.name.starts_with("CALI_DATA")
-        {
-            snap_file_ro(mut snap, join_posix(efi_dir, e.name))
-        }
-    }
-}
-
-/// Overlay on `std.sys.MemFs` that reproduces `NeedsRoot` denials from the read-only snapshot
-/// and unconditionally refuses all `WriteOnly` / mutating open attempts.
-layer ReadOnlySnapshotOverlay(denied: Vec<str>): std.sys.Fs needs { std.sys.Fs } {
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        if denied.contains(path) {
-            fail std.sys.io(std.sys.IoKind.Denied, path)
-        }
-        std.sys.Fs.read(path)?
-    }
-
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
-        if denied.contains(path) {
-            fail std.sys.io(std.sys.IoKind.Denied, path)
-        }
-        std.sys.Fs.read_text(path)?
-    }
-
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
-        if denied.contains(dir) {
-            fail std.sys.io(std.sys.IoKind.Denied, dir)
-        }
-        std.sys.Fs.list(dir)?
-    }
-
-    fn read_link(path: str) -> str fails { std.sys.IoError } {
-        if denied.contains(path) {
-            fail std.sys.io(std.sys.IoKind.Denied, path)
-        }
-        std.sys.Fs.read_link(path)?
-    }
-
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if !(how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow) {
-            fail std.sys.io(std.sys.IoKind.Denied, path)
-        }
-        if denied.contains(path) {
-            fail std.sys.io(std.sys.IoKind.Denied, path)
-        }
-        std.sys.Fs.open(path, how)?
-    }
-
-    ..
-}
-
-fn populate_memfs_from_snapshot(snap: MemSnapshot) needs { std.sys.Fs } {
-    for d in snap.dirs {
-        let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch { std.sys.IoError { .. } => false }
-    }
-    for f in snap.files {
-        let parent: Option<str> = try {
-            Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, f.path)?)
-        } catch {
-            std.NotFound {} => Option.None,
-        }
-        if parent is .Some(p) {
-            if !p.is_empty() {
-                let _ = try { std.sys.Fs.make_dir_all(p)?; true } catch { std.sys.IoError { .. } => false }
-            }
-        }
-        let _ = try { std.sys.Fs.write(f.path, f.data)?; true } catch { std.sys.IoError { .. } => false }
-    }
-    for l in snap.links {
-        let parent: Option<str> = try {
-            Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, l.path)?)
-        } catch {
-            std.NotFound {} => Option.None,
-        }
-        if parent is .Some(p) {
-            if !p.is_empty() {
-                let _ = try { std.sys.Fs.make_dir_all(p)?; true } catch { std.sys.IoError { .. } => false }
-            }
-        }
-        let _ = try { std.sys.Fs.symlink(l.target, l.path)?; true } catch { std.sys.IoError { .. } => false }
-    }
-}
-
-fn run_tool_in_ro_overlay(
-    req: RoToolReq,
-    base: str,
-    snap: MemSnapshot,
-    denied: Vec<str>,
-) -> Result<str, str> needs { std.sys.Fs } {
-    populate_memfs_from_snapshot(snap)
-    provide { ReadOnlySnapshotOverlay(denied) } {
-        match req.tool_name {
-            "prana_edid" => {
-                let report = prana.hw.edid.probe_connectors_at(base)
-                Result.Ok(std.json.encode<Vec<prana.hw.edid.ConnectorEdid>>(report))
-            }
-            "prana_omarchy" => {
-                let report = prana.hw.omarchy.probe_at_with_home(base, req.home_dir)
-                Result.Ok(std.json.encode<prana.hw.omarchy.OmarchyReport>(report))
-            }
-            "prana_thermal" => {
-                let report = prana.hw.thermal.probe_at(base)
-                Result.Ok(std.json.encode<prana.hw.thermal.ThermalReport>(report))
-            }
-            "prana_gpu_clients" => {
-                let report = prana.hw.gpu_clients.probe_at(base)
-                Result.Ok(std.json.encode<prana.hw.gpu_clients.GpuClientsReport>(report))
-            }
-            "prana_ctl_status" => {
-                let report = prana.ctl.probe_status_at(base)
-                Result.Ok(std.json.encode<prana.ctl.CtlStatusReport>(report))
-            }
-            "prana_audio_status" => {
-                let report = prana.audio.probe_status(prana.audio.AudioStatusReq {
-                    assets_dir: req.assets_dir.clone(),
-                    config_dir: req.config_dir.clone(),
-                    sysroot: base.clone(),
-                })
-                Result.Ok(std.json.encode<prana.audio.AudioStatusReport>(report))
-            }
-            "prana_doctor" => {
-                let report = prana.doctor.probe_at_with_home(base, req.home_dir)
-                Result.Ok(std.json.encode<prana.doctor.DoctorReport>(report))
-            }
-            other => Result.Err("unknown read-only tool '$other'"),
-        }
-    }
-}
-
 /// Statically capability-isolated read-only MCP tool dispatcher.
-/// Because this function requires ONLY `prana.sysfs.SysfsRead` (never `std.sys.Fs`,
-/// `prana.sysfs.SysfsWrite`, `std.sys.Process`, or `std.sys.Env`), it is compile-time
-/// impossible for any read-only MCP tool to mutate `/sys` or `/boot`.
-pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.SysfsRead } {
+/// Because this function requires ONLY `prana.sysfs.SysfsRead` + `prana.sysfs.AccessProbe`
+/// (never `std.sys.Fs`, `prana.sysfs.SysfsWrite`, `std.sys.Process`, or `std.sys.Env`),
+/// it is compile-time impossible for any read-only MCP tool to mutate `/sys` or `/boot`.
+pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
-    if req.tool_name == "prana_tables" {
-        let report = prana.hw.tables.probe_at_ro(base)
-        return Result.Ok(std.json.encode<prana.hw.tables.TablesReport>(report))
-    }
-    let snap = empty_snapshot()
     match req.tool_name {
-        "prana_edid" => hydrate_edid_ro(mut snap, base),
-        "prana_omarchy" => hydrate_omarchy_ro(mut snap, base, req.home_dir),
-        "prana_thermal" => hydrate_thermal_ro(mut snap, base),
-        "prana_gpu_clients" => hydrate_gpu_clients_ro(mut snap, base),
-        "prana_ctl_status" => hydrate_ctl_status_ro(mut snap, base),
-        "prana_audio_status" => hydrate_audio_status_ro(mut snap, base, req.assets_dir, req.config_dir),
-        "prana_doctor" => hydrate_doctor_ro(mut snap, base, req.home_dir),
-        other => return Result.Err("unknown read-only tool '$other'"),
-    }
-    let denied = snap.denied.clone()
-    provide { std.sys.MemFs } {
-        run_tool_in_ro_overlay(req, base, snap, denied)
+        "prana_tables" => {
+            let report = prana.hw.tables.probe_at_ro(base)
+            Result.Ok(std.json.encode<prana.hw.tables.TablesReport>(report))
+        }
+        "prana_edid" => {
+            let report = prana.hw.edid.probe_connectors_at_ro(base)
+            Result.Ok(std.json.encode<Vec<prana.hw.edid.ConnectorEdid>>(report))
+        }
+        "prana_omarchy" => {
+            let report = prana.hw.omarchy.probe_at_with_home_ro(base, req.home_dir)
+            Result.Ok(std.json.encode<prana.hw.omarchy.OmarchyReport>(report))
+        }
+        "prana_thermal" => {
+            let report = prana.hw.thermal.probe_at_ro(base)
+            Result.Ok(std.json.encode<prana.hw.thermal.ThermalReport>(report))
+        }
+        "prana_gpu_clients" => {
+            let report = prana.hw.gpu_clients.probe_at_ro(base)
+            Result.Ok(std.json.encode<prana.hw.gpu_clients.GpuClientsReport>(report))
+        }
+        "prana_ctl_status" => {
+            let report = prana.ctl.probe_status_at_cap(base)
+            Result.Ok(std.json.encode<prana.ctl.CtlStatusReport>(report))
+        }
+        "prana_audio_status" => {
+            let report = prana.audio.probe_status_ro(prana.audio.AudioStatusReq {
+                assets_dir: req.assets_dir.clone(),
+                config_dir: req.config_dir.clone(),
+                sysroot: base.clone(),
+            })
+            Result.Ok(std.json.encode<prana.audio.AudioStatusReport>(report))
+        }
+        "prana_doctor" => {
+            let report = prana.doctor.probe_at_with_home_ro(base, req.home_dir)
+            Result.Ok(std.json.encode<prana.doctor.DoctorReport>(report))
+        }
+        other => Result.Err("unknown read-only tool '$other'"),
     }
 }
 
@@ -1063,7 +365,13 @@ fn resolve_config_dir(cfg: McpConfig) -> str needs { std.sys.Env } {
     ""
 }
 
-fn resolve_home_dir() -> Option<str> needs { std.sys.Env } {
+fn resolve_home_dir(cfg: McpConfig) -> Option<str> needs { std.sys.Env } {
+    if cfg.home_dir is .Some(h) {
+        let ht = h.trim()
+        if !ht.is_empty() {
+            return Option.Some(ht)
+        }
+    }
     if std.sys.Env.var("HOME") is .Some(home) {
         let ht = home.trim()
         if !ht.is_empty() {
@@ -1071,6 +379,12 @@ fn resolve_home_dir() -> Option<str> needs { std.sys.Env } {
         }
     }
     Option.None
+}
+
+fn finish_ro_audit() -> u64 needs { prana.sysfs.SysfsRead.AuditControl } {
+    let count = prana.sysfs.SysfsRead.Audit.count()
+    prana.sysfs.SysfsRead.Audit.clear()
+    count
 }
 
 fn parse_bool_val(raw: str) -> Option<bool> {
@@ -1428,15 +742,21 @@ pub fn handle_jsonrpc_line(
                 }
                 let assets_dir = resolve_assets_dir(cfg)
                 let config_dir = resolve_config_dir(cfg)
-                let home_dir = resolve_home_dir()
-                let ro_res = provide { prana.sysfs.SysfsRead.FromFs } {
-                    dispatch_ro_tool(RoToolReq {
+                let home_dir = resolve_home_dir(cfg)
+                let ro_res = provide {
+                    prana.sysfs.SysfsRead.FromFs,
+                    prana.sysfs.SysfsRead.Audit,
+                    prana.sysfs.AccessProbe.FromFs,
+                } {
+                    let out = dispatch_ro_tool(RoToolReq {
                         tool_name: name.clone(),
                         sysroot: cfg.sysroot.clone(),
                         assets_dir,
                         config_dir,
                         home_dir,
                     })
+                    let _ = finish_ro_audit()
+                    out
                 }
                 return match ro_res {
                     .Ok(payload) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(payload, false))),

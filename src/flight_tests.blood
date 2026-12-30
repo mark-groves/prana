@@ -583,3 +583,88 @@ test "FsRecord and FsReplay support stat, lstat, open, and full status/explain r
         assert re.chains.len() == live_explain_chains
     }
 }
+
+test "SysfsRead.Record redacts NVIDIA UUID and EDID serial and replays full doctor_ro on Fs.Empty" {
+    let encoded: Vec<u8> = []
+    let live_doc_json = ""
+
+    provide { std.sys.MemFs } {
+        populate_sample_sysfs("/m")?
+        std.sys.Fs.make_dir_all("/m/proc/driver/nvidia/gpus/0000:01:00.0")?
+        write_text_mem(
+            "/m/proc/driver/nvidia/gpus/0000:01:00.0/information",
+            "Model: RTX 4050\nGPU UUID: GPU-SECRET-12345\nVideo BIOS: 95.07.12\n",
+        )?
+        std.sys.Fs.make_dir_all("/m/sys/class/drm/card1-eDP-1")?
+        write_text_mem("/m/sys/class/drm/card1-eDP-1/status", "connected\n")?
+        // Minimal valid 128-byte EDID with non-zero serial bytes 12..16.
+        let edid: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < 128u64 {
+            edid.push(0u8)
+            i = i + 1u64
+        }
+        edid[1] = 0xffu8
+        edid[2] = 0xffu8
+        edid[3] = 0xffu8
+        edid[4] = 0xffu8
+        edid[5] = 0xffu8
+        edid[6] = 0xffu8
+        edid[12] = 0xdeu8
+        edid[13] = 0xadu8
+        edid[14] = 0xbeu8
+        edid[15] = 0xefu8
+        edid[18] = 1u8
+        edid[19] = 4u8
+        let sum: u32 = 0u32
+        let k: u64 = 0u64
+        while k < 127u64 {
+            sum = (sum + edid[k].to_u32()) & 0xffu32
+            k = k + 1u64
+        }
+        edid[127] = ((256u32 - sum) & 0xffu32).to_u8()
+        std.sys.Fs.write("/m/sys/class/drm/card1-eDP-1/edid", edid)?
+
+        let bundle = provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Record } {
+            let doc = prana.doctor.probe_at_ro("/m")
+            live_doc_json = std.json.encode<prana.doctor.DoctorReport>(doc)
+            prana.sysfs.SysfsRead.Record.bundle("83DN")
+        }
+
+        // Verify redaction happened inside SysfsRead.Record!
+        let saw_nv = false
+        let saw_edid = false
+        for ev in bundle.events {
+            if ev.path == "/m/proc/driver/nvidia/gpus/0000:01:00.0/information" {
+                saw_nv = true
+                if ev.outcome is .Text { value } {
+                    assert !value.contains("GPU-SECRET-12345")
+                    assert value.contains("Video BIOS: 95.07.12")
+                } else {
+                    assert false
+                }
+            }
+            if ev.path == "/m/sys/class/drm/card1-eDP-1/edid" {
+                saw_edid = true
+                if ev.outcome is .Bytes { value } {
+                    assert value[12] == 0u8
+                    assert value[13] == 0u8
+                    assert value[14] == 0u8
+                    assert value[15] == 0u8
+                } else {
+                    assert false
+                }
+            }
+        }
+        assert saw_nv
+        assert saw_edid
+        encoded = encode_trace_zstd(bundle)?
+    }
+
+    let decoded = decode_trace_zstd(encoded.view_of())?
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+        prana.sysfs.SysfsRead.Replay.load(decoded)
+        let replay_doc = prana.doctor.probe_at_ro("/m")
+        assert std.json.encode<prana.doctor.DoctorReport>(replay_doc) == live_doc_json
+    }
+}

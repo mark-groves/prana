@@ -23,11 +23,9 @@ layer MapEnv(pairs: Vec<(str, str)>): std.sys.Env needs { std.sys.Env } {
 }
 
 layer SysfsWriteSemantics: std.sys.Fs needs { std.sys.Fs } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if how == std.sys.OpenHow.WriteOnly && std.sys.Fs.exists(path)? {
-            return std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
-        }
-        std.sys.Fs.open(path, how)?
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, bytes)?
     }
     ..
 }
@@ -162,45 +160,95 @@ test "check_verify_regression detects profile drift, EPP drift, dGPU wake, and b
     assert check_verify_regression(base, charging_after, action, Option.Some("power")).is_none()
 }
 
-test "verify_and_maybe_rollback_preset handles dry-run, clean verify, and automatic rollback on regression" {
-    provide { std.sys.MemFs, SysfsWriteSemantics, FixedMainClock } {
+layer SpikePowerOnMainSleep(bat_path: str, watts_uw: str): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 1000000000u64 }
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+        let _ = try {
+            std.sys.Fs.write(bat_path, std.bytes.of_str(watts_uw))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1740000000000000000i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { let _ = t; 0i64 }
+}
+
+test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP SysfsWrite.Journal rollback on regression" {
+    provide { std.sys.MemFs, SysfsWriteSemantics } {
         write_main_test_mem("/m/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
         write_main_test_mem("/m/sys/class/dmi/id/product_name", "83DN\n")?
-        write_main_test_mem("/m/sys/firmware/acpi/platform_profile", "low-power\n")?
+        write_main_test_mem("/m/sys/firmware/acpi/platform_profile", "balanced\n")?
         write_main_test_mem("/m/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
-        write_main_test_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "power\n")?
+        write_main_test_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_main_test_mem("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_power\n")?
         write_main_test_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences", "default performance balance_performance balance_power power\n")?
         write_main_test_mem("/m/sys/class/power_supply/BAT0/status", "Discharging\n")?
-        write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "11000000\n")?
+        write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "10000000\n")?
         write_main_test_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
 
-        let base = prana.ctl.VerifySnapshot {
-            battery_power_uw: Option.Some(10000000u64),
-            battery_status: Option.Some("Discharging"),
-            dgpu_status: Option.Some("suspended"),
-            value: Option.Some("balanced"),
+        // Dry run skips verification and never mutates sysfs.
+        provide { FixedMainClock } {
+            let dry_out = apply_and_verify_preset(
+                "/m",
+                prana.ctl.StrCtlReq {
+                    root: "/m",
+                    value: "quiet",
+                    dry_run: true,
+                    force: false,
+                    expect_previous: Option.None,
+                },
+                3u64,
+            )?
+            assert !dry_out.rolled_back
+            assert dry_out.reason.contains("dry run")
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
         }
 
-        // Dry run skips verification and never rolls back.
-        let dry_action = sample_preset_action(Option.Some("balanced"), Option.Some("balance_performance"), true)
-        let dry_out = verify_and_maybe_rollback_preset("/m", dry_action, false, 3u64, base)
-        assert !dry_out.rolled_back
-        assert dry_out.reason.contains("dry run")
+        // Regression (power spikes to 20W > +5W limit during sleep) rolls back BOTH
+        // platform_profile AND each CPU's distinct mixed EPP via SysfsWrite.Journal!
+        provide { SpikePowerOnMainSleep("/m/sys/class/power_supply/BAT0/power_now", "20000000\n") } {
+            let rb_out = apply_and_verify_preset(
+                "/m",
+                prana.ctl.StrCtlReq {
+                    root: "/m",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.None,
+                },
+                2u64,
+            )?
+            assert rb_out.action.epp.previous == Option.Some("mixed")
+            assert rb_out.rolled_back
+            assert rb_out.rollback_succeeded
+            assert rb_out.rollback_error.is_none()
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
+        }
 
         // Live clean verify passes without rollback.
-        let live_action = sample_preset_action(Option.Some("balanced"), Option.Some("balance_performance"), false)
-        let ok_out = verify_and_maybe_rollback_preset("/m", live_action, false, 2u64, base)
-        assert !ok_out.rolled_back
-        assert ok_out.reason.contains("verified")
-
-        // Regression (power spikes to 20W > +5W limit) rolls back both platform_profile and cpu_epp!
-        write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "20000000\n")?
-        let rb_out = verify_and_maybe_rollback_preset("/m", live_action, false, 2u64, base)
-        assert rb_out.rolled_back
-        assert rb_out.rollback_succeeded
-        assert rb_out.rollback_error.is_none()
-        assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
-        assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "balance_performance"
+        write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "11000000\n")?
+        provide { FixedMainClock } {
+            let ok_out = apply_and_verify_preset(
+                "/m",
+                prana.ctl.StrCtlReq {
+                    root: "/m",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.None,
+                },
+                2u64,
+            )?
+            assert !ok_out.rolled_back
+            assert ok_out.reason.contains("verified")
+            assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "power"
+        }
     }
 }
 

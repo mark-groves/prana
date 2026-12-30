@@ -1,6 +1,6 @@
 # Why Blood? Performance & Safety Architecture
 
-`prana` is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.26`) — **~36,600 lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, sysfs controls, a stdio MCP server, and a Unix-socket daemon.
+`prana` is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.26`) — **~37,400 lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, sysfs controls, a stdio MCP server, and a Unix-socket daemon.
 
 This document explains the concrete engineering advantages Blood brings to Linux hardware tooling, backed by live measurements on the Lenovo Yoga Pro 9 16IMH9 (`83DN`).
 
@@ -21,7 +21,7 @@ Measured on the release binary built with `blood build --opt z -o prana` (Blood 
 | **Control probe (`prana ctl status --json`)** | **~4.4 ms** median | Reads all knobs and write-access bits across CPUs and platform devices |
 | **Full atomic snapshot (`prana status --json`)** | **~38 ms** median | Reads power, thermals, fans, dGPU, audio, profile drift, controls, and issues in one call |
 | **`unsafe` blocks in `src/`** | **0** | Pure safe Blood end-to-end |
-| **Automated verification** | **216 tests (including 9 fuzzers)** | Unit tests, `SimDisk` crash-barrier sweeps, and `std.Tape` property fuzzers |
+| **Automated verification** | **225 tests (including 9 fuzzers)** | Unit tests, `SimDisk` crash-barrier sweeps, and `std.Tape` property fuzzers |
 
 ---
 
@@ -32,11 +32,11 @@ Measured on the release binary built with `blood build --opt z -o prana` (Blood 
 In most languages (C, Go, Python, Rust), "this command is read-only" is a convention checked by humans during code review. Any function can quietly open a file for writing.
 
 In `prana`, [src/sysfs.blood](../src/sysfs.blood) splits filesystem access into distinct algebraic capability services:
-- `SysfsRead` — read-only inspection
-- `SysfsWrite` — mutating writes to `/sys`
-- `AccessProbe` — permission checks
+- `SysfsRead` — read-only inspection (backed by `SysfsRead.FromFs` on live hosts, `SysfsRead.Audit` in MCP, or `SysfsRead.Replay` offline)
+- `SysfsWrite` — mutating writes to `/sys` (backed by `SysfsWrite.FromFs`, `SysfsWrite.DryRun`, or `SysfsWrite.Journal`)
+- `AccessProbe` — permission checks (backed by `AccessProbe.FromFs` or `AccessProbe.ReadOnly` in `SysfsRead`-only contexts)
 
-Every read-only diagnostic command and every read-only MCP tool declares `needs { prana.sysfs.SysfsRead }`. If someone accidentally calls a sysfs write inside a diagnostic probe or read-only MCP handler, **the compiler rejects the build** with a capability wiring error.
+Every hardware probe module in `src/hw/*`, `doctor`, `status`, `explain`, `ctl status`, `audio status`, and all 8 read-only MCP tools (`dispatch_ro_tool` in [src/mcp.blood](../src/mcp.blood)) execute directly under `needs { prana.sysfs.SysfsRead }`. If someone accidentally calls a sysfs write inside a diagnostic probe or read-only MCP handler, **the compiler rejects the build** with a capability wiring error.
 
 ### 2. True Linear Types for Firmware Safety (`linear struct`)
 
@@ -66,11 +66,11 @@ Firmware images, EDID blocks, SMBIOS tables, and ACPI tables are untrusted binar
 
 ### 5. Composable Effect Middleware & Deterministic Offline Replay
 
-Because all hardware I/O flows through Blood capability services, production behaviors compose as clean middleware layers instead of scattered `if (dry_run)` branches:
-- `SysfsWrite.DryRun` — intercepts writes and records planned changes without touching `/sys`
-- `SysfsWrite.Journal` — records previous values and provides LIFO `rollback()` if a multi-knob preset fails midway
-- `SysfsRead.Audit` — logs read activity
-- `SysfsRead.Record` / `SysfsRead.Replay` ([src/flight.blood](../src/flight.blood)) — captures a live hardware session into a zstd-compressed `PRNT` bundle (`bind.Pack` + `std.compress.zstd`) that replays deterministically on `std.sys.Fs.Empty` with zero host access.
+Because all hardware I/O flows through Blood capability services, production behaviors compose as clean middleware layers instead of ad-hoc workarounds:
+- `SysfsWrite.DryRun` — intercepts `--dry-run` writes in [src/ctl/ctl.blood](../src/ctl/ctl.blood) and records `PlannedWrite` entries without touching `/sys`
+- `SysfsWrite.Journal` — snapshots prior values and provides automatic LIFO `rollback()` on mid-flight multi-CPU/preset failures and `apply_and_verify` regressions (including restoring distinct per-CPU values when `cpu_epp` was `"mixed"`)
+- `SysfsRead.Audit` — audits read-only MCP tool invocations in [src/mcp.blood](../src/mcp.blood)
+- `SysfsRead.Record` / `SysfsRead.Replay` ([src/flight.blood](../src/flight.blood), wired into `prana trace record`/`replay` in [src/main.blood](../src/main.blood)) — captures a live redacted hardware session into a zstd-compressed `PRNT` bundle (`bind.Pack` + `std.compress.zstd`) that replays deterministically on `std.sys.Fs.Empty` with zero host access.
 
 ---
 
