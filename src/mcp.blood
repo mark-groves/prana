@@ -7,7 +7,6 @@ pub const ERR_INVALID_REQUEST: i64 = -32600i64
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601i64
 pub const ERR_INVALID_PARAMS: i64 = -32602i64
 pub const ERR_WRITE_DISABLED: i64 = -32001i64
-pub const ERR_TOOL_FAILED: i64 = -32002i64
 
 /// Configuration for the stdio MCP JSON-RPC 2.0 server.
 @derive(std.Eq, std.Show, std.Json)
@@ -59,6 +58,7 @@ pub struct RoToolReq {
     sysroot: str,
     assets_dir: str = "",
     config_dir: str = "",
+    home_dir: Option<str> = Option.None,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -165,6 +165,23 @@ fn snap_link_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead 
     }
 }
 
+fn snap_exists_marker_ro(mut snap: MemSnapshot, path: str) needs { prana.sysfs.SysfsRead } {
+    try {
+        if prana.sysfs.SysfsRead.exists(path)? {
+            snap.files.push(SnapFile { path: path.clone(), data: [] })
+        }
+    } catch {
+        prana.sysfs.SysfsError.NeedsRoot { path: p } => {
+            snap.denied.push(p)
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => {
+            snap.skipped = snap.skipped + 1u64
+        }
+    }
+}
+
 fn snap_dir_exists_ro(mut snap: MemSnapshot, dir: str) needs { prana.sysfs.SysfsRead } {
     try {
         if prana.sysfs.SysfsRead.exists(dir)? {
@@ -230,17 +247,94 @@ fn hydrate_edid_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRe
     }
 }
 
-fn hydrate_omarchy_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+fn hydrate_omarchy_ro(mut snap: MemSnapshot, root: str, home_dir: Option<str>) needs { prana.sysfs.SysfsRead } {
     snap_file_ro(mut snap, join_root(root, "var/lib/omarchy/sleep-history.tsv"))
     snap_file_ro(mut snap, join_root(root, "var/lib/power-profiles-daemon/state.ini"))
+    snap_link_ro(mut snap, join_root(root, "run/systemd/units/invocation:power-profiles-daemon.service"))
+    snap_link_ro(mut snap, join_root(root, "run/systemd/units/invocation:tuned-ppd.service"))
+    snap_link_ro(mut snap, join_root(root, "run/systemd/units/invocation:tlp.service"))
+    snap_file_ro(mut snap, join_root(root, "etc/tuned/active_profile"))
+    snap_file_ro(mut snap, join_root(root, "var/lib/tuned/active_profile"))
+    snap_file_ro(mut snap, join_root(root, "etc/tuned/ppd.conf"))
+    snap_file_ro(mut snap, join_root(root, "run/tuned/tuned.pid"))
+    snap_file_ro(mut snap, join_root(root, "run/tuned/tuned-ppd.pid"))
+    snap_file_ro(mut snap, join_root(root, "etc/tlp.conf"))
+    snap_file_ro(mut snap, join_root(root, "run/tlp/last_pwr"))
+    snap_file_ro(mut snap, join_root(root, "run/tlp/enabled"))
+    snap_exists_marker_ro(mut snap, join_root(root, "var/lib/tlp/rfkill-saved"))
+    snap_exists_marker_ro(mut snap, join_root(root, "usr/sbin/tuned-ppd"))
+    snap_exists_marker_ro(mut snap, join_root(root, "usr/bin/tuned-ppd"))
+    snap_exists_marker_ro(mut snap, join_root(root, "usr/sbin/tlp"))
+    snap_exists_marker_ro(mut snap, join_root(root, "usr/bin/tlp"))
+    if home_dir is .Some(home) && !home.trim().is_empty() {
+        let pp_dir = join_posix(home.trim(), ".local/state/omarchy/powerprofiles")
+        snap_file_ro(mut snap, join_posix(pp_dir, "ac"))
+        snap_file_ro(mut snap, join_posix(pp_dir, "battery"))
+    }
     snap_file_ro(mut snap, join_root(root, "sys/class/power_supply/ADP0/online"))
     snap_file_ro(mut snap, join_root(root, "sys/firmware/acpi/platform_profile"))
     snap_file_ro(mut snap, join_root(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
     snap_file_ro(mut snap, join_root(root, "sys/module/pcie_aspm/parameters/policy"))
-    snap_file_ro(mut snap, join_root(root, "sys/class/nvme/nvme0/power/control"))
-    snap_file_ro(mut snap, join_root(root, "sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us"))
-    snap_dir_exists_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:00:15.2"))
-    snap_file_ro(mut snap, join_root(root, "sys/bus/pci/devices/0000:00:15.2/power/control"))
+    let nvme_root = join_root(root, "sys/class/nvme")
+    for e in snap_list_ro(mut snap, nvme_root) {
+        if e.name.starts_with("nvme") {
+            let pdir = join_posix(join_posix(nvme_root, e.name), "power")
+            snap_file_ro(mut snap, join_posix(pdir, "control"))
+            snap_file_ro(mut snap, join_posix(pdir, "pm_qos_latency_tolerance_us"))
+        }
+    }
+    let tas_i2c_link = join_root(root, "sys/bus/i2c/devices/i2c-TIAS2781:00")
+    let tas_acpi_link = join_root(root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")
+    snap_link_ro(mut snap, tas_i2c_link)
+    snap_link_ro(mut snap, tas_acpi_link)
+    let resolved_bdf: Option<str> = Option.None
+    for link in snap.links {
+        if link.path == tas_i2c_link {
+            if prana.hw.omarchy.extract_pci_bdf_from_path(link.target) is .Some(bdf) {
+                resolved_bdf = Option.Some(bdf)
+                break
+            }
+        }
+    }
+    if resolved_bdf.is_none() {
+        for link in snap.links {
+            if link.path == tas_acpi_link {
+                if prana.hw.omarchy.extract_pci_bdf_from_path(link.target) is .Some(bdf) {
+                    resolved_bdf = Option.Some(bdf)
+                    break
+                }
+            }
+        }
+    }
+    let i2c_dir = join_root(root, "sys/bus/i2c/devices")
+    let tas_names: Vec<str> = []
+    for e in snap_list_ro(mut snap, i2c_dir) {
+        if std.text.contains(e.name, "TIAS2781") {
+            tas_names.push(e.name.clone())
+        }
+    }
+    tas_names.sort()
+    for name in tas_names {
+        let p = join_posix(i2c_dir, name)
+        snap_link_ro(mut snap, p)
+        if resolved_bdf.is_none() {
+            for link in snap.links {
+                if link.path == p {
+                    if prana.hw.omarchy.extract_pci_bdf_from_path(link.target) is .Some(bdf) {
+                        resolved_bdf = Option.Some(bdf)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let tas_bdf = match resolved_bdf {
+        Option.Some(bdf) => bdf,
+        Option.None => "0000:00:15.2",
+    }
+    let tas_pci_dir = join_root(root, "sys/bus/pci/devices/$tas_bdf")
+    snap_dir_exists_ro(mut snap, tas_pci_dir)
+    snap_file_ro(mut snap, join_posix(tas_pci_dir, "power/control"))
     snap_dir_exists_ro(mut snap, join_root(root, "sys/block/zram0"))
     snap_file_ro(mut snap, join_root(root, "sys/block/zram0/comp_algorithm"))
     snap_file_ro(mut snap, join_root(root, "sys/block/zram0/disksize"))
@@ -475,11 +569,11 @@ fn hydrate_audio_status_ro(
     snap_file_ro(mut snap, join_root(sysroot, "usr/local/bin/2pa-byps.sh"))
 }
 
-fn hydrate_doctor_ro(mut snap: MemSnapshot, root: str) needs { prana.sysfs.SysfsRead } {
+fn hydrate_doctor_ro(mut snap: MemSnapshot, root: str, home_dir: Option<str>) needs { prana.sysfs.SysfsRead } {
     hydrate_dmi_ro(mut snap, root)
     hydrate_ctl_status_ro(mut snap, root)
     hydrate_thermal_ro(mut snap, root)
-    hydrate_omarchy_ro(mut snap, root)
+    hydrate_omarchy_ro(mut snap, root, home_dir)
     hydrate_edid_ro(mut snap, root)
 
     // ESRT
@@ -693,7 +787,7 @@ fn run_tool_in_ro_overlay(
                 Result.Ok(std.json.encode<Vec<prana.hw.edid.ConnectorEdid>>(report))
             }
             "prana_omarchy" => {
-                let report = prana.hw.omarchy.probe_at(base)
+                let report = prana.hw.omarchy.probe_at_with_home(base, req.home_dir)
                 Result.Ok(std.json.encode<prana.hw.omarchy.OmarchyReport>(report))
             }
             "prana_thermal" => {
@@ -717,7 +811,7 @@ fn run_tool_in_ro_overlay(
                 Result.Ok(std.json.encode<prana.audio.AudioStatusReport>(report))
             }
             "prana_doctor" => {
-                let report = prana.doctor.probe_at(base)
+                let report = prana.doctor.probe_at_with_home(base, req.home_dir)
                 Result.Ok(std.json.encode<prana.doctor.DoctorReport>(report))
             }
             other => Result.Err("unknown read-only tool '$other'"),
@@ -738,12 +832,12 @@ pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.
     let snap = empty_snapshot()
     match req.tool_name {
         "prana_edid" => hydrate_edid_ro(mut snap, base),
-        "prana_omarchy" => hydrate_omarchy_ro(mut snap, base),
+        "prana_omarchy" => hydrate_omarchy_ro(mut snap, base, req.home_dir),
         "prana_thermal" => hydrate_thermal_ro(mut snap, base),
         "prana_gpu_clients" => hydrate_gpu_clients_ro(mut snap, base),
         "prana_ctl_status" => hydrate_ctl_status_ro(mut snap, base),
         "prana_audio_status" => hydrate_audio_status_ro(mut snap, base, req.assets_dir, req.config_dir),
-        "prana_doctor" => hydrate_doctor_ro(mut snap, base),
+        "prana_doctor" => hydrate_doctor_ro(mut snap, base, req.home_dir),
         other => return Result.Err("unknown read-only tool '$other'"),
     }
     let denied = snap.denied.clone()
@@ -889,44 +983,39 @@ fn build_tool_list(allow_write: bool) -> McpToolListResult {
     McpToolListResult { tools }
 }
 
-fn json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
-    try {
-        Option.Some(obj.get(key)?)
-    } catch {
-        std.NotFound {} => Option.None,
-    }
-}
-
 fn json_str_field(obj: std.json.Value, key: str) -> Option<str> {
-    match json_get_opt(obj, key) {
-        .Some(v) => v.as_str(),
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => Option.Some(s.to_owned()),
+            .None => Option.None,
+        },
         .None => Option.None,
     }
 }
 
 fn json_bool_field(obj: std.json.Value, key: str) -> Option<bool> {
-    match json_get_opt(obj, key) {
+    match obj.get_view(key) {
         .Some(v) => v.as_bool(),
         .None => Option.None,
     }
 }
 
 fn json_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
-    match json_get_opt(obj, key) {
+    match obj.get_view(key) {
         .Some(v) => v.as_u64(),
         .None => Option.None,
     }
 }
 
 fn json_opt_str_strict(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
-    match json_get_opt(obj, key) {
+    match obj.get_view(key) {
         .None => Result.Ok(Option.None),
         .Some(v) => {
-            if v.encode() == "null" {
+            if v.is_null() {
                 Result.Ok(Option.None)
             } else {
-                match v.as_str() {
-                    .Some(s) => Result.Ok(Option.Some(s)),
+                match v.as_str_view() {
+                    .Some(s) => Result.Ok(Option.Some(s.to_owned())),
                     .None => Result.Err("parameter '$key' must be a string"),
                 }
             }
@@ -974,22 +1063,18 @@ fn resolve_config_dir(cfg: McpConfig) -> str needs { std.sys.Env } {
     ""
 }
 
-fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        out.push_byte(ascii_lower_byte(s.byte(i)))
-        i = i + 1u64
+fn resolve_home_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(ht)
+        }
     }
-    out.into_str_lossy()
+    Option.None
 }
 
 fn parse_bool_val(raw: str) -> Option<bool> {
-    match ascii_lower(raw.trim()) {
+    match std.text.ascii_lower_str(raw.trim()) {
         "on" | "1" | "true" => Option.Some(true),
         "off" | "0" | "false" => Option.Some(false),
         _ => Option.None,
@@ -1159,7 +1244,7 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
 }
 
 fn dispatch_audio_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if json_get_opt(args, "assets_dir").is_some() || json_get_opt(args, "config_dir").is_some() {
+    if args.get_view("assets_dir").is_some() || args.get_view("config_dir").is_some() {
         return Result.Err("client-supplied assets_dir/config_dir overrides are refused for security")
     }
     let mode = match json_str_field(args, "mode") {
@@ -1273,12 +1358,14 @@ pub fn handle_jsonrpc_line(
         return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "invalid request: 'jsonrpc' must be \"2.0\""))
     }
 
-    let id_opt = json_get_opt(req, "id")
-    if id_opt is .Some(iv) {
-        let enc_id = iv.encode()
-        if iv.is_object() || iv.as_bool().is_some() || enc_id.starts_with("[") {
-            return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "invalid request: 'id' must be string, number, or null"))
+    let id_opt: Option<std.json.Value> = match req.get_view("id") {
+        .Some(iv) => {
+            if iv.is_object() || iv.is_bool() || iv.is_array() {
+                return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "invalid request: 'id' must be string, number, or null"))
+            }
+            Option.Some(iv.to_owned())
         }
+        .None => Option.None,
     }
     let method = match json_str_field(req, "method") {
         .Some(m) => m,
@@ -1306,7 +1393,7 @@ pub fn handle_jsonrpc_line(
                 },
                 serverInfo: McpServerInfo {
                     name: "prana",
-                    version: "0.2.0",
+                    version: prana.cli.PRANA_VERSION,
                 },
             }
             Option.Some(build_jsonrpc_ok(id_val, std.json.encode<McpInitializeResult>(init)))
@@ -1317,22 +1404,22 @@ pub fn handle_jsonrpc_line(
             Option.Some(build_jsonrpc_ok(id_val, std.json.encode<McpToolListResult>(list)))
         }
         "tools/call" => {
-            let params = match json_get_opt(req, "params") {
-                .Some(p) if p.is_object() => p,
+            let params = match req.get_view("params") {
+                .Some(p) if p.is_object() => p.to_owned(),
                 _ => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call requires object 'params'")),
             }
             let name = match json_str_field(params, "name") {
                 .Some(n) => n,
                 .None => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call requires string 'params.name'")),
             }
-            let args = match json_get_opt(params, "arguments") {
-                .Some(a) if a.is_object() => a,
+            let args = match params.get_view("arguments") {
+                .Some(a) if a.is_object() => a.to_owned(),
                 .None => parse_schema("{}"),
                 _ => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call 'params.arguments' must be an object")),
             }
 
             if is_ro_tool(name) {
-                if json_get_opt(args, "assets_dir").is_some() || json_get_opt(args, "config_dir").is_some() {
+                if args.get_view("assets_dir").is_some() || args.get_view("config_dir").is_some() {
                     return Option.Some(build_jsonrpc_err(
                         id_val,
                         ERR_INVALID_PARAMS,
@@ -1341,17 +1428,19 @@ pub fn handle_jsonrpc_line(
                 }
                 let assets_dir = resolve_assets_dir(cfg)
                 let config_dir = resolve_config_dir(cfg)
+                let home_dir = resolve_home_dir()
                 let ro_res = provide { prana.sysfs.SysfsRead.FromFs } {
                     dispatch_ro_tool(RoToolReq {
                         tool_name: name.clone(),
                         sysroot: cfg.sysroot.clone(),
                         assets_dir,
                         config_dir,
+                        home_dir,
                     })
                 }
                 return match ro_res {
                     .Ok(payload) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(payload, false))),
-                    .Err(msg) => Option.Some(build_jsonrpc_err(id_val, ERR_TOOL_FAILED, msg)),
+                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(msg, true))),
                 }
             }
 
@@ -1380,20 +1469,10 @@ pub fn handle_jsonrpc_line(
     }
 }
 
-fn find_newline(bytes: [u8], start: u64) -> Option<u64> {
-    let i = start
-    while i < bytes.len() {
-        if bytes[i] == 10u8 {
-            return Option.Some(i)
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
 fn write_response_line(resp: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     let line = "$resp\n"
-    std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(line).view_of())?
+    let bytes = std.text.into_bytes(move line)
+    std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())?
 }
 
 fn emit_mcp_line(line: str, cfg: McpConfig) -> Result<bool, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {

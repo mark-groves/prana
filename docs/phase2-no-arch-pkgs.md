@@ -71,4 +71,4 @@ Live `sudo prana esrt` reported 14/14 readable entries prior to the update, all 
 
 ## Related Companion Docs (Phase 3 Implemented)
 
-- Opt-in sysfs controls (`prana ctl status|conservation|camera|fn-lock|usb-charging|profile|epp|kbd|udev-rules`) and dGPU client scanner (`prana gpu clients`) are implemented; see [udev-rules.md](udev-rules.md) for the minimal privilege boundary.
+- Opt-in sysfs controls (`prana ctl status|conservation|camera|fn-lock|usb-charging|profile|epp|kbd|preset|auto-power|charge-type|udev-rules|auto-power-rules`) and dGPU client scanner (`prana gpu clients`) are implemented; see [udev-rules.md](udev-rules.md) for the minimal privilege boundary.

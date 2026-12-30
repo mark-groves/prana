@@ -1,0 +1,228 @@
+namespace prana
+
+fn write_main_test_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/",
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+layer MapEnv(pairs: Vec<(str, str)>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        for (k, v) in pairs {
+            if k == name {
+                return Option.Some(v.clone())
+            }
+        }
+        Option.None
+    }
+    ..
+}
+
+layer SysfsWriteSemantics: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == std.sys.OpenHow.WriteOnly && std.sys.Fs.exists(path)? {
+            return std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+layer FixedMainClock: std.sys.Clock {
+    fn now() -> u64 { 1000000000u64 }
+    fn sleep(d: std.time.Duration) { let _ = d }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1740000000000000000i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { let _ = t; 0i64 }
+}
+
+test "parse_bool_state, normalize_preset_name, and opt_non_empty parse case-insensitively" {
+    assert parse_bool_state("ON") == Option.Some(true)
+    assert parse_bool_state(" 1 ") == Option.Some(true)
+    assert parse_bool_state("True") == Option.Some(true)
+    assert parse_bool_state("off") == Option.Some(false)
+    assert parse_bool_state("0") == Option.Some(false)
+    assert parse_bool_state("FALSE") == Option.Some(false)
+    assert parse_bool_state("maybe") == Option.None
+
+    assert normalize_preset_name("QUIET") == Option.Some("quiet")
+    assert normalize_preset_name(" Balanced ") == Option.Some("balanced")
+    assert normalize_preset_name("Performance") == Option.Some("performance")
+    assert normalize_preset_name("turbo") == Option.None
+
+    assert opt_non_empty("  ") == Option.None
+    assert opt_non_empty(" balanced ") == Option.Some("balanced")
+}
+
+test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty env" {
+    provide { std.sys.Env.Empty } {
+        provide { MapEnv([("HOME", "/home/dev"), ("XDG_CACHE_HOME", "/cache"), ("XDG_DATA_HOME", "/data"), ("XDG_CONFIG_HOME", "/cfg")]) } {
+            assert resolve_live_home("/") == Option.Some("/home/dev")
+            assert resolve_live_home("") == Option.Some("/home/dev")
+            assert resolve_live_home("/tmp/mock") == Option.None
+
+            assert resolve_fw_out_dir("/explicit/fw") == Option.Some("/explicit/fw")
+            assert resolve_fw_out_dir("") == Option.Some("/cache/prana/fw")
+
+            assert resolve_audio_assets_dir("/explicit/aud") == Option.Some("/explicit/aud")
+            assert resolve_audio_assets_dir("") == Option.Some("/data/prana/audio")
+
+            assert resolve_config_dir("/explicit/cfg") == Option.Some("/explicit/cfg")
+            assert resolve_config_dir("") == Option.Some("/cfg")
+        }
+
+        provide { MapEnv([("HOME", "/home/dev")]) } {
+            assert resolve_fw_out_dir("") == Option.Some("/home/dev/.cache/prana/fw")
+            assert resolve_audio_assets_dir("") == Option.Some("/home/dev/.local/share/prana/audio")
+            assert resolve_config_dir("") == Option.Some("/home/dev/.config")
+        }
+
+        assert resolve_live_home("/") == Option.None
+        assert resolve_fw_out_dir("") == Option.None
+        assert resolve_audio_assets_dir("") == Option.None
+        assert resolve_config_dir("") == Option.None
+    }
+}
+
+fn sample_preset_action(prev_prof: Option<str>, prev_epp: Option<str>, dry_run: bool) -> prana.ctl.PresetActionReport {
+    prana.ctl.PresetActionReport {
+        preset: "quiet",
+        profile_target: "low-power",
+        epp_target: "power",
+        dry_run,
+        verified: !dry_run,
+        profile: prana.ctl.CtlActionReport {
+            knob: "platform_profile",
+            path: "/m/sys/firmware/acpi/platform_profile",
+            previous: prev_prof.clone(),
+            requested: "low-power",
+            actual: Option.Some("low-power"),
+            dry_run,
+            verified: !dry_run,
+            cpus_updated: 0u64,
+            target_paths: ["/m/sys/firmware/acpi/platform_profile"],
+            note: "ok",
+        },
+        epp: prana.ctl.CtlActionReport {
+            knob: "cpu_epp",
+            path: "/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
+            previous: prev_epp.clone(),
+            requested: "power",
+            actual: Option.Some("power"),
+            dry_run,
+            verified: !dry_run,
+            cpus_updated: 1u64,
+            target_paths: ["/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"],
+            note: "ok",
+        },
+        note: "applied",
+    }
+}
+
+test "check_verify_regression detects profile drift, EPP drift, dGPU wake, and battery power spike" {
+    let action = sample_preset_action(Option.Some("balanced"), Option.Some("balance_performance"), false)
+    let base = prana.ctl.VerifySnapshot {
+        battery_power_uw: Option.Some(10000000u64),
+        battery_status: Option.Some("Discharging"),
+        dgpu_status: Option.Some("suspended"),
+        value: Option.Some("balanced"),
+    }
+    let clean_after = prana.ctl.VerifySnapshot {
+        battery_power_uw: Option.Some(12000000u64),
+        battery_status: Option.Some("Discharging"),
+        dgpu_status: Option.Some("suspended"),
+        value: Option.Some("low-power"),
+    }
+    assert check_verify_regression(base, clean_after, action, Option.Some("power")).is_none()
+
+    // 1. platform_profile drifted
+    let prof_drift = prana.ctl.VerifySnapshot { value: Option.Some("balanced"), ..clean_after.clone() }
+    assert check_verify_regression(base, prof_drift, action, Option.Some("power")) is .Some(r1) && r1.contains("platform_profile drifted")
+
+    // 2. cpu_epp drifted
+    assert check_verify_regression(base, clean_after, action, Option.Some("performance")) is .Some(r2) && r2.contains("cpu_epp drifted")
+
+    // 3. dGPU woke up from suspended -> active
+    let dgpu_woke = prana.ctl.VerifySnapshot { dgpu_status: Option.Some("active"), ..clean_after.clone() }
+    assert check_verify_regression(base, dgpu_woke, action, Option.Some("power")) is .Some(r3) && r3.contains("dGPU became active")
+
+    // 4. Battery power jumped > 5W while discharging
+    let power_spike = prana.ctl.VerifySnapshot { battery_power_uw: Option.Some(16000000u64), ..clean_after.clone() }
+    assert check_verify_regression(base, power_spike, action, Option.Some("power")) is .Some(r4) && r4.contains("battery power increased")
+
+    // 5. Charging state ignores battery power increase
+    let charging_after = prana.ctl.VerifySnapshot {
+        battery_status: Option.Some("Charging"),
+        battery_power_uw: Option.Some(45000000u64),
+        ..clean_after.clone()
+    }
+    assert check_verify_regression(base, charging_after, action, Option.Some("power")).is_none()
+}
+
+test "verify_and_maybe_rollback_preset handles dry-run, clean verify, and automatic rollback on regression" {
+    provide { std.sys.MemFs, SysfsWriteSemantics, FixedMainClock } {
+        write_main_test_mem("/m/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("/m/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("/m/sys/firmware/acpi/platform_profile", "low-power\n")?
+        write_main_test_mem("/m/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+        write_main_test_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "power\n")?
+        write_main_test_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences", "default performance balance_performance balance_power power\n")?
+        write_main_test_mem("/m/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "11000000\n")?
+        write_main_test_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        let base = prana.ctl.VerifySnapshot {
+            battery_power_uw: Option.Some(10000000u64),
+            battery_status: Option.Some("Discharging"),
+            dgpu_status: Option.Some("suspended"),
+            value: Option.Some("balanced"),
+        }
+
+        // Dry run skips verification and never rolls back.
+        let dry_action = sample_preset_action(Option.Some("balanced"), Option.Some("balance_performance"), true)
+        let dry_out = verify_and_maybe_rollback_preset("/m", dry_action, false, 3u64, base)
+        assert !dry_out.rolled_back
+        assert dry_out.reason.contains("dry run")
+
+        // Live clean verify passes without rollback.
+        let live_action = sample_preset_action(Option.Some("balanced"), Option.Some("balance_performance"), false)
+        let ok_out = verify_and_maybe_rollback_preset("/m", live_action, false, 2u64, base)
+        assert !ok_out.rolled_back
+        assert ok_out.reason.contains("verified")
+
+        // Regression (power spikes to 20W > +5W limit) rolls back both platform_profile and cpu_epp!
+        write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "20000000\n")?
+        let rb_out = verify_and_maybe_rollback_preset("/m", live_action, false, 2u64, base)
+        assert rb_out.rolled_back
+        assert rb_out.rollback_succeeded
+        assert rb_out.rollback_error.is_none()
+        assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
+        assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "balance_performance"
+    }
+}
+
+test "validate_verify_seconds and error envelope emitters return normalized exit codes and JSON envelopes" {
+    provide { std.sys.Stdio.Capture } {
+        assert validate_verify_seconds("profile", 0u64, true).is_none()
+        assert validate_verify_seconds("profile", MAX_VERIFY_SECONDS, true).is_none()
+        let rc_range = validate_verify_seconds("profile", MAX_VERIFY_SECONDS + 1u64, true)
+        assert rc_range == Option.Some(prana.envelope.EXIT_INVALID)
+
+        let rc_ctl = emit_ctl_error("profile", prana.ctl.CtlError.Missing { path: "/sys/missing" }, true)
+        assert rc_ctl == prana.envelope.EXIT_FAIL
+
+        let rc_snap = emit_snapshot_error(
+            "prana diff",
+            prana.snapshot.SnapshotError.InvalidArg { field: "BASE_DIR", detail: "must not be empty" },
+            true,
+        )
+        assert rc_snap == prana.envelope.EXIT_INVALID
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\": \"OUT_OF_RANGE\"") || out.contains("\"code\":\"OUT_OF_RANGE\"")
+        assert out.contains("INVALID_ARG")
+    }
+}

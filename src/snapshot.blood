@@ -111,12 +111,15 @@ pub struct DiffReport {
     added_issues: Vec<prana.doctor.Finding>,
     resolved_issues: Vec<prana.doctor.Finding>,
     bios_changed: ValueChange,
+    ec_firmware_changed: ValueChange,
     esrt_changed: ValueChange,
+    charge_type_changed: ValueChange,
     profile_changed: ValueChange,
     thermal_clamp_changed: ValueChange,
     dgpu_changed: ValueChange,
     audio_changed: ValueChange,
-    sleep_s0ix_delta: Option<i64>,
+    sleep_s0ix_pct_delta: Option<i64>,
+    sleep_residency_us_delta: Option<i64>,
     redaction: prana.envelope.RedactionAttestation,
 }
 
@@ -329,25 +332,11 @@ fn encode_pretty<T: std.Json>(val: T) -> str {
     "$pretty\n"
 }
 
-fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        out.push_byte(ascii_lower_byte(s.byte(i)))
-        i = i + 1u64
-    }
-    out.into_str_lossy()
-}
-
 /// Strips any line containing sensitive hardware identifier keys (e.g., GPU UUID, serial).
 pub fn sanitize_nvidia_text(text: str) -> str {
     let out = std.bytes.Bytes.new()
     for line in text.lines() {
-        let low = ascii_lower(line)
+        let low = std.text.ascii_lower_str(line)
         if std.text.contains(low, "uuid") || std.text.contains(low, "serial") {
             continue
         }
@@ -470,7 +459,7 @@ fn list_names_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
     for e in entries {
         out.push(e.name.clone())
     }
-    std.sort.sort_by_key(mut out, |n| n.clone())
+    out.sort()
     out
 }
 
@@ -564,9 +553,31 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
         "sys/bus/pci/devices/0000:00:02.0/power/control",
         "sys/bus/pci/devices/0000:00:02.0/power/runtime_suspended_time",
         "sys/bus/pci/devices/0000:00:02.0/power/runtime_active_time",
-        "sys/bus/pci/devices/0000:00:15.2/power/control",
     ]
     for rel in gpu_files { copy_text_rel(src_root, dst_root, rel, mut stats)? }
+    let tas_resolved_bdf = prana.hw.omarchy.resolve_tas2781_pci_bdf_at(src_root)
+    let tas_bdf = tas_resolved_bdf ?? "0000:00:15.2"
+    copy_text_rel(src_root, dst_root, "sys/bus/pci/devices/$tas_bdf/power/control", mut stats)?
+    copy_symlink_rel(src_root, dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node", mut stats)?
+    if tas_resolved_bdf is .Some(resolved_bdf) {
+        let acpi_phys = join_p(dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")
+        let phys_copied = try {
+            let _ = std.sys.Fs.read_link(acpi_phys)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !phys_copied {
+            ensure_parent_dir(acpi_phys)?
+            let _ = try {
+                std.sys.Fs.symlink("../../../../devices/pci0000:00/$resolved_bdf/i2c-TIAS2781:00", acpi_phys)?
+                stats.copied = stats.copied + 1u64
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
     copy_symlink_rel(src_root, dst_root, "sys/bus/pci/devices/0000:01:00.0/driver", mut stats)?
     copy_symlink_rel(src_root, dst_root, "sys/bus/pci/devices/0000:00:02.0/driver", mut stats)?
     copy_sanitized_nvidia_rel(src_root, dst_root, "proc/driver/nvidia/gpus/0000:01:00.0/information", mut stats)?
@@ -593,9 +604,15 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
         "proc/acpi/wakeup",
         "var/lib/omarchy/sleep-history.tsv",
         "var/lib/power-profiles-daemon/state.ini",
+        "etc/tuned/active_profile",
+        "var/lib/tuned/active_profile",
+        "etc/tuned/ppd.conf",
+        "run/tuned/tuned.pid",
+        "run/tuned/tuned-ppd.pid",
+        "etc/tlp.conf",
+        "run/tlp/last_pwr",
+        "run/tlp/enabled",
         "sys/module/pcie_aspm/parameters/policy",
-        "sys/class/nvme/nvme0/power/control",
-        "sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us",
         "sys/block/zram0/comp_algorithm",
         "sys/block/zram0/disksize",
         "sys/module/usbcore/parameters/autosuspend",
@@ -604,6 +621,28 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
         "sys/firmware/efi/esrt/fw_resource_version",
     ]
     for rel in misc_files { copy_text_rel(src_root, dst_root, rel, mut stats)? }
+    for nvme_name in list_names_sorted(join_p(src_root, "sys/class/nvme")) {
+        if nvme_name.starts_with("nvme") {
+            copy_text_rel(src_root, dst_root, "sys/class/nvme/$nvme_name/power/control", mut stats)?
+            copy_text_rel(src_root, dst_root, "sys/class/nvme/$nvme_name/power/pm_qos_latency_tolerance_us", mut stats)?
+        }
+    }
+    for pm_marker in [
+        "var/lib/tlp/rfkill-saved",
+        "usr/sbin/tuned-ppd",
+        "usr/bin/tuned-ppd",
+        "usr/sbin/tlp",
+        "usr/bin/tlp",
+    ] {
+        copy_presence_marker(src_root, dst_root, pm_marker, mut stats)?
+    }
+    for unit_link in [
+        "run/systemd/units/invocation:power-profiles-daemon.service",
+        "run/systemd/units/invocation:tuned-ppd.service",
+        "run/systemd/units/invocation:tlp.service",
+    ] {
+        copy_symlink_rel(src_root, dst_root, unit_link, mut stats)?
+    }
     copy_symlink_rel(src_root, dst_root, "sys/bus/i2c/devices/i2c-TIAS2781:00/driver", mut stats)?
 
     // Firmware presence markers (0-byte markers avoid duplicating large firmware blobs).
@@ -626,7 +665,7 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
             if std.text.ends_with(cname, ".conf") {
                 let rel = "$mdir/$cname"
                 if opt_read_trimmed(join_p(src_root, rel)) is .Some(txt) {
-                    if std.text.contains(ascii_lower(txt), "tas2781") {
+                    if std.text.contains(std.text.ascii_lower_str(txt), "tas2781") {
                         copy_text_rel(src_root, dst_root, rel, mut stats)?
                     }
                 }
@@ -906,17 +945,28 @@ pub fn diff_sysroots(
 
     let bios_before: Option<str> = if b_doc.dmi.bios_version.is_empty() { Option.None } else { Option.Some(b_doc.dmi.bios_version.clone()) }
     let bios_after: Option<str> = if c_doc.dmi.bios_version.is_empty() { Option.None } else { Option.Some(c_doc.dmi.bios_version.clone()) }
+    let ec_before: Option<str> = if b_doc.dmi.ec_firmware_release.is_empty() { Option.None } else { Option.Some(b_doc.dmi.ec_firmware_release.clone()) }
+    let ec_after: Option<str> = if c_doc.dmi.ec_firmware_release.is_empty() { Option.None } else { Option.Some(c_doc.dmi.ec_firmware_release.clone()) }
+    let ct_before: Option<str> = match b_doc.power.bat0.charge_types {
+        .Some(raw) => prana.hw.power.parse_charge_types(raw).active,
+        .None => Option.None,
+    }
+    let ct_after: Option<str> = match c_doc.power.bat0.charge_types {
+        .Some(raw) => prana.hw.power.parse_charge_types(raw).active,
+        .None => Option.None,
+    }
 
-    let sleep_s0ix_delta: Option<i64> = match (b_doc.sleep.sleep_history, c_doc.sleep.sleep_history) {
+    let sleep_s0ix_pct_delta: Option<i64> = match (b_doc.sleep.sleep_history, c_doc.sleep.sleep_history) {
         (.Some(bh), .Some(ch)) if bh.latest_s0ix_pct.is_some() && ch.latest_s0ix_pct.is_some() => {
             let bp = bh.latest_s0ix_pct ?? 0u64
             let cp = ch.latest_s0ix_pct ?? 0u64
             Option.Some(cp.to_i64() - bp.to_i64())
         }
-        _ => match (b_doc.sleep.low_power_idle_system_residency_us, c_doc.sleep.low_power_idle_system_residency_us) {
-            (.Some(bu), .Some(cu)) => Option.Some(cu.to_i64() - bu.to_i64()),
-            _ => Option.None,
-        },
+        _ => Option.None,
+    }
+    let sleep_residency_us_delta: Option<i64> = match (b_doc.sleep.low_power_idle_system_residency_us, c_doc.sleep.low_power_idle_system_residency_us) {
+        (.Some(bu), .Some(cu)) => Option.Some(cu.to_i64() - bu.to_i64()),
+        _ => Option.None,
     }
 
     DiffReport {
@@ -927,12 +977,15 @@ pub fn diff_sysroots(
         added_issues,
         resolved_issues,
         bios_changed: make_change(bios_before, bios_after),
+        ec_firmware_changed: make_change(ec_before, ec_after),
         esrt_changed: make_change(esrt_signature(b_doc.esrt), esrt_signature(c_doc.esrt)),
+        charge_type_changed: make_change(ct_before, ct_after),
         profile_changed: make_change(profile_signature(b_doc), profile_signature(c_doc)),
         thermal_clamp_changed: make_change(thermal_clamp_signature(b_doc), thermal_clamp_signature(c_doc)),
         dgpu_changed: make_change(dgpu_signature(b_doc), dgpu_signature(c_doc)),
         audio_changed: make_change(audio_signature(b_doc), audio_signature(c_doc)),
-        sleep_s0ix_delta,
+        sleep_s0ix_pct_delta,
+        sleep_residency_us_delta,
         redaction: prana.envelope.default_redaction(),
     }
 }
@@ -951,13 +1004,13 @@ pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys
 
     let doc = prana.doctor.probe_at_with_home(base, req.home_dir)
     let issues_rep = prana.doctor.to_issues_report(doc)
-    let status_rep = prana.status.probe_with_opts(prana.status.StatusProbeOpts {
+    let status_rep = prana.status.from_doctor(doc, prana.status.StatusProbeOpts {
         root: base.clone(),
         home_dir: req.home_dir.clone(),
         assets_dir: req.assets_dir.clone(),
         config_dir: req.config_dir.clone(),
     })
-    let explain_rep = prana.explain.explain_at_with_home(base, req.home_dir)
+    let explain_rep = prana.explain.from_doctor(base, doc)
 
     let snap_dir = join_p(out_dir, "snapshot")
     let _ = create_snapshot(base, snap_dir)?
@@ -1405,13 +1458,16 @@ pub fn format_diff_text(r: DiffReport) -> str {
     out.push_str("Base : ${r.base_root}\n")
     out.push_str("Cur  : ${r.cur_root}\n\n")
     out.push_str(format_change_line("BIOS  ", r.bios_changed))
+    out.push_str(format_change_line("EC FW ", r.ec_firmware_changed))
     out.push_str(format_change_line("ESRT  ", r.esrt_changed))
+    out.push_str(format_change_line("Charge", r.charge_type_changed))
     out.push_str(format_change_line("Prof  ", r.profile_changed))
     out.push_str(format_change_line("Clamp ", r.thermal_clamp_changed))
     out.push_str(format_change_line("dGPU  ", r.dgpu_changed))
     out.push_str(format_change_line("Audio ", r.audio_changed))
-    let delta_txt = match r.sleep_s0ix_delta { .Some(d) => "$d", .None => "n/a" }
-    out.push_str("  S0ix  : delta=$delta_txt\n")
+    let pct_txt = match r.sleep_s0ix_pct_delta { .Some(d) => "${d}%", .None => "n/a" }
+    let res_txt = match r.sleep_residency_us_delta { .Some(d) => "${d}us", .None => "n/a" }
+    out.push_str("  S0ix  : pct_delta=$pct_txt, residency_us_delta=$res_txt\n")
     out.push_str("\nIssues: +${r.added_issues.len()} added, -${r.resolved_issues.len()} resolved\n")
     for f in r.added_issues {
         out.push_str("  [+] [${f.id}] ${f.title}\n")

@@ -55,7 +55,6 @@ pub struct WatchSample {
 }
 
 /// Rolling state and cached static topology across consecutive `prana watch` samples.
-@derive(std.Eq, std.Show)
 pub struct WatchState {
     initialized: bool,
     static_cached: bool,
@@ -68,11 +67,11 @@ pub struct WatchState {
     start_ns: u64,
     prev_ns: u64,
     prev_rapl_pkg_uj: Option<u64>,
+    prev_dgpu_status: Option<str>,
     prev_dgpu_active_ms: Option<u64>,
     prev_dgpu_suspended_ms: Option<u64>,
     ring_capacity: u64,
-    ring: Vec<WatchSample>,
-    ring_head: u64,
+    ring: std.VecDeque<WatchSample>,
 }
 
 /// Returns a fresh empty `WatchState` retaining the most recent `ring_size` samples (0 = disabled).
@@ -89,11 +88,11 @@ pub fn WatchState.with_ring(ring_size: u64) -> WatchState {
         start_ns: 0u64,
         prev_ns: 0u64,
         prev_rapl_pkg_uj: Option.None,
+        prev_dgpu_status: Option.None,
         prev_dgpu_active_ms: Option.None,
         prev_dgpu_suspended_ms: Option.None,
         ring_capacity: ring_size,
-        ring: [],
-        ring_head: 0u64,
+        ring: std.VecDeque.with_capacity<WatchSample>(ring_size),
     }
 }
 
@@ -106,13 +105,11 @@ pub fn WatchState.new() -> WatchState {
 pub fn WatchState.recent_samples(state: WatchState) -> Vec<WatchSample> {
     let out: Vec<WatchSample> = []
     let len = state.ring.len()
-    if len == 0u64 {
-        return out
-    }
     let i: u64 = 0u64
     while i < len {
-        let idx = (state.ring_head + i) % len
-        out.push(state.ring[idx].clone())
+        if state.ring.get(i) is .Some(s) {
+            out.push(s.to_owned())
+        }
         i = i + 1u64
     }
     out
@@ -122,13 +119,10 @@ fn push_ring(mut state: WatchState, sample: WatchSample) {
     if state.ring_capacity == 0u64 {
         return
     }
-    if state.ring.len() < state.ring_capacity {
-        state.ring.push(sample.clone())
-        state.ring_head = 0u64
-    } else {
-        state.ring[state.ring_head] = sample.clone()
-        state.ring_head = (state.ring_head + 1u64) % state.ring_capacity
+    while state.ring.len() >= state.ring_capacity {
+        let _ = state.ring.pop_front()
     }
+    state.ring.push_back(sample.clone())
 }
 
 /// Configuration for running `prana watch`.
@@ -306,7 +300,7 @@ fn discover_coretemp_package_input(dir: str) -> Option<str> needs { std.sys.Fs }
             label_names.push(e.name.clone())
         }
     }
-    std.sort.sort_by_key(mut label_names, |n| n.clone())
+    label_names.sort()
 
     let fallback_pkg: Option<str> = Option.None
     for lname in label_names {
@@ -440,7 +434,7 @@ pub fn sample_once(root: str, sample_index: u64, mut state: WatchState) -> Watch
     let ac_online = opt_bool_01(join_root(base, "sys/class/power_supply/ADP0/online"))
     let battery_status = opt_trimmed(join_root(base, "sys/class/power_supply/BAT0/status"))
     let battery_pct = opt_u64(join_root(base, "sys/class/power_supply/BAT0/capacity"))
-    let battery_power_uw = opt_u64(join_root(base, "sys/class/power_supply/BAT0/power_now"))
+    let battery_power_uw = prana.hw.power.read_battery_power_uw_at(join_root(base, "sys/class/power_supply/BAT0"))
     let conservation_mode = opt_bool_01(join_root(base, "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode"))
     let platform_profile = opt_trimmed(join_root(base, "sys/firmware/acpi/platform_profile"))
     let cpu_epp = opt_trimmed(join_root(base, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
@@ -479,18 +473,35 @@ pub fn sample_once(root: str, sample_index: u64, mut state: WatchState) -> Watch
     let dgpu_active_ms = opt_u64(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_active_time"))
     let dgpu_suspended_ms = opt_u64(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_suspended_time"))
 
-    let clients_rep = prana.hw.gpu_clients.probe_at_opts(
-        base,
-        false,
-        state.cached_drm_nodes,
-        dgpu_status,
-    )
+    let skip_proc_scan = dgpu_status == Option.Some("suspended")
+        && state.prev_dgpu_status != Option.Some("active")
+    let (dgpu_clients, dgpu_unreadable_pids, dgpu_observability_gap): (Vec<WatchGpuClient>, u64, Option<str>) =
+        if skip_proc_scan {
+            ([], 0u64, Option.None)
+        } else {
+            let clients_rep = prana.hw.gpu_clients.probe_at_opts(
+                base,
+                false,
+                state.cached_drm_nodes,
+                dgpu_status,
+            )
+            let list: Vec<WatchGpuClient> = []
+            for c in clients_rep.clients {
+                list.push(WatchGpuClient {
+                    pid: c.pid,
+                    comm: c.comm.clone(),
+                    device_paths: c.device_paths.clone(),
+                })
+            }
+            (list, clients_rep.unreadable_pids, clients_rep.observability_gap)
+        }
 
     let dgpu_delta_active_ms = counter_delta(state.prev_dgpu_active_ms, dgpu_active_ms)
     let dgpu_delta_suspended_ms = counter_delta(state.prev_dgpu_suspended_ms, dgpu_suspended_ms)
 
     state.prev_ns = now_ns
     state.prev_rapl_pkg_uj = rapl_cur_uj
+    state.prev_dgpu_status = dgpu_status.clone()
     state.prev_dgpu_active_ms = dgpu_active_ms
     state.prev_dgpu_suspended_ms = dgpu_suspended_ms
 
@@ -499,15 +510,6 @@ pub fn sample_once(root: str, sample_index: u64, mut state: WatchState) -> Watch
         .None => "",
     }
     let active_preset = prana.ctl.infer_active_preset(platform_profile, epp_for_preset)
-
-    let dgpu_clients: Vec<WatchGpuClient> = []
-    for c in clients_rep.clients {
-        dgpu_clients.push(WatchGpuClient {
-            pid: c.pid,
-            comm: c.comm.clone(),
-            device_paths: c.device_paths.clone(),
-        })
-    }
 
     let discharging = battery_status is .Some("Discharging")
     let dgpu_active = dgpu_status is .Some("active")
@@ -565,8 +567,8 @@ pub fn sample_once(root: str, sample_index: u64, mut state: WatchState) -> Watch
         dgpu_delta_active_ms,
         dgpu_delta_suspended_ms,
         dgpu_clients,
-        dgpu_unreadable_pids: clients_rep.unreadable_pids,
-        dgpu_observability_gap: clients_rep.observability_gap,
+        dgpu_unreadable_pids,
+        dgpu_observability_gap,
         alerts,
     }
     if state.ring_capacity > 0u64 {
