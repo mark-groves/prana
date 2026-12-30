@@ -1,6 +1,6 @@
 # Why Blood? Performance & Safety Architecture
 
-`prana` is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.26`) — **~36,300 lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, sysfs controls, a stdio MCP server, and a Unix-socket daemon.
+`prana` is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.26`) — **~37,400 lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, sysfs controls, a stdio MCP server, and a Unix-socket daemon.
 
 This document explains the concrete engineering advantages Blood brings to Linux hardware tooling, backed by live measurements on the Lenovo Yoga Pro 9 16IMH9 (`83DN`).
 
