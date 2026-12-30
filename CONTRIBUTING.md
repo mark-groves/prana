@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Blood `v0.0.26` (matching CI in `.github/workflows/ci.yml`)
+- Blood `v0.0.27` (matching CI in `.github/workflows/ci.yml`)
 - Host `clang`, `curl`, `sha256sum`, `bsdtar`, and `jq`
 
 Do not add Arch package installation steps or dependencies on `fwupd`, `innoextract`, or `cabextract`.
