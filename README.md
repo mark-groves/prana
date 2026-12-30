@@ -90,7 +90,7 @@ prana fw check
 | **Runtime dependencies** | **`libc` only** — no Python, Node, JVM, `libssl`, `libzstd`, or extra Arch packages |
 | **Memory footprint** | **~4.3 MB total RSS** while actively monitoring — only **~276 KB** private heap/stack |
 | **Speed** | **< 1 ms** for fast probes (`tables`, `audio status`), **~4 ms** for hardware controls, **~38 ms** for a full-system `status` snapshot |
-| **`unsafe` code** | **Zero** across ~37,000 lines of Blood (`215` tests total, including `9` property fuzzers) |
+| **`unsafe` code** | **Zero** across ~37,000 lines of Blood (`216` tests total, including `9` property fuzzers) |
 
 ### Safety Guarantees You Don't Normally Get in Systems Tools
 
