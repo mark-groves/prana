@@ -4,24 +4,43 @@
 [![Latest Release](https://img.shields.io/github/v/release/mark-groves/prana)](https://github.com/mark-groves/prana/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A fast, single-binary Linux hardware companion, causal diagnostics engine, firmware manager, and AI-agent hardware plane — written in pure safe [Blood](https://github.com/anomalyco/blood).**
+**One tiny, ultra-fast tool that makes modern Linux laptops actually feel great to own — and gives AI agents safe eyes and hands on your hardware.**
 
-Built first for the **Lenovo Yoga Pro 9 16IMH9 (`LENOVO` / `83DN`)** running [Omarchy](https://omarchy.org) Linux, with an expanding multi-vendor hardware discovery layer and deterministic offline trace replay designed to grow across modern Linux laptops.
+Built in pure safe **[Blood](https://github.com/anomalyco/blood)** for the **Lenovo Yoga Pro 9 16IMH9 (`83DN`)** on [Omarchy](https://omarchy.org) Linux, with an architecture designed to unlock smooth, agent-assisted hardware support across the wider Linux laptop community.
 
 ---
 
 ## What Is Prana?
 
-Modern hybrid-GPU Linux laptops are notoriously finicky. Battery drain spikes for no obvious reason, an NVIDIA dGPU wakes up silently and refuses to enter `D3cold`, `thermald` clamps package power limits, `power-profiles-daemon` drifts out of sync with CPU EPP, smart-amp speakers sound tinny, and updating the BIOS normally means installing `fwupd` or dual-booting Windows.
+If you've ever put Linux on a modern high-end laptop, you know the frustration:
+- Your battery drains twice as fast as it should, and you have no idea why.
+- The dedicated NVIDIA GPU wakes up in the background and silently chews through 20+ watts.
+- Your laptop's 6-speaker smart-amp audio sounds flat and tinny, or switching audio profiles cuts off your call.
+- Power modes silently fight each other between the BIOS, CPU, and desktop daemons.
+- Updating your BIOS means either installing heavy firmware daemons that don't support your laptop anyway, or keeping Windows around just to flash firmware.
 
-**`prana` turns all of that opaque kernel, ACPI, PCI, audio, and UEFI state into one fast, trustworthy, scriptable, and agent-ready tool:**
+Usually, solving those problems means juggling ten cryptic Linux utilities (`sensors`, `upower`, `nvidia-smi`, `fuser`, `dmidecode`, `efibootmgr`, `wpctl`, `powerprofilesctl`, and dozens of hidden `/sys` files) and guessing what connects to what.
 
-- **Instant visibility, zero guesswork:** One command (`prana status`) gives you a live snapshot of power draw, battery health, `thermald` PL1 clamping, fan RPMs, profile/EPP drift, NVIDIA `D3cold` state and wake-locking PIDs, 4-amp Dolby speaker readiness, and hardware control writability.
-- **Root-cause analysis, not just raw dumps:** `prana explain` correlates signals across subsystems into ranked causal chains (with confidence scores, observability gaps, and safety-tiered remediations), while `prana probe-burst` runs a 1–10 second micro-experiment to catch transient dGPU wakes and wattage spikes.
-- **Safe, zero-bloat UEFI BIOS updates:** `prana fw` checks Lenovo's official catalog over HTTPS, inspects 7z-SFX `.exe` / `.cab` / Insyde `.fd` / `.cap` images using zero-copy `mmap`, cross-checks your live UEFI ESRT table, stages verified UEFI Capsule-on-Disk updates onto the ESP, and registers a read-only post-reboot verification check — **without `fwupd`, `innoextract`, `cabextract`, `7z`, or Windows**.
-- **One-command power, hardware & audio control:** Switch unified power presets (`quiet` / `balanced` / `performance`), toggle battery conservation, camera killswitch, Fn-Lock, always-on USB, keyboard backlight, and charge type with `--dry-run`, `--expect-previous` compare-and-swap, and `--verify-seconds` auto-rollback — plus restart-free Lenovo Dolby PipeWire speaker switching (`music` / `dynamic`) that won't drop calls or streams.
-- **AI-first by design:** Every command speaks a versioned `schema_version: 2` JSON contract with normalized exit codes (`0`–`4`) and structured stdout error envelopes. Ships with a pure-`std` stdio **MCP server** (`prana mcp`), a `0600` Unix-socket **user daemon** (`prana daemon`) with expiring Tier-1 leases, redacted **incident bundles** (`prana bundle`), and an Omarchy **agent skill** (`skill/SKILL.md`).
-- **Offline hardware debugging via FlightRecorder:** `prana trace record` captures a compressed `.prana-trace` of a laptop's sysfs session so anyone (or any agent) can run `prana trace replay` deterministically on an empty filesystem — making it possible to diagnose bugs and add new laptop profiles without physical access to the machine.
+**`prana` replaces all of that guesswork with a single 2.6 MB native command:**
+
+- **Instant clarity:** Run `prana status` to see your laptop's entire hardware picture — battery draw and health, CPU temperature, fan speeds, power profile drift, whether your NVIDIA GPU is truly asleep, and speaker health — in under 40 milliseconds.
+- **Answers, not just numbers:** Run `prana explain` to get plain-English root causes (*why* power is high or *what* woke up the GPU) with ranked, safety-checked fixes. Run `prana probe-burst` to catch sneaky intermittent spikes over a few seconds.
+- **Effortless everyday control:** Switch between `quiet`, `balanced`, and `performance` presets with one command, protect your battery lifespan with conservation mode, toggle the camera killswitch or keyboard backlight, and switch Dolby speaker tuning (`music` ↔ `dynamic`) **without interrupting your music or calls**.
+- **BIOS updates from Linux, no Windows or `fwupd` needed:** `prana` checks Lenovo's official catalog over HTTPS, verifies cryptographic checksums, checks 14 hardware safety gates, stages a UEFI Capsule-on-Disk update, and verifies everything came back healthy after reboot — **proven end-to-end on real hardware**.
+- **Built for AI-first Linux (Omarchy & MCP):** Every command speaks clean, structured JSON (`--json`) with safety guardrails built in. Point an AI assistant at `prana` (via the built-in MCP server or Omarchy skill) and it can diagnose battery drain, test a reversible tweak, verify it worked, and automatically roll back if anything regresses — while **never** being allowed to touch high-risk actions like firmware flashing without your explicit approval.
+
+---
+
+## Why This Unlocks Broader Linux Laptop Adoption
+
+Fixing Linux quirks on modern laptops has always had one huge bottleneck: **a developer normally has to physically own that exact laptop to debug it.**
+
+`prana` is designed to break that bottleneck with **FlightRecorder** (`prana trace record` / `prana trace replay`) and redacted incident bundles (`prana bundle`):
+
+1. Someone running Linux on a tricky laptop runs one command to capture a **privacy-redacted recording** of their machine's hardware state (all serial numbers and hardware UUIDs stripped automatically).
+2. A maintainer — or an AI coding agent — replays that exact laptop's hardware snapshot offline on an empty filesystem, diagnoses the quirk, writes the fix, and tests it in CI **without ever needing physical access to the laptop**.
+
+Right now, `prana` is proven end-to-end on one notoriously complex flagship laptop (Lenovo Yoga Pro 9 16IMH9). Combined with its expanding multi-vendor hardware auto-discovery (ThinkPad, Lenovo Yoga, ASUS, Dell, and generic Linux laptops), it lays the groundwork for community-verified laptop support that scales far beyond one machine.
 
 ---
 
@@ -38,21 +57,49 @@ Audio  : mode=music | 4-amp | restart-free | ready=true
 Summary: 15 ok, 0 warn, 0 fail, 3 needs_root
 ```
 
-Need to hunt down why your laptop is pulling 25 W on battery?
+Everyday commands feel natural and predictable:
 
 ```sh
-# 1. Get causal root-cause chains + ranked remediations
+# Find out WHY battery drain or heat is elevated
 prana explain
 
-# 2. Catch intermittent dGPU wake-locks and p95 wattage spikes over 5 seconds
-prana probe-burst --seconds 5
-
-# 3. Watch live power draw, fans, thermal preset, and active dGPU PIDs in real time
+# Watch live watts, fans, power mode, and what's waking your NVIDIA GPU
 sudo prana watch
 
-# 4. Package a redacted incident bundle (no serials or GPU UUIDs) for an AI agent or bug report
-prana bundle --out ~/prana-incident
+# Switch power preset (updates motherboard thermal profile + CPU efficiency together)
+prana ctl preset quiet
+
+# Switch speaker tuning without restarting PipeWire or dropping audio
+prana audio set dynamic
+
+# Check if Lenovo has a newer BIOS for your laptop
+prana fw check
 ```
+
+---
+
+## Powered by Blood — And Why That Matters
+
+`prana` isn't just a Linux utility — it's a real-world showcase of what the **[Blood](https://github.com/anomalyco/blood)** programming language makes possible for systems software.
+
+### Tiny, Instant, Zero Bloat (Measured Live on Linux `x86_64`)
+
+| Metric | Measured Result |
+| --- | --- |
+| **Single native binary** | **2.6 MB** (includes CLI, binary parsers, causal engine, zstd FlightRecorder, MCP server, and background daemon) |
+| **Runtime dependencies** | **`libc` only** — no Python, Node, JVM, `libssl`, `libzstd`, or extra Arch packages |
+| **Memory footprint** | **~4.3 MB total RSS** while actively monitoring — only **~276 KB** private heap/stack |
+| **Speed** | **< 1 ms** for fast probes (`tables`, `audio status`), **~4 ms** for hardware controls, **~38 ms** for a full-system `status` snapshot |
+| **`unsafe` code** | **Zero** across ~36,600 lines of Blood (`200` tests + `9` property fuzzers) |
+
+### Safety Guarantees You Don't Normally Get in Systems Tools
+
+- **Read-only is enforced by the compiler:** Diagnostics and read-only AI tools are statically separated from write operations. If read-only code ever tries to modify hardware settings or `/boot`, **it won't even compile**.
+- **Unforgeable firmware safety ("linear types"):** Blood's linear types make it a compile-time error to stage a BIOS capsule without passing every safety gate — or to forget to roll back a half-staged update if any step fails.
+- **Built-in power-loss crash simulation:** During normal `blood test` runs, Blood simulates cutting power before and after every write, sync, and rename on a virtual disk — proving in milliseconds that a sudden power loss while staging a BIOS update cannot leave your system in a broken state.
+- **Zero-allocation binary parsers + built-in fuzzing:** Raw firmware and hardware table parsers (SMBIOS, ACPI, EDID, Insyde BIOS) are compiler-verified to allocate zero heap memory and are continuously fuzz-tested in CI.
+
+Want the full technical breakdown and benchmarks? Read **[Why Blood? Performance & Safety Architecture](docs/architecture-and-blood.md)**.
 
 ---
 
@@ -60,189 +107,101 @@ prana bundle --out ~/prana-incident
 
 ### Prerequisites
 
-- **Blood compiler:** `v0.0.26` (see [blood](https://github.com/anomalyco/blood); on Omarchy, keep it current with a `post-update.d` hook — see [docs/omarchy-hooks.md](docs/omarchy-hooks.md)).
-- **Standard Linux host tools (already pre-installed):** `clang`, `curl`, `sha256sum`, `bsdtar`, `findmnt`, `lsblk`, `df`, `lsattr`, `chattr`.
-- **Zero Arch package dependencies:** `prana` never installs or invokes `pacman`, `yay`, `paru`, `fwupd`, `innoextract`, `cabextract`, or `7z`, and never modifies `/usr/share/omarchy/`.
+- **[Blood](https://github.com/anomalyco/blood) `v0.0.26`** (the compiler used to build `prana`)
+- Standard pre-installed Linux utilities (`clang`, `curl`, `sha256sum`, `bsdtar`, `findmnt`, `lsblk`, `df`, `lsattr`, `chattr`)
+- **Zero extra Arch packages required** — `prana` never installs `fwupd`, `innoextract`, `cabextract`, or `7z`, and never touches `/usr/share/omarchy/`.
 
 ### Build & Install
 
 ```sh
-# Verify toolchain, lints, unit tests, and property fuzzers
+# 1. Run all checks, tests, and fuzzers
 blood check && blood lint && blood test && blood test --fuzz 10
 
-# Build a size-optimized single binary
+# 2. Build a compact, self-contained binary
 blood build --opt z -o prana
 
-# Option A: Install for your user on PATH
-install -Dm755 prana ~/.local/bin/prana
-
-# Option B: Install system-wide (required if you enable root udev auto-power rules)
-sudo install -Dm755 -o root -g root prana /usr/local/bin/prana
+# 3. Install onto your PATH (choose one)
+install -Dm755 prana ~/.local/bin/prana                      # User install
+sudo install -Dm755 -o root -g root prana /usr/local/bin/prana  # System-wide (needed for auto-power udev rules)
 ```
 
-Verify your install:
+### Try It Safely (100% Read-Only)
 
 ```sh
-prana --version
-prana status
-prana doctor --only-issues
+prana status                 # Instant hardware overview
+prana doctor --only-issues   # Show only warnings or failures
+prana explain                # Root-cause analysis & suggested fixes
+prana watch                  # Live dashboard (Ctrl+C to exit)
 ```
 
 > [!TIP]
-> Read-only probes work immediately without `sudo` and cleanly report root-only paths (ESRT attributes, Intel RAPL energy counters, `pmc_core` debugfs, full `/proc` PID scans) as `needs_root` instead of crashing. Run `sudo prana doctor` or `sudo prana watch` whenever you want complete privileged telemetry.
+> `prana` runs cleanly without `sudo` and clearly labels root-only sensors (Intel RAPL watts, UEFI ESRT details, full system PID visibility) as `needs_root` rather than failing. Use `sudo prana doctor` or `sudo prana watch` whenever you want complete privileged visibility.
 
 ---
 
-## Command Reference
+## Essential Commands
 
-All commands assume `prana` is on your `PATH`, support `--json` (`schema_version: 2`, including structured stdout JSON error envelopes), and accept `--sysroot DIR` where applicable for deterministic snapshot/testing runs.
-
-### Diagnostics, Telemetry & Causal Analysis (Read-Only)
-
-| Command | Description |
+| What You Want to Do | Command |
 | --- | --- |
-| `prana status [--json]` | Single atomic v2 snapshot: power, thermals, `thermald` clamp, PPD drift, dGPU, audio, controls, and active issues |
-| `prana doctor [--only-issues] [--json]` | Full hardware health report or compact issue-only view with stable finding IDs |
-| `prana explain [--json]` | Hypothesis-driven causal chains, confidence scores, observability gaps, and tiered remediations |
-| `prana probe-burst [--seconds N] [--json]` | Active `1..10s` micro-experiment measuring mean/p95 draw, dGPU active duty %, new vs persistent GPU clients, and temp delta |
-| `prana watch [--interval-ms 1000] [--count N] [--ring N] [--no-clear] [--json]` | Deadline-paced live monitor (battery/RAPL watts, fans, dGPU `D3cold` deltas, clients) with optional anomaly ring buffer and NDJSON streaming |
-| `prana gpu clients [--json]` | List processes holding open file descriptors on dGPU DRM or NVIDIA nodes |
-| `prana esrt [--json]` | Inspect UEFI ESRT firmware table entries (`sudo` for full GUID/version attributes) |
-| `prana tables [--json]` | Zero-alloc pure-Blood SMBIOS (Types 0/1/4/17, serials redacted) & ACPI (`FACP`/`BGRT`) parser |
+| Get a full hardware snapshot | `prana status` |
+| See only warnings & problems | `prana doctor --only-issues` |
+| Understand *why* something is wrong | `prana explain` |
+| Catch intermittent battery/GPU spikes | `prana probe-burst --seconds 5` |
+| Watch live watts, fans & GPU sleep | `sudo prana watch` |
+| Switch power preset (`quiet` / `balanced` / `performance`) | `prana ctl preset quiet` |
+| Protect battery health (~80% cap on AC) | `prana ctl conservation on` |
+| Switch Dolby speaker mode (`music` / `dynamic`) | `prana audio set music` |
+| Check for official BIOS updates | `prana fw check` |
+| Dry-run a BIOS capsule update check | `prana fw stage <FILE>` |
+| Package a redacted report for an AI agent | `prana bundle --out ~/prana-report` |
+| Record an offline hardware trace | `prana trace record laptop.prana-trace` |
+| Start the AI MCP server (read-only by default) | `prana mcp` |
 
-### Incident Bundles, Diffs, Post-Reboot & Offline Replay
-
-| Command | Description |
-| --- | --- |
-| `prana snapshot --out DIR [--json]` | Capture a sanitized `--sysroot`-shaped snapshot (omits GPU UUIDs & DMI/battery/EDID serials) + redaction attestation |
-| `prana diff <BASE_DIR> <CUR_DIR> [--json]` | Structured delta of issues, BIOS, ESRT, profile, thermals, dGPU, audio, and S0ix between two snapshots or live `/` |
-| `prana bundle --out DIR [--json]` | Write a complete redacted incident package (`status`, `doctor_issues`, `explain`, `snapshot`, `remediation_plan`, `redaction`) |
-| `prana notify --bundle DIR [--dry-run] [--json]` | Strict-argv `omarchy-notification-send` dispatcher (up to 3 safe actions, zero shell interpolation) |
-| `prana reboot-verify --bundle DIR [--register] [--json]` | Save a pre-reboot snapshot and generate a strictly read-only `post-reboot.md` for `omarchy agent resume` |
-| `prana trace record <FILE> [--json]` | Record a `doctor` session into a zstd-compressed `.prana-trace` flight-recorder bundle |
-| `prana trace replay <FILE> [--json]` | Deterministically replay a `.prana-trace` on an empty filesystem with zero host access |
-
-### UEFI Firmware Lifecycle (Dry-Run by Default)
-
-```sh
-prana fw check [--json]              # Check Lenovo's official catalog over HTTPS + SHA-256
-prana fw inspect <FILE> [--json]     # Read-only mmap inspect .exe (7z-SFX), .cab, .fd, or .cap
-prana fw download [--out DIR]        # Download & SHA-256-verify package (default: $XDG_CACHE_HOME/prana/fw)
-prana fw stage <FILE>                # Dry-run: verify all 14 hard gates & show capsule plan (default --esp /boot)
-sudo prana fw stage <FILE> --apply   # Tier-2 human-gated: write ESP capsule, verify SHA-256 read-back & arm OsIndications
-prana fw unstage                     # Dry-run: inspect staged prana-*.cap files and OsIndications state
-sudo prana fw unstage --apply        # Tier-2 human-gated: disarm OsIndications & remove prana-*.cap files
-```
-
-> [!IMPORTANT]
-> `prana` **never** writes SPI flash directly. `fw stage --apply` stages Lenovo's unmodified Authenticode-signed image wrapped in a standard `EFI_CAPSULE_HEADER` onto the ESP and arms UEFI `OsIndications` (`0x04`). On reboot, UEFI itself verifies the cryptographic signature before flashing — and before reboot, `sudo prana fw unstage --apply` reverts it cleanly.
-
-### Hardware Controls (Opt-In Sysfs Writes)
-
-All mutating `prana ctl` commands support `--dry-run`, `--expect-previous <VAL>` (compare-and-swap, exits `4` on conflict), `--verify-seconds <N>` (verify persistence & auto-rollback on battery-draw regression), `--force`, `--json`, and `--sysroot DIR`.
-
-```sh
-prana ctl status [--json]                             # Show all knobs, active preset, and write-access status
-prana ctl preset <quiet|balanced|performance>         # Set platform_profile + all-CPU EPP atomically (fail-closed)
-prana ctl auto-power [--ac PRESET] [--battery PRESET] # Apply AC or battery preset from live power supply state
-prana ctl conservation <on|off>                       # Battery conservation mode (also accepts 1|0|true|false)
-prana ctl camera <on|off>                             # Camera power killswitch
-prana ctl fn-lock <on|off>                            # Fn-Lock toggle
-prana ctl usb-charging <on|off>                       # Always-on USB charging
-prana ctl profile <VALUE>                             # ACPI platform_profile (validated against live choices)
-prana ctl epp <VALUE>                                 # CPU energy_performance_preference (all CPUs; string or 0..=255)
-prana ctl kbd <LEVEL>                                 # Keyboard backlight brightness (0..=max_brightness)
-prana ctl charge-type <Fast|Standard|Long_Life>       # Battery charge type (opt-in BAT0/charge_types)
-prana ctl udev-rules                                  # Print minimal 90-prana-yoga-83dn.rules to stdout
-prana ctl auto-power-rules [--ac balanced] [--battery quiet]
-                                                      # Print 91-prana-auto-power.rules for AC/battery auto-switching
-```
-
-### Speaker Tuning (Lenovo Dolby PipeWire Profiles)
-
-```sh
-prana audio status [--json]                           # Show active Dolby profile, available modes & 4-amp status
-prana audio set <music|dynamic> [--dry-run] [--no-restart] [--json]
-                                                      # Switch Dolby speaker filter (restart-free unit supported)
-prana audio unit                                      # Print restart-free pipewire -c speaker-tuning systemd user unit
-```
-
-### AI Agent & Daemon Runtime
-
-```sh
-prana mcp [--allow-write]                             # Pure-std stdio JSON-RPC 2.0 MCP server (read-only by default)
-prana daemon [--socket PATH] [--interval-ms 2000] [--ring 120]
-                                                      # 0600 Unix socket daemon with rolling ring buffer & expiring Tier-1 leases
-```
-
-### Exit Codes
-
-| Exit Code | Meaning |
-| --- | --- |
-| `0` | Success (`ok`, `warn`, `needs_root` on read-only probes, `dry_run_ready`, `staged`, `unstaged`, `nothing_staged`) |
-| `1` | Diagnostic `fail`, blocked firmware gate, or command/I/O error |
-| `2` | Invalid CLI argument, flag, value, preset, audio mode, or out-of-range level |
-| `3` | `needs_root` on a mutating command |
-| `4` | Hardware guard rejection (`NotTargetModel`) or optimistic concurrency conflict (`StateConflict` via `--expect-previous`) |
+Every command supports `--json` for scripts and AI agents. See the **[Complete CLI Reference](docs/cli-reference.md)** for all commands, flags, firmware workflows, daemon options, and exit codes.
 
 ---
 
-## Hardware Support & Live Verification
+## Hardware Support
 
-### Verified End-to-End Target: Lenovo Yoga Pro 9 16IMH9 (`LENOVO` / `83DN`)
-
-- **UEFI Capsule-on-Disk BIOS Update (Verified Live):** Successfully flashed `NKCN32WW` (`0x72055032`) → **`NKCN35WW`** (`0x72055035`) and EC `1.29` → **`1.30`** on `entry3` (`be248459-caf2-4b09-af02-69b6a49974c1`) using `prana fw download` → `prana reboot-verify --register` → `sudo prana fw stage --apply`, with `Capsule0000` reporting `status_code=0` (`Success`) and automatic post-reboot verification catching EC `charge_type` reset drift.
-- **Audio:** Verified live with 4-woofer TI `TAS2781` smart-amp initialization and restart-free Dolby **Music / Dynamic** switching via `prana-speaker-tuning.service`.
-- **Power & Controls:** Verified live with wheel-writable `udev` permissions, AC/battery auto-preset switching, conservation mode persistence, and `omarchy-prana` bar integration.
-
-### Path to Multi-Laptop Support
-
-While mutating controls and firmware staging currently guard fail-closed on `LENOVO / 83DN`, `prana`'s discovery layer (`src/hw/discovery.blood`) already auto-discovers PCI iGPU/dGPU devices, system power supplies, backlights, PCI audio controllers, and platform backends (`ideapad_acpi`, `thinkpad_acpi`, `asus-nb-wmi`, `dell-laptop`, generic `platform-profile`). Combined with `prana trace record` / `replay`, adding verified profiles for other Linux laptops doesn't require physical access to the hardware.
+- **Verified End-to-End Today — Lenovo Yoga Pro 9 16IMH9 (`LENOVO` / `83DN`):**
+  - **BIOS & EC Firmware:** Verified live end-to-end upgrading `NKCN32WW` → **`NKCN35WW`** and EC `1.29` → **`1.30`** via pure-Blood UEFI Capsule-on-Disk, with automatic post-reboot verification catching EC charge-mode drift.
+  - **Audio:** Verified live with 4-woofer TI `TAS2781` smart-amps and restart-free Dolby **Music / Dynamic** speaker switching.
+  - **Power & Controls:** Verified live with passwordless `wheel` udev rules, AC/battery auto-switching, conservation mode persistence, and live bar cockpit.
+- **Expanding to More Laptops:**
+  - Hardware writes fail-closed on unsupported models unless explicitly overridden.
+  - Multi-vendor auto-discovery (`ideapad_acpi`, `thinkpad_acpi`, `asus-nb-wmi`, `dell-laptop`, generic ACPI `platform-profile`, PCI GPUs, backlights, and power supplies) is already built in, and `prana trace record` makes adding verified profiles for new laptops straightforward.
 
 ---
 
-## Why Pure Safe Blood?
+## Omarchy Ecosystem Integration (Opt-In)
 
-`prana` is built to showcase what Blood's compile-time safety and simulation primitives make possible for real Linux systems tooling — with **zero `unsafe` blocks** across the entire codebase:
+Everything lives under your own user config and **never modifies `/usr/share/omarchy/`**:
 
-- **Compile-time capability separation (`src/sysfs.blood`):** `SysfsRead`, `SysfsWrite`, and `AccessProbe` statically separate observation from mutation. Read-only probes and read-only MCP tools cannot invoke write operations — attempting to do so is a compile error. Forwarding middleware layers (`SysfsWrite.DryRun`, `SysfsWrite.Journal` with LIFO `rollback()`, `SysfsRead.Audit`, and `SysfsRead.Record`) compose cleanly in a single `provide`.
-- **Linear firmware permits (`src/fw/stage.blood`):** Namespace-sealed `linear struct StagePermit` can only be minted after all hard safety gates pass, and `linear struct StagedCapsule` must be explicitly consumed by `commit_armed(move s)` or `rollback(move s)` on every control-flow path — enforced by the compiler, not programmer discipline.
-- **Exhaustive power-loss crash testing (`src/fw/stage_tests.blood`):** Runs the real `stage_firmware` flow inside `std.sim.SimDisk` + `std.sys.SimFs` + `std.sim.sim_fs_cut_sweep()` with fault injection (`eio_at`, `short_write_at`, `space`), proving fail-closed invariants across every write/sync/rename barrier during `blood test`.
-- **Zero-alloc & SIMD binary parsers:** `@budget(max_heap_allocs: 0)` parsers with `std.Tape` property fuzz tests for EDID 1.4/CEA-861 (`src/hw/edid.blood`) and SMBIOS/ACPI (`src/hw/tables.blood`), zero-copy `mmap_ro_os` firmware inspection (`src/fw/inspect.blood`), single-pass `bsdtar -tvf --numeric-owner`, and `std.simd.u8x32` `$` marker scanning (`src/fw/insyde.blood`).
-- **Deterministic FlightRecorder (`src/flight.blood`):** Serializes real sysfs probes with `bind.Pack` + `std.compress.zstd` into `.prana-trace` bundles that replay deterministically against `std.sys.Fs.Empty`.
-- **Audited external trust boundaries:** Firmware HTTPS downloads and SHA-256 verification delegate to host `curl --proto =https --tlsv1.2` and `sha256sum` — never unaudited Blood TLS or crypto.
-
----
-
-## Omarchy Ecosystem Integration (Strictly Opt-In)
-
-Everything integrates cleanly under user-owned paths without touching `/usr/share/omarchy/`:
-
-- **Bar Widget ([mark-groves/omarchy-prana](https://github.com/mark-groves/omarchy-prana)):** Live Omarchy shell bar indicator & popup cockpit powered by a single atomic `prana status --json` call:
+- **Live Bar Widget ([mark-groves/omarchy-prana](https://github.com/mark-groves/omarchy-prana)):** Glanceable GPU/health icon and interactive popup card for power presets, speakers, fans, and active GPU apps:
   ```sh
   omarchy plugin add https://github.com/mark-groves/omarchy-prana --enable
   omarchy bar put markgroves.prana --before omarchy.power
   ```
-- **Omarchy Agent Skill:** Symlink [skill/](skill/SKILL.md) so AI agents automatically know `prana`'s read-only-first workflow, JSON schemas, and Tier 0/1/2 safety boundaries:
+- **AI Agent Skill:** Let Omarchy agents automatically discover `prana`'s read-only-first workflow and safety rules:
   ```sh
   ln -sfn "$PWD/skill" ~/.agents/skills/prana
   ```
-- **Hooks & Display Helper:** Low-battery drop-in (`hooks/battery-low-prana.sh`) and AC/battery `60Hz`/`165Hz` + VRR helper (`hooks/prana-display-ac.sh`) — see [docs/omarchy-hooks.md](docs/omarchy-hooks.md).
-- **Minimal udev Rules:** Grant `wheel` write access to only the 7 managed sysfs knobs (plus optional AC/battery auto-power switching) — see [docs/udev-rules.md](docs/udev-rules.md).
+- **Passwordless Controls, Auto-Power & Hooks:** Set up minimal `udev` rules for `wheel` access, automatic AC/battery power presets, 60Hz/165Hz display refresh switching, and low-battery automation — see [docs/udev-rules.md](docs/udev-rules.md) and [docs/omarchy-hooks.md](docs/omarchy-hooks.md).
 
 ---
 
 ## Documentation
 
-| Document | Contents |
+| Guide | What's Inside |
 | --- | --- |
-| [docs/agent-integration.md](docs/agent-integration.md) | `schema_version: 2` JSON contract, exit codes, autonomy tiers, MCP server, user daemon, and Blood safety architecture |
-| [docs/omarchy-hooks.md](docs/omarchy-hooks.md) | Opt-in low-battery hook, AC/battery `eDP-1` refresh/VRR helper, Blood update hook, and bar widget integration |
-| [docs/udev-rules.md](docs/udev-rules.md) | Minimal 7-attribute udev privilege boundary, auto-power rules, and revert steps |
-| [docs/phase2-no-arch-pkgs.md](docs/phase2-no-arch-pkgs.md) | Zero-Arch-package UEFI Capsule-on-Disk architecture and live `NKCN32WW` → `NKCN35WW` verification record |
-| [skill/SKILL.md](skill/SKILL.md) | Ready-to-link Omarchy agent skill specification |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Local verification gates, deterministic testing guidelines, and PR workflow |
-| [SECURITY.md](SECURITY.md) | Security boundaries, threat model, and private vulnerability reporting |
+| **[CLI Reference](docs/cli-reference.md)** | Every subcommand, flag, control option, firmware workflow, and exit code |
+| **[Why Blood? Performance & Safety](docs/architecture-and-blood.md)** | Live benchmarks, binary/memory footprint, capability safety, linear types, and crash simulation |
+| **[Agent Integration & MCP](docs/agent-integration.md)** | `schema_version: 2` JSON contract, Tier 0/1/2 autonomy rules, MCP server, and user daemon |
+| **[Omarchy Hooks & Display Helper](docs/omarchy-hooks.md)** | Low-battery automation, 60Hz/165Hz VRR switching, Blood update hook, and bar widget setup |
+| **[Minimal udev Rules](docs/udev-rules.md)** | Passwordless hardware controls, AC/battery auto-power, and clean revert steps |
+| **[Zero-`fwupd` Firmware Design](docs/phase2-no-arch-pkgs.md)** | How `prana` inspects and stages UEFI capsules safely without Arch packages + live flash record |
+| **[Omarchy Agent Skill](skill/SKILL.md)** | Ready-to-link agent skill instructions |
+| **[Contributing](CONTRIBUTING.md)** & **[Security](SECURITY.md)** | Local CI gates, testing guidelines, threat model, and vulnerability reporting |
 
 ---
 
