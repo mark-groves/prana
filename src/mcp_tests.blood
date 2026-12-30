@@ -280,29 +280,29 @@ test "run_mcp processes multi-line stdio JSON-RPC session via Stdio.Capture and 
     }
 }
 
-test "dispatch_ro_tool runs with ONLY SysfsRead on Fs.Empty (static capability isolation proof)" {
+test "dispatch_ro_tool runs directly with ONLY SysfsRead on Fs.Empty (static capability isolation proof)" {
     let bundle = prana.flight.TraceBundle {
         version: prana.flight.TRACE_VERSION,
         model: "83DN",
         events: [
             prana.flight.TraceEvent {
-                op: "read_bytes",
+                op: "read_text",
                 path: "/m/sys/class/dmi/id/sys_vendor",
-                outcome: prana.flight.TraceOutcome.Bytes { value: std.bytes.of_str("LENOVO\n") },
+                outcome: prana.flight.TraceOutcome.Text { value: "LENOVO\n" },
             },
             prana.flight.TraceEvent {
-                op: "read_bytes",
+                op: "read_text",
                 path: "/m/sys/class/dmi/id/product_name",
-                outcome: prana.flight.TraceOutcome.Bytes { value: std.bytes.of_str("83DN\n") },
+                outcome: prana.flight.TraceOutcome.Text { value: "83DN\n" },
             },
             prana.flight.TraceEvent {
-                op: "read_bytes",
+                op: "read_text",
                 path: "/m/sys/firmware/acpi/platform_profile",
-                outcome: prana.flight.TraceOutcome.Bytes { value: std.bytes.of_str("balanced\n") },
+                outcome: prana.flight.TraceOutcome.Text { value: "balanced\n" },
             },
         ],
     }
-    provide { prana.sysfs.SysfsRead.Replay } {
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
         prana.sysfs.SysfsRead.Replay.load(bundle)
         let res = dispatch_ro_tool(RoToolReq { tool_name: "prana_ctl_status", sysroot: "/m" })
         match res {
@@ -311,7 +311,59 @@ test "dispatch_ro_tool runs with ONLY SysfsRead on Fs.Empty (static capability i
                 assert payload.contains("83DN")
                 assert payload.contains("balanced")
             }
-            .Err(msg) => assert false,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "MCP prana_doctor passes home_dir to catch Omarchy PPD drift and audits SysfsRead calls" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        populate_mcp_sysfs("/m")?
+        std.sys.Fs.make_dir_all("/m/var/lib/power-profiles-daemon")?
+        write_text_mem(
+            "/m/var/lib/power-profiles-daemon/state.ini",
+            "[State]\nProfile=performance\nCpuDriver=intel_pstate\nPlatformDriver=platform_profile\n",
+        )?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/ADP0")?
+        write_text_mem("/m/sys/class/power_supply/ADP0/online", "1\n")?
+        std.sys.Fs.make_dir_all("/home/tester/.local/state/omarchy/powerprofiles")?
+        write_text_mem("/home/tester/.local/state/omarchy/powerprofiles/ac", "balanced\n")?
+
+        let cfg = McpConfig {
+            sysroot: "/m",
+            allow_write: false,
+            home_dir: Option.Some("/home/tester"),
+        }
+        let doc_resp = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_doctor\",\"arguments\":{}}}",
+            cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert doc_resp.contains("\"isError\":false")
+        assert doc_resp.contains("PWR_POWERPROFILESD_CONFLICT")
+        assert doc_resp.contains("ppd_vs_omarchy_state")
+
+        let om_resp = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_omarchy\",\"arguments\":{}}}",
+            cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert om_resp.contains("\"isError\":false")
+        assert om_resp.contains("ppd_vs_omarchy_state")
+
+        // Verify SysfsRead.Audit observes real production reads when running dispatch_ro_tool.
+        provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Audit } {
+            let res = dispatch_ro_tool(RoToolReq {
+                tool_name: "prana_doctor",
+                sysroot: "/m",
+                home_dir: Option.Some("/home/tester"),
+            })
+            assert res is .Ok(_)
+            assert prana.sysfs.SysfsRead.Audit.count() > 0u64
         }
     }
 }
