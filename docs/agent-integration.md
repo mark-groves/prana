@@ -6,7 +6,7 @@ architecture.
 
 ## Hard Invariants
 
-1. **Pure safe Blood (`v0.0.26`):** zero `unsafe` blocks across the codebase.
+1. **Pure safe Blood (`v0.0.27`):** zero `unsafe` blocks across the codebase.
 2. **Zero Arch package dependencies:** never installs or invokes `pacman`,
    `yay`, `paru`, `fwupd`, `innoextract`, `cabextract`, or `7z`. Firmware
    transport and extraction reuse only pre-installed `curl`, `sha256sum`,

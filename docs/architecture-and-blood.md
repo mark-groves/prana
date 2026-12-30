@@ -1,6 +1,6 @@
 # Why Blood? Performance & Safety Architecture
 
-`prana` is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.26`) — **~37,400 lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, sysfs controls, a stdio MCP server, and a Unix-socket daemon.
+`prana` is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.27`) — **~38,000 lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, sysfs controls, a stdio MCP server, and a Unix-socket daemon.
 
 This document explains the concrete engineering advantages Blood brings to Linux hardware tooling, backed by live measurements on the Lenovo Yoga Pro 9 16IMH9 (`83DN`).
 
@@ -8,7 +8,7 @@ This document explains the concrete engineering advantages Blood brings to Linux
 
 ## Measured Footprint & Performance
 
-Measured on the release binary built with `blood build --opt z -o prana` (Blood `0.0.26`, Linux `x86_64`):
+Measured on the release binary built with `blood build --opt z -o prana` (Blood `0.0.26`, Linux `x86_64`; binary size and `libc.so.6`-only `ldd` re-verified on Blood `0.0.27`):
 
 | Metric | Measured Value | Notes |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ Measured on the release binary built with `blood build --opt z -o prana` (Blood 
 | **Control probe (`prana ctl status --json`)** | **~4.4 ms** median | Reads all knobs and write-access bits across CPUs and platform devices |
 | **Full atomic snapshot (`prana status --json`)** | **~38 ms** median | Reads power, thermals, fans, dGPU, audio, profile drift, controls, and issues in one call |
 | **`unsafe` blocks in `src/`** | **0** | Pure safe Blood end-to-end |
-| **Automated verification** | **225 tests (including 9 fuzzers)** | Unit tests, `SimDisk` crash-barrier sweeps, and `std.Tape` property fuzzers |
+| **Automated verification** | **228 tests (including 9 fuzzers)** | Unit tests, `SimDisk` crash-barrier sweeps, and `std.Tape` property fuzzers |
 
 ---
 
