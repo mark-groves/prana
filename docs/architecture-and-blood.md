@@ -21,7 +21,7 @@ Measured on the release binary built with `blood build --opt z -o prana` (Blood 
 | **Control probe (`prana ctl status --json`)** | **~4.4 ms** median | Reads all knobs and write-access bits across CPUs and platform devices |
 | **Full atomic snapshot (`prana status --json`)** | **~38 ms** median | Reads power, thermals, fans, dGPU, audio, profile drift, controls, and issues in one call |
 | **`unsafe` blocks in `src/`** | **0** | Pure safe Blood end-to-end |
-| **Automated verification** | **200 tests + 9 fuzzers** | Unit tests, `SimDisk` crash-barrier sweeps, and `std.Tape` property fuzzers |
+| **Automated verification** | **215 tests (including 9 fuzzers)** | Unit tests, `SimDisk` crash-barrier sweeps, and `std.Tape` property fuzzers |
 
 ---
 

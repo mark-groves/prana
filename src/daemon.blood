@@ -90,7 +90,6 @@ pub struct WakeBurst {
 
 /// Pure-Blood in-memory state machine backing the user hardware daemon.
 /// Holds the rolling telemetry ring (`WatchState`), dGPU wake-burst ring, and time-bounded Tier-1 leases.
-@derive(std.Eq, std.Show)
 pub struct DaemonCore {
     sysroot: str,
     interval_ms: u64,
@@ -99,16 +98,17 @@ pub struct DaemonCore {
     watch_state: prana.watch.WatchState,
     latest_sample: Option<prana.watch.WatchSample>,
     prev_dgpu_active: bool,
-    wake_bursts: Vec<WakeBurst>,
+    wake_bursts: std.VecDeque<WakeBurst>,
     leases: Vec<LeaseRecord>,
     next_lease_id: u64,
     expired_rollbacks: u64,
-    rollback_history: Vec<LeaseRollbackEvent>,
+    rollback_history: std.VecDeque<LeaseRollbackEvent>,
 }
 
 /// Constructs a fresh `DaemonCore` configured from `cfg`.
 pub fn DaemonCore.new(cfg: DaemonConfig) -> DaemonCore {
     let base = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
+    let burst_cap = if cfg.ring_size == 0u64 { 120u64 } else { cfg.ring_size }
     DaemonCore {
         sysroot: base,
         interval_ms: cfg.interval_ms,
@@ -117,11 +117,11 @@ pub fn DaemonCore.new(cfg: DaemonConfig) -> DaemonCore {
         watch_state: prana.watch.WatchState.with_ring(cfg.ring_size),
         latest_sample: Option.None,
         prev_dgpu_active: false,
-        wake_bursts: [],
+        wake_bursts: std.VecDeque.with_capacity<WakeBurst>(burst_cap),
         leases: [],
         next_lease_id: 1u64,
         expired_rollbacks: 0u64,
-        rollback_history: [],
+        rollback_history: std.VecDeque.with_capacity<LeaseRollbackEvent>(MAX_ROLLBACK_HISTORY),
     }
 }
 
@@ -148,48 +148,47 @@ pub fn DaemonCore.next_lease_expiry_ns(core: DaemonCore) -> Option<u64> {
 
 fn push_bounded_wake_burst(mut core: DaemonCore, burst: WakeBurst) {
     let cap = if core.ring_size == 0u64 { 120u64 } else { core.ring_size }
-    if core.wake_bursts.len() >= cap {
-        let trimmed: Vec<WakeBurst> = []
-        let start = (core.wake_bursts.len() - cap) + 1u64
-        let i = start
-        while i < core.wake_bursts.len() {
-            trimmed.push(core.wake_bursts[i].clone())
-            i = i + 1u64
-        }
-        core.wake_bursts = trimmed
+    while core.wake_bursts.len() >= cap {
+        let _ = core.wake_bursts.pop_front()
     }
-    core.wake_bursts.push(burst.clone())
+    core.wake_bursts.push_back(burst.clone())
 }
 
 fn push_rollback_history(mut core: DaemonCore, ev: LeaseRollbackEvent) {
-    if core.rollback_history.len() >= MAX_ROLLBACK_HISTORY {
-        let trimmed: Vec<LeaseRollbackEvent> = []
-        let i: u64 = 1u64
-        while i < core.rollback_history.len() {
-            trimmed.push(core.rollback_history[i].clone())
-            i = i + 1u64
-        }
-        core.rollback_history = trimmed
+    while core.rollback_history.len() >= MAX_ROLLBACK_HISTORY {
+        let _ = core.rollback_history.pop_front()
     }
-    core.rollback_history.push(ev.clone())
+    core.rollback_history.push_back(ev.clone())
 }
 
-fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
+fn wake_bursts_to_vec(d: std.VecDeque<WakeBurst>) -> Vec<WakeBurst> {
+    let out: Vec<WakeBurst> = []
+    let len = d.len()
     let i: u64 = 0u64
-    while i < s.len() {
-        out.push_byte(ascii_lower_byte(s.byte(i)))
+    while i < len {
+        if d.get(i) is .Some(v) {
+            out.push(v.to_owned())
+        }
         i = i + 1u64
     }
-    out.into_str_lossy()
+    out
+}
+
+fn rollback_history_to_vec(d: std.VecDeque<LeaseRollbackEvent>) -> Vec<LeaseRollbackEvent> {
+    let out: Vec<LeaseRollbackEvent> = []
+    let len = d.len()
+    let i: u64 = 0u64
+    while i < len {
+        if d.get(i) is .Some(v) {
+            out.push(v.to_owned())
+        }
+        i = i + 1u64
+    }
+    out
 }
 
 fn parse_bool_val(raw: str) -> Option<bool> {
-    match ascii_lower(raw.trim()) {
+    match std.text.ascii_lower_str(raw.trim()) {
         "on" | "1" | "true" => Option.Some(true),
         "off" | "0" | "false" => Option.Some(false),
         _ => Option.None,
@@ -639,37 +638,32 @@ struct ErrResp {
     error: str,
 }
 
-fn json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
-    try {
-        Option.Some(obj.get(key)?)
-    } catch {
-        std.NotFound {} => Option.None,
-    }
-}
-
 fn json_str(obj: std.json.Value, key: str) -> Option<str> {
-    match json_get_opt(obj, key) {
-        .Some(v) => v.as_str(),
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => Option.Some(s.to_owned()),
+            .None => Option.None,
+        },
         .None => Option.None,
     }
 }
 
 fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
-    match json_get_opt(obj, key) {
+    match obj.get_view(key) {
         .Some(v) => v.as_u64(),
         .None => Option.None,
     }
 }
 
 fn json_opt_str_strict(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
-    match json_get_opt(obj, key) {
+    match obj.get_view(key) {
         .None => Result.Ok(Option.None),
         .Some(v) => {
-            if v.encode() == "null" {
+            if v.is_null() {
                 Result.Ok(Option.None)
             } else {
-                match v.as_str() {
-                    .Some(s) => Result.Ok(Option.Some(s)),
+                match v.as_str_view() {
+                    .Some(s) => Result.Ok(Option.Some(s.to_owned())),
                     .None => Result.Err("field '$key' must be a string"),
                 }
             }
@@ -677,18 +671,20 @@ fn json_opt_str_strict(obj: std.json.Value, key: str) -> Result<Option<str>, str
     }
 }
 
-fn count_failed_rollbacks(history: Vec<LeaseRollbackEvent>) -> u64 {
+fn count_failed_rollbacks(history: std.VecDeque<LeaseRollbackEvent>) -> u64 {
     let n: u64 = 0u64
-    for ev in history {
-        if !ev.succeeded {
+    let i: u64 = 0u64
+    while i < history.len() {
+        if history.get(i) is .Some(ev) && !ev.succeeded {
             n = n + 1u64
         }
+        i = i + 1u64
     }
     n
 }
 
 fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
-    match json_get_opt(obj, key) {
+    match obj.get_view(key) {
         .Some(v) => v.as_bool(),
         .None => Option.None,
     }
@@ -773,7 +769,7 @@ pub fn handle_request_line(
                 ok: true,
                 cmd: "ring",
                 samples,
-                wake_bursts: core.wake_bursts.clone(),
+                wake_bursts: wake_bursts_to_vec(core.wake_bursts),
             })
         }
         "leases" => {
@@ -783,7 +779,7 @@ pub fn handle_request_line(
                 leases: core.leases.clone(),
                 expired_rollbacks: core.expired_rollbacks,
                 failed_rollbacks: count_failed_rollbacks(core.rollback_history),
-                rollback_history: core.rollback_history.clone(),
+                rollback_history: rollback_history_to_vec(core.rollback_history),
             })
         }
         "lease_create" => {
@@ -1102,7 +1098,7 @@ fn serve_client_fd(
         .NoneOrTimeout => return,
     }
     let out = "$resp\n"
-    let out_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(out))
+    let out_bytes = std.text.into_bytes(move out)
     send_all_bounded(client, out_bytes)
 }
 
