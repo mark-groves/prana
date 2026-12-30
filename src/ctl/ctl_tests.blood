@@ -1089,3 +1089,80 @@ test "ctl dry_run routes through SysfsWrite.DryRun without opening sysfs for wri
         }
     }
 }
+
+layer SilentIgnoreNthWrite(target_path: str, ignore_nth: u64): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target_path && how == std.sys.OpenHow.WriteOnly {
+            let n = std.sync.Shared.with_mutex(count) { (mut c: u64) -> u64 =>
+                c = c + 1u64
+                c
+            }
+            if n == ignore_nth {
+                // Redirect the ignored rollback write into a scratch sink so the write succeeds
+                // with zero error while leaving `target_path` unchanged (simulating a driver
+                // that accepts writes without applying the restored value).
+                let _ = try {
+                    std.sys.Fs.make_dir_all("/tmp")?
+                    std.sys.Fs.write("/tmp/ignored_rollback_sink", std.bytes.of_str(""))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                return std.sys.Fs.open("/tmp/ignored_rollback_sink", std.sys.OpenHow.WriteOnly)?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "apply_and_verify reports rollback_succeeded=false when a driver silently ignores journal rollback write" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        write_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_power\n")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/power_now", "10000000\n")?
+        std.sys.Fs.make_dir_all("/m/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        // Open #1 on cpu1: check_writable_upfront; #2: forward apply ("power"); #3: journal rollback
+        // ("balance_power") silently ignored by the driver -> readback still sees "power".
+        provide {
+            SysfsWriteSemantics(),
+            SilentIgnoreNthWrite("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", 3u64),
+            MutateKnobOnSleep("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n"),
+        } {
+            let outcome = apply_and_verify(
+                "/m",
+                "cpu_epp",
+                StrCtlReq {
+                    root: "/m",
+                    value: "power",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("mixed"),
+                },
+                3u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert outcome.rolled_back
+            assert !outcome.rollback_succeeded
+            let err_msg = match outcome.rollback_error {
+                Option.Some(s) => s,
+                Option.None => "",
+            }
+            assert err_msg.contains("read-back mismatch")
+            assert err_msg.contains("cpu1")
+            assert err_msg.contains("expected 'balance_power', got 'power'")
+            // cpu0 still rolled back cleanly even though cpu1 failed readback verification.
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        }
+    }
+}
