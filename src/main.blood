@@ -1193,16 +1193,113 @@ struct DaemonLeaseRevertClientReq {
     id: u64,
 }
 
-fn format_daemon_client_text(sub: str, raw_json: str) -> (str, bool) {
-    let cur = std.json.Cursor.new(raw_json.trim())
+@derive(std.Json)
+struct ClientLeaseRevertResp {
+    ok: bool = false,
+    cmd: str = "",
+    rollback: prana.daemon.LeaseRollbackEvent,
+}
+
+@derive(std.Json)
+struct ClientShutdownResp {
+    ok: bool = false,
+    cmd: str = "",
+    shutting_down: bool,
+    reverted_leases: u64,
+    rollbacks: Vec<prana.daemon.LeaseRollbackEvent>,
+}
+
+fn daemon_response_succeeded(sub: str, raw_json: str) -> bool {
+    let trimmed = raw_json.trim()
+    let cur = std.json.Cursor.new(trimmed)
     let ok = match (try { cur.bool_or("ok", false)? }) {
         .Ok(b) => b,
         .Err(_) => false,
     }
     if !ok {
+        return false
+    }
+    let cmd = match (try { cur.opt_str("cmd")? }) {
+        .Ok(.Some(c)) => c,
+        _ => "",
+    }
+    if cmd == "lease_revert" || sub == "lease revert" {
+        if (try { std.json.decode<ClientLeaseRevertResp>(trimmed)? }) is .Ok(r) {
+            return r.ok && r.rollback.succeeded
+        }
+    } else if cmd == "shutdown" || sub == "shutdown" {
+        if (try { std.json.decode<ClientShutdownResp>(trimmed)? }) is .Ok(r) {
+            for rb in r.rollbacks {
+                if !rb.succeeded {
+                    return false
+                }
+            }
+            return r.ok
+        }
+    }
+    true
+}
+
+fn format_daemon_client_text(sub: str, raw_json: str) -> (str, bool) {
+    let trimmed = raw_json.trim()
+    let cur = std.json.Cursor.new(trimmed)
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let cmd = match (try { cur.opt_str("cmd")? }) {
+        .Ok(.Some(c)) => c,
+        _ => "",
+    }
+
+    if cmd == "lease_revert" || sub == "lease revert" {
+        if (try { std.json.decode<ClientLeaseRevertResp>(trimmed)? }) is .Ok(r) {
+            let rb = r.rollback
+            if r.ok && rb.succeeded {
+                return ("prana daemon lease revert: reverted lease #${rb.id} (${rb.knob} -> ${rb.restored_to})\n", true)
+            }
+            let detail = match rb.error {
+                .Some(e) => e,
+                .None => "rollback did not succeed",
+            }
+            return (
+                "prana daemon lease revert: rollback FAILED for lease #${rb.id} (${rb.knob} -> ${rb.restored_to}): $detail\n",
+                false,
+            )
+        }
+    }
+
+    if cmd == "shutdown" || sub == "shutdown" {
+        if (try { std.json.decode<ClientShutdownResp>(trimmed)? }) is .Ok(r) {
+            let failed: Vec<prana.daemon.LeaseRollbackEvent> = []
+            for rb in r.rollbacks {
+                if !rb.succeeded {
+                    failed.push(rb.clone())
+                }
+            }
+            if r.ok && failed.is_empty() {
+                return ("prana daemon shutting down (reverted ${r.reverted_leases} active lease(s))\n", true)
+            }
+            if !failed.is_empty() {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("prana daemon shutting down with ${failed.len()} rollback failure(s) (attempted ${r.reverted_leases} active lease(s)):\n")
+                for fb in failed {
+                    let detail = match fb.error {
+                        .Some(e) => e,
+                        .None => "unknown rollback error",
+                    }
+                    buf.push_str("  - lease #${fb.id} (${fb.knob} -> ${fb.restored_to}): $detail\n")
+                }
+                return (buf.into_str_lossy(), false)
+            }
+            return ("prana daemon shutdown: error: shutdown reported failure (ok=false)\n", false)
+        }
+    }
+
+    if !ok {
         let err_msg = match (try { cur.opt_str("error")? }) {
             .Ok(.Some(m)) => m,
-            _ => raw_json.trim(),
+            _ => trimmed,
         }
         return ("prana daemon $sub: error: $err_msg\n", false)
     }
@@ -1227,12 +1324,43 @@ fn format_daemon_client_text(sub: str, raw_json: str) -> (str, bool) {
         _ => {
             let pretty = match (try { std.json.Value.parse(raw_json)? }) {
                 .Ok(val) => std.json.encode_pretty<std.json.Value>(val),
-                .Err(_) => raw_json.trim(),
+                .Err(_) => trimmed,
             }
             "$pretty\n"
         }
     }
     (text, true)
+}
+
+fn emit_daemon_client_response(
+    sub: str,
+    resp: str,
+    json: bool,
+) -> u8 needs { std.sys.Stdio } {
+    let ok = daemon_response_succeeded(sub, resp)
+    if json {
+        let pretty = match (try { std.json.Value.parse(resp)? }) {
+            .Ok(val) => std.json.encode_pretty<std.json.Value>(val),
+            .Err(_) => resp.trim(),
+        }
+        let io_rc = write_stdout("$pretty\n")
+        if io_rc != 0u8 {
+            io_rc
+        } else if ok {
+            prana.envelope.EXIT_OK
+        } else {
+            prana.envelope.EXIT_FAIL
+        }
+    } else {
+        let (txt, text_ok) = format_daemon_client_text(sub, resp)
+        let final_ok = ok && text_ok
+        if final_ok {
+            write_stdout(txt)
+        } else {
+            std.sys.Stdio.eprintln(txt.trim_end())
+            prana.envelope.EXIT_FAIL
+        }
+    }
 }
 
 fn run_daemon_client_rpc(
@@ -1266,29 +1394,7 @@ fn run_daemon_client_rpc(
             return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
         }
     }
-    let cur = std.json.Cursor.new(resp.trim())
-    let ok = match (try { cur.bool_or("ok", false)? }) {
-        .Ok(b) => b,
-        .Err(_) => false,
-    }
-    let out = if json {
-        let pretty = match (try { std.json.Value.parse(resp)? }) {
-            .Ok(val) => std.json.encode_pretty<std.json.Value>(val),
-            .Err(_) => resp.trim(),
-        }
-        "$pretty\n"
-    } else {
-        let (txt, _) = format_daemon_client_text(sub, resp)
-        txt
-    }
-    let io_rc = write_stdout(out)
-    if io_rc != 0u8 {
-        io_rc
-    } else if ok {
-        prana.envelope.EXIT_OK
-    } else {
-        prana.envelope.EXIT_FAIL
-    }
+    emit_daemon_client_response(sub, resp, json)
 }
 
 fn dispatch_daemon(
@@ -1324,7 +1430,32 @@ fn dispatch_daemon(
                 })
                 return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
             }
-            prana.daemon.run_daemon(cfg)
+            try {
+                prana.daemon.run_daemon(cfg)?
+            } catch {
+                prana.daemon.DaemonError.InvalidConfig { detail } => {
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana daemon",
+                        code: "INVALID_CONFIG",
+                        message: detail.clone(),
+                        detail,
+                    })
+                    prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+                }
+                e => {
+                    let detail = match e {
+                        prana.daemon.DaemonError.Io { path, detail: d } => "path=$path: $d",
+                        _ => e.describe(),
+                    }
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana daemon",
+                        code: "DAEMON_STARTUP_FAILED",
+                        message: e.describe(),
+                        detail,
+                    })
+                    prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
         }
         .Ping { socket, json } => {
             let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "ping" })
@@ -1726,6 +1857,34 @@ fn resolve_program_name() -> str needs { std.sys.Process } {
     }
 }
 
+fn report_cli_usage(move u: cli.Usage, json: bool) -> u8 needs { std.sys.Stdio } {
+    if u.code == 0u8 || !json {
+        return cli.report(move u)
+    }
+    let exit_code = u.code
+    let raw_detail = u.message.trim()
+    let msg = match u.kind {
+        .Error { err } => {
+            let spec = cli.describe<prana.cli.Command>("prana")
+            let rendered = cli.render_error(spec, err, cli.ErrorStyle.Compact { prefix: "" }).trim()
+            if rendered.is_empty() { raw_detail.clone() } else { rendered }
+        }
+        _ => raw_detail.clone(),
+    }
+    let detail = if !u.usage.trim().is_empty() {
+        "$raw_detail | ${u.usage.trim()}"
+    } else {
+        raw_detail
+    }
+    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+        command: "prana",
+        code: "INVALID_ARGUMENTS",
+        message: msg,
+        detail,
+    })
+    prana.envelope.emit_error(env, exit_code, true)
+}
+
 fn parse_command_self() -> prana.cli.Command needs { std.sys.Env, std.sys.Process } fails { cli.Usage } {
     let program = resolve_program_name()
     let spec = prana.cli.build_command_spec(program, prana.cli.args_want_json(std.os.args()))
@@ -1735,10 +1894,11 @@ fn parse_command_self() -> prana.cli.Command needs { std.sys.Env, std.sys.Proces
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let want_json = prana.cli.args_want_json(std.os.args())
         let cmd = try {
             parse_command_self()?
         } catch {
-            u => return cli.report(u),
+            u => return report_cli_usage(move u, want_json),
         }
         dispatch(cmd)
     }

@@ -7,11 +7,15 @@ pub const MAX_DAEMON_INTERVAL_MS: u64 = 60000u64
 pub const MIN_LEASE_TTL_MS: u64 = 1u64
 pub const MAX_LEASE_TTL_MS: u64 = 86400000u64 // 24 hours
 pub const MAX_DAEMON_REQ_BYTES: u64 = 65536u64
+pub const MAX_DAEMON_RESP_BYTES: u64 = 4194304u64 // 4 MiB
 pub const CLIENT_READ_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
 pub const CLIENT_WRITE_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
 pub const CLIENT_RPC_TIMEOUT_NS: u64 = 2000000000u64 // 2 s
 pub const MAX_ACTIVE_CLIENTS: u64 = 32u64
 pub const MAX_ROLLBACK_HISTORY: u64 = 64u64
+
+const S_IFMT_MASK: u32 = 0o170000u32
+const S_IFSOCK_BITS: u32 = 0o140000u32
 
 const LISTENER_TOKEN_RAW: u64 = 1u64
 const SIGNAL_TOKEN_RAW: u64 = 2u64
@@ -787,10 +791,20 @@ pub fn revert_all_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs 
     }
 }
 
-/// Advances the daemon by one telemetry tick: expires due leases, samples hardware into the
-/// rolling `WatchState` ring buffer, and logs any dGPU wake burst.
-pub fn DaemonCore.tick(mut core: DaemonCore) -> prana.watch.WatchSample needs { std.sys.Fs, std.sys.Clock } {
-    let _ = expire_due_leases(mut core)
+/// Capability-parameterized telemetry tick: expires due leases using the caller's sysfs and
+/// `std.Log` providers, samples hardware into the rolling `WatchState` ring buffer, and logs
+/// any dGPU wake burst.
+pub fn DaemonCore.tick_cap(
+    mut core: DaemonCore,
+) -> prana.watch.WatchSample needs {
+    std.sys.Fs,
+    prana.sysfs.SysfsRead,
+    prana.sysfs.SysfsWrite,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.Log,
+} {
+    let _ = expire_due_leases_cap(mut core)
     core.tick_count = core.tick_count + 1u64
     let sample = prana.watch.sample_once(core.sysroot, core.tick_count, mut core.watch_state)
 
@@ -815,6 +829,19 @@ pub fn DaemonCore.tick(mut core: DaemonCore) -> prana.watch.WatchSample needs { 
     core.prev_dgpu_active = active_now
     core.latest_sample = Option.Some(sample.clone())
     sample
+}
+
+/// Advances the daemon by one telemetry tick: expires due leases, samples hardware into the
+/// rolling `WatchState` ring buffer, and logs any dGPU wake burst.
+pub fn DaemonCore.tick(mut core: DaemonCore) -> prana.watch.WatchSample needs { std.sys.Fs, std.sys.Clock } {
+    provide {
+        prana.sysfs.SysfsRead.FromFs,
+        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+        std.Log.Null,
+    } {
+        DaemonCore.tick_cap(mut core)
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -985,6 +1012,10 @@ pub fn handle_request_line_cap(
         .None => return encode_err("", "missing required string field 'cmd'"),
     }
 
+    if core.shutdown_requested {
+        return encode_err(cmd, "daemon is shutting down")
+    }
+
     // Expire any overdue leases before answering queries or accepting mutations.
     let _ = expire_due_leases_cap(mut core)
 
@@ -1137,9 +1168,10 @@ pub fn handle_request_line_cap(
             }
             try {
                 let rollback = revert_lease_cap(mut core, id)?
-                log_peer_audit("daemon lease_revert audit", "id=$id knob=${rollback.knob}", peer)
+                let ok = rollback.succeeded
+                log_peer_audit("daemon lease_revert audit", "id=$id knob=${rollback.knob} ok=$ok", peer)
                 std.json.encode<LeaseRevertResp>(LeaseRevertResp {
-                    ok: true,
+                    ok,
                     cmd: "lease_revert",
                     rollback,
                 })
@@ -1150,9 +1182,16 @@ pub fn handle_request_line_cap(
         "shutdown" => {
             let rollbacks = revert_all_leases_cap(mut core)
             core.shutdown_requested = true
-            log_peer_audit("daemon shutdown requested", "reverted=${rollbacks.len()}", peer)
+            let all_ok = for r in rollbacks {
+                if !r.succeeded {
+                    break false
+                }
+            } else {
+                true
+            }
+            log_peer_audit("daemon shutdown requested", "reverted=${rollbacks.len()} ok=$all_ok", peer)
             std.json.encode<ShutdownResp>(ShutdownResp {
-                ok: true,
+                ok: all_ok,
                 cmd: "shutdown",
                 shutting_down: true,
                 reverted_leases: rollbacks.len(),
@@ -1213,6 +1252,87 @@ fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll, std.Log } {
     }
 }
 
+fn format_log_fields(fields: [std.log.Field]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for f in fields {
+        buf.push_byte(32u8)
+        match f {
+            .Str(k, v) => buf.push_str("$k=$v"),
+            .Int(k, v) => buf.push_str("$k=$v"),
+            .Uint(k, v) => buf.push_str("$k=$v"),
+            .Float(k, v) => buf.push_str("$k=$v"),
+            .Bool(k, v) => buf.push_str("$k=$v"),
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// Private production `std.Log` layer emitting `Warn` and `Error` records to `stderr`
+/// while keeping `Trace`/`Debug`/`Info` silent so normal runs and `stdout` stay clean.
+layer StderrWarnLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        match level {
+            .Warn | .Error => true,
+            _ => false,
+        }
+    }
+    fn emit(
+        level: std.log.Level,
+        target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let tag = match level {
+            .Warn => "WARN",
+            .Error => "ERROR",
+            _ => return,
+        }
+        let tgt = if target.is_empty() { "" } else { " [$target]" }
+        let kv = format_log_fields(fields)
+        std.sys.Stdio.eprintln("prana daemon [$tag]$tgt: $msg$kv")
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        Option.None
+    }
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+fn is_unix_socket_stat(st: std.sys.Stat) -> bool {
+    st.kind == std.sys.FileKind.Other && (st.mode.to_u32() & S_IFMT_MASK) == S_IFSOCK_BITS
+}
+
+fn is_conn_refused(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+fn probe_socket_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match st_opt {
+        .Some(st) if is_unix_socket_stat(st) => st.file_id(),
+        _ => Option.None,
+    }
+}
+
 fn remove_socket_quiet(path: str) needs { std.sys.Fs, std.Log } {
     try {
         std.sys.Fs.remove(path)?
@@ -1226,6 +1346,47 @@ fn remove_socket_quiet(path: str) needs { std.sys.Fs, std.Log } {
                 ])
             }
         },
+    }
+}
+
+fn remove_socket_if_same_inode_quiet(
+    path: str,
+    expected_id: Option<std.sys.FileId>,
+) needs { std.sys.Fs, std.Log } {
+    let want = match expected_id {
+        .Some(id) => id,
+        .None => return,
+    }
+    let cur_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if !(kind is .NotFound) {
+                std.Log.warn("daemon socket lstat before unlink failed", [
+                    std.log.Field.Str("path", ep),
+                    std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                ])
+            }
+            return
+        }
+    }
+    let cur = match cur_opt {
+        .Some(s) => s,
+        .None => return,
+    }
+    if !is_unix_socket_stat(cur) {
+        std.Log.warn("daemon socket path replaced by non-socket; skipping unlink", [
+            std.log.Field.Str("path", path),
+        ])
+        return
+    }
+    match cur.file_id() {
+        .Some(cur_id) if cur_id == want => remove_socket_quiet(path),
+        _ => {
+            std.Log.warn("daemon socket inode changed; skipping unlink", [
+                std.log.Field.Str("path", path),
+            ])
+        }
     }
 }
 
@@ -1318,7 +1479,24 @@ fn probe_self_uid() -> Option<u32> needs { std.sys.Unix, std.sys.Net } {
 fn peer_uid_allowed(peer_opt: Option<std.os.UnixPeer>, expected_uid: Option<u32>) -> bool {
     match (peer_opt, expected_uid) {
         (.Some(p), .Some(my_uid)) => p.uid() == my_uid || p.uid() == 0u32,
-        _ => true,
+        _ => false,
+    }
+}
+
+fn drain_socket_quiet(fd: std.os.Fd, max_bytes: u64) needs { std.sys.Net } {
+    let discard = std.bytes.Bytes.new()
+    let drained: u64 = 0u64
+    while drained < max_bytes {
+        discard.clear()
+        let got_extra: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut discard, 8192u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match got_extra {
+            .Some(0u64) | .None => break,
+            .Some(n) => drained = drained + n,
+        }
     }
 }
 
@@ -1456,20 +1634,7 @@ fn drive_client_io(
             }
             // Buffer reached MAX_DAEMON_REQ_BYTES without a newline -> Oversized.
             // Drain a bounded amount of already-queued peer bytes so closing sends FIN instead of RST.
-            let discard = std.bytes.Bytes.new()
-            let drained: u64 = 0u64
-            while drained < 262144u64 {
-                discard.clear()
-                let got_extra: Option<u64> = try {
-                    Option.Some(std.sys.Net.recv_upto(conn.fd, mut discard, 8192u64)?)
-                } catch {
-                    std.sys.IoError { .. } => Option.None,
-                }
-                match got_extra {
-                    .Some(0u64) | .None => break,
-                    .Some(n) => drained = drained + n,
-                }
-            }
+            drain_socket_quiet(conn.fd, 262144u64)
             let resp = encode_err("request", "request exceeds 64 KiB limit")
             transition_client_to_write(mut poller, mut conn, resp)
         }
@@ -1535,7 +1700,7 @@ fn accept_pending_clients(
     std.Log,
 } {
     let accepted: u64 = 0u64
-    while accepted < MAX_ACTIVE_CLIENTS {
+    while accepted < MAX_ACTIVE_CLIENTS && !core.shutdown_requested {
         let client_opt: Option<std.os.Fd> = try {
             Option.Some(std.sys.Unix.accept(listener)?)
         } catch {
@@ -1594,13 +1759,18 @@ fn accept_pending_clients(
                 next_token = next_token + 1u64
 
                 if !peer_uid_allowed(peer_opt, expected_uid) {
-                    let actual_uid: u64 = match peer_opt { .Some(p) => p.uid().to_u64(), .None => 0u64 }
-                    let exp_uid: u64 = match expected_uid { .Some(u) => u.to_u64(), .None => 0u64 }
-                    std.Log.warn("daemon rejected client with mismatched peer UID", [
-                        std.log.Field.Uint("peer_uid", actual_uid),
-                        std.log.Field.Uint("expected_uid", exp_uid),
+                    let actual_uid: i64 = match peer_opt { .Some(p) => p.uid().to_i64(), .None => -1i64 }
+                    let exp_uid: i64 = match expected_uid { .Some(u) => u.to_i64(), .None => -1i64 }
+                    std.Log.warn("daemon rejected unauthorized client", [
+                        std.log.Field.Int("peer_uid", actual_uid),
+                        std.log.Field.Int("expected_uid", exp_uid),
                     ])
-                    let reject_msg = "${encode_err("auth", "peer uid mismatch")}\n"
+                    let reject_reason = if peer_opt.is_none() {
+                        "peer credentials unavailable"
+                    } else {
+                        "peer uid mismatch"
+                    }
+                    let reject_msg = "${encode_err("auth", reject_reason)}\n"
                     let reject_conn = ClientConn {
                         fd: move fd,
                         token: tok,
@@ -1614,6 +1784,7 @@ fn accept_pending_clients(
                     }
                     if try_flush_client(mut reject_conn) {
                         let ClientConn { fd: rfd, .. } = move reject_conn
+                        drain_socket_quiet(rfd, 8192u64)
                         std.sys.Net.close_quiet(move rfd)
                         continue
                     }
@@ -1752,47 +1923,72 @@ pub fn validate_daemon_config(cfg: DaemonConfig) -> Option<str> {
     Option.None
 }
 
+fn deregister_listener_if_needed(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut listener_registered: bool,
+) needs { std.sys.Poll, std.Log } {
+    if !listener_registered {
+        return
+    }
+    listener_registered = false
+    try {
+        std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.warn("daemon listener deregister failed", [
+                std.log.Field.Str("path", path),
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+        }
+    }
+}
+
 /// Runs the bounded `Poll.wait_timers` event loop over an already-bound Unix listener socket,
-/// multiplexing accepted non-blocking client sockets on the main poller alongside periodic
-/// telemetry ticks, lease expiry rollbacks, `shutdown` requests, and clean `SIGINT`/`SIGTERM`
-/// shutdown with socket file removal.
-pub fn serve_daemon_listener(
+/// failing with `DaemonError` on startup errors (missing self UID, poll/socket setup failure).
+pub fn serve_daemon_listener_checked(
     move listener: std.os.Fd,
     cfg: DaemonConfig,
     mut core: DaemonCore,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
-    std.sys.Stdio,
     std.sys.Signals,
     std.sys.Unix,
     std.sys.Poll,
     std.sys.Net,
     std.Log,
-} {
-    defer remove_socket_quiet(cfg.socket_path)
+} fails { DaemonError } {
+    let bound_sock_id = probe_socket_file_id(cfg.socket_path)
+    // LIFO defer order: unlink socket (only if inode/dev still matches) BEFORE closing listener.
     defer std.sys.Net.close_quiet(move listener)
+    defer remove_socket_if_same_inode_quiet(cfg.socket_path, bound_sock_id)
 
-    let nb_ok = try {
-        std.sys.Net.set_nonblocking(listener, true)?
-        true
-    } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("prana daemon: failed to set nonblocking on $path")
-            false
-        }
+    let self_uid = match probe_self_uid() {
+        .Some(uid) => uid,
+        .None => fail DaemonError.Io {
+            path: cfg.socket_path.clone(),
+            detail: "failed to determine daemon UID via Unix.peer; refusing to start",
+        },
     }
-    if !nb_ok {
-        return 1u8
+    let expected_uid = Option.Some(self_uid)
+
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        std.sys.IoError { kind, path } => fail DaemonError.Io {
+            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+            detail: "failed to set nonblocking on listener: ${std.sys.IoKind.message(kind)}",
+        },
     }
 
     let poller = try {
         std.sys.Poll.open()?
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("prana daemon: poll open failed on $path")
-            return 1u8
-        }
+        std.sys.IoError { kind, path } => fail DaemonError.Io {
+            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+            detail: "poll open failed: ${std.sys.IoKind.message(kind)}",
+        },
     }
     defer close_poller_quiet(mut poller)
 
@@ -1804,11 +2000,12 @@ pub fn serve_daemon_listener(
             std.sys.Interest.of(std.sys.InterestFlag.Readable),
         )?
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("prana daemon: poll register listener failed on $path")
-            return 1u8
-        }
+        std.sys.IoError { kind, path } => fail DaemonError.Io {
+            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+            detail: "poll register listener failed: ${std.sys.IoKind.message(kind)}",
+        },
     }
+    let listener_registered = true
 
     let watcher_opt: Option<std.sys.SignalWatcher> = try {
         Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
@@ -1842,7 +2039,6 @@ pub fn serve_daemon_listener(
         }
     }
 
-    let expected_uid = probe_self_uid()
     let clients: Vec<ClientConn> = []
     defer close_all_clients(mut poller, move clients)
 
@@ -1873,6 +2069,7 @@ pub fn serve_daemon_listener(
                     }
                 }
                 if sig.is_some() {
+                    deregister_listener_if_needed(mut poller, listener, mut listener_registered)
                     let _ = revert_all_leases_cap(mut core)
                     return 0u8
                 }
@@ -1889,6 +2086,9 @@ pub fn serve_daemon_listener(
                 )
             }
             if core.shutdown_requested {
+                deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                timers.set(TICK_TIMER_SLOT, Option.None)
+                timers.set(LEASE_TIMER_SLOT, Option.None)
                 drop_reading_clients(mut poller, mut clients)
                 if clients.is_empty() {
                     let _ = revert_all_leases_cap(mut core)
@@ -1896,7 +2096,9 @@ pub fn serve_daemon_listener(
                 }
             }
 
-            rearm_lease_timer(mut timers, core)
+            if !core.shutdown_requested {
+                rearm_lease_timer(mut timers, core)
+            }
             rearm_client_timer(mut timers, clients)
 
             events.clear()
@@ -1912,11 +2114,80 @@ pub fn serve_daemon_listener(
                 }
             }
 
-            let stop_signal = false
-            for ev in events {
+            let stop_signal = for ev in events {
                 if ev.token.raw == SIGNAL_TOKEN_RAW {
-                    stop_signal = true
-                } else if ev.token.raw == LISTENER_TOKEN_RAW {
+                    break true
+                }
+            } else {
+                false
+            }
+            if stop_signal {
+                deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                let _ = revert_all_leases_cap(mut core)
+                return 0u8
+            }
+
+            for ev in events {
+                if ev.token.raw == LISTENER_TOKEN_RAW {
+                    if !core.shutdown_requested && !stop_signal {
+                        accept_pending_clients(
+                            listener,
+                            mut poller,
+                            mut clients,
+                            mut next_token,
+                            expected_uid,
+                            mut core,
+                        )
+                        if core.shutdown_requested {
+                            deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                            timers.set(TICK_TIMER_SLOT, Option.None)
+                            timers.set(LEASE_TIMER_SLOT, Option.None)
+                            drop_reading_clients(mut poller, mut clients)
+                        }
+                    }
+                } else if find_client_by_token(clients, ev.token.raw) is .Some(cidx) {
+                    if core.shutdown_requested || stop_signal {
+                        if clients[cidx].phase == ClientPhase.Writing {
+                            drive_client_at(mut poller, mut clients, cidx, mut core)
+                        }
+                    } else {
+                        drive_client_at(mut poller, mut clients, cidx, mut core)
+                        if core.shutdown_requested {
+                            deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                            timers.set(TICK_TIMER_SLOT, Option.None)
+                            timers.set(LEASE_TIMER_SLOT, Option.None)
+                            drop_reading_clients(mut poller, mut clients)
+                        }
+                    }
+                }
+            }
+
+            let now_loop = std.sys.Clock.now()
+            let _ = timers.take_fired(CLIENT_DEADLINE_TIMER_SLOT)
+            sweep_client_deadlines(mut poller, mut clients, now_loop)
+
+            if core.shutdown_requested {
+                deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                timers.set(TICK_TIMER_SLOT, Option.None)
+                timers.set(LEASE_TIMER_SLOT, Option.None)
+                drop_reading_clients(mut poller, mut clients)
+                if clients.is_empty() {
+                    let _ = revert_all_leases_cap(mut core)
+                    return 0u8
+                }
+                continue
+            }
+
+            if timers.take_fired(LEASE_TIMER_SLOT) {
+                let _ = expire_due_leases_cap(mut core)
+                rearm_lease_timer(mut timers, core)
+            }
+
+            if timers.take_fired(TICK_TIMER_SLOT) {
+                let _ = DaemonCore.tick_cap(mut core)
+                rearm_lease_timer(mut timers, core)
+                if cfg.max_ticks > 0u64 && core.tick_count >= cfg.max_ticks {
+                    // Accept and flush any already-queued clients, then revert all active leases.
                     if !core.shutdown_requested {
                         accept_pending_clients(
                             listener,
@@ -1927,46 +2198,7 @@ pub fn serve_daemon_listener(
                             mut core,
                         )
                     }
-                } else if find_client_by_token(clients, ev.token.raw) is .Some(cidx) {
-                    drive_client_at(mut poller, mut clients, cidx, mut core)
-                }
-            }
-
-            if stop_signal {
-                let _ = revert_all_leases_cap(mut core)
-                return 0u8
-            }
-
-            let now_loop = std.sys.Clock.now()
-            let _ = timers.take_fired(CLIENT_DEADLINE_TIMER_SLOT)
-            sweep_client_deadlines(mut poller, mut clients, now_loop)
-
-            if core.shutdown_requested {
-                drop_reading_clients(mut poller, mut clients)
-                if clients.is_empty() {
-                    let _ = revert_all_leases_cap(mut core)
-                    return 0u8
-                }
-            }
-
-            if timers.take_fired(LEASE_TIMER_SLOT) {
-                let _ = expire_due_leases_cap(mut core)
-                rearm_lease_timer(mut timers, core)
-            }
-
-            if timers.take_fired(TICK_TIMER_SLOT) {
-                let _ = DaemonCore.tick(mut core)
-                rearm_lease_timer(mut timers, core)
-                if cfg.max_ticks > 0u64 && core.tick_count >= cfg.max_ticks {
-                    // Accept and flush any already-queued clients, then revert all active leases.
-                    accept_pending_clients(
-                        listener,
-                        mut poller,
-                        mut clients,
-                        mut next_token,
-                        expected_uid,
-                        mut core,
-                    )
+                    deregister_listener_if_needed(mut poller, listener, mut listener_registered)
                     let _ = revert_all_leases_cap(mut core)
                     return 0u8
                 }
@@ -1980,31 +2212,64 @@ pub fn serve_daemon_listener(
     0u8
 }
 
+/// Runs the bounded `Poll.wait_timers` event loop over an already-bound Unix listener socket,
+/// multiplexing accepted non-blocking client sockets on the main poller alongside periodic
+/// telemetry ticks, lease expiry rollbacks, `shutdown` requests, and clean `SIGINT`/`SIGTERM`
+/// shutdown with socket file removal.
+pub fn serve_daemon_listener(
+    move listener: std.os.Fd,
+    cfg: DaemonConfig,
+    mut core: DaemonCore,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Net,
+    std.Log,
+} {
+    try {
+        serve_daemon_listener_checked(move listener, cfg, mut core)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("prana daemon: ${e.describe()}")
+            1u8
+        }
+    }
+}
+
 fn cleanup_stale_socket_if_dead(
     sock_path: str,
 ) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
     let st_opt: Option<std.sys.Stat> = try {
         Option.Some(std.sys.Fs.lstat(sock_path)?)
     } catch {
-        std.sys.IoError { .. } => Option.None,
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => Option.None,
+            _ => return false,
+        },
     }
     let st = match st_opt {
         .Some(s) => s,
         .None => return true,
     }
-    // Never unlink regular files, directories, or symlinks.
-    if st.kind != std.sys.FileKind.Other {
+    // Only unlink Unix domain sockets (S_IFSOCK), never regular files, dirs, symlinks,
+    // FIFOs, or char/block devices.
+    if !is_unix_socket_stat(st) {
         return false
     }
     // Probe whether a live daemon is already listening on this socket.
-    let alive = try {
+    // Unlink ONLY on ECONNREFUSED; never unlink on WouldBlock/EAGAIN, Denied/EACCES, etc.
+    let stale = try {
         let conn = std.sys.Unix.connect(sock_path)?
         std.sys.Net.close_quiet(move conn)
-        true
+        false
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => is_conn_refused(kind),
     }
-    if alive {
+    if !stale {
         return false
     }
     try {
@@ -2013,6 +2278,50 @@ fn cleanup_stale_socket_if_dead(
     } catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+/// Injectable daemon entrypoint that returns typed `DaemonError` on startup/config failures
+/// so callers (such as `prana daemon --json`) can render structured error envelopes.
+pub fn run_daemon_checked_with(
+    cfg: DaemonConfig,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Net,
+    std.Log,
+} fails { DaemonError } {
+    if validate_daemon_config(cfg) is .Some(msg) {
+        fail DaemonError.InvalidConfig { detail: msg }
+    }
+
+    if probe_self_uid().is_none() {
+        fail DaemonError.Io {
+            path: cfg.socket_path.clone(),
+            detail: "failed to determine daemon UID via Unix.peer; refusing to start",
+        }
+    }
+
+    if !cleanup_stale_socket_if_dead(cfg.socket_path) {
+        fail DaemonError.Io {
+            path: cfg.socket_path.clone(),
+            detail: "socket path already active or unsafe",
+        }
+    }
+
+    let listener = try {
+        std.sys.Unix.listen_with_mode(cfg.socket_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+    } catch {
+        std.sys.IoError { kind, path } => fail DaemonError.Io {
+            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+            detail: "failed to bind 0600 Unix socket: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+
+    let core = DaemonCore.new(cfg)
+    serve_daemon_listener_checked(move listener, cfg, mut core)?
 }
 
 /// Injectable daemon entrypoint allowing tests to supply `Signals.Test` or custom layers.
@@ -2028,36 +2337,28 @@ pub fn run_daemon_with(
     std.sys.Net,
     std.Log,
 } {
-    if validate_daemon_config(cfg) is .Some(msg) {
-        std.sys.Stdio.eprintln("prana daemon: $msg")
-        return 2u8
-    }
-
-    if !cleanup_stale_socket_if_dead(cfg.socket_path) {
-        std.sys.Stdio.eprintln("prana daemon: socket path '${cfg.socket_path}' already active or unsafe")
-        return 1u8
-    }
-
-    let listener = try {
-        std.sys.Unix.listen_with_mode(cfg.socket_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+    try {
+        run_daemon_checked_with(cfg)?
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("prana daemon: failed to bind 0600 Unix socket at $path")
-            return 1u8
+        DaemonError.InvalidConfig { detail } => {
+            std.sys.Stdio.eprintln("prana daemon: $detail")
+            2u8
+        }
+        e => {
+            std.sys.Stdio.eprintln("prana daemon: ${e.describe()}")
+            1u8
         }
     }
-
-    let core = DaemonCore.new(cfg)
-    serve_daemon_listener(move listener, cfg, mut core)
 }
 
 /// Runs the user hardware daemon listening on a `0600` Unix domain socket until `SIGINT`/`SIGTERM`,
 /// `shutdown`, or `cfg.max_ticks` completes, cleaning up the socket file on exit.
+/// Returns typed `DaemonError` on startup/config failures so callers can honor `--json`.
 pub fn run_daemon(
     cfg: DaemonConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Poll, std.sys.Net } {
-    provide { std.sys.Signals.Live, std.Log.Null } {
-        run_daemon_with(cfg)
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Poll, std.sys.Net } fails { DaemonError } {
+    provide { std.sys.Signals.Live, StderrWarnLog } {
+        run_daemon_checked_with(cfg)?
     }
 }
 
@@ -2171,9 +2472,12 @@ pub fn send_client_request(
     }
 
     let resp_buf = std.bytes.Bytes.new()
-    while resp_buf.len() < 4194304u64 {
+    let eof = false
+    while resp_buf.len() <= MAX_DAEMON_RESP_BYTES {
+        let remaining = (MAX_DAEMON_RESP_BYTES + 1u64) - resp_buf.len()
+        let chunk = if remaining < 8192u64 { remaining } else { 8192u64 }
         let got: Option<u64> = try {
-            Option.Some(std.sys.Net.recv_upto(fd, mut resp_buf, 8192u64)?)
+            Option.Some(std.sys.Net.recv_upto(fd, mut resp_buf, chunk)?)
         } catch {
             std.sys.IoError { kind, path } => match kind {
                 .WouldBlock => Option.None,
@@ -2184,10 +2488,25 @@ pub fn send_client_request(
             },
         }
         match got {
-            .Some(0u64) => break,
+            .Some(0u64) => {
+                eof = true
+                break
+            }
             .Some(_) => {
                 if std.bytes.find_byte_opt(resp_buf.view_of(), 10u8) is .Some(nl) {
+                    if nl > MAX_DAEMON_RESP_BYTES {
+                        fail DaemonError.Io {
+                            path: socket_path.clone(),
+                            detail: "daemon response exceeds 4 MiB limit",
+                        }
+                    }
                     return extract_line_up_to(resp_buf, nl)
+                }
+                if resp_buf.len() > MAX_DAEMON_RESP_BYTES {
+                    fail DaemonError.Io {
+                        path: socket_path.clone(),
+                        detail: "daemon response exceeds 4 MiB limit",
+                    }
                 }
             }
             .None => {
@@ -2208,6 +2527,12 @@ pub fn send_client_request(
         }
     }
 
+    if !eof || resp_buf.len() > MAX_DAEMON_RESP_BYTES {
+        fail DaemonError.Io {
+            path: socket_path.clone(),
+            detail: "daemon response exceeds 4 MiB limit",
+        }
+    }
     if resp_buf.is_empty() {
         fail DaemonError.Io { path: socket_path.clone(), detail: "daemon closed connection without response" }
     }

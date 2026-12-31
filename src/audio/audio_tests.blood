@@ -489,3 +489,265 @@ test "set_mode surfaces rollback errors when restore_entry_best_effort fails" {
         }
     }
 }
+
+layer DenyReadAndRemove(deny_read: str, deny_remove: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == deny_read {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read(path)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if !deny_remove.is_empty() && path == deny_remove {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "set_mode preserves untouched unreadable files and directories on rollback without deleting or spurious errors" {
+    provide { std.sys.MemFs, MockAudioHost(true) } {
+        populate_audio_assets("/assets", "/sysroot")?
+        let pw_dir = "/cfg/pipewire/pipewire.conf.d"
+        std.sys.Fs.make_dir_all(pw_dir)?
+        std.sys.Fs.symlink("/assets/$MUSIC_CONF", "$pw_dir/$MUSIC_CONF")?
+        write_text_mem("$pw_dir/$LEGACY_EQ_CONF", "# unreadable user file\n")?
+
+        // Case 1: earlier step (removing other_link) fails BEFORE legacy_link is touched ->
+        // rollback must NOT delete the untouched unreadable legacy_link or report rollback errors.
+        provide { DenyReadAndRemove("$pw_dir/$LEGACY_EQ_CONF", "$pw_dir/$MUSIC_CONF") } {
+            let err = try {
+                let _ = set_mode(AudioSetReq {
+                    mode: "dynamic",
+                    assets_dir: "/assets",
+                    config_dir: "/cfg",
+                    dry_run: false,
+                    no_restart: true,
+                })?
+                AudioError.InvalidMode { mode: "", allowed: "" }
+            } catch {
+                e => e,
+            }
+            assert err is AudioError.Io { .. }
+            assert !err.describe().contains("rollback incomplete")
+        }
+        assert !path_exists_quiet("$pw_dir/$DYNAMIC_CONF")
+        assert std.sys.Fs.read_link("$pw_dir/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
+        assert std.sys.Fs.read_text("$pw_dir/$LEGACY_EQ_CONF")? == "# unreadable user file\n"
+
+        // Case 2: set_mode reaches the unreadable legacy_link -> refuses to destroy it, rolls back
+        // earlier touched paths cleanly, and leaves legacy_link untouched.
+        provide { DenyReadAndRemove("$pw_dir/$LEGACY_EQ_CONF", "") } {
+            let err = try {
+                let _ = set_mode(AudioSetReq {
+                    mode: "dynamic",
+                    assets_dir: "/assets",
+                    config_dir: "/cfg",
+                    dry_run: false,
+                    no_restart: true,
+                })?
+                AudioError.InvalidMode { mode: "", allowed: "" }
+            } catch {
+                e => e,
+            }
+            assert err is AudioError.Io { .. }
+            assert err.describe().contains("unreadable")
+            assert !err.describe().contains("rollback incomplete")
+        }
+        assert !path_exists_quiet("$pw_dir/$DYNAMIC_CONF")
+        assert std.sys.Fs.read_link("$pw_dir/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
+        assert std.sys.Fs.read_text("$pw_dir/$LEGACY_EQ_CONF")? == "# unreadable user file\n"
+
+        // Case 3: directory at legacy_link -> never collapsed to Missing, never removed, no spurious rollback error.
+        std.sys.Fs.remove("$pw_dir/$LEGACY_EQ_CONF")?
+        std.sys.Fs.make_dir_all("$pw_dir/$LEGACY_EQ_CONF")?
+        write_text_mem("$pw_dir/$LEGACY_EQ_CONF/keep.conf", "# keep\n")?
+        let dir_err = try {
+            let _ = set_mode(AudioSetReq {
+                mode: "dynamic",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: true,
+            })?
+            AudioError.InvalidMode { mode: "", allowed: "" }
+        } catch {
+            e => e,
+        }
+        assert dir_err is AudioError.Io { .. }
+        assert dir_err.describe().contains("directory")
+        assert !dir_err.describe().contains("rollback incomplete")
+        assert std.sys.Fs.lstat("$pw_dir/$LEGACY_EQ_CONF")?.kind == std.sys.FileKind.Dir
+        assert std.sys.Fs.read_text("$pw_dir/$LEGACY_EQ_CONF/keep.conf")? == "# keep\n"
+        assert !path_exists_quiet("$pw_dir/$DYNAMIC_CONF")
+        assert std.sys.Fs.read_link("$pw_dir/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
+    }
+}
+
+layer TrackAtomicRegularRestore(
+    forbid_remove: str,
+    renames_os: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == forbid_remove {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if path.display_safe() == forbid_remove {
+            fail std.sys.io(std.sys.IoKind.Denied, path.display_safe())
+        }
+        std.sys.Fs.remove_os(path)?
+    }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let entry = "${r#from.display_safe()}->${to.display_safe()}"
+        std.sync.Shared.with_mutex(renames_os) { (mut xs: Vec<str>) -> () => xs.push(entry) }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+test "set_mode restores regular files atomically via sibling temp + rename without remove-before-write" {
+    provide { std.sys.MemFs } {
+        populate_audio_assets("/assets", "/sysroot")?
+        let pw_dir = "/cfg/pipewire/pipewire.conf.d"
+        std.sys.Fs.make_dir_all(pw_dir)?
+        let dyn_path = "$pw_dir/$DYNAMIC_CONF"
+        write_text_mem(dyn_path, "# user custom regular file\n")?
+
+        let renames_os: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move renames_os)
+
+        provide { MockAudioHost(false), TrackAtomicRegularRestore(dyn_path, renames_os) } {
+            let err = try {
+                let _ = set_mode(AudioSetReq {
+                    mode: "dynamic",
+                    assets_dir: "/assets",
+                    config_dir: "/cfg",
+                    dry_run: false,
+                    no_restart: false,
+                })?
+                AudioError.Io { path: "", detail: "" }
+            } catch {
+                e => e,
+            }
+            assert err == AudioError.CommandFailed { program: "systemctl", detail: "mock restart failed" }
+        }
+
+        let ops = std.sync.Shared.with_mutex(renames_os) { (mut xs: Vec<str>) -> Vec<str> => xs.clone() }
+        assert ops.len() == 1u64
+        assert ops[0].contains(".blood-tmp-") && ops[0].ends_with("->$dyn_path")
+        assert std.sys.Fs.lstat(dyn_path)?.kind == std.sys.FileKind.File
+        assert std.sys.Fs.read_text(dyn_path)? == "# user custom regular file\n"
+    }
+}
+
+layer MaxSeedFs(): std.sys.Fs needs { std.sys.Fs } {
+    fn temp_seed(leaf: str) -> (i32, u64) {
+        let _ = leaf
+        (77i32, 0xffffffffffffffffu64)
+    }
+    ..
+}
+
+test "atomic_symlink_replace wraps u64::MAX temp seed without trapping on collision" {
+    provide { std.sys.MemFs, MockAudioHost(true) } {
+        populate_audio_assets("/assets", "/sysroot")?
+        let pw_dir = "/cfg/pipewire/pipewire.conf.d"
+        std.sys.Fs.make_dir_all(pw_dir)?
+        // Pre-occupy attempt 0 (seed = u64::MAX) so attempt 1 must wrap to 0 without overflowing.
+        let colliding = "$pw_dir/.prana-lnk-$MUSIC_CONF-77-18446744073709551615.tmp"
+        write_text_mem(colliding, "occupied")?
+
+        provide { MaxSeedFs() } {
+            let applied = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: true,
+            })?
+            assert applied.verified
+        }
+        assert std.sys.Fs.read_link("$pw_dir/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
+        assert std.sys.Fs.read_text(colliding)? == "occupied"
+    }
+}
+
+test "file_present_non_dir and probe_status reject dangling symlinks and symlinks-to-directories" {
+    provide { std.sys.MemFs, MockAudioHost(true) } {
+        let assets = "/assets"
+        std.sys.Fs.make_dir_all("$assets/dir_target")?
+        std.sys.Fs.make_dir_all("/real")?
+        write_text_mem("/real/valid_music.conf", "# valid\n")?
+        write_text_mem("/real/valid_music.irs", "RIFF")?
+
+        // Dangling symlink for music conf, symlink-to-directory for dynamic conf.
+        std.sys.Fs.symlink("/nonexistent/missing.conf", "$assets/$MUSIC_CONF")?
+        write_text_mem("$assets/$MUSIC_IRS", "RIFF-music")?
+        std.sys.Fs.symlink("$assets/dir_target", "$assets/$DYNAMIC_CONF")?
+        write_text_mem("$assets/$DYNAMIC_IRS", "RIFF-dynamic")?
+
+        // Also plant a dangling active symlink and dangling unit symlink.
+        std.sys.Fs.make_dir_all("/cfg/pipewire/pipewire.conf.d")?
+        std.sys.Fs.symlink("/nonexistent/active.conf", "/cfg/pipewire/pipewire.conf.d/$MUSIC_CONF")?
+        std.sys.Fs.make_dir_all("/cfg/systemd/user")?
+        std.sys.Fs.symlink("/nonexistent/unit.service", "/cfg/systemd/user/$PRANA_FILTER_UNIT")?
+
+        assert !file_present_non_dir("$assets/$MUSIC_CONF")
+        assert !file_present_non_dir("$assets/$DYNAMIC_CONF")
+
+        let st = probe_status(AudioStatusReq {
+            assets_dir: assets.clone(),
+            config_dir: "/cfg",
+            sysroot: "/sysroot",
+        })
+        assert st.available_modes.is_empty()
+        assert !st.ready
+        assert st.active_mode == Option.None
+        assert st.filter_unit == Option.None
+        assert !st.restart_free
+
+        let err_music = try {
+            let _ = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: assets.clone(),
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: true,
+            })?
+            AudioError.Io { path: "", detail: "" }
+        } catch {
+            e => e,
+        }
+        assert err_music is AudioError.MissingAsset { .. }
+
+        let err_dyn = try {
+            let _ = set_mode(AudioSetReq {
+                mode: "dynamic",
+                assets_dir: assets.clone(),
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: true,
+            })?
+            AudioError.Io { path: "", detail: "" }
+        } catch {
+            e => e,
+        }
+        assert err_dyn is AudioError.MissingAsset { .. }
+
+        // Valid symlinks pointing to real regular files must still be accepted.
+        std.sys.Fs.remove("$assets/$MUSIC_CONF")?
+        std.sys.Fs.symlink("/real/valid_music.conf", "$assets/$MUSIC_CONF")?
+        assert file_present_non_dir("$assets/$MUSIC_CONF")
+        let st_ok = probe_status(AudioStatusReq {
+            assets_dir: assets.clone(),
+            config_dir: "/cfg",
+            sysroot: "/sysroot",
+        })
+        assert st_ok.available_modes == ["music"]
+        assert st_ok.ready
+    }
+}

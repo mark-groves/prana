@@ -800,3 +800,153 @@ test "SysfsRead.Record redacts NVIDIA UUID and EDID serial and replays full doct
         assert std.json.encode<prana.doctor.DoctorReport>(replay_doc) == live_doc_json
     }
 }
+
+test "redact_recorded_path handles repeated slashes and /./ segments after /home/ without leaking username" {
+    assert redact_recorded_path("/home//alice/foo") == "/home/<redacted>/foo"
+    assert redact_recorded_path("/home///alice/.config") == "/home/<redacted>/.config"
+    assert redact_recorded_path("/home////alice") == "/home/<redacted>"
+    assert redact_recorded_path("/home///") == "/home///"
+    assert redact_recorded_path("/home/") == "/home/"
+    assert redact_recorded_path("/home/./alice/foo") == "/home/<redacted>/foo"
+    assert redact_recorded_path("/home//./alice/.config") == "/home/<redacted>/.config"
+    assert redact_recorded_path("/home//alice/snap/home///bob/.config") == "/home/<redacted>/snap/home/<redacted>/.config"
+    assert redact_recorded_path("/home/<redacted>/.local/state") == "/home/<redacted>/.local/state"
+    assert !redact_recorded_path("/home//alice/foo").contains("alice")
+    assert !redact_recorded_path("/home///alice/.config").contains("alice")
+
+    // Verify end-to-end Record -> Replay matches across repeated-slash /home/ paths
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/alice/.config")?
+        write_text_mem("/home/alice/.config/test.conf", "ok\n")?
+
+        let bundle = provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Record } {
+            let _ = prana.sysfs.SysfsRead.read_text("/home//alice/.config/test.conf")?
+            prana.sysfs.SysfsRead.Record.bundle("83DN")
+        }
+        assert bundle.events.len() == 1u64
+        assert bundle.events[0].path == "/home/<redacted>/.config/test.conf"
+        assert !bundle.events[0].path.contains("alice")
+
+        provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+            prana.sysfs.SysfsRead.Replay.load(bundle)
+            assert prana.sysfs.SysfsRead.read_text("/home/bob/.config/test.conf")? == "ok\n"
+            assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
+        }
+    }
+}
+
+test "load_trace_file follows valid symlinks to regular traces while rejecting directories, loops, and oversized targets" {
+    let sample = TraceBundle {
+        version: TRACE_VERSION,
+        model: "LENOVO 83DN",
+        events: [
+            TraceEvent {
+                op: "read_text",
+                path: "/sys/class/dmi/id/product_name",
+                outcome: TraceOutcome.Text { value: "83DN\n" },
+            },
+        ],
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/traces/real")?
+        let _ = save_trace_file("/traces/real/capture.prnt.zst", sample)?
+
+        // Absolute and relative symlinks to a valid regular trace file succeed
+        std.sys.Fs.symlink("/traces/real/capture.prnt.zst", "/traces/abs_link.prnt.zst")?
+        std.sys.Fs.symlink("real/capture.prnt.zst", "/traces/rel_link.prnt.zst")?
+        assert load_trace_file("/traces/abs_link.prnt.zst")? == sample
+        assert load_trace_file("/traces/rel_link.prnt.zst")? == sample
+
+        // Symlink to a directory is rejected as non-regular
+        std.sys.Fs.symlink("/traces/real", "/traces/dir_link")?
+        let e_dir_link = try { let _ = load_trace_file("/traces/dir_link")?; FlightError.Truncated } catch { e => e }
+        assert e_dir_link == FlightError.Io { path: "/traces/dir_link", detail: "trace input must be a regular file" }
+
+        // Symlink to an oversized regular file (> MAX_COMPRESSED_TRACE_BYTES) reports TooLarge (not non-regular!)
+        let oversized = std.Vec.zeroed_u8(MAX_COMPRESSED_TRACE_BYTES + 1u64)
+        std.sys.Fs.write("/traces/real/big.prnt.zst", oversized)?
+        std.sys.Fs.symlink("/traces/real/big.prnt.zst", "/traces/big_link.prnt.zst")?
+        let e_big_link = try { let _ = load_trace_file("/traces/big_link.prnt.zst")?; FlightError.Truncated } catch { e => e }
+        assert e_big_link == FlightError.TooLarge {
+            size: MAX_COMPRESSED_TRACE_BYTES + 1u64,
+            max: MAX_COMPRESSED_TRACE_BYTES,
+        }
+
+        // Broken symlink fails with Io
+        std.sys.Fs.symlink("/traces/real/missing.prnt.zst", "/traces/broken.prnt.zst")?
+        let e_broken = try { let _ = load_trace_file("/traces/broken.prnt.zst")?; FlightError.Truncated } catch { e => e }
+        assert e_broken is FlightError.Io { .. }
+
+        // Symlink loop fails with Io (not TooLarge)
+        std.sys.Fs.symlink("/traces/loop_b", "/traces/loop_a")?
+        std.sys.Fs.symlink("/traces/loop_a", "/traces/loop_b")?
+        let e_loop = try { let _ = load_trace_file("/traces/loop_a")?; FlightError.Truncated } catch { e => e }
+        assert e_loop is FlightError.Io { .. }
+    }
+}
+
+test "SysfsRead.Replay remaining() ignores legacy v0.0.26 stat and open_* events" {
+    let legacy_bundle = TraceBundle {
+        version: TRACE_VERSION,
+        model: "LENOVO 83DN",
+        events: [
+            TraceEvent {
+                op: "stat",
+                path: "/m/sys/class/dmi/id/sys_vendor",
+                outcome: TraceOutcome.Stat { kind: 0u8, len: 7u64, mode: 420u16 },
+            },
+            TraceEvent {
+                op: "open_read",
+                path: "/m/sys/class/dmi/id/sys_vendor",
+                outcome: TraceOutcome.OpenOk,
+            },
+            TraceEvent {
+                op: "read_text",
+                path: "/m/sys/class/dmi/id/sys_vendor",
+                outcome: TraceOutcome.Text { value: "LENOVO\n" },
+            },
+            TraceEvent {
+                op: "open_nonblock",
+                path: "/m/sys/class/dmi/id/product_name",
+                outcome: TraceOutcome.OpenOk,
+            },
+            TraceEvent {
+                op: "exists",
+                path: "/m/sys/class/dmi/id/product_name",
+                outcome: TraceOutcome.Exists { value: true },
+            },
+            TraceEvent {
+                op: "stat",
+                path: "/m/sys/class/dmi/id/absent",
+                outcome: TraceOutcome.Err {
+                    error: TraceError.Missing { path: "/m/sys/class/dmi/id/absent" },
+                },
+            },
+        ],
+    }
+
+    // Roundtrip through PRNT v1 zstd framing to ensure legacy events remain wire-compatible
+    let encoded = encode_trace_zstd(legacy_bundle)?
+    let decoded = decode_trace_zstd(encoded.view_of())?
+    assert decoded == legacy_bundle
+    assert decoded.events.len() == 6u64
+
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+        prana.sysfs.SysfsRead.Replay.load(decoded)
+        // Only the 2 SysfsRead ops (`read_text`, `exists`) count toward remaining()!
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 2u64
+
+        assert prana.sysfs.read_trimmed_ro("/m/sys/class/dmi/id/sys_vendor")? == "LENOVO"
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 1u64
+        assert prana.sysfs.exists_ro("/m/sys/class/dmi/id/product_name")? == true
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
+
+        // Reset restores the exact SysfsRead-only remaining count and reaches 0 cleanly again
+        prana.sysfs.SysfsRead.Replay.reset()
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 2u64
+        assert prana.sysfs.read_trimmed_ro("/m/sys/class/dmi/id/sys_vendor")? == "LENOVO"
+        assert prana.sysfs.exists_ro("/m/sys/class/dmi/id/product_name")? == true
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
+    }
+}

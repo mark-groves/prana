@@ -65,11 +65,12 @@ pub enum CtlPreset {
 
 /// Arguments for `prana_ctl_set` (Tier-1 hardware control mutation with dry-run default and CAS).
 @derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
 pub struct CtlSetArgs {
     /// Hardware control knob to update (`preset` updates platform_profile and cpu_epp atomically).
     knob: CtlKnob,
-    /// Target value for the knob (e.g. `on`/`off`, `balanced`, `0`..`2`, or preset name).
-    value: str,
+    /// Target value for the knob (e.g. `on`/`off`, `balanced`, `0`..`2`, or preset name). Required for non-preset knobs.
+    value: Option<str> = Option.None,
     /// Optional typed preset selector when `knob` is `"preset"` (`quiet`, `balanced`, `performance`).
     preset: Option<CtlPreset> = Option.None,
     /// When true (default), validate and report intended changes without writing sysfs.
@@ -88,6 +89,7 @@ pub enum AudioMode {
 
 /// Arguments for `prana_audio_set` (Tier-1 Dolby speaker profile switch with dry-run default and CAS).
 @derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
 pub struct AudioSetArgs {
     /// Target speaker tuning profile (`music` or `dynamic`).
     mode: AudioMode,
@@ -125,6 +127,7 @@ pub struct McpToolAnnotations {
     readOnlyHint: bool,
     destructiveHint: bool,
     idempotentHint: bool,
+    openWorldHint: bool,
 }
 
 /// Request payload for statically capability-isolated read-only MCP tool dispatch.
@@ -298,11 +301,19 @@ fn is_tier2_target(knob: str) -> bool {
 
 fn build_tier2_plan(knob: str, value: str) -> ApprovalPlan {
     let cmd = match knob {
-        "fw_stage" => "sudo prana fw stage $value --apply",
+        "fw_stage" => if value.is_empty() {
+            "sudo prana fw stage <capsule.cap> --apply"
+        } else {
+            "sudo prana fw stage $value --apply"
+        },
         "fw_unstage" => "sudo prana fw unstage --apply",
         "udev_rules" => "prana ctl udev-rules | sudo tee /etc/udev/rules.d/90-prana-yoga-83dn.rules",
         "auto_power_rules" => "prana ctl auto-power-rules | sudo tee /etc/udev/rules.d/91-prana-auto-power.rules",
-        other => "human review required before mutating Tier-2 target '$other' (value='$value')",
+        other => if value.is_empty() {
+            "human review required before mutating Tier-2 target '$other'"
+        } else {
+            "human review required before mutating Tier-2 target '$other' (value='$value')"
+        },
     }
     ApprovalPlan {
         tier: 2u8,
@@ -324,6 +335,7 @@ fn ro_annotations() -> McpToolAnnotations {
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
+        openWorldHint: false,
     }
 }
 
@@ -332,6 +344,7 @@ fn tier1_write_annotations() -> McpToolAnnotations {
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: true,
+        openWorldHint: false,
     }
 }
 
@@ -524,6 +537,32 @@ fn audio_mode_name(m: AudioMode) -> str {
     }
 }
 
+fn find_unknown_field(obj: std.json.Cursor, allowed: [str]) -> Result<Option<str>, str> {
+    let cur = obj
+    try {
+        while true {
+            let f = match cur.next_field()? {
+                .Some(field) => field,
+                .None => break,
+            }
+            let ok = for name in allowed {
+                if f.key_eq(name) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !ok {
+                let bad_key = f.key_str()?
+                return Result.Ok(Option.Some(bad_key))
+            }
+        }
+        Result.Ok(Option.None)
+    } catch {
+        std.json.Bad { .. } => Result.Err("malformed JSON object in tool arguments"),
+    }
+}
+
 fn cursor_has_field(obj: std.json.Cursor, key: str) -> bool {
     try {
         obj.get_field(key)?.is_some()
@@ -571,6 +610,12 @@ fn dispatch_ctl_set_cap(
     args: std.json.Cursor,
     cfg: McpConfig,
 ) -> Result<str, str> needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe } {
+    match find_unknown_field(args, ["knob", "value", "preset", "dry_run", "expect_previous", "tier", "force"]) {
+        .Ok(.Some(bad_key)) => return Result.Err("unknown parameter '$bad_key' for prana_ctl_set"),
+        .Err(msg) => return Result.Err(msg),
+        .Ok(.None) => {}
+    }
+
     let knob_raw = match cursor_opt_str_strict(args, "knob") {
         .Ok(.Some(k)) => k.trim(),
         .Ok(.None) => return Result.Err("missing required string parameter 'knob'"),
@@ -582,8 +627,66 @@ fn dispatch_ctl_set_cap(
     }
     let value_opt = match cursor_opt_str_strict(args, "value") {
         .Ok(v) => v,
-        .Err(_) => return Result.Err("missing required string parameter 'value'"),
+        .Err(msg) => return Result.Err(msg),
     }
+    let tier_arg = match cursor_opt_u64_strict(args, "tier") {
+        .Ok(v) => v,
+        .Err(msg) => return Result.Err(msg),
+    }
+
+    let dry_run = match cursor_opt_bool_strict(args, "dry_run") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(msg) => return Result.Err(msg.clone()),
+    }
+    let force_req = match cursor_opt_bool_strict(args, "force") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(msg) => return Result.Err(msg.clone()),
+    }
+
+    // Check Tier-2 targets BEFORE requiring `value` so requesting a Tier-2 target without
+    // `value` (e.g. `fw_unstage`, `udev_rules`, `bios`) still returns a structured `ApprovalPlan`.
+    if is_tier2_target(knob_raw) || tier_arg == Option.Some(2u64) {
+        let target_val = match value_opt {
+            .Some(v) => v.trim(),
+            .None => match preset_opt {
+                .Some(p) => preset_wire_name(p),
+                .None => "",
+            },
+        }
+        let plan = build_tier2_plan(knob_raw, target_val)
+        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
+    }
+    if tier_arg is .Some(other_tier) {
+        return Result.Err("unknown parameter 'tier' ($other_tier): only tier=2 is accepted for Tier-2 approval plans")
+    }
+    if force_req {
+        let target_val = match value_opt {
+            .Some(v) => v.trim(),
+            .None => match preset_opt {
+                .Some(p) => preset_wire_name(p),
+                .None => "",
+            },
+        }
+        let target_str = if target_val.is_empty() { knob_raw.clone() } else { "$knob_raw=$target_val" }
+        let cmd_str = if target_val.is_empty() {
+            "prana ctl $knob_raw <value> --force"
+        } else {
+            "prana ctl $knob_raw $target_val --force"
+        }
+        let plan = ApprovalPlan {
+            tier: 2u8,
+            action: "ctl_force_override",
+            target: target_str,
+            command: cmd_str,
+            requires_human_approval: true,
+            executed: false,
+            reason: "--force DMI overrides are Tier-2 human-gated and never execute autonomously over MCP",
+        }
+        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
+    }
+
     let value = match value_opt {
         .Some(v) => {
             let trimmed = v.trim()
@@ -611,38 +714,6 @@ fn dispatch_ctl_set_cap(
                 return Result.Err("missing required string parameter 'value'")
             }
         }
-    }
-
-    let tier_arg = match cursor_opt_u64_strict(args, "tier") {
-        .Ok(v) => v,
-        .Err(msg) => return Result.Err(msg),
-    }
-    if is_tier2_target(knob_raw) || tier_arg == Option.Some(2u64) {
-        let plan = build_tier2_plan(knob_raw, value)
-        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
-    }
-
-    let dry_run = match cursor_opt_bool_strict(args, "dry_run") {
-        .Ok(.Some(b)) => b,
-        .Ok(.None) => true,
-        .Err(msg) => return Result.Err(msg.clone()),
-    }
-    let force_req = match cursor_opt_bool_strict(args, "force") {
-        .Ok(.Some(b)) => b,
-        .Ok(.None) => false,
-        .Err(msg) => return Result.Err(msg.clone()),
-    }
-    if force_req {
-        let plan = ApprovalPlan {
-            tier: 2u8,
-            action: "ctl_force_override",
-            target: "$knob_raw=$value",
-            command: "prana ctl $knob_raw $value --force",
-            requires_human_approval: true,
-            executed: false,
-            reason: "--force DMI overrides are Tier-2 human-gated and never execute autonomously over MCP",
-        }
-        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
     }
     let force = false
     let expect_previous = match cursor_opt_str_strict(args, "expect_previous") {
@@ -782,6 +853,11 @@ fn dispatch_audio_set(
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if cursor_has_field(args, "assets_dir") || cursor_has_field(args, "config_dir") {
         return Result.Err("client-supplied assets_dir/config_dir overrides are refused for security")
+    }
+    match find_unknown_field(args, ["mode", "dry_run", "no_restart", "expect_previous"]) {
+        .Ok(.Some(bad_key)) => return Result.Err("unknown parameter '$bad_key' for prana_audio_set"),
+        .Err(msg) => return Result.Err(msg),
+        .Ok(.None) => {}
     }
     let mode_raw = match cursor_opt_str_strict(args, "mode") {
         .Ok(.Some(m)) => m.trim(),
@@ -1141,6 +1217,19 @@ pub fn handle_jsonrpc_line(
                         "client-supplied assets_dir/config_dir overrides are refused for security",
                     ))
                 }
+                match find_unknown_field(args, []) {
+                    .Ok(.Some(bad_key)) => {
+                        return Option.Some(build_jsonrpc_err(
+                            id_raw,
+                            ERR_INVALID_PARAMS,
+                            "unknown parameter '$bad_key' for read-only tool '$name'",
+                        ))
+                    }
+                    .Err(msg) => {
+                        return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                    }
+                    .Ok(.None) => {}
+                }
                 let assets_dir = resolve_assets_dir(cfg)
                 let config_dir = resolve_config_dir(cfg)
                 let home_dir = resolve_home_dir(cfg)
@@ -1226,7 +1315,6 @@ fn emit_response(
     } catch {
         std.sys.IoError { path, .. } => {
             std.Log.warn("prana mcp: stdout write failed", [std.log.Field.Str("path", path)])
-            std.sys.Stdio.eprintln("prana mcp: stdout write failed on $path")
             Result.Err(1u8)
         }
     }
@@ -1263,7 +1351,6 @@ fn run_mcp_logged(
             }
             std.sys.IoError { path, .. } => {
                 std.Log.warn("prana mcp: stdin read failed", [std.log.Field.Str("path", path)])
-                std.sys.Stdio.eprintln("prana mcp: stdin read failed on $path")
                 return 1u8
             }
         }
@@ -1288,7 +1375,6 @@ fn run_mcp_logged(
                 return 0u8
             }
             std.Log.warn("prana mcp: stdout finish failed", [std.log.Field.Str("path", path)])
-            std.sys.Stdio.eprintln("prana mcp: stdout write failed on $path")
             return 1u8
         }
     }
@@ -1296,11 +1382,86 @@ fn run_mcp_logged(
     0u8
 }
 
+/// Private `std.Log` sink for the stdio MCP server: writes only `Warn` and `Error`
+/// events to `stderr`, keeping `stdout` strictly reserved for JSON-RPC 2.0 frames.
+layer StderrWarnLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        match level {
+            .Warn | .Error => true,
+            _ => false,
+        }
+    }
+
+    fn emit(
+        level: std.log.Level,
+        target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let tag = match level {
+            .Warn => "WARN",
+            .Error => "ERROR",
+            _ => return,
+        }
+        let line = std.bytes.Bytes.with_capacity(64u64 + msg.len())
+        line.push_str("[$tag]")
+        if !target.is_empty() {
+            line.push_str(" ")
+            line.push_str(target)
+            line.push_str(":")
+        }
+        line.push_str(" ")
+        line.push_str(msg)
+        for f in fields {
+            line.push_str(" ")
+            match f {
+                .Str(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=")
+                    line.push_str(v)
+                }
+                .Int(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+                .Uint(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+                .Float(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+                .Bool(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+            }
+        }
+        std.sys.Stdio.eprintln(line.into_str_lossy())
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        Option.None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
 /// Runs the pure-`std` stdio JSON-RPC 2.0 MCP server loop until clean EOF or broken pipe.
 pub fn run_mcp(
     cfg: McpConfig,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
-    provide { std.Log.Null } {
+    provide { StderrWarnLog } {
         run_mcp_logged(cfg)
     }
 }

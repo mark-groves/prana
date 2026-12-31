@@ -429,7 +429,7 @@ layer DenyReadPathFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-test "SysfsWrite.Journal handles write-only attributes with previous=None gracefully" {
+test "SysfsWrite.Journal.rollback fails on previous=None while restoring earlier entries" {
     provide {
         std.sys.MemFs,
         DenyReadPathFs("/sys/ec/write_only"),
@@ -449,11 +449,80 @@ test "SysfsWrite.Journal handles write-only attributes with previous=None gracef
         assert entries[0].previous == .Some("0")
         assert entries[1].previous == .None
 
-        // Rollback restores readable entry and skips write-only entry cleanly.
-        let restored = SysfsWrite.Journal.rollback()?
-        assert restored == 1u64
+        // Rollback restores readable entry, drains journal, and surfaces an error for write_only.
+        let err = try {
+            let _ = SysfsWrite.Journal.rollback()?
+            SysfsError.Missing { path: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert err is SysfsError.Io { .. }
+        let desc = err.describe()
+        assert desc.contains("/sys/ec/write_only")
+        assert desc.contains("no previous value")
         assert SysfsWrite.Journal.entries().is_empty()
         assert read_trimmed_ro("/sys/ec/normal")? == "0"
+    }
+}
+
+layer FailWriteAfterCountFs(target: str, fail_on_call: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target && how == std.sys.OpenHow.WriteOnly {
+            let n = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| {
+                c += 1u64
+                c
+            })
+            if n >= fail_on_call {
+                fail std.sys.io(std.sys.IoKind.Denied, path)
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "SysfsWrite.Journal.rollback aggregates multiple rollback errors across all failed entries" {
+    provide {
+        std.sys.MemFs,
+        DenyReadPathFs("/sys/ec/write_only"),
+        FailWriteAfterCountFs("/sys/ec/c", 2u64),
+        SysfsRead.FromFs,
+        SysfsWrite.FromFs,
+        SysfsWrite.Journal,
+    } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/a", "0")?
+        write_mem("/sys/ec/b", "0")?
+        write_mem("/sys/ec/write_only", "0")?
+        write_mem("/sys/ec/c", "0")?
+
+        write_sysfs_cap("/sys/ec/a", "1")?
+        write_sysfs_cap("/sys/ec/b", "1")?
+        write_sysfs_cap("/sys/ec/write_only", "1")?
+        write_sysfs_cap("/sys/ec/c", "1")?
+
+        // Remove /sys/ec/b so its rollback fails Missing, /sys/ec/write_only has previous=None,
+        // and /sys/ec/c fails NeedsRoot on its 2nd WriteOnly open (during rollback).
+        std.sys.Fs.remove("/sys/ec/b")?
+
+        let err = try {
+            let _ = SysfsWrite.Journal.rollback()?
+            SysfsError.Missing { path: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert err is SysfsError.Io { .. }
+        let desc = err.describe()
+        assert desc.contains("3 rollback errors")
+        assert desc.contains("/sys/ec/c")
+        assert desc.contains("/sys/ec/write_only")
+        assert desc.contains("no previous value")
+        assert desc.contains("/sys/ec/b")
+        // Earliest entry /sys/ec/a was STILL restored and the journal was drained.
+        assert read_trimmed_ro("/sys/ec/a")? == "0"
+        assert SysfsWrite.Journal.entries().is_empty()
     }
 }
 

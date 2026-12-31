@@ -1520,3 +1520,243 @@ test "apply_with_permit surfaces critical error when Step 4 OsIndications disarm
         assert !std.sys.Fs.exists(cap_path)?
     }
 }
+
+layer StuckArmedOsIndFs(target: str): std.sys.Fs needs { std.sys.Fs } {
+    // 0 = before Step 4 write, 1 = Step 4 write done (corrupt readback once),
+    // 2 = rollback write silently ignored while reads still show armed bit 0x04.
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target && (how == std.sys.OpenHow.WriteOnly || how == std.sys.OpenHow.CreateNew) {
+            let phase = std.sync.Shared.with_mutex<u64, u64>(state, |mut s: u64| {
+                let cur = s
+                if s == 0u64 {
+                    s = 1u64
+                }
+                cur
+            })
+            if phase >= 2u64 {
+                // Redirect rollback write to a sink so write_efivar_12 succeeds while the
+                // real OsIndications file keeps bit 0x04 armed for read-back verification.
+                let _ = try {
+                    std.sys.Fs.make_dir_all("/tmp")?
+                    std.sys.Fs.write("/tmp/stuck_osind_sink", std.bytes.of_str(""))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                return std.sys.Fs.open("/tmp/stuck_osind_sink", std.sys.OpenHow.WriteOnly)?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == target {
+            // Silently ignore unlink to verify rollback checks post-remove readback.
+            return
+        }
+        std.sys.Fs.remove(path)?
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == target {
+            let tripped = std.sync.Shared.with_mutex<u64, bool>(state, |mut s: u64| {
+                if s == 1u64 {
+                    s = 2u64
+                    true
+                } else {
+                    false
+                }
+            })
+            if tripped {
+                return encode_efivar_12(0x00000003u32, 0x05u64)
+            }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "disarm_efivar_rollback read-back mismatch surfaces CRITICAL for existing and newly created efivars" {
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_path = "/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"
+
+    // Case 1: existing OsIndications (0x01) -> Step 4 arms 0x05, readback fails, rollback write
+    // succeeds without error yet read-back still sees 0x05 -> CRITICAL error surfaced.
+    provide {
+        std.sys.MemFs,
+        StuckArmedOsIndFs(ind_path),
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let err = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            StageError.Io { detail: "unexpected success" }
+        } catch {
+            e => e,
+        }
+        assert err is StageError.InvalidState { .. }
+        let msg = err.describe()
+        assert msg.contains("CRITICAL")
+        assert msg.contains("rollback read-back mismatch")
+        assert !std.sys.Fs.exists(cap_path)?
+    }
+
+    // Case 2: newly created OsIndications (absent initially) -> remove & fallback write are
+    // ignored, read-back still shows bit 0x04 armed -> CRITICAL error surfaced.
+    provide {
+        std.sys.MemFs,
+        StuckArmedOsIndFs(ind_path),
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .None, "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let err = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            StageError.Io { detail: "unexpected success" }
+        } catch {
+            e => e,
+        }
+        assert err is StageError.InvalidState { .. }
+        let msg = err.describe()
+        assert msg.contains("CRITICAL")
+        assert msg.contains("still has bit 0x04 armed")
+        assert !std.sys.Fs.exists(cap_path)?
+    }
+}
+
+test "disarm_efivar_rollback preserves pre-existing OsIndications bit 0x04 from another tool" {
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_path = "/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"
+    provide {
+        std.sys.MemFs,
+        CorruptedOsIndReadbackFs(ind_path),
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        // Bit 0x04 (plus 0x01) was ALREADY armed before prana ran (e.g., by fwupd).
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x05u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let failed = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            false
+        } catch {
+            StageError.VerifyFailed { .. } => true,
+            other => fail other,
+        }
+        assert failed
+        assert !std.sys.Fs.exists(cap_path)?
+        let final_raw = std.sys.Fs.read(ind_path)?
+        let (final_attr, final_val) = parse_os_indications_raw(ind_path, final_raw.view_of())?
+        assert final_attr == DEFAULT_EFI_VAR_ATTR
+        assert final_val == 0x05u64
+        assert (final_val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64
+    }
+}
+
+layer FailCreateNewWriteAllFs(target: str): std.sys.Fs needs { std.sys.Fs } {
+    let fail_next: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path == target && how == std.sys.OpenHow.CreateNew {
+            std.sync.Shared.with_mutex<bool, ()>(fail_next, |mut armed: bool| {
+                armed = true
+            })
+        }
+        fd
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let should_fail = std.sync.Shared.with_mutex<bool, bool>(fail_next, |mut armed: bool| {
+            if armed {
+                armed = false
+                true
+            } else {
+                false
+            }
+        })
+        if should_fail {
+            fail std.sys.io(std.sys.IoKind.Other { code: 5 }, target)
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "write_efivar_12 unlinks newly created 0-byte efivar on write_all failure so stage and unstage stay unwedged" {
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_path = "/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"
+    provide {
+        std.sys.MemFs,
+        FailCreateNewWriteAllFs(ind_path),
+        MockStageTransport,
+        MockExtractor,
+        MockEspHost(906313728u64, false, true),
+    } {
+        // OsIndications does NOT exist yet so write_efivar_12 opens with CreateNew.
+        seed_stage_sysroot("/sys", "1", "80", .None, "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let failed = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            false
+        } catch {
+            StageError.Io { .. } => true,
+            other => fail other,
+        }
+        assert failed
+        // Both the staged capsule and the newly created 0-byte OsIndications file must be gone.
+        assert !std.sys.Fs.exists(cap_path)?
+        assert !std.sys.Fs.exists(ind_path)?
+
+        // Subsequent dry-run stage and unstage must not be wedged by a 0-byte OsIndications file.
+        let dry = stage_firmware(StageRequest {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: false,
+        })?
+        assert dry.verdict == "dry_run_ready"
+        let unst = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: false })?
+        assert unst.verdict == "nothing_staged"
+    }
+}

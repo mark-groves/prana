@@ -163,6 +163,7 @@ test "handle_jsonrpc_line serves initialize negotiation, notifications/initializ
             assert ann.field("readOnlyHint")?.as_bool()? == true
             assert ann.field("destructiveHint")?.as_bool()? == false
             assert ann.field("idempotentHint")?.as_bool()? == true
+            assert ann.field("openWorldHint")?.as_bool()? == false
             let sc = tool.field("inputSchema")?
             assert sc.field("type")?.as_str()? == "object"
             assert sc.field("additionalProperties")?.as_bool()? == false
@@ -194,7 +195,20 @@ test "handle_jsonrpc_line serves initialize negotiation, notifications/initializ
         assert ctl_ann.field("readOnlyHint")?.as_bool()? == false
         assert ctl_ann.field("destructiveHint")?.as_bool()? == false
         assert ctl_ann.field("idempotentHint")?.as_bool()? == true
-        let ctl_schema_str = std.text.from_utf8_lossy(ctl_tool.field("inputSchema")?.raw()?)
+        assert ctl_ann.field("openWorldHint")?.as_bool()? == false
+        let ctl_schema = ctl_tool.field("inputSchema")?
+        assert ctl_schema.field("additionalProperties")?.as_bool()? == false
+        let ctl_req = ctl_schema.field("required")?
+        let ctl_req_keys: Vec<str> = []
+        while true {
+            match ctl_req.next_elem()? {
+                .Some(el) => ctl_req_keys.push(el.as_str()?),
+                .None => break,
+            }
+        }
+        assert ctl_req_keys.len() == 1u64
+        assert ctl_req_keys[0] == "knob"
+        let ctl_schema_str = std.text.from_utf8_lossy(ctl_schema.raw()?)
         assert ctl_schema_str.contains("\"conservation_mode\"")
         assert ctl_schema_str.contains("\"preset\"")
         assert ctl_schema_str.contains("\"quiet\"")
@@ -209,7 +223,10 @@ test "handle_jsonrpc_line serves initialize negotiation, notifications/initializ
         assert audio_ann.field("readOnlyHint")?.as_bool()? == false
         assert audio_ann.field("destructiveHint")?.as_bool()? == false
         assert audio_ann.field("idempotentHint")?.as_bool()? == true
-        let audio_schema_str = std.text.from_utf8_lossy(audio_tool.field("inputSchema")?.raw()?)
+        assert audio_ann.field("openWorldHint")?.as_bool()? == false
+        let audio_schema = audio_tool.field("inputSchema")?
+        assert audio_schema.field("additionalProperties")?.as_bool()? == false
+        let audio_schema_str = std.text.from_utf8_lossy(audio_schema.raw()?)
         assert audio_schema_str.contains("\"music\"")
         assert audio_schema_str.contains("\"dynamic\"")
         assert audio_schema_str.contains("\"default\":true")
@@ -904,5 +921,282 @@ test "MCP prana_omarchy hydrates dynamically resolved TAS2781 PCI controller" {
         assert om_resp.contains("\"isError\":false")
         assert om_resp.contains("\\\"pci_bdf\\\":\\\"0000:00:19.1\\\"")
         assert om_resp.contains("\\\"control\\\":\\\"on\\\"")
+    }
+}
+
+test "MCP rejects unknown fields on write and RO tools at runtime and via derived Json deny_unknown_fields" {
+    // Derived @std.Json(deny_unknown_fields: true) checks on typed schema structs
+    let empty_bad = try {
+        let _ = std.json.decode<EmptyToolArgs>("{\"unexpected\":1}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert empty_bad
+
+    let ctl_bad = try {
+        let _ = std.json.decode<CtlSetArgs>("{\"knob\":\"conservation_mode\",\"value\":\"on\",\"expectPrevious\":\"0\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert ctl_bad
+
+    let audio_bad = try {
+        let _ = std.json.decode<AudioSetArgs>("{\"mode\":\"music\",\"dryRun\":false}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert audio_bad
+
+    // CtlSetArgs allows knob="preset" + preset="balanced" without `value`
+    let preset_decoded = std.json.decode<CtlSetArgs>("{\"knob\":\"preset\",\"preset\":\"balanced\"}")?
+    assert preset_decoded.knob == CtlKnob.Preset
+    assert preset_decoded.value == Option.None
+    assert preset_decoded.preset == Option.Some(CtlPreset.Balanced)
+    assert preset_decoded.dry_run == true
+
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        populate_mcp_sysfs("/m")?
+        let ro_cfg = McpConfig { sysroot: "/m", allow_write: false, assets_dir: "/m/assets", config_dir: "/m/cfg" }
+        let rw_cfg = McpConfig { sysroot: "/m", allow_write: true, assets_dir: "/m/assets", config_dir: "/m/cfg" }
+
+        // Unknown field on prana_ctl_set (`expectPrevious`, `dryRun`) fails fast and does NOT mutate sysfs!
+        let typo_cas = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"conservation_mode\",\"value\":\"on\",\"dry_run\":false,\"expectPrevious\":\"1\"}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert typo_cas.contains("\"isError\":true")
+        assert typo_cas.contains("unknown parameter")
+        assert typo_cas.contains("expectPrevious")
+        assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+
+        let typo_dry = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"conservation_mode\",\"value\":\"on\",\"dryRun\":false}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert typo_dry.contains("\"isError\":true")
+        assert typo_dry.contains("unknown parameter")
+        assert typo_dry.contains("dryRun")
+        assert prana.sysfs.read_trimmed("/m/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+
+        // Unsupported non-2 `tier` value is rejected fast instead of silently ignored
+        let bad_tier = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"conservation_mode\",\"value\":\"on\",\"tier\":1}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert bad_tier.contains("\"isError\":true")
+        assert bad_tier.contains("tier")
+
+        // Unknown field on prana_audio_set (`expectPrevious`, `dryRun`) fails fast!
+        let audio_typo = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_audio_set\",\"arguments\":{\"mode\":\"music\",\"expectPrevious\":\"dynamic\"}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert audio_typo.contains("\"isError\":true")
+        assert audio_typo.contains("unknown parameter")
+        assert audio_typo.contains("expectPrevious")
+
+        let audio_dry_typo = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_audio_set\",\"arguments\":{\"mode\":\"music\",\"dryRun\":false}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert audio_dry_typo.contains("\"isError\":true")
+        assert audio_dry_typo.contains("unknown parameter")
+        assert audio_dry_typo.contains("dryRun")
+
+        // Unknown fields on RO tools return JSON-RPC -32602 (aligning with EmptyToolArgs additionalProperties:false)
+        let ro_unknown = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_status\",\"arguments\":{\"unexpected\":true}}}",
+            ro_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert ro_unknown.contains("\"id\":65")
+        assert ro_unknown.contains("-32602")
+        assert ro_unknown.contains("unknown parameter")
+        assert ro_unknown.contains("unexpected")
+
+        let ro_sysroot = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_doctor\",\"arguments\":{\"sysroot\":\"/etc\"}}}",
+            ro_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert ro_sysroot.contains("-32602")
+        assert ro_sysroot.contains("sysroot")
+
+        // Security refusal for RO assets_dir still triggers cleanly
+        let ro_assets = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":67,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_audio_status\",\"arguments\":{\"assets_dir\":\"/tmp/evil\"}}}",
+            ro_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert ro_assets.contains("-32602")
+        assert ro_assets.contains("refused")
+
+        // Omitted `arguments` on RO tools still succeeds cleanly
+        let ro_omitted = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":68,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_status\"}}",
+            ro_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert ro_omitted.contains("\"isError\":false")
+        assert ro_omitted.contains("83DN")
+    }
+}
+
+test "MCP handles preset without value, requires value for non-preset knobs, and checks Tier-2 targets before requiring value" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        populate_mcp_sysfs("/m")?
+        let rw_cfg = McpConfig { sysroot: "/m", allow_write: true }
+
+        // knob="preset" + preset="balanced" WITHOUT `value` succeeds (dry_run default=true)
+        let preset_no_val = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"preset\",\"preset\":\"balanced\"}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert preset_no_val.contains("\"isError\":false")
+        assert preset_no_val.contains("\\\"preset\\\":\\\"balanced\\\"")
+        assert preset_no_val.contains("\\\"dry_run\\\":true")
+
+        // Non-preset Tier-1 knob without `value` still fails cleanly
+        let missing_val = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"conservation_mode\"}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert missing_val.contains("\"isError\":true")
+        assert missing_val.contains("missing required string parameter 'value'")
+
+        // Tier-2 targets WITHOUT `value` return a structured ApprovalPlan instead of failing on missing `value`!
+        let unstage_plan = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"fw_unstage\"}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert unstage_plan.contains("\"isError\":false")
+        assert unstage_plan.contains("\\\"tier\\\":2")
+        assert unstage_plan.contains("\\\"action\\\":\\\"fw_unstage\\\"")
+        assert unstage_plan.contains("\\\"requires_human_approval\\\":true")
+        assert unstage_plan.contains("\\\"executed\\\":false")
+
+        let udev_plan = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"udev_rules\"}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert udev_plan.contains("\"isError\":false")
+        assert udev_plan.contains("\\\"tier\\\":2")
+        assert udev_plan.contains("\\\"action\\\":\\\"udev_rules\\\"")
+        assert udev_plan.contains("\\\"executed\\\":false")
+
+        let stage_no_val = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"fw_stage\"}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert stage_no_val.contains("\"isError\":false")
+        assert stage_no_val.contains("\\\"tier\\\":2")
+        assert stage_no_val.contains("\\\"action\\\":\\\"fw_stage\\\"")
+        assert stage_no_val.contains("\\\"executed\\\":false")
+
+        let tier2_explicit = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":75,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"conservation_mode\",\"tier\":2}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert tier2_explicit.contains("\"isError\":false")
+        assert tier2_explicit.contains("\\\"tier\\\":2")
+        assert tier2_explicit.contains("\\\"executed\\\":false")
+
+        let force_no_val = match handle_jsonrpc_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":76,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_set\",\"arguments\":{\"knob\":\"conservation_mode\",\"force\":true}}}",
+            rw_cfg,
+        ) {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert force_no_val.contains("\"isError\":false")
+        assert force_no_val.contains("\\\"tier\\\":2")
+        assert force_no_val.contains("\\\"action\\\":\\\"ctl_force_override\\\"")
+        assert force_no_val.contains("\\\"executed\\\":false")
+    }
+}
+
+test "StderrWarnLog writes only Warn/Error to stderr and never pollutes stdout JSON-RPC" {
+    // Direct StderrWarnLog level-filtering check under Stdio.Capture
+    provide { std.sys.Stdio.Capture, StderrWarnLog } {
+        std.Log.trace("hidden trace", [])
+        std.Log.debug("hidden debug", [])
+        std.Log.info("hidden info", [std.log.Field.Str("k", "v")])
+        std.Log.warn("visible warning", [std.log.Field.Uint("max_bytes", 42u64)])
+        std.Log.error("visible error", [std.log.Field.Str("path", "/dev/null")])
+
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("hidden trace")
+        assert !err.contains("hidden debug")
+        assert !err.contains("hidden info")
+        assert err.contains("[WARN] visible warning max_bytes=42")
+        assert err.contains("[ERROR] visible error path=/dev/null")
+    }
+
+    // End-to-end run_mcp check: invalid UTF-8 logs warning to stderr while stdout stays clean JSON-RPC
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        populate_mcp_sysfs("/m")?
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(255u8)
+        buf.push_byte(254u8)
+        buf.push_byte(10u8)
+        buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"ping\"}\n")
+        std.sys.Stdio.Capture.feed(buf.view_of())
+
+        let rc = run_mcp(McpConfig { sysroot: "/m", allow_write: false })
+        assert rc == 0u8
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("[WARN]")
+        assert out.contains("-32700")
+        assert out.contains("{\"jsonrpc\":\"2.0\",\"id\":88,\"result\":{}}")
+
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("[WARN]")
+        assert err.contains("invalid UTF-8")
     }
 }

@@ -1322,3 +1322,180 @@ test "public *_cap ctl entrypoints run with injected SysfsRead/SysfsWrite/Access
         }
     }
 }
+
+test "sparse and offline cpu0/cpu1 filter offline CPUs and resolve epp_choices from online CPU" {
+    provide { std.sys.MemFs } {
+        populate_dmi("/s", "LENOVO", "83DN")?
+        let acpi_dir = join_root("/s", "sys/firmware/acpi")
+        std.sys.Fs.make_dir_all(acpi_dir)?
+        write_mem("$acpi_dir/platform_profile", "balanced\n")?
+        write_mem("$acpi_dir/platform_profile_choices", "low-power balanced performance\n")?
+        std.sys.Fs.make_dir_all("/s/sys/class/power_supply/BAT0")?
+        write_mem("/s/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_mem("/s/sys/class/power_supply/BAT0/power_now", "10000000\n")?
+        std.sys.Fs.make_dir_all("/s/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/s/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        let cpu_dir = join_root("/s", cpu_dir_rel())
+        // cpu0 is offline and lacks energy_performance_available_preferences!
+        std.sys.Fs.make_dir_all("$cpu_dir/cpu0/cpufreq")?
+        write_mem("$cpu_dir/cpu0/online", "0\n")?
+        write_mem("$cpu_dir/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        // cpu1 is online and provides energy_performance_available_preferences.
+        std.sys.Fs.make_dir_all("$cpu_dir/cpu1/cpufreq")?
+        write_mem("$cpu_dir/cpu1/online", "1\n")?
+        write_mem("$cpu_dir/cpu1/cpufreq/energy_performance_preference", "balance_performance\n")?
+        write_mem(
+            "$cpu_dir/cpu1/cpufreq/energy_performance_available_preferences",
+            "default performance balance_performance balance_power power\n",
+        )?
+        // cpu2 is offline.
+        std.sys.Fs.make_dir_all("$cpu_dir/cpu2/cpufreq")?
+        write_mem("$cpu_dir/cpu2/online", "0\n")?
+        write_mem("$cpu_dir/cpu2/cpufreq/energy_performance_preference", "performance\n")?
+        // cpu3 is online.
+        std.sys.Fs.make_dir_all("$cpu_dir/cpu3/cpufreq")?
+        write_mem("$cpu_dir/cpu3/online", "1\n")?
+        write_mem("$cpu_dir/cpu3/cpufreq/energy_performance_preference", "balance_power\n")?
+
+        let st = probe_status_at("/s")
+        assert st.cpu_count == 2u64
+        assert st.epp_values.len() == 2u64
+        assert st.epp_values[0].cpu == 1u64
+        assert st.epp_values[1].cpu == 3u64
+        assert st.epp_choices == ["default", "performance", "balance_performance", "balance_power", "power"]
+
+        // Forbid writing to offline cpu0 and cpu2 — set_epp & apply_and_verify must never touch them.
+        provide {
+            SysfsWriteSemantics(),
+            FailWriteOnPath("$cpu_dir/cpu0/cpufreq/energy_performance_preference"),
+            FailWriteOnPath("$cpu_dir/cpu2/cpufreq/energy_performance_preference"),
+            InstantClock(),
+        } {
+            let applied = set_epp(StrCtlReq { root: "/s", value: "power", dry_run: false, force: false })?
+            assert applied.verified
+            assert applied.cpus_updated == 2u64
+            assert applied.target_paths == [
+                "$cpu_dir/cpu1/cpufreq/energy_performance_preference",
+                "$cpu_dir/cpu3/cpufreq/energy_performance_preference",
+            ]
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu1/cpufreq/energy_performance_preference")? == "power"
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu2/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu3/cpufreq/energy_performance_preference")? == "power"
+
+            let ok_v = apply_and_verify(
+                "/s",
+                "cpu_epp",
+                StrCtlReq { root: "/s", value: "balance_performance", dry_run: false, force: false },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert !ok_v.rolled_back
+            assert ok_v.action.cpus_updated == 2u64
+            assert ok_v.after.value == Option.Some("balance_performance")
+        }
+
+        // Trigger dGPU regression during apply_and_verify -> rolls back only online cpu1 & cpu3.
+        write_mem("$cpu_dir/cpu1/cpufreq/energy_performance_preference", "balance_performance\n")?
+        write_mem("$cpu_dir/cpu3/cpufreq/energy_performance_preference", "balance_power\n")?
+        provide {
+            SysfsWriteSemantics(),
+            FailWriteOnPath("$cpu_dir/cpu0/cpufreq/energy_performance_preference"),
+            FailWriteOnPath("$cpu_dir/cpu2/cpufreq/energy_performance_preference"),
+            MutateKnobOnSleep("/s/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n"),
+        } {
+            let rb = apply_and_verify(
+                "/s",
+                "cpu_epp",
+                StrCtlReq { root: "/s", value: "power", dry_run: false, force: false },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert rb.rolled_back
+            assert rb.rollback_succeeded
+            assert rb.rollback_error == Option.None
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu1/cpufreq/energy_performance_preference")? == "balance_performance"
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu2/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("$cpu_dir/cpu3/cpufreq/energy_performance_preference")? == "balance_power"
+        }
+    }
+}
+
+layer CorruptNthReadText(target: str, corrupt_on_call: u64, bogus: str): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == target {
+            let n = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| {
+                c += 1u64
+                c
+            })
+            if n == corrupt_on_call {
+                return bogus.clone()
+            }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "set_preset_checked rolls back platform_profile on verify mismatch and surfaces rollback failure details" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 3u64)?
+        let prof_path = "/m/sys/firmware/acpi/platform_profile"
+        write_mem(prof_path, "balanced\n")?
+
+        // Subcase 1: apply_profile_prepared writes "low-power" (journaling it), then read-back
+        // returns a mismatched value -> set_preset_checked MUST roll back platform_profile to "balanced"!
+        // Reads of prof_path: #1 prepare_profile, #2 SysfsWrite.Journal prior snapshot, #3 apply_profile_prepared read-back.
+        provide {
+            SysfsWriteSemantics(),
+            CorruptNthReadText(prof_path, 3u64, "wrong-profile\n"),
+        } {
+            let err = try {
+                let _ = set_preset_checked(StrCtlReq {
+                    root: "/m",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                })?
+                CtlWriteError.StateConflict { knob: "", expected: "", actual: "" }
+            } catch {
+                e => e,
+            }
+            assert err is CtlWriteError.Ctl(CtlError.VerifyMismatch { .. })
+            assert prana.sysfs.read_trimmed(prof_path)? == "balanced"
+        }
+
+        // Subcase 2: mid-flight failure on cpu2 triggers rollback AND rollback of platform_profile
+        // fails -> rollback error details MUST be propagated (never silently swallowed)!
+        // WriteOnly opens on prof_path: #1 check_writable_upfront, #2 forward write, #3 rollback write.
+        // WriteOnly opens on cpu2: #1 check_writable_upfront, #2 forward write (fails -> triggers rollback).
+        let cpu2_epp = "/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference"
+        provide {
+            SysfsWriteSemantics(),
+            FailNthWriteOpen(cpu2_epp, 2u64),
+            FailNthWriteOpen(prof_path, 3u64),
+        } {
+            let err = try {
+                let _ = set_preset_checked(StrCtlReq {
+                    root: "/m",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                })?
+                CtlWriteError.StateConflict { knob: "", expected: "", actual: "" }
+            } catch {
+                e => e,
+            }
+            let desc = err.describe()
+            assert desc.contains("rollback incomplete")
+            assert desc.contains(prof_path)
+            // cpu0 and cpu1 were still rolled back despite platform_profile rollback failing.
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "performance"
+        }
+    }
+}

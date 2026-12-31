@@ -6,7 +6,6 @@ fn platform_profile_choices_rel() -> str { "sys/firmware/acpi/platform_profile_c
 fn kbd_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/brightness" }
 fn kbd_max_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/max_brightness" }
 fn cpu_dir_rel() -> str { "sys/devices/system/cpu" }
-fn epp_choices_rel() -> str { "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences" }
 fn charge_types_rel() -> str { "sys/class/power_supply/BAT0/charge_types" }
 
 fn join_root(root: str, rel: str) -> str {
@@ -344,6 +343,36 @@ fn cmp_cpu_target(a: CpuEppTarget, b: CpuEppTarget) -> std.Ordering {
     }
 }
 
+fn cpu_epp_choices_path(cpu_dir: str, cpu: u64) -> str {
+    std.path.join_in(
+        std.path.PathFlavor.Posix,
+        std.path.join_in(std.path.PathFlavor.Posix, cpu_dir, "cpu$cpu"),
+        "cpufreq/energy_performance_available_preferences",
+    )
+}
+
+fn resolve_epp_choices_path(root: str, targets: Vec<CpuEppTarget>) -> str needs { prana.sysfs.SysfsRead } {
+    let cpu_dir = join_root(root, cpu_dir_rel())
+    for t in targets {
+        if !is_cpu_online_ro(cpu_dir, t.cpu) {
+            continue
+        }
+        let cand = cpu_epp_choices_path(cpu_dir, t.cpu)
+        let present = try {
+            prana.sysfs.exists_ro(cand)?
+        } catch {
+            prana.sysfs.SysfsError.NeedsRoot { .. } => true,
+            prana.sysfs.SysfsError.Missing { .. }
+            | prana.sysfs.SysfsError.Malformed { .. }
+            | prana.sysfs.SysfsError.Io { .. } => false,
+        }
+        if present {
+            return cand
+        }
+    }
+    cpu_epp_choices_path(cpu_dir, 0u64)
+}
+
 fn discover_cpu_epp_targets(root: str) -> Vec<CpuEppTarget> needs { prana.sysfs.SysfsRead } fails { CtlError } {
     let cpu_dir = join_root(root, cpu_dir_rel())
     let entries = try {
@@ -355,6 +384,9 @@ fn discover_cpu_epp_targets(root: str) -> Vec<CpuEppTarget> needs { prana.sysfs.
     for entry in entries {
         match parse_cpu_index(entry.name) {
             .Some(idx) => {
+                if !is_cpu_online_ro(cpu_dir, idx) {
+                    continue
+                }
                 let epp_path = std.path.join_in(
                     std.path.PathFlavor.Posix,
                     std.path.join_in(std.path.PathFlavor.Posix, cpu_dir, entry.name),
@@ -495,7 +527,6 @@ pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.Sys
     })
 
     let cpu_dir = join_root(root, cpu_dir_rel())
-    let epp_choices = read_opt_choices(join_root(root, epp_choices_rel()))
     let epp_values: Vec<CpuEppValue> = []
     let cpu_count: u64 = 0
     let epp_all_writable = true
@@ -524,6 +555,7 @@ pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.Sys
             []
         }
     }
+    let epp_choices = read_opt_choices(resolve_epp_choices_path(root, targets))
 
     if !targets.is_empty() {
         for t in targets {
@@ -673,15 +705,42 @@ fn collect_planned_paths(planned: Vec<prana.sysfs.PlannedWrite>) -> Vec<str> {
     out
 }
 
-fn rollback_journal_best_effort() needs { prana.sysfs.SysfsWrite.JournalControl } {
-    let _ = try {
+fn rollback_journal_best_effort() -> Option<str> needs { prana.sysfs.SysfsWrite.JournalControl } {
+    try {
         let _ = prana.sysfs.SysfsWrite.Journal.rollback()?
-        true
+        Option.None
     } catch {
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.NeedsRoot { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => false,
+        e => Option.Some(e.describe()),
+    }
+}
+
+fn append_ctl_rollback_error(err: CtlError, rb_detail: str) -> CtlError {
+    match err {
+        .Io { path, detail } => CtlError.Io {
+            path: path.clone(),
+            detail: "$detail (rollback incomplete: $rb_detail)",
+        },
+        .VerifyMismatch { path, expected, actual } => CtlError.VerifyMismatch {
+            path: path.clone(),
+            expected: expected.clone(),
+            actual: "$actual (rollback incomplete: $rb_detail)",
+        },
+        .Malformed { path, detail } => CtlError.Malformed {
+            path: path.clone(),
+            detail: "$detail (rollback incomplete: $rb_detail)",
+        },
+        .NeedsRoot { path } => CtlError.Io {
+            path: path.clone(),
+            detail: "needs root (rollback incomplete: $rb_detail)",
+        },
+        .Missing { path } => CtlError.Io {
+            path: path.clone(),
+            detail: "missing (rollback incomplete: $rb_detail)",
+        },
+        other => CtlError.Io {
+            path: "",
+            detail: "${other.describe()} (rollback incomplete: $rb_detail)",
+        },
     }
 }
 
@@ -1125,8 +1184,14 @@ struct PreparedEpp {
 
 fn prepare_epp(root: str, raw_value: str) -> PreparedEpp needs { prana.sysfs.SysfsRead } fails { CtlError } {
     let cpu_dir = join_root(root, cpu_dir_rel())
-    let targets = discover_cpu_epp_targets(root)?
-    if targets.is_empty() {
+    let discovered = discover_cpu_epp_targets(root)?
+    let online_targets: Vec<CpuEppTarget> = []
+    for t in discovered {
+        if is_cpu_online_ro(cpu_dir, t.cpu) {
+            online_targets.push(t.clone())
+        }
+    }
+    if online_targets.is_empty() {
         fail CtlError.NoCpusFound { path: cpu_dir }
     }
 
@@ -1137,10 +1202,11 @@ fn prepare_epp(root: str, raw_value: str) -> PreparedEpp needs { prana.sysfs.Sys
         .Some(n) => "$n",
         .None => raw_wanted.clone(),
     }
+    let choices_path = resolve_epp_choices_path(root, online_targets)
     let choices: Vec<str> = if numeric_ok {
-        read_opt_choices(join_root(root, epp_choices_rel()))
+        read_opt_choices(choices_path)
     } else {
-        let raw = read_sysfs_for_ctl(join_root(root, epp_choices_rel()))?
+        let raw = read_sysfs_for_ctl(choices_path)?
         std.text.split_whitespace(raw)
     }
     if !numeric_ok && (wanted.is_empty() || !choices.contains(wanted)) {
@@ -1152,17 +1218,25 @@ fn prepare_epp(root: str, raw_value: str) -> PreparedEpp needs { prana.sysfs.Sys
         }
     }
 
+    let targets: Vec<CpuEppTarget> = []
     let target_paths: Vec<str> = []
     let prev_first = ""
     let prev_mixed = false
-    for t in targets {
-        target_paths.push(t.path.clone())
+    for t in online_targets {
+        if !is_cpu_online_ro(cpu_dir, t.cpu) {
+            continue
+        }
         let cur = read_sysfs_for_ctl(t.path)?
+        targets.push(t.clone())
+        target_paths.push(t.path.clone())
         if prev_first.is_empty() {
             prev_first = cur
         } else if cur != prev_first {
             prev_mixed = true
         }
+    }
+    if targets.is_empty() {
+        fail CtlError.NoCpusFound { path: cpu_dir }
     }
     let previous = if prev_mixed { "mixed" } else { prev_first }
     PreparedEpp {
@@ -1181,6 +1255,9 @@ fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> CtlActionReport needs
     if dry_run {
         return provide { prana.sysfs.SysfsWrite.DryRun } {
             for t in prep.targets {
+                if !is_cpu_online_ro(prep.cpu_dir, t.cpu) {
+                    continue
+                }
                 write_sysfs_for_ctl(t.path, prep.wanted)?
             }
             let planned = prana.sysfs.SysfsWrite.DryRun.planned()
@@ -1205,7 +1282,11 @@ fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> CtlActionReport needs
     let updated: u64 = 0
     let actual_first = ""
     let actual_mixed = false
+    let applied_paths: Vec<str> = []
     for t in prep.targets {
+        if !is_cpu_online_ro(prep.cpu_dir, t.cpu) {
+            continue
+        }
         write_sysfs_for_ctl(t.path, prep.wanted)?
         let actual = read_sysfs_for_ctl(t.path)?
         if !epp_readback_matches(prep.wanted, prep.num_opt, actual, prep.choices) {
@@ -1220,7 +1301,11 @@ fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> CtlActionReport needs
         } else if actual != actual_first {
             actual_mixed = true
         }
+        applied_paths.push(t.path.clone())
         updated = updated + 1
+    }
+    if updated == 0u64 {
+        fail CtlError.NoCpusFound { path: prep.cpu_dir.clone() }
     }
     let actual_summary = if actual_mixed { "mixed" } else { actual_first }
 
@@ -1233,7 +1318,7 @@ fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> CtlActionReport needs
         dry_run: false,
         verified: true,
         cpus_updated: updated,
-        target_paths: prep.target_paths.clone(),
+        target_paths: applied_paths,
         note: "updated and verified $updated CPUs",
     }
 }
@@ -1262,8 +1347,10 @@ pub fn set_epp_checked_in_journal_cap(req: StrCtlReq) -> CtlActionReport needs {
             apply_epp_prepared(prep, false)?
         } catch {
             err => {
-                rollback_journal_best_effort()
-                fail err
+                match rollback_journal_best_effort() {
+                    .Some(rb_detail) => fail append_ctl_rollback_error(err, rb_detail),
+                    .None => fail err,
+                }
             }
         }
     } catch {
@@ -1456,13 +1543,16 @@ pub fn set_preset_checked_in_journal_cap(req: StrCtlReq) -> PresetActionReport n
         for p in epp_prep.target_paths {
             check_writable_upfront(p)?
         }
-        let prof_res = apply_profile_prepared(prof_path, prof_wanted, prof_prev, false)?
-        let epp_res = try {
-            apply_epp_prepared(epp_prep, false)?
+        let (prof_res, epp_res) = try {
+            let pr = apply_profile_prepared(prof_path, prof_wanted, prof_prev, false)?
+            let er = apply_epp_prepared(epp_prep, false)?
+            (pr, er)
         } catch {
             err => {
-                rollback_journal_best_effort()
-                fail err
+                match rollback_journal_best_effort() {
+                    .Some(rb_detail) => fail append_ctl_rollback_error(err, rb_detail),
+                    .None => fail err,
+                }
             }
         }
         PresetActionReport {

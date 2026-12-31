@@ -537,11 +537,26 @@ fn write_efivar_12(path: str, buf: [u8], existed: bool) -> () needs { std.sys.Fs
     } catch {
         e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    try {
+    let write_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, buf)?
+        Result.Ok(())
     } catch {
-        e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        e => Result.Err(e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match write_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !existed {
+                let _ = try {
+                    std.sys.Fs.remove(path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            fail map_sysfs_err(prana.sysfs.map_io_error(e))
+        }
     }
 }
 
@@ -699,35 +714,81 @@ struct ArmedOutcome {
     rb_val: u64,
 }
 
-/// Attempts to disarm `OsIndications` bit `0x04` during Step 4 rollback after `wrote_efivar == true`.
-/// Returns `Result.Err` if disarming fails so callers never silently leave `OsIndications` armed.
+/// Restores or disarms `OsIndications` during Step 4 rollback after `wrote_efivar == true`,
+/// preserving any pre-existing bit `0x04` when `os_ind_existed` is true, and verifying via
+/// read-back that the rollback actually took effect.
+/// Returns `Result.Err` on write/remove/read-back failure so callers surface a `CRITICAL` warning.
 fn disarm_efivar_rollback(
     ind_path: str,
     os_ind_existed: bool,
     os_ind_attr: u32,
     os_ind_before: u64,
 ) -> Result<(), StageError> needs { std.sys.Fs, EspHost } {
-    let disarmed_val = os_ind_before & 0xfffffffffffffffbu64
-    if !os_ind_existed && disarmed_val == 0u64 {
-        let removed = try {
-            EspHost.clear_immutable(ind_path)?
-            std.sys.Fs.remove(ind_path)?
-            true
+    if os_ind_existed {
+        let restore_buf = encode_efivar_12(os_ind_attr, os_ind_before)
+        return try {
+            write_efivar_12(ind_path, restore_buf.view_of(), true)?
+            let rb_raw = try {
+                prana.sysfs.read_bytes(ind_path)?
+            } catch {
+                e => fail map_sysfs_err(e),
+            }
+            let (rb_attr, rb_val) = parse_os_indications_raw(ind_path, rb_raw.view_of())?
+            if rb_attr != os_ind_attr || rb_val != os_ind_before {
+                fail StageError.VerifyFailed {
+                    detail: "OsIndications rollback read-back mismatch (expected attr=$os_ind_attr val=$os_ind_before, got attr=$rb_attr val=$rb_val)",
+                }
+            }
+            Result.Ok(())
         } catch {
-            StageError.NeedsRoot { .. }
-            | StageError.InvalidState { .. }
-            | StageError.CommandFailed { .. }
-            | StageError.VerifyFailed { .. }
-            | StageError.Io { .. }
-            | std.sys.IoError { .. } => false,
-        }
-        if removed {
-            return Result.Ok(())
+            e => Result.Err(e),
         }
     }
+
+    let disarmed_val = os_ind_before & 0xfffffffffffffffbu64
+    let _ = try {
+        EspHost.clear_immutable(ind_path)?
+        std.sys.Fs.remove(ind_path)?
+        true
+    } catch {
+        StageError.NeedsRoot { .. }
+        | StageError.InvalidState { .. }
+        | StageError.CommandFailed { .. }
+        | StageError.VerifyFailed { .. }
+        | StageError.Io { .. }
+        | std.sys.IoError { .. } => false,
+    }
+    let still_exists: bool = try {
+        std.sys.Fs.exists(ind_path)?
+    } catch {
+        e => return Result.Err(map_sysfs_err(prana.sysfs.map_io_error(e))),
+    }
+    if !still_exists {
+        return Result.Ok(())
+    }
+
     let restore_buf = encode_efivar_12(os_ind_attr, disarmed_val)
     try {
         write_efivar_12(ind_path, restore_buf.view_of(), true)?
+        let post_exists = try {
+            std.sys.Fs.exists(ind_path)?
+        } catch {
+            e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
+        }
+        if !post_exists {
+            return Result.Ok(())
+        }
+        let rb_raw = try {
+            prana.sysfs.read_bytes(ind_path)?
+        } catch {
+            e => fail map_sysfs_err(e),
+        }
+        let (rb_attr, rb_val) = parse_os_indications_raw(ind_path, rb_raw.view_of())?
+        if (rb_val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64 {
+            fail StageError.VerifyFailed {
+                detail: "OsIndications rollback read-back still has bit 0x04 armed (attr=$rb_attr val=$rb_val)",
+            }
+        }
         Result.Ok(())
     } catch {
         e => Result.Err(e),

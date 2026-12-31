@@ -309,16 +309,30 @@ fn empty_replay_state() -> ReplayState {
     }
 }
 
+fn is_sysfs_replay_op(op: str) -> bool {
+    match op {
+        "read_text" | "read_bytes" | "read_link" | "list_dir" | "exists" => true,
+        _ => false,
+    }
+}
+
 fn rebuild_replay_index(mut st: ReplayState) {
     st.queues.clear()
     st.last_idx.clear()
-    st.remaining = st.events.len()
+    st.remaining = 0u64
     let i: u64 = 0u64
     while i < st.events.len() {
+        let ev_op = st.events[i].op
+        if !is_sysfs_replay_op(ev_op) {
+            i = i + 1u64
+            continue
+        }
         let idx = i
+        st.remaining = st.remaining + 1u64
+        let norm_path = redact_recorded_path(st.events[i].path)
         let key = ReplayKey {
-            op: st.events[i].op.clone(),
-            path: st.events[i].path.clone(),
+            op: ev_op.clone(),
+            path: norm_path.clone(),
         }
         let _ = st.queues.update_or_insert(
             move key,
@@ -332,8 +346,8 @@ fn rebuild_replay_index(mut st: ReplayState) {
             },
         )
         let last_key = ReplayKey {
-            op: st.events[i].op.clone(),
-            path: st.events[i].path.clone(),
+            op: ev_op.clone(),
+            path: norm_path,
         }
         st.last_idx.insert(move last_key, idx)
         i = i + 1u64
@@ -493,7 +507,21 @@ fn redact_recorded_path(path: str) -> str {
     let rest = path
     let idx = first
     loop {
-        let user_start = idx + 6u64
+        let slash_end = idx + 6u64
+        let user_start = slash_end
+        loop {
+            while user_start < rest.len() && rest.byte(user_start) == 47u8 {
+                user_start = user_start + 1u64
+            }
+            if user_start < rest.len() && rest.byte(user_start) == 46u8 {
+                let after_dot = user_start + 1u64
+                if after_dot < rest.len() && rest.byte(after_dot) == 47u8 {
+                    user_start = after_dot + 1u64
+                    continue
+                }
+            }
+            break
+        }
         if user_start >= rest.len() {
             out.push_str(rest)
             break
@@ -502,14 +530,9 @@ fn redact_recorded_path(path: str) -> str {
         while user_end < rest.len() && rest.byte(user_end) != 47u8 {
             user_end = user_end + 1u64
         }
-        if user_end <= user_start {
-            out.push_str(rest[0u64..user_start])
-            rest = rest[user_start..rest.len()]
-        } else {
-            out.push_str(rest[0u64..user_start])
-            out.push_str("<redacted>")
-            rest = rest[user_end..rest.len()]
-        }
+        out.push_str(rest[0u64..slash_end])
+        out.push_str("<redacted>")
+        rest = rest[user_end..rest.len()]
         idx = try {
             std.text.find(rest, "/home/")?
         } catch {
@@ -966,7 +989,8 @@ pub fn save_trace_file(path: str, bundle: TraceBundle) -> u64 needs { std.sys.Fs
     n
 }
 
-/// Reads and validates a `PRNT` zstd-compressed flight trace file from `path`.
+/// Reads and validates a `PRNT` zstd-compressed flight trace file from `path`,
+/// following valid symlinks to regular files while rejecting directories and oversized files.
 pub fn load_trace_file(path: str) -> TraceBundle needs { std.sys.Fs } fails { FlightError } {
     let raw = try {
         std.sys.Fs.read_regular_bounded(path, MAX_COMPRESSED_TRACE_BYTES)?
@@ -974,15 +998,19 @@ pub fn load_trace_file(path: str) -> TraceBundle needs { std.sys.Fs } fails { Fl
         std.sys.IoError { kind, path: ep } => match kind {
             .IsDir => fail FlightError.Io { path: ep, detail: "trace input must be a regular file" },
             .Invalid => {
-                // `read_regular_bounded` returns `Invalid` for non-regular entries and for files
-                // exceeding `MAX_COMPRESSED_TRACE_BYTES`. Inspect metadata purely to classify the error.
-                if (try { std.sys.Fs.stat(path)? }).ok() is .Some(st) {
-                    if st.kind != std.sys.FileKind.File {
-                        fail FlightError.Io { path: ep, detail: "trace input must be a regular file" }
-                    }
-                    if st.len > MAX_COMPRESSED_TRACE_BYTES {
-                        fail FlightError.TooLarge { size: st.len, max: MAX_COMPRESSED_TRACE_BYTES }
-                    }
+                // `read_regular_bounded` returns `Invalid` for non-regular entries, symlink loops,
+                // invalid paths, and files exceeding `MAX_COMPRESSED_TRACE_BYTES`. Follow symlinks
+                // via `stat_follow_os` so symlinked trace files classify identically to their targets.
+                let st = try {
+                    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+                } catch {
+                    std.sys.IoError { .. } => fail FlightError.Io { path: ep, detail: "failed to read trace file" },
+                }
+                if st.kind != std.sys.FileKind.File {
+                    fail FlightError.Io { path: ep, detail: "trace input must be a regular file" }
+                }
+                if st.len > MAX_COMPRESSED_TRACE_BYTES {
+                    fail FlightError.TooLarge { size: st.len, max: MAX_COMPRESSED_TRACE_BYTES }
                 }
                 fail FlightError.TooLarge { size: MAX_COMPRESSED_TRACE_BYTES + 1u64, max: MAX_COMPRESSED_TRACE_BYTES }
             }

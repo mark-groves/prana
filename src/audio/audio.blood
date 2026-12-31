@@ -235,8 +235,8 @@ fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
 
 fn file_present_non_dir(path: str) -> bool needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(path)?
-        st.kind == std.sys.FileKind.File || st.kind == std.sys.FileKind.Symlink
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.File
     } catch {
         std.sys.IoError { .. } => false,
     }
@@ -250,12 +250,13 @@ fn read_link_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-fn remove_if_exists(path: str) -> () needs { std.sys.Fs } fails { AudioError } {
+fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } fails { AudioError } {
     try {
         std.sys.Fs.remove(path)?
+        true
     } catch {
         std.sys.IoError { kind, path: ep } => match kind {
-            .NotFound => {}
+            .NotFound => false,
             _ => fail AudioError.Io { path: ep, detail: "failed to remove existing entry" },
         },
     }
@@ -344,7 +345,7 @@ fn file_present_non_dir_ro(path: str) -> bool needs { prana.sysfs.SysfsRead } {
             if e.kind == std.sys.FileKind.File {
                 return true
             } else if e.kind == std.sys.FileKind.Symlink {
-                return prana.sysfs.exists_quiet_ro(path)
+                return prana.sysfs.opt_bytes_ro(path).is_some()
             }
             return false
         }
@@ -401,7 +402,7 @@ pub fn probe_status_ro(req: AudioStatusReq) -> AudioStatusReport needs { prana.s
 
     let active_mode = detect_active_mode_ro(pipewire_dir)
     let restart_free = filter_unit.is_some()
-    let no_suspend_installed = prana.sysfs.exists_quiet_ro(join_posix(wireplumber_dir, NO_SUSPEND_CONF))
+    let no_suspend_installed = file_present_non_dir_ro(join_posix(wireplumber_dir, NO_SUSPEND_CONF))
     let sysroot_base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
     let bypass = prana.hw.audio.probe_bypass_script_at_ro(sysroot_base)
     let quad_amp_ready = bypass.present && bypass.quad_amp
@@ -445,34 +446,71 @@ pub fn probe_status(req: AudioStatusReq) -> AudioStatusReport needs { std.sys.Fs
 enum SavedEntry {
     Missing,
     Symlink(str),
-    File(Vec<u8>),
+    File { bytes: Vec<u8>, mode: u32 },
+    Directory,
+    Unreadable { detail: str },
 }
 
 fn snapshot_entry_best_effort(path: str) -> SavedEntry needs { std.sys.Fs } {
-    let st_opt: Option<std.sys.Stat> = try {
-        Option.Some(std.sys.Fs.lstat(path)?)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lstat(path)?)
     } catch {
-        std.sys.IoError { .. } => Option.None,
+        e => Result.Err(e),
     }
-    match st_opt {
-        .None => SavedEntry.Missing,
-        .Some(st) => match st.kind {
-            .Symlink => match read_link_opt(path) {
-                .Some(target) => SavedEntry.Symlink(target),
-                .None => SavedEntry.Missing,
-            },
-            .File => {
-                let bytes_opt: Option<Vec<u8>> = try {
-                    Option.Some(std.sys.Fs.read(path)?)
+    match st_res {
+        .Err(err) => match err.kind {
+            .NotFound => SavedEntry.Missing,
+            _ => SavedEntry.Unreadable { detail: prana.sysfs.map_io_error(err).describe() },
+        },
+        .Ok(st) => match st.kind {
+            .Symlink => {
+                let link_res: Result<str, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Fs.read_link(path)?)
                 } catch {
-                    std.sys.IoError { .. } => Option.None,
+                    e => Result.Err(e),
                 }
-                match bytes_opt {
-                    .Some(b) => SavedEntry.File(b),
-                    .None => SavedEntry.Missing,
+                match link_res {
+                    .Ok(target) => SavedEntry.Symlink(target),
+                    .Err(err) => match err.kind {
+                        .NotFound => SavedEntry.Missing,
+                        _ => SavedEntry.Unreadable { detail: prana.sysfs.map_io_error(err).describe() },
+                    },
                 }
             }
-            _ => SavedEntry.Missing,
+            .File => {
+                let bytes_res: Result<Vec<u8>, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Fs.read(path)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                match bytes_res {
+                    .Ok(bytes) => {
+                        let perm_bits = st.mode.to_u32() & 0x1ffu32
+                        let mode = if perm_bits != 0u32 { perm_bits } else { 420u32 }
+                        SavedEntry.File { bytes, mode }
+                    }
+                    .Err(err) => match err.kind {
+                        .NotFound => SavedEntry.Missing,
+                        _ => SavedEntry.Unreadable { detail: prana.sysfs.map_io_error(err).describe() },
+                    },
+                }
+            }
+            .Dir => SavedEntry.Directory,
+            .Other => SavedEntry.Unreadable { detail: "unsupported non-regular entry at $path" },
+        },
+    }
+}
+
+fn ensure_entry_mutable(path: str, saved: SavedEntry) -> () fails { AudioError } {
+    match saved {
+        .Missing | .Symlink(_) | .File { .. } => {}
+        .Directory => fail AudioError.Io {
+            path: path.clone(),
+            detail: "refusing to overwrite or remove directory",
+        },
+        .Unreadable { detail } => fail AudioError.Io {
+            path: path.clone(),
+            detail: "cannot back up unreadable entry before modification: $detail",
         },
     }
 }
@@ -499,7 +537,8 @@ fn atomic_symlink_replace(target: str, link_path: str, detail: str) -> () needs 
     let created = false
     let attempt: u64 = 0u64
     while attempt < 64u64 {
-        let cand = join_posix(parent, ".prana-lnk-$leaf-$pid-${seed + attempt}.tmp")
+        let nonce = std.u64.wrapping_add(seed, attempt)
+        let cand = join_posix(parent, ".prana-lnk-$leaf-$pid-$nonce.tmp")
         let res: Result<(), std.sys.IoError> = try {
             std.sys.Fs.symlink(target, cand)?
             Result.Ok(())
@@ -531,6 +570,41 @@ fn atomic_symlink_replace(target: str, link_path: str, detail: str) -> () needs 
             let _ = try { std.sys.Fs.remove(tmp_link)?; true } catch { std.sys.IoError { .. } => false }
             fail AudioError.Io { path: e.path.clone(), detail: detail.clone() }
         }
+    }
+}
+
+fn atomic_restore_regular_file(path: str, bytes: [u8], mode: u32) -> () needs { std.sys.Fs } fails { AudioError } {
+    let af = try {
+        std.sys.AtomicFile.create(path, mode)?
+    } catch {
+        e => fail AudioError.Io {
+            path: e.path.clone(),
+            detail: "restore file create temp: ${prana.sysfs.map_io_error(e).describe()}",
+        },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(bytes)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match write_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            af.abort()
+            fail AudioError.Io {
+                path: e.path.clone(),
+                detail: "restore file write temp: ${prana.sysfs.map_io_error(e).describe()}",
+            }
+        }
+    }
+    try {
+        af.commit()?
+    } catch {
+        e => fail AudioError.Io {
+            path: e.path.clone(),
+            detail: "restore file rename: ${prana.sysfs.map_io_error(e).describe()}",
+        },
     }
 }
 
@@ -585,13 +659,18 @@ fn restore_entry_best_effort(path: str, saved: SavedEntry, mut rollback_errors: 
                 e => rollback_errors.push(e.describe()),
             }
         }
-        .File(bytes) => {
-            let _ = remove_for_rollback(path, mut rollback_errors)
+        .File { bytes, mode } => {
             try {
-                std.sys.Fs.write(path, bytes)?
+                atomic_restore_regular_file(path, bytes.view_of(), mode)?
             } catch {
-                e => rollback_errors.push("restore file ${e.path}: ${prana.sysfs.map_io_error(e).describe()}"),
+                e => rollback_errors.push(e.describe()),
             }
+        }
+        .Directory => {
+            rollback_errors.push("cannot restore directory at $path")
+        }
+        .Unreadable { detail } => {
+            rollback_errors.push("cannot restore unreadable entry at $path: $detail")
         }
     }
 }
@@ -644,9 +723,6 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
         || path_exists_quiet(stale_daemon_dynamic)
         || path_exists_quiet(stale_daemon_legacy)
     )
-    let prev_daemon_music = snapshot_entry_best_effort(stale_daemon_music)
-    let prev_daemon_dynamic = snapshot_entry_best_effort(stale_daemon_dynamic)
-    let prev_daemon_legacy = snapshot_entry_best_effort(stale_daemon_legacy)
 
     let no_suspend_src = join_posix(resolved_assets, NO_SUSPEND_CONF)
     let has_no_suspend = file_present_non_dir(no_suspend_src)
@@ -658,10 +734,6 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
         .Some(u) => u.clone(),
         .None => FULL_STACK_RESTART_TARGET,
     }
-    let prev_symlink = snapshot_entry_best_effort(symlink_path)
-    let prev_other = snapshot_entry_best_effort(other_link)
-    let prev_legacy = snapshot_entry_best_effort(legacy_link)
-    let prev_no_suspend = snapshot_entry_best_effort(no_suspend_link)
 
     if req.dry_run {
         let note = if req.no_restart {
@@ -689,7 +761,23 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
         }
     }
 
+    let prev_symlink = snapshot_entry_best_effort(symlink_path)
+    let prev_other = snapshot_entry_best_effort(other_link)
+    let prev_legacy = snapshot_entry_best_effort(legacy_link)
+    let prev_daemon_music = if host_conf_path.is_some() { snapshot_entry_best_effort(stale_daemon_music) } else { SavedEntry.Missing }
+    let prev_daemon_dynamic = if host_conf_path.is_some() { snapshot_entry_best_effort(stale_daemon_dynamic) } else { SavedEntry.Missing }
+    let prev_daemon_legacy = if host_conf_path.is_some() { snapshot_entry_best_effort(stale_daemon_legacy) } else { SavedEntry.Missing }
+    let prev_no_suspend = if has_no_suspend { snapshot_entry_best_effort(no_suspend_link) } else { SavedEntry.Missing }
+
     let created_host_conf = false
+    let touched_symlink = false
+    let touched_other = false
+    let touched_legacy = false
+    let touched_daemon_music = false
+    let touched_daemon_dynamic = false
+    let touched_daemon_legacy = false
+    let touched_no_suspend = false
+
     let apply_res: Result<bool, AudioError> = try {
         if host_conf_path is .Some(hp) {
             let pw_root = join_posix(req.config_dir, "pipewire")
@@ -719,14 +807,21 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
 
         // Atomically swap the active profile symlink via sibling temp symlink + rename
         // (never unlinking an existing symlink in place), then remove competing profile links.
+        ensure_entry_mutable(symlink_path, prev_symlink)?
         atomic_symlink_replace(target_conf, symlink_path, "failed to create PipeWire filter symlink")?
+        touched_symlink = true
 
-        remove_if_exists(other_link)?
-        remove_if_exists(legacy_link)?
+        ensure_entry_mutable(other_link, prev_other)?
+        touched_other = remove_if_exists(other_link)?
+        ensure_entry_mutable(legacy_link, prev_legacy)?
+        touched_legacy = remove_if_exists(legacy_link)?
         if host_conf_path.is_some() {
-            remove_if_exists(stale_daemon_music)?
-            remove_if_exists(stale_daemon_dynamic)?
-            remove_if_exists(stale_daemon_legacy)?
+            ensure_entry_mutable(stale_daemon_music, prev_daemon_music)?
+            touched_daemon_music = remove_if_exists(stale_daemon_music)?
+            ensure_entry_mutable(stale_daemon_dynamic, prev_daemon_dynamic)?
+            touched_daemon_dynamic = remove_if_exists(stale_daemon_dynamic)?
+            ensure_entry_mutable(stale_daemon_legacy, prev_daemon_legacy)?
+            touched_daemon_legacy = remove_if_exists(stale_daemon_legacy)?
         }
 
         if has_no_suspend {
@@ -735,7 +830,9 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
             } catch {
                 e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create WirePlumber config dir" },
             }
+            ensure_entry_mutable(no_suspend_link, prev_no_suspend)?
             atomic_symlink_replace(no_suspend_src, no_suspend_link, "failed to create WirePlumber no-suspend symlink")?
+            touched_no_suspend = true
         }
 
         let actual_target = match read_link_opt(symlink_path) {
@@ -781,19 +878,31 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
         .Ok(r) => r,
         .Err(err) => {
             let rollback_errors: Vec<str> = []
-            restore_entry_best_effort(symlink_path, prev_symlink, mut rollback_errors)
-            restore_entry_best_effort(other_link, prev_other, mut rollback_errors)
-            restore_entry_best_effort(legacy_link, prev_legacy, mut rollback_errors)
-            if host_conf_path is .Some(hp) {
-                restore_entry_best_effort(stale_daemon_music, prev_daemon_music, mut rollback_errors)
-                restore_entry_best_effort(stale_daemon_dynamic, prev_daemon_dynamic, mut rollback_errors)
-                restore_entry_best_effort(stale_daemon_legacy, prev_daemon_legacy, mut rollback_errors)
-                if created_host_conf {
-                    let _ = remove_for_rollback(hp, mut rollback_errors)
+            if touched_no_suspend {
+                restore_entry_best_effort(no_suspend_link, prev_no_suspend, mut rollback_errors)
+            }
+            if host_conf_path is .Some(_) {
+                if touched_daemon_legacy {
+                    restore_entry_best_effort(stale_daemon_legacy, prev_daemon_legacy, mut rollback_errors)
+                }
+                if touched_daemon_dynamic {
+                    restore_entry_best_effort(stale_daemon_dynamic, prev_daemon_dynamic, mut rollback_errors)
+                }
+                if touched_daemon_music {
+                    restore_entry_best_effort(stale_daemon_music, prev_daemon_music, mut rollback_errors)
                 }
             }
-            if has_no_suspend {
-                restore_entry_best_effort(no_suspend_link, prev_no_suspend, mut rollback_errors)
+            if touched_legacy {
+                restore_entry_best_effort(legacy_link, prev_legacy, mut rollback_errors)
+            }
+            if touched_other {
+                restore_entry_best_effort(other_link, prev_other, mut rollback_errors)
+            }
+            if touched_symlink {
+                restore_entry_best_effort(symlink_path, prev_symlink, mut rollback_errors)
+            }
+            if host_conf_path is .Some(hp) && created_host_conf {
+                let _ = remove_for_rollback(hp, mut rollback_errors)
             }
             if !rollback_errors.is_empty() {
                 fail append_rollback_errors(err, std.text.join(rollback_errors, "; "))
