@@ -20,18 +20,6 @@ fn encode_pretty<T: std.Json>(value: T) -> str {
     "$pretty\n"
 }
 
-fn parse_bool_state(raw: str) -> Option<bool> {
-    match std.text.ascii_lower_str(raw.trim()) {
-        "on" => .Some(true),
-        "1" => .Some(true),
-        "true" => .Some(true),
-        "off" => .Some(false),
-        "0" => .Some(false),
-        "false" => .Some(false),
-        _ => .None,
-    }
-}
-
 fn resolve_live_home(sysroot: str) -> Option<str> needs { std.sys.Env } {
     let t = sysroot.trim()
     if !t.is_empty() && t != "/" {
@@ -347,7 +335,7 @@ fn run_bool_ctl(d: BoolCtlDispatch) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     if validate_verify_seconds(d.knob, d.common.verify_seconds, d.common.json) is .Some(rc) {
         return rc
     }
-    let value = match parse_bool_state(d.state) {
+    let value = match prana.util.parse_bool_val(d.state) {
         .Some(v) => v,
         .None => {
             let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
@@ -457,16 +445,8 @@ fn normalize_preset_name(raw: str) -> Option<str> {
 
 fn detect_ac_online_for_auto_power(root: str) -> bool needs { std.sys.Fs } fails { prana.ctl.CtlError } {
     let base = if root.is_empty() { "/" } else { root }
-    let adp_path = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/class/power_supply/ADP0/online")
-    let bat_path = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/class/power_supply/BAT0/status")
     provide { prana.sysfs.SysfsRead.FromFs } {
-        if prana.sysfs.opt_bool_01_ro(adp_path) is .Some(v) {
-            return v
-        }
-        if prana.sysfs.opt_trimmed_ro(bat_path) is .Some(st) {
-            return st != "Discharging"
-        }
-        fail prana.ctl.CtlError.Missing { path: adp_path }
+        prana.ctl.detect_ac_online_ro(base)?
     }
 }
 
@@ -682,10 +662,10 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand) -> u8 needs { std.sys.Fs, std.sys
             }
             write_stdout(out)
         }
-        .UdevRules => write_stdout(prana.ctl.udev_rules_text()),
+        .UdevRules => write_stdout(prana.ctl.generate_udev_rules("/")),
         .AutoPowerRules { ac, battery } => {
             let text = try {
-                prana.ctl.auto_power_udev_rules_text(ac, battery)?
+                prana.ctl.generate_auto_power_udev_rules("/", ac, battery)?
             } catch {
                 e => return emit_ctl_error("auto-power-rules", e, false),
             }
@@ -830,7 +810,7 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand) -> u8 needs { std.sys.Fs, std.sys.St
                     return fail_dmi_missing("prana fw check", dmi, json)
                 }
                 let report = try {
-                    prana.fw.catalog.check_83dn_catalog(dmi.product_name, dmi.bios_version)?
+                    prana.fw.catalog.check_catalog_for_device(dmi.sys_vendor, dmi.product_name, dmi.bios_version)?
                 } catch {
                     prana.fw.transport.TransportError.InvalidUrl { url, detail } => {
                         let (env, rc) = prana.envelope.map_transport_error(
@@ -1587,7 +1567,7 @@ fn dispatch_trace(trace_cmd: prana.cli.TraceCommand) -> u8 needs { std.sys.Fs, s
     }
 }
 
-fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net } {
+fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net, std.tasks.Tasks } {
     match cmd {
         .Status { json, sysroot, assets_dir, config_dir } => {
             let home_dir = resolve_live_home(sysroot)
@@ -1626,7 +1606,9 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         }
         .Doctor { json, only_issues, sysroot } => {
             let home_dir = resolve_live_home(sysroot)
-            let report = prana.doctor.probe_at_with_home(sysroot, home_dir)
+            let report = provide { prana.sysfs.SysfsRead.FromFs } {
+                prana.doctor.probe_at_with_home_parallel_ro(sysroot, home_dir)
+            }
             let out = if only_issues {
                 let compact = prana.doctor.to_issues_report(report)
                 if json {
@@ -1755,10 +1737,12 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         }
         .Notify { bundle, dry_run, json } => {
             let report = try {
-                prana.snapshot.run_notify(prana.snapshot.NotifyReq {
-                    bundle_dir: bundle.clone(),
-                    dry_run,
-                })?
+                provide { prana.snapshot.PathNotifyHost } {
+                    prana.snapshot.run_notify_with_host(prana.snapshot.NotifyReq {
+                        bundle_dir: bundle.clone(),
+                        dry_run,
+                    })?
+                }
             } catch {
                 e => return emit_snapshot_error("prana notify", e, json),
             }
@@ -1893,7 +1877,7 @@ fn parse_command_self() -> prana.cli.Command needs { std.sys.Env, std.sys.Proces
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let want_json = prana.cli.args_want_json(std.os.args())
         let cmd = try {
             parse_command_self()?

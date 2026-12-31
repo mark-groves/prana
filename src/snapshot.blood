@@ -1,9 +1,88 @@
 namespace prana.snapshot
 
 pub const NOTIFY_PROGRAM: str = "omarchy-notification-send"
+pub const NOTIFY_FALLBACK_PROGRAM: str = "notify-send"
 pub const OMARCHY_PROGRAM: str = "omarchy"
 pub const CMD_TIMEOUT_NS: u64 = 15000000000u64
 pub const MAX_NOTIFY_ACTIONS: u64 = 3u64
+
+/// Outcome of executing a desktop notification command via `NotifyHost`.
+@derive(std.Eq, std.Show)
+pub enum NotifyExecResult {
+    Sent,
+    ProgramNotFound,
+    Failed { detail: str },
+}
+
+/// Testable capability service for desktop notification delivery, defaulting to
+/// `omarchy-notification-send` when available and falling back to standard Linux `notify-send`.
+pub service NotifyHost {
+    fn has_program(program: str) -> bool;
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult;
+}
+
+fn exec_notify_process(program: str, argv: Vec<str>) -> NotifyExecResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = argv.clone()
+    cmd.timeout_ns = CMD_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => return NotifyExecResult.ProgramNotFound,
+            _ => return NotifyExecResult.Failed { detail: path.clone() },
+        },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => NotifyExecResult.Sent,
+        _ => NotifyExecResult.Failed { detail: prana.util.format_exit_failure(out) },
+    }
+}
+
+fn program_in_std_dirs(program: str) -> bool needs { std.sys.Fs } {
+    for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+        let p = std.path.join_in(std.path.PathFlavor.Posix, dir, program)
+        let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Live `NotifyHost` layer using standard binary directories and `std.sys.Process`.
+pub layer LiveNotifyHost: NotifyHost needs { std.sys.Fs, std.sys.Process } {
+    fn has_program(program: str) -> bool {
+        program_in_std_dirs(program)
+    }
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult {
+        exec_notify_process(program, argv)
+    }
+}
+
+/// Live `NotifyHost` layer that resolves `program` across `$PATH` via `std.sys.Env`
+/// (so user-installed Omarchy bins such as `~/omarchy/bin/omarchy-notification-send` are detected).
+pub layer PathNotifyHost: NotifyHost needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    fn has_program(program: str) -> bool {
+        if std.sys.Env.var("PATH") is .Some(path_env) {
+            for raw_dir in path_env.split(":") {
+                let dir = raw_dir.trim()
+                if dir.is_empty() {
+                    continue
+                }
+                let p = std.path.join_in(std.path.PathFlavor.Posix, dir, program)
+                let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+                if ok {
+                    return true
+                }
+            }
+        }
+        program_in_std_dirs(program)
+    }
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult {
+        exec_notify_process(program, argv)
+    }
+}
 
 /// Typed error for snapshot, diff, bundle, notify, and reboot-verify workflows.
 @derive(std.Eq, std.Show)
@@ -352,19 +431,18 @@ struct CopyStats {
     skipped_needs_root: u64 = 0u64,
 }
 
-fn copy_text_rel(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { std.sys.Fs } fails { SnapshotError } {
+fn copy_text_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.SysfsRead, std.sys.Fs } fails { SnapshotError } {
     let src = join_p(src_root, rel)
     let text_opt: Option<str> = try {
-        Option.Some(std.sys.Fs.read_text(src)?)
+        Option.Some(prana.sysfs.SysfsRead.read_text(src)?)
     } catch {
-        std.sys.IoError { kind, path: _ } => match kind {
-            .Denied => {
-                stats.skipped_needs_root = stats.skipped_needs_root + 1u64
-                Option.None
-            }
-            _ => Option.None,
-        },
-        std.Malformed { .. } => Option.None,
+        prana.sysfs.SysfsError.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
     }
     if text_opt is .Some(text) {
         write_text_file(join_p(dst_root, rel), text)?
@@ -372,19 +450,18 @@ fn copy_text_rel(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) n
     }
 }
 
-fn copy_sanitized_nvidia_rel(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { std.sys.Fs } fails { SnapshotError } {
+fn copy_sanitized_nvidia_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.SysfsRead, std.sys.Fs } fails { SnapshotError } {
     let src = join_p(src_root, rel)
     let text_opt: Option<str> = try {
-        Option.Some(std.sys.Fs.read_text(src)?)
+        Option.Some(prana.sysfs.SysfsRead.read_text(src)?)
     } catch {
-        std.sys.IoError { kind, path: _ } => match kind {
-            .Denied => {
-                stats.skipped_needs_root = stats.skipped_needs_root + 1u64
-                Option.None
-            }
-            _ => Option.None,
-        },
-        std.Malformed { .. } => Option.None,
+        prana.sysfs.SysfsError.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
     }
     if text_opt is .Some(text) {
         write_text_file(join_p(dst_root, rel), sanitize_nvidia_text(text))?
@@ -392,18 +469,18 @@ fn copy_sanitized_nvidia_rel(src_root: str, dst_root: str, rel: str, mut stats: 
     }
 }
 
-fn copy_bytes_rel(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { std.sys.Fs } fails { SnapshotError } {
+fn copy_bytes_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.SysfsRead, std.sys.Fs } fails { SnapshotError } {
     let src = join_p(src_root, rel)
     let bytes_opt: Option<Vec<u8>> = try {
-        Option.Some(std.sys.Fs.read(src)?)
+        Option.Some(prana.sysfs.SysfsRead.read_bytes(src)?)
     } catch {
-        std.sys.IoError { kind, path: _ } => match kind {
-            .Denied => {
-                stats.skipped_needs_root = stats.skipped_needs_root + 1u64
-                Option.None
-            }
-            _ => Option.None,
-        },
+        prana.sysfs.SysfsError.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
     }
     if bytes_opt is .Some(data) {
         write_bytes_file(join_p(dst_root, rel), data)?
@@ -411,18 +488,18 @@ fn copy_bytes_rel(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) 
     }
 }
 
-fn copy_symlink_rel(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { std.sys.Fs } fails { SnapshotError } {
+fn copy_symlink_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.SysfsRead, std.sys.Fs } fails { SnapshotError } {
     let src = join_p(src_root, rel)
     let target_opt: Option<str> = try {
-        Option.Some(std.sys.Fs.read_link(src)?)
+        Option.Some(prana.sysfs.SysfsRead.read_link(src)?)
     } catch {
-        std.sys.IoError { kind, path: _ } => match kind {
-            .Denied => {
-                stats.skipped_needs_root = stats.skipped_needs_root + 1u64
-                Option.None
-            }
-            _ => Option.None,
-        },
+        prana.sysfs.SysfsError.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
     }
     if target_opt is .Some(target) {
         let dst = join_p(dst_root, rel)
@@ -437,47 +514,59 @@ fn copy_symlink_rel(src_root: str, dst_root: str, rel: str, mut stats: CopyStats
     }
 }
 
-fn copy_presence_marker(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { std.sys.Fs } fails { SnapshotError } {
-    let exists = try {
-        std.sys.Fs.exists(join_p(src_root, rel))?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if exists {
+fn copy_presence_marker_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.SysfsRead, std.sys.Fs } fails { SnapshotError } {
+    if prana.sysfs.exists_quiet_ro(join_p(src_root, rel)) {
         write_text_file(join_p(dst_root, rel), "")?
         stats.copied = stats.copied + 1u64
     }
 }
 
-fn list_names_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let entries = try {
-        std.sys.Fs.list(dir)?
-    } catch {
-        std.sys.IoError { .. } => return [],
+fn is_mains_supply_name(name: str) -> bool {
+    if name.starts_with("ADP") || name == "AC" || name == "ACAD" {
+        return true
     }
-    let out: Vec<str> = []
-    for e in entries {
-        out.push(e.name.clone())
+    if name.starts_with("AC") && name.len() >= 3u64 {
+        return prana.util.is_ascii_digits(name[2u64..name.len()])
     }
-    out.sort()
-    out
+    false
 }
 
-fn opt_read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        Option.Some(prana.sysfs.read_trimmed(path)?)
-    } catch {
-        prana.sysfs.SysfsError.Missing { .. }
-        | prana.sysfs.SysfsError.NeedsRoot { .. }
-        | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+fn is_snap_temp_hwmon(name: str) -> bool {
+    name == "coretemp"
+        || name == "k10temp"
+        || name == "zenpower"
+        || name == "nvme"
+        || name.starts_with("iwlwifi")
+        || name == "mt7921e"
+        || name == "mt7925e"
+        || name.starts_with("ath11k")
+        || name.starts_with("ath12k")
+        || name == "amdgpu"
+        || name == "nouveau"
+        || name == "thinkpad"
+        || name == "dell_smm"
+        || name == "asus-ec-sensors"
+        || name == "cros_ec"
+}
+
+fn resolve_tas2781_bdf_from_inv_ro(src_root: str, inv: prana.hw.discovery.SysfsInventory) -> Option<str> needs { prana.sysfs.SysfsRead } {
+    if inv.tas2781_i2c_parent_slot is .Some(slot) {
+        return Option.Some(slot.clone())
+    }
+    let phys_link = join_p(src_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")
+    let target_opt: Option<str> = (try { prana.sysfs.SysfsRead.read_link(phys_link)? }).ok()
+    match target_opt {
+        .Some(target) => prana.hw.omarchy.extract_pci_bdf_from_path(target),
+        .None => Option.None,
     }
 }
 
-/// Captures a sanitized, replayable sysroot snapshot into `out_dir` plus `<out_dir>/meta.json`.
-/// Strictly omits GPU UUIDs, `BAT0/serial_number`, DMI serials/UUIDs, raw EDID blocks,
-/// and never touches blocking `acpitz` temperature sensors.
-pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+fn create_snapshot_internal_ro(
+    root: str,
+    out_dir: str,
+    inv: prana.hw.discovery.SysfsInventory,
+    dmi_opt: Option<prana.hw.dmi.DmiReport>,
+) -> SnapshotMeta needs { prana.sysfs.SysfsRead, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     let src_root = if root.trim().is_empty() { "/" } else { root.trim() }
     let dst_root = validate_dir_arg("--out", out_dir, true)?
     reject_symlink_if_exists(dst_root)?
@@ -498,101 +587,201 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
         "sys/class/dmi/id/bios_version",
         "sys/class/dmi/id/bios_date",
         "sys/class/dmi/id/ec_firmware_release",
+        "sys/class/dmi/id/chassis_type",
     ]
-    for rel in dmi_files { copy_text_rel(src_root, dst_root, rel, mut stats)? }
+    for rel in dmi_files { copy_text_rel_ro(src_root, dst_root, rel, mut stats)? }
 
-    // 2. Power, battery (omitting BAT0/serial_number), EC, platform profile, CPU EPP, pstate, LEDs.
-    let power_files: Vec<str> = [
-        "sys/class/power_supply/ADP0/online",
-        "sys/class/power_supply/BAT0/present",
-        "sys/class/power_supply/BAT0/status",
-        "sys/class/power_supply/BAT0/capacity",
-        "sys/class/power_supply/BAT0/power_now",
-        "sys/class/power_supply/BAT0/voltage_now",
-        "sys/class/power_supply/BAT0/current_now",
-        "sys/class/power_supply/BAT0/energy_now",
-        "sys/class/power_supply/BAT0/energy_full",
-        "sys/class/power_supply/BAT0/energy_full_design",
-        "sys/class/power_supply/BAT0/cycle_count",
-        "sys/class/power_supply/BAT0/charge_types",
-        "sys/class/power_supply/BAT0/manufacturer",
-        "sys/class/power_supply/BAT0/model_name",
-        "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power",
-        "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode",
-        "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fan_mode",
-        "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock",
-        "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging",
+    // 2. Discovered power supplies (omitting BAT*/serial_number).
+    for ps in inv.power_supplies {
+        if ps.scope == Option.Some("Device") {
+            continue
+        }
+        let ps_rel = "sys/class/power_supply/${ps.name}"
+        let is_bat = ps.supply_type == Option.Some("Battery")
+            || (ps.supply_type.is_none() && ps.name.starts_with("BAT"))
+        let is_mains = ps.supply_type == Option.Some("Mains")
+            || (ps.supply_type.is_none() && is_mains_supply_name(ps.name))
+        if is_mains {
+            for attr in ["type", "scope", "online"] {
+                copy_text_rel_ro(src_root, dst_root, "$ps_rel/$attr", mut stats)?
+            }
+        } else if is_bat {
+            for attr in [
+                "type",
+                "scope",
+                "present",
+                "status",
+                "capacity",
+                "power_now",
+                "voltage_now",
+                "current_now",
+                "energy_now",
+                "energy_full",
+                "energy_full_design",
+                "charge_now",
+                "charge_full",
+                "charge_full_design",
+                "cycle_count",
+                "charge_types",
+                "charge_control_start_threshold",
+                "charge_control_end_threshold",
+                "manufacturer",
+                "model_name",
+            ] {
+                copy_text_rel_ro(src_root, dst_root, "$ps_rel/$attr", mut stats)?
+            }
+        }
+    }
+
+    // 3. Discovered platform backend, ACPI platform_profile, CPU EPP/pstate, LEDs, backlights.
+    if inv.ideapad_dir is .Some(ip_rel) {
+        for attr in ["camera_power", "conservation_mode", "fan_mode", "fn_lock", "usb_charging"] {
+            copy_text_rel_ro(src_root, dst_root, "$ip_rel/$attr", mut stats)?
+        }
+    }
+    let cpu_platform_files: Vec<str> = [
         "sys/firmware/acpi/platform_profile",
         "sys/firmware/acpi/platform_profile_choices",
         "sys/devices/system/cpu/cpu0/cpufreq/scaling_driver",
         "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
         "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
         "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences",
+        "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+        "sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq",
+        "sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
         "sys/devices/system/cpu/intel_pstate/max_perf_pct",
         "sys/devices/system/cpu/intel_pstate/min_perf_pct",
         "sys/devices/system/cpu/intel_pstate/no_turbo",
+        "sys/devices/system/cpu/amd_pstate/status",
+        "sys/devices/system/cpu/cpufreq/boost",
         "sys/devices/cpu_core/cpus",
         "sys/devices/cpu_atom/cpus",
         "sys/bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius",
-        "sys/class/leds/platform::kbd_backlight/brightness",
-        "sys/class/leds/platform::kbd_backlight/max_brightness",
     ]
-    for rel in power_files { copy_text_rel(src_root, dst_root, rel, mut stats)? }
+    for rel in cpu_platform_files { copy_text_rel_ro(src_root, dst_root, rel, mut stats)? }
 
-    // 3. GPU PCI & sanitized NVIDIA procfs (omitting GPU UUID).
-    let gpu_files: Vec<str> = [
-        "sys/bus/pci/devices/0000:01:00.0/vendor",
-        "sys/bus/pci/devices/0000:01:00.0/device",
-        "sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
-        "sys/bus/pci/devices/0000:01:00.0/power/control",
-        "sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time",
-        "sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time",
-        "sys/bus/pci/devices/0000:00:02.0/vendor",
-        "sys/bus/pci/devices/0000:00:02.0/device",
-        "sys/bus/pci/devices/0000:00:02.0/power/runtime_status",
-        "sys/bus/pci/devices/0000:00:02.0/power/control",
-        "sys/bus/pci/devices/0000:00:02.0/power/runtime_suspended_time",
-        "sys/bus/pci/devices/0000:00:02.0/power/runtime_active_time",
-    ]
-    for rel in gpu_files { copy_text_rel(src_root, dst_root, rel, mut stats)? }
-    let tas_resolved_bdf = prana.hw.omarchy.resolve_tas2781_pci_bdf_at(src_root)
-    let tas_bdf = tas_resolved_bdf ?? "0000:00:15.2"
-    copy_text_rel(src_root, dst_root, "sys/bus/pci/devices/$tas_bdf/power/control", mut stats)?
-    copy_symlink_rel(src_root, dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node", mut stats)?
-    if tas_resolved_bdf is .Some(resolved_bdf) {
-        let acpi_phys = join_p(dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")
-        let phys_copied = try {
-            let _ = std.sys.Fs.read_link(acpi_phys)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
+    for led_name in inv.leds {
+        if led_name == "platform::kbd_backlight" || std.text.ends_with(led_name, ":kbd_backlight") {
+            copy_text_rel_ro(src_root, dst_root, "sys/class/leds/$led_name/brightness", mut stats)?
+            copy_text_rel_ro(src_root, dst_root, "sys/class/leds/$led_name/max_brightness", mut stats)?
         }
-        if !phys_copied {
-            ensure_parent_dir(acpi_phys)?
-            let _ = try {
-                std.sys.Fs.symlink("../../../../devices/pci0000:00/$resolved_bdf/i2c-TIAS2781:00", acpi_phys)?
-                stats.copied = stats.copied + 1u64
+    }
+    for bl in inv.backlights {
+        let bl_rel = "sys/class/backlight/${bl.name}"
+        copy_text_rel_ro(src_root, dst_root, "$bl_rel/type", mut stats)?
+        copy_text_rel_ro(src_root, dst_root, "$bl_rel/brightness", mut stats)?
+        copy_text_rel_ro(src_root, dst_root, "$bl_rel/max_brightness", mut stats)?
+    }
+
+    // 4. Discovered GPU PCI devices & sanitized NVIDIA procfs (omitting GPU UUID).
+    let gpu_bdfs: Vec<str> = []
+    let nv_bdfs: Vec<str> = []
+    for p in inv.pci_devices {
+        let is_disp = match p.class_code {
+            .Some(c) => c.starts_with("0x03") || c.starts_with("0X03"),
+            .None => p.bdf == "0000:01:00.0" || p.bdf == "0000:00:02.0",
+        }
+        if is_disp {
+            gpu_bdfs.push(p.bdf.clone())
+            let is_nv = match p.vendor {
+                .Some(v) => std.text.eq_ignore_ascii_case(v, "0x10de"),
+                .None => p.bdf == "0000:01:00.0",
+            }
+            let drv_nv = p.driver == Option.Some("nvidia")
+            if is_nv || drv_nv {
+                nv_bdfs.push(p.bdf.clone())
+            }
+        }
+    }
+    for bdf in gpu_bdfs {
+        let p_rel = "sys/bus/pci/devices/$bdf"
+        for attr in [
+            "class",
+            "vendor",
+            "device",
+            "boot_vga",
+            "power/runtime_status",
+            "power/control",
+            "power/runtime_suspended_time",
+            "power/runtime_active_time",
+        ] {
+            copy_text_rel_ro(src_root, dst_root, "$p_rel/$attr", mut stats)?
+        }
+        copy_symlink_rel_ro(src_root, dst_root, "$p_rel/driver", mut stats)?
+    }
+    for bdf in nv_bdfs {
+        copy_sanitized_nvidia_rel_ro(src_root, dst_root, "proc/driver/nvidia/gpus/$bdf/information", mut stats)?
+        copy_sanitized_nvidia_rel_ro(src_root, dst_root, "proc/driver/nvidia/gpus/$bdf/power", mut stats)?
+    }
+    if !nv_bdfs.is_empty() {
+        copy_sanitized_nvidia_rel_ro(src_root, dst_root, "proc/driver/nvidia/params", mut stats)?
+    }
+
+    // 5. Audio, TAS2781 (when present), Sleep, Omarchy, and kernel PM parameters.
+    if inv.has_tas2781 {
+        let tas_resolved_bdf = resolve_tas2781_bdf_from_inv_ro(src_root, inv)
+        let tas_bdf = tas_resolved_bdf ?? "0000:00:15.2"
+        copy_text_rel_ro(src_root, dst_root, "sys/bus/pci/devices/$tas_bdf/power/control", mut stats)?
+        copy_symlink_rel_ro(src_root, dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node", mut stats)?
+        if tas_resolved_bdf is .Some(resolved_bdf) {
+            let acpi_phys = join_p(dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")
+            let phys_copied = try {
+                let _ = std.sys.Fs.read_link(acpi_phys)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
             }
+            if !phys_copied {
+                ensure_parent_dir(acpi_phys)?
+                let _ = try {
+                    std.sys.Fs.symlink("../../../../devices/pci0000:00/$resolved_bdf/i2c-TIAS2781:00", acpi_phys)?
+                    stats.copied = stats.copied + 1u64
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+        for tas_rel in [
+            "sys/bus/acpi/devices/TIAS2781:00/status",
+            "sys/bus/acpi/devices/TIAS2781:00/hid",
+            "sys/bus/acpi/devices/TIAS2781:00/uid",
+            "sys/bus/acpi/devices/TIAS2781:00/path",
+            "sys/bus/i2c/devices/i2c-TIAS2781:00/name",
+            "usr/local/bin/2pa-byps.sh",
+        ] {
+            copy_text_rel_ro(src_root, dst_root, tas_rel, mut stats)?
+        }
+        copy_symlink_rel_ro(src_root, dst_root, "sys/bus/i2c/devices/i2c-TIAS2781:00/driver", mut stats)?
+        for fw_rel in [
+            "usr/lib/firmware/TIAS2781RCA2.bin.zst",
+            "usr/lib/firmware/TIAS2781RCA2.bin",
+            "usr/lib/firmware/TIAS2781RCA4.bin.zst",
+            "usr/lib/firmware/TIAS2781RCA4.bin",
+            "usr/lib/firmware/TAS2XXX38D6.bin.zst",
+            "usr/lib/firmware/TAS2XXX38D6.bin",
+        ] {
+            copy_presence_marker_ro(src_root, dst_root, fw_rel, mut stats)?
+        }
+        for h in prana.sysfs.list_sorted_names_ro(join_p(src_root, "sys/module/snd_hda_scodec_tas2781/holders")) {
+            copy_presence_marker_ro(src_root, dst_root, "sys/module/snd_hda_scodec_tas2781/holders/$h", mut stats)?
+        }
+        for mdir in ["etc/modprobe.d", "usr/lib/modprobe.d"] {
+            for cname in prana.sysfs.list_sorted_names_ro(join_p(src_root, mdir)) {
+                if std.text.ends_with(cname, ".conf") {
+                    let rel = "$mdir/$cname"
+                    if prana.sysfs.opt_trimmed_ro(join_p(src_root, rel)) is .Some(txt) {
+                        if std.text.contains(std.text.ascii_lower_str(txt), "tas2781") {
+                            copy_text_rel_ro(src_root, dst_root, rel, mut stats)?
+                        }
+                    }
+                }
+            }
         }
     }
-    copy_symlink_rel(src_root, dst_root, "sys/bus/pci/devices/0000:01:00.0/driver", mut stats)?
-    copy_symlink_rel(src_root, dst_root, "sys/bus/pci/devices/0000:00:02.0/driver", mut stats)?
-    copy_sanitized_nvidia_rel(src_root, dst_root, "proc/driver/nvidia/gpus/0000:01:00.0/information", mut stats)?
-    copy_sanitized_nvidia_rel(src_root, dst_root, "proc/driver/nvidia/gpus/0000:01:00.0/power", mut stats)?
-    copy_sanitized_nvidia_rel(src_root, dst_root, "proc/driver/nvidia/params", mut stats)?
 
-    // 4. Audio, TAS2781, Sleep, Omarchy, and kernel PM parameters.
     let misc_files: Vec<str> = [
         "proc/asound/cards",
-        "sys/bus/acpi/devices/TIAS2781:00/status",
-        "sys/bus/acpi/devices/TIAS2781:00/hid",
-        "sys/bus/acpi/devices/TIAS2781:00/uid",
-        "sys/bus/acpi/devices/TIAS2781:00/path",
-        "sys/bus/i2c/devices/i2c-TIAS2781:00/name",
-        "usr/local/bin/2pa-byps.sh",
         "sys/power/mem_sleep",
         "sys/power/suspend_stats/success",
         "sys/power/suspend_stats/fail",
@@ -620,11 +809,11 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
         "sys/firmware/efi/esrt/fw_resource_count_max",
         "sys/firmware/efi/esrt/fw_resource_version",
     ]
-    for rel in misc_files { copy_text_rel(src_root, dst_root, rel, mut stats)? }
-    for nvme_name in list_names_sorted(join_p(src_root, "sys/class/nvme")) {
+    for rel in misc_files { copy_text_rel_ro(src_root, dst_root, rel, mut stats)? }
+    for nvme_name in prana.sysfs.list_sorted_names_ro(join_p(src_root, "sys/class/nvme")) {
         if nvme_name.starts_with("nvme") {
-            copy_text_rel(src_root, dst_root, "sys/class/nvme/$nvme_name/power/control", mut stats)?
-            copy_text_rel(src_root, dst_root, "sys/class/nvme/$nvme_name/power/pm_qos_latency_tolerance_us", mut stats)?
+            copy_text_rel_ro(src_root, dst_root, "sys/class/nvme/$nvme_name/power/control", mut stats)?
+            copy_text_rel_ro(src_root, dst_root, "sys/class/nvme/$nvme_name/power/pm_qos_latency_tolerance_us", mut stats)?
         }
     }
     for pm_marker in [
@@ -634,47 +823,19 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
         "usr/sbin/tlp",
         "usr/bin/tlp",
     ] {
-        copy_presence_marker(src_root, dst_root, pm_marker, mut stats)?
+        copy_presence_marker_ro(src_root, dst_root, pm_marker, mut stats)?
     }
     for unit_link in [
         "run/systemd/units/invocation:power-profiles-daemon.service",
         "run/systemd/units/invocation:tuned-ppd.service",
         "run/systemd/units/invocation:tlp.service",
     ] {
-        copy_symlink_rel(src_root, dst_root, unit_link, mut stats)?
-    }
-    copy_symlink_rel(src_root, dst_root, "sys/bus/i2c/devices/i2c-TIAS2781:00/driver", mut stats)?
-
-    // Firmware presence markers (0-byte markers avoid duplicating large firmware blobs).
-    let fw_markers: Vec<str> = [
-        "usr/lib/firmware/TIAS2781RCA2.bin.zst",
-        "usr/lib/firmware/TIAS2781RCA2.bin",
-        "usr/lib/firmware/TIAS2781RCA4.bin.zst",
-        "usr/lib/firmware/TIAS2781RCA4.bin",
-        "usr/lib/firmware/TAS2XXX38D6.bin.zst",
-        "usr/lib/firmware/TAS2XXX38D6.bin",
-    ]
-    for rel in fw_markers { copy_presence_marker(src_root, dst_root, rel, mut stats)? }
-
-    // TAS2781 module holders (markers) & modprobe blacklist confs mentioning tas2781.
-    for h in list_names_sorted(join_p(src_root, "sys/module/snd_hda_scodec_tas2781/holders")) {
-        copy_presence_marker(src_root, dst_root, "sys/module/snd_hda_scodec_tas2781/holders/$h", mut stats)?
-    }
-    for mdir in ["etc/modprobe.d", "usr/lib/modprobe.d"] {
-        for cname in list_names_sorted(join_p(src_root, mdir)) {
-            if std.text.ends_with(cname, ".conf") {
-                let rel = "$mdir/$cname"
-                if opt_read_trimmed(join_p(src_root, rel)) is .Some(txt) {
-                    if std.text.contains(std.text.ascii_lower_str(txt), "tas2781") {
-                        copy_text_rel(src_root, dst_root, rel, mut stats)?
-                    }
-                }
-            }
-        }
+        copy_symlink_rel_ro(src_root, dst_root, unit_link, mut stats)?
     }
 
-    // 5. Dual RAPL powercap domains.
-    for rdom in ["intel-rapl:0", "intel-rapl-mmio:0"] {
+    // 6. Discovered RAPL powercap domains (Intel MSR/MMIO, AMD RAPL, etc.).
+    for rdom in prana.sysfs.list_sorted_names_ro(join_p(src_root, "sys/class/powercap")) {
+        if !std.text.contains(rdom, "rapl") { continue }
         let base_rel = "sys/class/powercap/$rdom"
         for attr in [
             "name",
@@ -689,55 +850,55 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
             "max_energy_range_uj",
             "energy_uj",
         ] {
-            copy_text_rel(src_root, dst_root, "$base_rel/$attr", mut stats)?
+            copy_text_rel_ro(src_root, dst_root, "$base_rel/$attr", mut stats)?
         }
     }
 
-    // 6. Hwmon sensors (yogafan, coretemp, nvme, iwlwifi — skipping blocking acpitz!).
-    for hw in list_names_sorted(join_p(src_root, "sys/class/hwmon")) {
-        if !hw.starts_with("hwmon") { continue }
-        let rel_dir = "sys/class/hwmon/$hw"
-        let hname = match opt_read_trimmed(join_p(src_root, "$rel_dir/name")) {
+    // 7. Discovered hwmon sensors (skipping blocking acpitz!).
+    for hw in inv.hwmons {
+        let rel_dir = "sys/class/hwmon/${hw.entry}"
+        let hname = match hw.name {
             .Some(n) => n,
             .None => continue,
         }
         if hname == "acpitz" {
             continue
         }
-        if hname == "yogafan" {
-            copy_text_rel(src_root, dst_root, "$rel_dir/name", mut stats)?
-            copy_text_rel(src_root, dst_root, "$rel_dir/fan1_input", mut stats)?
-            copy_text_rel(src_root, dst_root, "$rel_dir/fan2_input", mut stats)?
-        } else if hname == "coretemp" || hname == "nvme" || hname.starts_with("iwlwifi") {
-            copy_text_rel(src_root, dst_root, "$rel_dir/name", mut stats)?
-            for f in list_names_sorted(join_p(src_root, rel_dir)) {
-                if f.starts_with("temp") && (std.text.ends_with(f, "_input") || std.text.ends_with(f, "_label")) {
-                    copy_text_rel(src_root, dst_root, "$rel_dir/$f", mut stats)?
-                }
+        let want_temps = is_snap_temp_hwmon(hname)
+        if !hw.has_fan_input && !want_temps {
+            continue
+        }
+        copy_text_rel_ro(src_root, dst_root, "$rel_dir/name", mut stats)?
+        for f in hw.entries {
+            if hw.has_fan_input && f.starts_with("fan") && std.text.ends_with(f, "_input") {
+                copy_text_rel_ro(src_root, dst_root, "$rel_dir/$f", mut stats)?
+            } else if want_temps && f.starts_with("temp") && (std.text.ends_with(f, "_input") || std.text.ends_with(f, "_label")) {
+                copy_text_rel_ro(src_root, dst_root, "$rel_dir/$f", mut stats)?
             }
         }
     }
 
-    // 7. Thermal zones (skipping blocking acpitz!).
-    for tz in list_names_sorted(join_p(src_root, "sys/class/thermal")) {
+    // 8. Thermal zones (skipping blocking acpitz!).
+    for tz in prana.sysfs.list_sorted_names_ro(join_p(src_root, "sys/class/thermal")) {
         if !tz.starts_with("thermal_zone") { continue }
         let rel_dir = "sys/class/thermal/$tz"
-        let ztype = match opt_read_trimmed(join_p(src_root, "$rel_dir/type")) {
+        let ztype = match prana.sysfs.opt_trimmed_ro(join_p(src_root, "$rel_dir/type")) {
             .Some(t) => t,
             .None => continue,
         }
         if ztype == "acpitz" {
             continue
         }
-        copy_text_rel(src_root, dst_root, "$rel_dir/type", mut stats)?
-        copy_text_rel(src_root, dst_root, "$rel_dir/temp", mut stats)?
+        copy_text_rel_ro(src_root, dst_root, "$rel_dir/type", mut stats)?
+        copy_text_rel_ro(src_root, dst_root, "$rel_dir/temp", mut stats)?
     }
 
-    // 8. i915 GT telemetry (strictly omitting raw DRM EDID files to prevent EDID serial exposure).
-    for card in list_names_sorted(join_p(src_root, "sys/class/drm")) {
-        if !card.starts_with("card") || std.text.contains(card, "-") { continue }
-        let gt_rel = "sys/class/drm/$card/gt"
-        for gt in list_names_sorted(join_p(src_root, gt_rel)) {
+    // 9. DRM GT telemetry & PCI device links (strictly omitting raw DRM EDID files).
+    for de in inv.drm_entries {
+        if !de.is_card { continue }
+        copy_symlink_rel_ro(src_root, dst_root, "sys/class/drm/${de.name}/device", mut stats)?
+        let gt_rel = "sys/class/drm/${de.name}/gt"
+        for gt in prana.sysfs.list_sorted_names_ro(join_p(src_root, gt_rel)) {
             if !gt.starts_with("gt") { continue }
             for attr in [
                 "slpc_power_profile",
@@ -752,13 +913,13 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
                 "throttle_reason_vr_tdc",
                 "throttle_reason_vr_thermalert",
             ] {
-                copy_text_rel(src_root, dst_root, "$gt_rel/$gt/$attr", mut stats)?
+                copy_text_rel_ro(src_root, dst_root, "$gt_rel/$gt/$attr", mut stats)?
             }
         }
     }
 
-    // 9. ESRT entries and UEFI OsIndications/Capsule efivars (skipping cleanly on NeedsRoot).
-    for entry in list_names_sorted(join_p(src_root, "sys/firmware/efi/esrt/entries")) {
+    // 10. ESRT entries and UEFI OsIndications/Capsule efivars (skipping cleanly on NeedsRoot).
+    for entry in prana.sysfs.list_sorted_names_ro(join_p(src_root, "sys/firmware/efi/esrt/entries")) {
         if !entry.starts_with("entry") { continue }
         let rel_dir = "sys/firmware/efi/esrt/entries/$entry"
         for attr in [
@@ -770,21 +931,24 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
             "last_attempt_version",
             "last_attempt_status",
         ] {
-            copy_text_rel(src_root, dst_root, "$rel_dir/$attr", mut stats)?
+            copy_text_rel_ro(src_root, dst_root, "$rel_dir/$attr", mut stats)?
         }
     }
     let ev_rel = "sys/firmware/efi/efivars"
-    for ev in list_names_sorted(join_p(src_root, ev_rel)) {
+    for ev in prana.sysfs.list_sorted_names_ro(join_p(src_root, ev_rel)) {
         if ev.starts_with("OsIndications-")
             || ev.starts_with("OsIndicationsSupported-")
             || ev.starts_with("CapsuleLast-")
             || ev.starts_with("Capsule0")
         {
-            copy_bytes_rel(src_root, dst_root, "$ev_rel/$ev", mut stats)?
+            copy_bytes_rel_ro(src_root, dst_root, "$ev_rel/$ev", mut stats)?
         }
     }
 
-    let dmi = prana.hw.dmi.probe_at(dst_root)
+    let dmi = match dmi_opt {
+        .Some(d) => d,
+        .None => prana.hw.dmi.probe_at_ro(src_root),
+    }
     let model = if dmi.product_name.is_empty() {
         "unknown"
     } else if dmi.product_family.is_empty() {
@@ -802,11 +966,36 @@ pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.
         files_copied: stats.copied,
         files_skipped_needs_root: stats.skipped_needs_root,
         model,
-        bios_version: dmi.bios_version,
+        bios_version: dmi.bios_version.clone(),
         redaction: prana.envelope.default_redaction(),
     }
     write_text_file(join_p(dst_root, "meta.json"), encode_pretty<SnapshotMeta>(meta))?
     meta
+}
+
+/// Captures a sanitized, replayable sysroot snapshot via `SysfsRead` reusing a pre-walked `SysfsInventory`.
+pub fn create_snapshot_with_inventory_ro(
+    root: str,
+    out_dir: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> SnapshotMeta needs { prana.sysfs.SysfsRead, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    create_snapshot_internal_ro(root, out_dir, inv, Option.None)?
+}
+
+/// Captures a sanitized, replayable sysroot snapshot into `out_dir` via `SysfsRead` + `SysfsInventory`.
+pub fn create_snapshot_ro(root: str, out_dir: str) -> SnapshotMeta needs { prana.sysfs.SysfsRead, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let src_root = if root.trim().is_empty() { "/" } else { root.trim() }
+    let inv = prana.hw.discovery.probe_inventory_ro(src_root)
+    create_snapshot_with_inventory_ro(src_root, out_dir, inv)?
+}
+
+/// Captures a sanitized, replayable sysroot snapshot into `out_dir` plus `<out_dir>/meta.json`.
+/// Strictly omits GPU UUIDs, `BAT*/serial_number`, DMI serials/UUIDs, raw EDID blocks,
+/// and never touches blocking `acpitz` temperature sensors.
+pub fn create_snapshot(root: str, out_dir: str) -> SnapshotMeta needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    provide { prana.sysfs.SysfsRead.FromFs } {
+        create_snapshot_ro(root, out_dir)?
+    }
 }
 
 fn opt_str_or(o: Option<str>, fallback: str) -> str {
@@ -905,27 +1094,25 @@ fn is_priv_observability_diff(f: prana.doctor.Finding, other_issues: Vec<prana.d
     false
 }
 
-/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`).
-pub fn diff_sysroots(
+/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`) via strictly read-only `SysfsRead`.
+pub fn diff_sysroots_ro(
     base_dir: str,
     cur_dir: str,
     base_home: Option<str>,
     cur_home: Option<str>,
-) -> DiffReport needs { std.sys.Fs } fails { SnapshotError } {
+) -> DiffReport needs { prana.sysfs.SysfsRead } fails { SnapshotError } {
     let base_clean = validate_dir_arg("BASE_DIR", base_dir, false)?
     let cur_clean = validate_dir_arg("CUR_DIR", cur_dir, false)?
 
-    let base_exists = try { std.sys.Fs.exists(base_clean)? } catch { std.sys.IoError { .. } => false }
-    if !base_exists {
+    if !prana.sysfs.exists_quiet_ro(base_clean) {
         fail SnapshotError.Missing { path: base_clean }
     }
-    let cur_exists = try { std.sys.Fs.exists(cur_clean)? } catch { std.sys.IoError { .. } => false }
-    if !cur_exists {
+    if !prana.sysfs.exists_quiet_ro(cur_clean) {
         fail SnapshotError.Missing { path: cur_clean }
     }
 
-    let b_doc = prana.doctor.probe_at_with_home(base_clean, base_home)
-    let c_doc = prana.doctor.probe_at_with_home(cur_clean, cur_home)
+    let b_doc = prana.doctor.probe_at_with_home_ro(base_clean, base_home)
+    let c_doc = prana.doctor.probe_at_with_home_ro(cur_clean, cur_home)
 
     let b_issues = prana.doctor.extract_issues(b_doc)
     let c_issues = prana.doctor.extract_issues(c_doc)
@@ -990,9 +1177,22 @@ pub fn diff_sysroots(
     }
 }
 
+/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`).
+pub fn diff_sysroots(
+    base_dir: str,
+    cur_dir: str,
+    base_home: Option<str>,
+    cur_home: Option<str>,
+) -> DiffReport needs { std.sys.Fs } fails { SnapshotError } {
+    provide { prana.sysfs.SysfsRead.FromFs } {
+        diff_sysroots_ro(base_dir, cur_dir, base_home, cur_home)?
+    }
+}
+
 /// Writes a redacted incident bundle (`status.json`, `doctor_issues.json`, `explain.json`,
-/// `snapshot/`, `remediation_plan.json`, `redaction.json`) to `req.out_dir`.
-pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+/// `snapshot/`, `remediation_plan.json`, `redaction.json`) to `req.out_dir` via `SysfsRead` +
+/// `SysfsInventory`, reusing the single `DoctorReport` and `SysfsInventory` without redundant reads.
+pub fn create_bundle_ro(req: BundleReq) -> BundleReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
     let out_dir = validate_dir_arg("--out", req.out_dir, true)?
     reject_symlink_if_exists(out_dir)?
@@ -1002,9 +1202,10 @@ pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys
         e => fail SnapshotError.Io { path: e.path.clone(), detail: "failed to create bundle directory" },
     }
 
-    let doc = prana.doctor.probe_at_with_home(base, req.home_dir)
+    let doc = prana.doctor.probe_at_with_home_ro(base, req.home_dir)
+    let inv = prana.hw.discovery.probe_inventory_ro(base)
     let issues_rep = prana.doctor.to_issues_report(doc)
-    let status_rep = prana.status.from_doctor(doc, prana.status.StatusProbeOpts {
+    let status_rep = prana.status.from_doctor_ro(doc, prana.status.StatusProbeOpts {
         root: base.clone(),
         home_dir: req.home_dir.clone(),
         assets_dir: req.assets_dir.clone(),
@@ -1013,7 +1214,7 @@ pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys
     let explain_rep = prana.explain.from_doctor(base, doc)
 
     let snap_dir = join_p(out_dir, "snapshot")
-    let _ = create_snapshot(base, snap_dir)?
+    let _ = create_snapshot_internal_ro(base, snap_dir, inv, Option.Some(doc.dmi))?
 
     let obs: Vec<prana.explain.Remediation> = []
     let auto_safe: Vec<prana.explain.Remediation> = []
@@ -1070,6 +1271,14 @@ pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys
         chain_count: explain_rep.chains.len(),
         remediation_count: rem_count,
         redaction,
+    }
+}
+
+/// Writes a redacted incident bundle (`status.json`, `doctor_issues.json`, `explain.json`,
+/// `snapshot/`, `remediation_plan.json`, `redaction.json`) to `req.out_dir`.
+pub fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        create_bundle_ro(req)?
     }
 }
 
@@ -1186,26 +1395,16 @@ fn shell_quote_if_needed(raw: str) -> str {
 }
 
 fn format_exit_failure(program: str, out: std.sys.Output) -> SnapshotError {
-    if out.timed_out {
-        return SnapshotError.CommandFailed { program: program.clone(), detail: "timed out" }
-    }
-    let err_txt = out.stderr.trim()
-    match out.status {
-        .Code { code } => {
-            if err_txt.is_empty() {
-                SnapshotError.CommandFailed { program: program.clone(), detail: "exit $code" }
-            } else {
-                SnapshotError.CommandFailed { program: program.clone(), detail: "exit $code: $err_txt" }
-            }
-        }
-        .Signal { number } => SnapshotError.CommandFailed { program: program.clone(), detail: "killed by signal $number" },
-        .Unknown => SnapshotError.CommandFailed { program: program.clone(), detail: "unknown exit status" },
+    SnapshotError.CommandFailed {
+        program: program.clone(),
+        detail: prana.util.format_exit_failure(out),
     }
 }
 
-/// Builds a strict-argv `omarchy-notification-send` command (up to 3 safe `--action` buttons,
-/// zero shell interpolation) from an incident bundle directory, invoking it unless `dry_run == true`.
-pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
+/// Builds a strict-argv desktop notification command from an incident bundle directory using
+/// `NotifyHost`, preferring `omarchy-notification-send` (with up to 3 safe `--action` buttons)
+/// and falling back cleanly to standard Linux `notify-send` on non-Omarchy hosts.
+pub fn run_notify_with_host(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, NotifyHost } fails { SnapshotError } {
     let bdir = validate_dir_arg("--bundle", req.bundle_dir, false)?
     let status_path = join_p(bdir, "status.json")
     let status_raw = try {
@@ -1273,7 +1472,7 @@ pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Pr
 
     // Build strict-argv command matching real `omarchy-notification-send`:
     //   --app-name prana -u <urgency> --body-text <body> <headline> [--action <label> <prog> [words...]]...
-    let argv: Vec<str> = [
+    let omarchy_argv: Vec<str> = [
         "--app-name",
         "prana",
         "-u",
@@ -1283,57 +1482,94 @@ pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Pr
         title.clone(),
     ]
 
-    let action_count: u64 = 0u64
+    let omarchy_action_count: u64 = 0u64
     let seen_labels: Vec<str> = []
     if explain_opt is .Some(exp) {
         for chain in exp.chains {
             for rem in chain.remediations {
-                if action_count >= MAX_NOTIFY_ACTIONS {
+                if omarchy_action_count >= MAX_NOTIFY_ACTIONS {
                     break
                 }
                 if (rem.tier == "observe" || rem.tier == "autonomous_safe") && is_safe_notify_action_argv(rem.argv) {
                     if action_label_for_remediation(rem) is .Some(label) {
                         if !seen_labels.contains(label) && !has_control_chars(label) {
                             seen_labels.push(label.clone())
-                            argv.push("--action")
-                            argv.push(label)
+                            omarchy_argv.push("--action")
+                            omarchy_argv.push(label)
                             for tok in rem.argv {
-                                argv.push(tok.clone())
+                                omarchy_argv.push(tok.clone())
                             }
-                            action_count = action_count + 1u64
+                            omarchy_action_count = omarchy_action_count + 1u64
                         }
                     }
                 }
             }
-            if action_count >= MAX_NOTIFY_ACTIONS {
+            if omarchy_action_count >= MAX_NOTIFY_ACTIONS {
                 break
             }
         }
     }
-    if action_count == 0u64 {
-        argv.push("--action")
-        argv.push("Inspect Status")
-        argv.push("prana")
-        argv.push("status")
-        argv.push("--json")
-        action_count = 1u64
+    if omarchy_action_count == 0u64 {
+        omarchy_argv.push("--action")
+        omarchy_argv.push("Inspect Status")
+        omarchy_argv.push("prana")
+        omarchy_argv.push("status")
+        omarchy_argv.push("--json")
+        omarchy_action_count = 1u64
     }
+
+    // Standard libnotify `notify-send` argv for non-Omarchy Linux hosts (zero shell interpolation).
+    let fallback_argv: Vec<str> = [
+        "--app-name=prana",
+        "-u",
+        urgency.clone(),
+        title.clone(),
+        body.clone(),
+    ]
+
+    let has_omarchy = NotifyHost.has_program(NOTIFY_PROGRAM)
+    let has_fallback = NotifyHost.has_program(NOTIFY_FALLBACK_PROGRAM)
+    let use_omarchy = has_omarchy || !has_fallback
+
+    let program = if use_omarchy { NOTIFY_PROGRAM } else { NOTIFY_FALLBACK_PROGRAM }
+    let argv = if use_omarchy { omarchy_argv } else { fallback_argv.clone() }
+    let action_count = if use_omarchy { omarchy_action_count } else { 0u64 }
 
     let invoked = false
     if !req.dry_run {
-        let cmd = std.sys.command(NOTIFY_PROGRAM)
-        cmd.args = argv.clone()
-        cmd.timeout_ns = CMD_TIMEOUT_NS
-        let out = try {
-            std.sys.Process.run_status(cmd)?
-        } catch {
-            e => fail SnapshotError.CommandFailed { program: NOTIFY_PROGRAM, detail: e.path.clone() },
-        }
-        match out.status {
-            .Code { code } if code == 0u8 && !out.timed_out => {
+        match NotifyHost.exec(program, argv) {
+            .Sent => {
                 invoked = true
             }
-            _ => fail format_exit_failure(NOTIFY_PROGRAM, out),
+            .ProgramNotFound => {
+                if use_omarchy {
+                    match NotifyHost.exec(NOTIFY_FALLBACK_PROGRAM, fallback_argv) {
+                        .Sent => {
+                            program = NOTIFY_FALLBACK_PROGRAM
+                            argv = fallback_argv
+                            action_count = 0u64
+                            invoked = true
+                        }
+                        .ProgramNotFound => fail SnapshotError.CommandFailed {
+                            program: NOTIFY_FALLBACK_PROGRAM,
+                            detail: "neither $NOTIFY_PROGRAM nor $NOTIFY_FALLBACK_PROGRAM found",
+                        },
+                        .Failed { detail } => fail SnapshotError.CommandFailed {
+                            program: NOTIFY_FALLBACK_PROGRAM,
+                            detail,
+                        },
+                    }
+                } else {
+                    fail SnapshotError.CommandFailed {
+                        program: program.clone(),
+                        detail: "notification backend not found",
+                    }
+                }
+            }
+            .Failed { detail } => fail SnapshotError.CommandFailed {
+                program: program.clone(),
+                detail,
+            },
         }
     }
 
@@ -1343,12 +1579,20 @@ pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Pr
         bundle_dir: bdir,
         dry_run: req.dry_run,
         invoked,
-        program: NOTIFY_PROGRAM,
+        program,
         argv,
         title,
         body,
         urgency,
         action_count,
+    }
+}
+
+/// Builds a strict-argv desktop notification command from an incident bundle directory,
+/// preferring `omarchy-notification-send` and falling back cleanly to `notify-send`.
+pub fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
+    provide { LiveNotifyHost } {
+        run_notify_with_host(req)?
     }
 }
 

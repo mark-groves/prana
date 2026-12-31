@@ -386,3 +386,106 @@ test "create_bundle runs doctor.probe_at_with_home once instead of 3 separate ti
         assert n == 2u64
     }
 }
+
+layer GenericLinuxNotifyHost(
+    log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    has_omarchy: bool,
+    has_fallback: bool,
+    omarchy_not_found: bool,
+): NotifyHost {
+    fn has_program(program: str) -> bool {
+        if program == NOTIFY_PROGRAM {
+            has_omarchy
+        } else if program == NOTIFY_FALLBACK_PROGRAM {
+            has_fallback
+        } else {
+            false
+        }
+    }
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult {
+        let entry = "$program::${std.text.join(argv, "|")}"
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut xs: Vec<str>| {
+            xs.push(entry)
+        })
+        if program == NOTIFY_PROGRAM && omarchy_not_found {
+            NotifyExecResult.ProgramNotFound
+        } else {
+            NotifyExecResult.Sent
+        }
+    }
+}
+
+test "run_notify_with_host falls back cleanly to standard notify-send on generic non-Omarchy Linux hosts" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        seed_snapshot_source("/nsrc", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        let _ = create_bundle(BundleReq { root: "/nsrc", out_dir: "/nbundle" })?
+
+        let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+
+        // Case 1: non-Omarchy Linux host with notify-send installed (dry-run + live).
+        let dry = provide { GenericLinuxNotifyHost(log, false, true, false) } {
+            run_notify_with_host(NotifyReq { bundle_dir: "/nbundle", dry_run: true })?
+        }
+        assert dry.dry_run
+        assert !dry.invoked
+        assert dry.program == NOTIFY_FALLBACK_PROGRAM
+        assert dry.action_count == 0u64
+        assert dry.argv.contains("--app-name=prana")
+        assert !dry.argv.contains("--body-text")
+
+        let sent = provide { GenericLinuxNotifyHost(log, false, true, false) } {
+            run_notify_with_host(NotifyReq { bundle_dir: "/nbundle", dry_run: false })?
+        }
+        assert sent.invoked
+        assert sent.program == NOTIFY_FALLBACK_PROGRAM
+        let calls1 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut xs: Vec<str>| xs.clone())
+        assert calls1.len() == 1u64
+        assert calls1[0].starts_with("notify-send::--app-name=prana|-u|")
+
+        // Case 2: runtime ENOENT on omarchy-notification-send falls back seamlessly to notify-send.
+        let log2: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log2)
+        let fb = provide { GenericLinuxNotifyHost(log2, true, true, true) } {
+            run_notify_with_host(NotifyReq { bundle_dir: "/nbundle", dry_run: false })?
+        }
+        assert fb.invoked
+        assert fb.program == NOTIFY_FALLBACK_PROGRAM
+        assert fb.action_count == 0u64
+        let calls2 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log2, |mut xs: Vec<str>| xs.clone())
+        assert calls2.len() == 2u64
+        assert calls2[0].starts_with("omarchy-notification-send::")
+        assert calls2[1].starts_with("notify-send::")
+    }
+}
+
+test "create_snapshot_ro captures discovered non-Yoga ThinkPad/AMD sysfs and redacts BAT1 serial" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        write_mem("/tp_src/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("/tp_src/sys/class/dmi/id/product_name", "21KC\n")?
+        write_mem("/tp_src/sys/class/dmi/id/bios_version", "N3NET55W\n")?
+        write_mem("/tp_src/sys/class/power_supply/AC/type", "Mains\n")?
+        write_mem("/tp_src/sys/class/power_supply/AC/online", "1\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/status", "Charging\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/capacity", "65\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/charge_control_end_threshold", "80\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/serial_number", "SECRET-TP-BAT-SERIAL\n")?
+        write_mem("/tp_src/sys/class/leds/tpacpi::kbd_backlight/brightness", "1\n")?
+        write_mem("/tp_src/sys/class/leds/tpacpi::kbd_backlight/max_brightness", "2\n")?
+        write_mem("/tp_src/sys/class/hwmon/hwmon1/name", "k10temp\n")?
+        write_mem("/tp_src/sys/class/hwmon/hwmon1/temp1_label", "Tctl\n")?
+        write_mem("/tp_src/sys/class/hwmon/hwmon1/temp1_input", "49000\n")?
+
+        let meta = provide { prana.sysfs.SysfsRead.FromFs } {
+            create_snapshot_ro("/tp_src", "/tp_snap")?
+        }
+        assert meta.ok
+        assert meta.bios_version == "N3NET55W"
+        assert std.sys.Fs.exists("/tp_snap/sys/class/power_supply/AC/online")?
+        assert std.sys.Fs.exists("/tp_snap/sys/class/power_supply/BAT1/charge_control_end_threshold")?
+        assert std.sys.Fs.exists("/tp_snap/sys/class/leds/tpacpi::kbd_backlight/brightness")?
+        assert std.sys.Fs.exists("/tp_snap/sys/class/hwmon/hwmon1/temp1_input")?
+        assert !(std.sys.Fs.exists("/tp_snap/sys/class/power_supply/BAT1/serial_number")?)
+    }
+}

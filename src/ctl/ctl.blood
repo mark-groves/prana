@@ -3,10 +3,7 @@ namespace prana.ctl
 fn ideapad_dir_rel() -> str { "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00" }
 fn platform_profile_rel() -> str { "sys/firmware/acpi/platform_profile" }
 fn platform_profile_choices_rel() -> str { "sys/firmware/acpi/platform_profile_choices" }
-fn kbd_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/brightness" }
-fn kbd_max_brightness_rel() -> str { "sys/class/leds/platform::kbd_backlight/max_brightness" }
 fn cpu_dir_rel() -> str { "sys/devices/system/cpu" }
-fn charge_types_rel() -> str { "sys/class/power_supply/BAT0/charge_types" }
 
 fn join_root(root: str, rel: str) -> str {
     let base = if root.is_empty() { "/" } else { root }
@@ -120,7 +117,7 @@ pub struct CtlVerifyOutcome {
 pub fn CtlError.describe(err: CtlError) -> str {
     match err {
         .NotTargetModel { vendor, product } => {
-            "refusing write on non-target model '$vendor / $product' (expected LENOVO / 83DN; pass --force to override)"
+            "refusing IdeaPad-specific write on non-target model '$vendor / $product' (expected LENOVO / 83DN; pass --force to override)"
         }
         .InvalidValue { knob, value, allowed } => {
             "invalid value '$value' for $knob (allowed: $allowed)"
@@ -175,6 +172,8 @@ pub struct CtlStatusReport {
     conservation_mode: Option<bool>,
     charge_type: Option<str>,
     charge_type_choices: Vec<str>,
+    charge_start_threshold: Option<u64> = Option.None,
+    charge_end_threshold: Option<u64> = Option.None,
     camera_power: Option<bool>,
     fn_lock: Option<bool>,
     usb_charging: Option<bool>,
@@ -257,13 +256,44 @@ struct PresetSpec {
     epp: str,
 }
 
-fn resolve_preset(raw: str) -> Option<PresetSpec> {
+fn resolve_preset_for_choices(raw: str, choices: Vec<str>) -> Option<PresetSpec> {
     match std.text.ascii_lower_str(raw.trim()) {
-        "quiet" => Option.Some(PresetSpec { name: "quiet", profile: "low-power", epp: "power" }),
-        "balanced" => Option.Some(PresetSpec { name: "balanced", profile: "balanced", epp: "balance_performance" }),
-        "performance" => Option.Some(PresetSpec { name: "performance", profile: "performance", epp: "performance" }),
+        "quiet" => {
+            let prof = if choices.contains("low-power") {
+                "low-power"
+            } else if choices.contains("quiet") {
+                "quiet"
+            } else {
+                "low-power"
+            }
+            Option.Some(PresetSpec { name: "quiet", profile: prof, epp: "power" })
+        }
+        "balanced" => {
+            let prof = if choices.contains("balanced") {
+                "balanced"
+            } else if choices.contains("balanced-performance") {
+                "balanced-performance"
+            } else {
+                "balanced"
+            }
+            Option.Some(PresetSpec { name: "balanced", profile: prof, epp: "balance_performance" })
+        }
+        "performance" => {
+            let prof = if choices.contains("performance") {
+                "performance"
+            } else if choices.contains("balanced-performance") {
+                "balanced-performance"
+            } else {
+                "performance"
+            }
+            Option.Some(PresetSpec { name: "performance", profile: prof, epp: "performance" })
+        }
         _ => Option.None,
     }
+}
+
+fn resolve_preset(raw: str) -> Option<PresetSpec> {
+    resolve_preset_for_choices(raw, [])
 }
 
 /// Infers the active unified preset from `platform_profile` and `epp_summary`,
@@ -271,7 +301,7 @@ fn resolve_preset(raw: str) -> Option<PresetSpec> {
 pub fn infer_active_preset(profile: Option<str>, epp_summary: str) -> Option<str> {
     match profile {
         .Some(p) => match p {
-            "low-power" => {
+            "low-power" | "quiet" => {
                 if epp_summary == "power" || epp_summary == "balance_power" {
                     Option.Some("quiet")
                 } else {
@@ -298,34 +328,108 @@ pub fn infer_active_preset(profile: Option<str>, epp_summary: str) -> Option<str
     }
 }
 
-fn is_ascii_digits(s: str) -> bool {
-    if s.is_empty() {
-        return false
-    }
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < 48u8 || b > 57u8 {
-            return false
-        }
-        i = i + 1
-    }
-    true
-}
-
 fn parse_cpu_index(name: str) -> Option<u64> {
     if !name.starts_with("cpu") || name.len() <= 3u64 {
         return Option.None
     }
     let suffix = name[3u64..name.len()]
-    if !is_ascii_digits(suffix) {
+    if !prana.util.is_ascii_digits(suffix) {
         return Option.None
     }
-    try {
-        Option.Some(std.num.parse_u64(suffix)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    prana.util.parse_u64_opt(suffix)
+}
+
+fn is_mains_supply_name(name: str) -> bool {
+    if name.starts_with("ADP") || name == "AC" || name == "ACAD" {
+        return true
     }
+    if name.starts_with("AC") && name.len() >= 3u64 {
+        return prana.util.is_ascii_digits(name[2u64..name.len()])
+    }
+    false
+}
+
+fn discover_ideapad_dir_ro(root: str) -> str needs { prana.sysfs.SysfsRead } {
+    prana.hw.discovery.find_ideapad_device_at_ro(root) ?? ideapad_dir_rel()
+}
+
+fn discover_kbd_backlight_dir_ro(root: str) -> str needs { prana.sysfs.SysfsRead } {
+    let leds = prana.sysfs.list_sorted_names_ro(join_root(root, "sys/class/leds"))
+    let fallback: Option<str> = Option.None
+    for name in leds {
+        if name == "platform::kbd_backlight" {
+            return "sys/class/leds/platform::kbd_backlight"
+        }
+        if std.text.ends_with(name, ":kbd_backlight") && fallback.is_none() {
+            fallback = Option.Some("sys/class/leds/$name")
+        }
+    }
+    fallback ?? "sys/class/leds/platform::kbd_backlight"
+}
+
+fn discover_battery_name_ro(root: str) -> str needs { prana.sysfs.SysfsRead } {
+    let ps_dir = join_root(root, "sys/class/power_supply")
+    let names = prana.sysfs.list_sorted_names_ro(ps_dir)
+    let typed_fb: Option<str> = Option.None
+    let name_fb: Option<str> = Option.None
+    for name in names {
+        let dir = std.path.join_in(std.path.PathFlavor.Posix, ps_dir, name)
+        let scope = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "scope"))
+        if scope == Option.Some("Device") {
+            continue
+        }
+        let stype = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "type"))
+        if stype == Option.Some("Battery") {
+            if name == "BAT0" {
+                return "BAT0"
+            }
+            if typed_fb.is_none() {
+                typed_fb = Option.Some(name.clone())
+            }
+        } else if stype.is_none() && name.starts_with("BAT") {
+            if name == "BAT0" && name_fb.is_none() {
+                name_fb = Option.Some("BAT0")
+            } else if name_fb.is_none() {
+                name_fb = Option.Some(name.clone())
+            }
+        }
+    }
+    match typed_fb {
+        .Some(b) => b,
+        .None => name_fb ?? "BAT0",
+    }
+}
+
+fn discover_mains_names_ro(root: str) -> Vec<str> needs { prana.sysfs.SysfsRead } {
+    let ps_dir = join_root(root, "sys/class/power_supply")
+    let names = prana.sysfs.list_sorted_names_ro(ps_dir)
+    let out: Vec<str> = []
+    let has_adp0 = false
+    for name in names {
+        let dir = std.path.join_in(std.path.PathFlavor.Posix, ps_dir, name)
+        let scope = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "scope"))
+        if scope == Option.Some("Device") {
+            continue
+        }
+        let stype = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "type"))
+        let is_mains = stype == Option.Some("Mains")
+            || (stype.is_none() && is_mains_supply_name(name))
+        if is_mains {
+            if name == "ADP0" {
+                has_adp0 = true
+            } else {
+                out.push(name.clone())
+            }
+        }
+    }
+    if has_adp0 {
+        let ordered: Vec<str> = ["ADP0"]
+        for m in out {
+            ordered.push(m.clone())
+        }
+        return ordered
+    }
+    out
 }
 
 struct CpuEppTarget {
@@ -438,22 +542,13 @@ fn parse_opt_bool_01(val: Option<str>) -> Option<bool> {
 
 fn parse_opt_u64(val: Option<str>) -> Option<u64> {
     match val {
-        .Some(s) => {
-            if !is_ascii_digits(s) {
-                return Option.None
-            }
-            try {
-                Option.Some(std.num.parse_u64(s)?)
-            } catch {
-                std.Malformed { .. } | std.Overflow { .. } => Option.None,
-            }
-        }
+        .Some(s) => prana.util.parse_u64_opt(s),
         .None => Option.None,
     }
 }
 
-fn probe_bool_knob(root: str, name: str, attr: str, mut knobs: Vec<KnobStatus>) -> Option<bool> needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
-    let path = join_root(root, "${ideapad_dir_rel()}/$attr")
+fn probe_bool_knob(ideapad_base: str, attr: str, mut knobs: Vec<KnobStatus>) -> Option<bool> needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
+    let path = std.path.join_in(std.path.PathFlavor.Posix, ideapad_base, attr)
     let (val, read_status, read_needs_root) = read_opt_trimmed(path)
     let access = if read_status == "missing" {
         WriteAccess { writable: false, needs_root: false }
@@ -463,7 +558,7 @@ fn probe_bool_knob(root: str, name: str, attr: str, mut knobs: Vec<KnobStatus>) 
     let parsed = parse_opt_bool_01(val)
     let status = if read_status == "ok" && parsed.is_none() { "malformed" } else { read_status }
     knobs.push(KnobStatus {
-        name: name.clone(),
+        name: attr.clone(),
         path,
         value: val,
         status,
@@ -473,21 +568,50 @@ fn probe_bool_knob(root: str, name: str, attr: str, mut knobs: Vec<KnobStatus>) 
     parsed
 }
 
-/// Probes all control knobs under `root` via `SysfsRead` and `AccessProbe` (never writes or truncates).
+fn probe_optional_threshold_knob(
+    root: str,
+    bat_name: str,
+    attr: str,
+    mut knobs: Vec<KnobStatus>,
+) -> Option<u64> needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
+    let path = join_root(root, "sys/class/power_supply/$bat_name/$attr")
+    let (raw, read_status, read_needs_root) = read_opt_trimmed(path)
+    if read_status == "missing" {
+        return Option.None
+    }
+    let parsed = parse_opt_u64(raw)
+    let status = if read_status == "ok" && parsed.is_none() { "malformed" } else { read_status }
+    let access = check_write_access(path)
+    knobs.push(KnobStatus {
+        name: attr.clone(),
+        path,
+        value: raw,
+        status,
+        writable: access.writable,
+        needs_root: read_needs_root || access.needs_root,
+    })
+    parsed
+}
+
 /// Probes all control knobs under `root` via `SysfsRead` + `AccessProbe` (never writes).
 pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let dmi = prana.hw.dmi.probe_at_ro(root)
+    let ideapad_base = join_root(root, discover_ideapad_dir_ro(root))
+    let bat_name = discover_battery_name_ro(root)
+    let kbd_dir_rel = discover_kbd_backlight_dir_ro(root)
     let knobs: Vec<KnobStatus> = []
 
-    let conservation_mode = probe_bool_knob(root, "conservation_mode", "conservation_mode", mut knobs)
-    let (charge_type_raw, _, _) = read_opt_trimmed(join_root(root, charge_types_rel()))
+    let conservation_mode = probe_bool_knob(ideapad_base, "conservation_mode", mut knobs)
+    let (charge_type_raw, _, _) = read_opt_trimmed(join_root(root, "sys/class/power_supply/$bat_name/charge_types"))
     let (charge_type, charge_type_choices): (Option<str>, Vec<str>) = match charge_type_raw {
         .Some(raw) => parse_charge_types(raw),
         .None => (Option.None, []),
     }
-    let camera_power = probe_bool_knob(root, "camera_power", "camera_power", mut knobs)
-    let fn_lock = probe_bool_knob(root, "fn_lock", "fn_lock", mut knobs)
-    let usb_charging = probe_bool_knob(root, "usb_charging", "usb_charging", mut knobs)
+    let charge_start_threshold = probe_optional_threshold_knob(root, bat_name, "charge_control_start_threshold", mut knobs)
+    let charge_end_threshold = probe_optional_threshold_knob(root, bat_name, "charge_control_end_threshold", mut knobs)
+    let camera_power = probe_bool_knob(ideapad_base, "camera_power", mut knobs)
+    let fn_lock = probe_bool_knob(ideapad_base, "fn_lock", mut knobs)
+    let usb_charging = probe_bool_knob(ideapad_base, "usb_charging", mut knobs)
 
     let profile_path = join_root(root, platform_profile_rel())
     let (platform_profile, prof_status, prof_read_root) = read_opt_trimmed(profile_path)
@@ -506,7 +630,7 @@ pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.Sys
         needs_root: prof_read_root || prof_access.needs_root,
     })
 
-    let kbd_path = join_root(root, kbd_brightness_rel())
+    let kbd_path = join_root(root, "$kbd_dir_rel/brightness")
     let (kbd_raw, kbd_status_raw, kbd_read_root) = read_opt_trimmed(kbd_path)
     let kbd_brightness = parse_opt_u64(kbd_raw)
     let kbd_status = if kbd_status_raw == "ok" && kbd_brightness.is_none() { "malformed" } else { kbd_status_raw.clone() }
@@ -515,7 +639,7 @@ pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.Sys
     } else {
         check_write_access(kbd_path)
     }
-    let (kbd_max_raw, _, _) = read_opt_trimmed(join_root(root, kbd_max_brightness_rel()))
+    let (kbd_max_raw, _, _) = read_opt_trimmed(join_root(root, "$kbd_dir_rel/max_brightness"))
     let kbd_max_brightness = parse_opt_u64(kbd_max_raw)
     knobs.push(KnobStatus {
         name: "kbd_backlight",
@@ -639,6 +763,8 @@ pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.Sys
         conservation_mode,
         charge_type,
         charge_type_choices,
+        charge_start_threshold,
+        charge_end_threshold,
         camera_power,
         fn_lock,
         usb_charging,
@@ -796,14 +922,14 @@ fn set_bool_knob_checked_cap(req: BoolCtlReq, knob: str, attr: str) -> CtlAction
     } catch {
         e => fail wrap_ctl_err(e),
     }
-    let path = join_root(req.root, "${ideapad_dir_rel()}/$attr")
+    let path = join_root(req.root, "${discover_ideapad_dir_ro(req.root)}/$attr")
     let previous = try {
         read_sysfs_for_ctl(path)?
     } catch {
         e => fail wrap_ctl_err(e),
     }
     let normalized_exp: Option<str> = match req.expect_previous {
-        .Some(raw) => match parse_bool_str(raw) {
+        .Some(raw) => match prana.util.parse_bool_val(raw) {
             .Some(true) => Option.Some("1"),
             .Some(false) => Option.Some("0"),
             .None => Option.Some(raw.clone()),
@@ -942,14 +1068,15 @@ pub fn set_usb_charging(req: BoolCtlReq) -> CtlActionReport needs { std.sys.Fs }
     set_bool_knob(req, "usb_charging", "usb_charging")?
 }
 
-/// Capability-parameterized CAS-checked opt-in control for `BAT0/charge_types`.
+/// Capability-parameterized CAS-checked opt-in control for `BAT*/charge_types` (IdeaPad-specific).
 pub fn set_charge_type_checked_cap(req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } fails { CtlWriteError } {
     try {
         ensure_target_model(req.root, req.force)?
     } catch {
         e => fail wrap_ctl_err(e),
     }
-    let path = join_root(req.root, charge_types_rel())
+    let bat_name = discover_battery_name_ro(req.root)
+    let path = join_root(req.root, "sys/class/power_supply/$bat_name/charge_types")
     let raw = try {
         read_sysfs_for_ctl(path)?
     } catch {
@@ -1030,11 +1157,132 @@ pub fn set_charge_type_checked_cap(req: StrCtlReq) -> CtlActionReport needs { pr
     }
 }
 
-/// CAS-checked opt-in control for `BAT0/charge_types` (`Fast`, `Standard`, or `Long_Life`).
-/// Note: `BAT0/charge_types` is NOT in the default `90-prana-yoga-83dn.rules` allowlist.
+/// CAS-checked opt-in control for `BAT*/charge_types` (`Fast`, `Standard`, or `Long_Life`).
+/// Note: `BAT*/charge_types` is NOT in the default udev allowlist.
 pub fn set_charge_type_checked(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
     provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsWrite.FromFs } {
         set_charge_type_checked_cap(req)?
+    }
+}
+
+fn set_charge_threshold_checked_cap(
+    req: U64CtlReq,
+    knob: str,
+    attr: str,
+) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } fails { CtlWriteError } {
+    if req.value > 100u64 {
+        fail CtlWriteError.Ctl(CtlError.OutOfRange {
+            knob: knob.clone(),
+            value: req.value,
+            max: 100u64,
+        })
+    }
+    let bat_name = discover_battery_name_ro(req.root)
+    let path = join_root(req.root, "sys/class/power_supply/$bat_name/$attr")
+    let previous = try {
+        read_sysfs_for_ctl(path)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    check_expect_previous(knob, req.expect_previous, previous)?
+    let requested = "${req.value}"
+    if req.dry_run {
+        return provide { prana.sysfs.SysfsWrite.DryRun } {
+            try {
+                write_sysfs_for_ctl(path, requested)?
+            } catch {
+                e => fail wrap_ctl_err(e),
+            }
+            let target_paths = collect_planned_paths(prana.sysfs.SysfsWrite.DryRun.planned())
+            prana.sysfs.SysfsWrite.DryRun.clear()
+            CtlActionReport {
+                knob: knob.clone(),
+                path,
+                previous: Option.Some(previous),
+                requested,
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0,
+                target_paths,
+                note: "dry run: would write '$requested' (0..=100)",
+            }
+        }
+    }
+    let target_paths: Vec<str> = [path.clone()]
+    try {
+        write_sysfs_for_ctl(path, requested)?
+        let actual_u64 = try {
+            prana.sysfs.read_u64_ro(path)?
+        } catch {
+            e => fail map_sysfs_error(e),
+        }
+        let actual = "$actual_u64"
+        if actual_u64 != req.value {
+            fail CtlError.VerifyMismatch {
+                path: path.clone(),
+                expected: requested.clone(),
+                actual,
+            }
+        }
+        CtlActionReport {
+            knob: knob.clone(),
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// Capability-parameterized CAS-checked control for standard Linux `BAT*/charge_control_start_threshold`.
+pub fn set_charge_start_threshold_checked_cap(req: U64CtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } fails { CtlWriteError } {
+    set_charge_threshold_checked_cap(req, "charge_control_start_threshold", "charge_control_start_threshold")?
+}
+
+/// CAS-checked control for standard Linux `BAT*/charge_control_start_threshold` (0..=100, works on any Linux laptop without `--force`).
+pub fn set_charge_start_threshold_checked(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsWrite.FromFs } {
+        set_charge_start_threshold_checked_cap(req)?
+    }
+}
+
+/// Sets standard Linux `BAT*/charge_control_start_threshold` (0..=100) without requiring `--force`.
+pub fn set_charge_start_threshold(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let path = join_root(req.root, "sys/class/power_supply/BAT0/charge_control_start_threshold")
+    try {
+        set_charge_start_threshold_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+/// Capability-parameterized CAS-checked control for standard Linux `BAT*/charge_control_end_threshold`.
+pub fn set_charge_end_threshold_checked_cap(req: U64CtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } fails { CtlWriteError } {
+    set_charge_threshold_checked_cap(req, "charge_control_end_threshold", "charge_control_end_threshold")?
+}
+
+/// CAS-checked control for standard Linux `BAT*/charge_control_end_threshold` (0..=100, works on any Linux laptop without `--force`).
+pub fn set_charge_end_threshold_checked(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsWrite.FromFs } {
+        set_charge_end_threshold_checked_cap(req)?
+    }
+}
+
+/// Sets standard Linux `BAT*/charge_control_end_threshold` (0..=100) without requiring `--force`.
+pub fn set_charge_end_threshold(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
+    let path = join_root(req.root, "sys/class/power_supply/BAT0/charge_control_end_threshold")
+    try {
+        set_charge_end_threshold_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
     }
 }
 
@@ -1099,10 +1347,9 @@ fn apply_profile_prepared(path: str, wanted: str, previous: str, dry_run: bool) 
     }
 }
 
-/// Capability-parameterized CAS-checked variant of `set_profile`.
+/// Capability-parameterized CAS-checked variant of `set_profile` (standard Linux knob; no DMI model guard).
 pub fn set_profile_checked_cap(req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } fails { CtlWriteError } {
     let (path, wanted, previous) = try {
-        ensure_target_model(req.root, req.force)?
         prepare_profile(req.root, req.value)?
     } catch {
         e => fail wrap_ctl_err(e),
@@ -1133,14 +1380,12 @@ pub fn set_profile(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails
 }
 
 fn parse_epp_numeric(s: str) -> Option<u64> {
-    if !is_ascii_digits(s) {
+    if !prana.util.is_ascii_digits(s) {
         return .None
     }
-    try {
-        let n = std.num.parse_u64(s)?
-        if n <= 255u64 { .Some(n) } else { .None }
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => .None,
+    match prana.util.parse_u64_opt(s) {
+        .Some(n) if n <= 255u64 => .Some(n),
+        _ => .None,
     }
 }
 
@@ -1323,10 +1568,10 @@ fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> CtlActionReport needs
     }
 }
 
-/// Capability-parameterized CAS-checked variant of `set_epp` inside a caller-owned `SysfsWrite.Journal`.
+/// Capability-parameterized CAS-checked variant of `set_epp` inside a caller-owned `SysfsWrite.Journal`
+/// (standard Linux knob; works on any Linux CPU without requiring `--force`).
 pub fn set_epp_checked_in_journal_cap(req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe, prana.sysfs.SysfsWrite.JournalControl } fails { CtlWriteError } {
     let prep = try {
-        ensure_target_model(req.root, req.force)?
         prepare_epp(req.root, req.value)?
     } catch {
         e => fail wrap_ctl_err(e),
@@ -1386,11 +1631,12 @@ pub fn set_epp(req: StrCtlReq) -> CtlActionReport needs { std.sys.Fs } fails { C
     }
 }
 
-/// Capability-parameterized CAS-checked variant of `set_kbd_backlight`.
+/// Capability-parameterized CAS-checked variant of `set_kbd_backlight`
+/// (standard Linux LED class knob; auto-discovers `*:kbd_backlight` without requiring `--force`).
 pub fn set_kbd_backlight_checked_cap(req: U64CtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } fails { CtlWriteError } {
+    let kbd_dir_rel = discover_kbd_backlight_dir_ro(req.root)
     let (max_b, path, previous) = try {
-        ensure_target_model(req.root, req.force)?
-        let max_path = join_root(req.root, kbd_max_brightness_rel())
+        let max_path = join_root(req.root, "$kbd_dir_rel/max_brightness")
         let mb = try {
             prana.sysfs.read_u64_ro(max_path)?
         } catch {
@@ -1403,7 +1649,7 @@ pub fn set_kbd_backlight_checked_cap(req: U64CtlReq) -> CtlActionReport needs { 
                 max: mb,
             }
         }
-        let p = join_root(req.root, kbd_brightness_rel())
+        let p = join_root(req.root, "$kbd_dir_rel/brightness")
         let prev = read_sysfs_for_ctl(p)?
         (mb, p, prev)
     } catch {
@@ -1474,9 +1720,9 @@ pub fn set_kbd_backlight_checked(req: U64CtlReq) -> CtlActionReport needs { std.
     }
 }
 
-/// Sets keyboard backlight brightness (`0..=max_brightness`).
+/// Sets keyboard backlight brightness (`0..=max_brightness`) on the discovered `*:kbd_backlight` LED.
 pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs } fails { CtlError } {
-    let path = join_root(req.root, kbd_brightness_rel())
+    let path = join_root(req.root, "sys/class/leds/platform::kbd_backlight/brightness")
     try {
         set_kbd_backlight_checked(req)?
     } catch {
@@ -1488,10 +1734,11 @@ pub fn set_kbd_backlight(req: U64CtlReq) -> CtlActionReport needs { std.sys.Fs }
 /// caller-owned `SysfsWrite.Journal`, rolling back automatically on any mid-flight error and
 /// leaving the journal populated on success so `--verify-seconds` can roll back all written
 /// paths (including mixed per-CPU EPP states) in LIFO order.
+/// Inspects live `platform_profile_choices` (mapping `quiet` -> `"low-power"` or `"quiet"`).
 pub fn set_preset_checked_in_journal_cap(req: StrCtlReq) -> PresetActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe, prana.sysfs.SysfsWrite.JournalControl } fails { CtlWriteError } {
     let (spec, prof_path, prof_wanted, prof_prev, epp_prep) = try {
-        ensure_target_model(req.root, req.force)?
-        let sp = match resolve_preset(req.value) {
+        let choices = read_opt_choices(join_root(req.root, platform_profile_choices_rel()))
+        let sp = match resolve_preset_for_choices(req.value, choices) {
             .Some(s) => s,
             .None => fail CtlError.InvalidValue {
                 knob: "preset",
@@ -1601,27 +1848,41 @@ pub fn set_preset(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fai
     }
 }
 
-fn detect_ac_online(root: str) -> bool needs { prana.sysfs.SysfsRead } fails { CtlError } {
-    let adp_path = join_root(root, "sys/class/power_supply/ADP0/online")
-    let adp_res: Option<bool> = try {
-        Option.Some(prana.sysfs.read_bool_01_ro(adp_path)?)
-    } catch {
-        prana.sysfs.SysfsError.Missing { .. } => Option.None,
-        e => fail map_sysfs_error(e),
-    }
-    match adp_res {
-        .Some(v) => v,
-        .None => {
-            let bat_path = join_root(root, "sys/class/power_supply/BAT0/status")
-            let st = try {
-                prana.sysfs.read_trimmed_ro(bat_path)?
-            } catch {
-                prana.sysfs.SysfsError.Missing { .. } => fail CtlError.Missing { path: adp_path },
-                e => fail map_sysfs_error(e),
+/// Detects whether AC mains power is online under `root` via `SysfsRead`, checking discovered
+/// mains supplies (`ADP*`, `AC*`, `ACAD`, or `type=Mains`) before falling back to discovered
+/// battery status (`BAT*/status != "Discharging"`).
+pub fn detect_ac_online_ro(root: str) -> bool needs { prana.sysfs.SysfsRead } fails { CtlError } {
+    let mains_names = discover_mains_names_ro(root)
+    let saw_mains = false
+    let any_online = false
+    let first_missing_path = join_root(root, "sys/class/power_supply/ADP0/online")
+    for name in mains_names {
+        let p = join_root(root, "sys/class/power_supply/$name/online")
+        let res: Option<bool> = try {
+            Option.Some(prana.sysfs.read_bool_01_ro(p)?)
+        } catch {
+            prana.sysfs.SysfsError.Missing { .. } => Option.None,
+            e => fail map_sysfs_error(e),
+        }
+        if res is .Some(v) {
+            saw_mains = true
+            if v {
+                any_online = true
             }
-            st != "Discharging"
         }
     }
+    if saw_mains {
+        return any_online
+    }
+    let bat_name = discover_battery_name_ro(root)
+    let bat_path = join_root(root, "sys/class/power_supply/$bat_name/status")
+    let st = try {
+        prana.sysfs.read_trimmed_ro(bat_path)?
+    } catch {
+        prana.sysfs.SysfsError.Missing { .. } => fail CtlError.Missing { path: first_missing_path },
+        e => fail map_sysfs_error(e),
+    }
+    st != "Discharging"
 }
 
 /// Capability-parameterized automatic AC/battery power preset selection.
@@ -1642,7 +1903,7 @@ pub fn auto_power_cap(req: AutoPowerReq) -> AutoPowerReport needs { prana.sysfs.
             allowed: "quiet balanced performance",
         },
     }
-    let ac_online = detect_ac_online(req.root)?
+    let ac_online = detect_ac_online_ro(req.root)?
     let selected = if ac_online { ac_spec.name.clone() } else { bat_spec.name.clone() }
     let power_source = if ac_online { "ac" } else { "battery" }
     let profile_path = join_root(req.root, platform_profile_rel())
@@ -1667,19 +1928,11 @@ pub fn auto_power_cap(req: AutoPowerReq) -> AutoPowerReport needs { prana.sysfs.
     }
 }
 
-/// Applies the configured AC or battery power preset based on live power supply state (`ADP0/online`,
-/// falling back to `BAT0/status`).
+/// Applies the configured AC or battery power preset based on live power supply state
+/// (discovered `ADP*`/`AC*`/`ACAD` mains supply, falling back to `BAT*/status`).
 pub fn auto_power(req: AutoPowerReq) -> AutoPowerReport needs { std.sys.Fs } fails { CtlError } {
     provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsWrite.FromFs, prana.sysfs.AccessProbe.FromFs } {
         auto_power_cap(req)?
-    }
-}
-
-fn parse_bool_str(raw: str) -> Option<bool> {
-    match std.text.ascii_lower_str(raw.trim()) {
-        "on" | "1" | "true" => Option.Some(true),
-        "off" | "0" | "false" => Option.Some(false),
-        _ => Option.None,
     }
 }
 
@@ -1810,34 +2063,55 @@ fn check_cpu_epp_drift_ro(
 
 fn read_knob_value_quiet_ro(root: str, knob: str) -> Option<str> needs { prana.sysfs.SysfsRead } {
     match knob {
-        "conservation_mode" => prana.sysfs.opt_trimmed_ro(join_root(root, "${ideapad_dir_rel()}/conservation_mode")),
-        "camera_power" => prana.sysfs.opt_trimmed_ro(join_root(root, "${ideapad_dir_rel()}/camera_power")),
-        "fn_lock" => prana.sysfs.opt_trimmed_ro(join_root(root, "${ideapad_dir_rel()}/fn_lock")),
-        "usb_charging" => prana.sysfs.opt_trimmed_ro(join_root(root, "${ideapad_dir_rel()}/usb_charging")),
+        "conservation_mode" => prana.sysfs.opt_trimmed_ro(join_root(root, "${discover_ideapad_dir_ro(root)}/conservation_mode")),
+        "camera_power" => prana.sysfs.opt_trimmed_ro(join_root(root, "${discover_ideapad_dir_ro(root)}/camera_power")),
+        "fn_lock" => prana.sysfs.opt_trimmed_ro(join_root(root, "${discover_ideapad_dir_ro(root)}/fn_lock")),
+        "usb_charging" => prana.sysfs.opt_trimmed_ro(join_root(root, "${discover_ideapad_dir_ro(root)}/usb_charging")),
         "platform_profile" => prana.sysfs.opt_trimmed_ro(join_root(root, platform_profile_rel())),
         "cpu_epp" => match snapshot_online_cpu_epps_ro(root) {
             .Some(vals) => summarize_cpu_epps(vals),
             .None => Option.None,
         },
-        "kbd_backlight" => prana.sysfs.opt_trimmed_ro(join_root(root, kbd_brightness_rel())),
-        "charge_type" => match prana.sysfs.opt_trimmed_ro(join_root(root, charge_types_rel())) {
-            .Some(raw) => {
-                let (active, _) = parse_charge_types(raw)
-                active
+        "kbd_backlight" => prana.sysfs.opt_trimmed_ro(join_root(root, "${discover_kbd_backlight_dir_ro(root)}/brightness")),
+        "charge_type" => {
+            let bat = discover_battery_name_ro(root)
+            match prana.sysfs.opt_trimmed_ro(join_root(root, "sys/class/power_supply/$bat/charge_types")) {
+                .Some(raw) => {
+                    let (active, _) = parse_charge_types(raw)
+                    active
+                }
+                .None => Option.None,
             }
-            .None => Option.None,
-        },
+        }
+        "charge_control_start_threshold" => {
+            let bat = discover_battery_name_ro(root)
+            prana.sysfs.opt_trimmed_ro(join_root(root, "sys/class/power_supply/$bat/charge_control_start_threshold"))
+        }
+        "charge_control_end_threshold" => {
+            let bat = discover_battery_name_ro(root)
+            prana.sysfs.opt_trimmed_ro(join_root(root, "sys/class/power_supply/$bat/charge_control_end_threshold"))
+        }
         _ => Option.None,
+    }
+}
+
+fn discover_dgpu_runtime_status_ro(root: str) -> Option<str> needs { prana.sysfs.SysfsRead } {
+    let displays = prana.hw.discovery.discover_display_devices_at_ro(root)
+    match prana.hw.discovery.find_primary_dgpu_bdf(displays) {
+        .Some(bdf) => prana.sysfs.opt_trimmed_ro(join_root(root, "sys/bus/pci/devices/$bdf/power/runtime_status")),
+        .None => prana.sysfs.opt_trimmed_ro(join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/runtime_status")),
     }
 }
 
 /// Capability-parameterized snapshot of battery power draw, battery status, dGPU runtime status,
 /// and current value for `knob` (reading all online CPUs for `cpu_epp`).
 pub fn snapshot_verify_state_ro(root: str, knob: str) -> VerifySnapshot needs { prana.sysfs.SysfsRead } {
+    let bat = discover_battery_name_ro(root)
+    let bat_dir = join_root(root, "sys/class/power_supply/$bat")
     VerifySnapshot {
-        battery_power_uw: prana.hw.power.read_battery_power_uw_ro(join_root(root, "sys/class/power_supply/BAT0")),
-        battery_status: prana.sysfs.opt_trimmed_ro(join_root(root, "sys/class/power_supply/BAT0/status")),
-        dgpu_status: prana.sysfs.opt_trimmed_ro(join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/runtime_status")),
+        battery_power_uw: prana.hw.power.read_battery_power_uw_ro(bat_dir),
+        battery_status: prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, bat_dir, "status")),
+        dgpu_status: discover_dgpu_runtime_status_ro(root),
         value: read_knob_value_quiet_ro(root, knob),
     }
 }
@@ -1852,7 +2126,7 @@ pub fn snapshot_verify_state(root: str, knob: str) -> VerifySnapshot needs { std
 fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe, prana.sysfs.SysfsWrite.JournalControl } fails { CtlWriteError } {
     match knob {
         "conservation_mode" | "camera_power" | "fn_lock" | "usb_charging" => {
-            let val = match parse_bool_str(req.value) {
+            let val = match prana.util.parse_bool_val(req.value) {
                 .Some(b) => b,
                 .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
                     knob: knob.clone(),
@@ -1871,9 +2145,45 @@ fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport ne
         "platform_profile" => set_profile_checked_cap(req)?,
         "cpu_epp" => set_epp_checked_in_journal_cap(req)?,
         "charge_type" => set_charge_type_checked_cap(req)?,
+        "charge_control_start_threshold" => {
+            let trimmed = req.value.trim()
+            let pct = match prana.util.parse_u64_opt(trimmed) {
+                .Some(n) => n,
+                .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                    knob: "charge_control_start_threshold",
+                    value: trimmed,
+                    allowed: "0..=100",
+                }),
+            }
+            set_charge_start_threshold_checked_cap(U64CtlReq {
+                root: req.root.clone(),
+                value: pct,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        "charge_control_end_threshold" => {
+            let trimmed = req.value.trim()
+            let pct = match prana.util.parse_u64_opt(trimmed) {
+                .Some(n) => n,
+                .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                    knob: "charge_control_end_threshold",
+                    value: trimmed,
+                    allowed: "0..=100",
+                }),
+            }
+            set_charge_end_threshold_checked_cap(U64CtlReq {
+                root: req.root.clone(),
+                value: pct,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
         "kbd_backlight" => {
             let trimmed = req.value.trim()
-            let level = match parse_opt_u64(Option.Some(trimmed.clone())) {
+            let level = match prana.util.parse_u64_opt(trimmed) {
                 .Some(n) => n,
                 .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
                     knob: "kbd_backlight",
@@ -1892,7 +2202,7 @@ fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport ne
         _ => fail CtlWriteError.Ctl(CtlError.InvalidValue {
             knob: "knob",
             value: knob.clone(),
-            allowed: "conservation_mode camera_power fn_lock usb_charging platform_profile cpu_epp kbd_backlight charge_type",
+            allowed: "conservation_mode camera_power fn_lock usb_charging platform_profile cpu_epp kbd_backlight charge_type charge_control_start_threshold charge_control_end_threshold",
         }),
     }
 }
@@ -2167,16 +2477,186 @@ pub fn apply_and_verify(
     }
 }
 
-/// Emits the minimal `90-prana-yoga-83dn.rules` file granting group `wheel`
-/// mode `0664` ONLY on the Yoga Pro 9 16IMH9 sysfs attributes managed by `prana`.
-/// Uses `chgrp`/`chmod` because udev `GROUP=`/`MODE=` only affect `/dev` nodes.
-pub fn udev_rules_text() -> str {
-    "# /etc/udev/rules.d/90-prana-yoga-83dn.rules\n# Minimal privilege boundary for prana on Lenovo Yoga Pro 9 16IMH9 (LENOVO / 83DN).\n# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\nACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"VPC2004:00\", DRIVER==\"ideapad_acpi\", RUN+=\"/usr/bin/chgrp wheel /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\", RUN+=\"/usr/bin/chmod 0664 /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging\"\n\n# ACPI platform profile\nACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"ideapad-laptop\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\nACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"platform::kbd_backlight\", TEST==\"/sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chgrp wheel /sys/class/leds/platform::kbd_backlight/brightness\", RUN+=\"/usr/bin/chmod 0664 /sys/class/leds/platform::kbd_backlight/brightness\"\n\n# CPU energy_performance_preference (all cpu[0-9]* policies)\nACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n\n# Optional (disabled by default): /sys/class/power_supply/BAT0/charge_types (Fast/Standard/Long_Life)\n# Add a scoped power_supply rule manually only if you opt in to non-root charge_types writes.\n"
+fn basename_or(path: str, fallback: str) -> str {
+    try {
+        std.path.file_name_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => fallback.clone(),
+    }
 }
 
-/// Emits `/etc/udev/rules.d/91-prana-auto-power.rules` to switch presets automatically
-/// on AC plug/unplug (`ADP0` change events). Both preset names are strictly validated.
-pub fn auto_power_udev_rules_text(ac_preset: str, battery_preset: str) -> str fails { CtlError } {
+fn default_yoga_inventory() -> prana.hw.discovery.SysfsInventory {
+    prana.hw.discovery.SysfsInventory {
+        pci_devices: [],
+        hwmons: [],
+        power_supplies: [
+            prana.hw.discovery.PowerSupplyEntry {
+                name: "ADP0",
+                supply_type: Option.Some("Mains"),
+                scope: Option.None,
+                present: Option.None,
+                online: Option.Some(true),
+            },
+            prana.hw.discovery.PowerSupplyEntry {
+                name: "BAT0",
+                supply_type: Option.Some("Battery"),
+                scope: Option.None,
+                present: Option.Some(true),
+                online: Option.None,
+            },
+        ],
+        drm_entries: [],
+        leds: ["platform::kbd_backlight"],
+        backlights: [],
+        platform: prana.hw.discovery.PlatformBackend {
+            kind: "ideapad_acpi",
+            driver: Option.Some("ideapad_acpi"),
+            device_path: Option.Some("sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"),
+            platform_profile_present: true,
+        },
+        ideapad_dir: Option.Some("sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"),
+        platform_profile_path: Option.Some("sys/firmware/acpi/platform_profile"),
+        charge_threshold_kind: prana.hw.discovery.ChargeThresholdKind.ChargeTypes,
+        cpu_vendor: prana.hw.discovery.CpuVendor.Intel,
+        chassis_type: Option.Some(10u64),
+        has_tas2781: true,
+        tas2781_i2c_parent_slot: Option.None,
+    }
+}
+
+fn platform_profile_attr_filter(kind: prana.hw.discovery.PlatformBackendKind) -> str {
+    match kind {
+        .IdeapadAcpi => "ATTR{name}==\"ideapad-laptop\", ",
+        .ThinkpadAcpi => "ATTR{name}==\"thinkpad-acpi\", ",
+        .AsusWmi => "ATTR{name}==\"asus-nb-wmi\", ",
+        .DellLaptop => "ATTR{name}==\"dell-laptop\", ",
+        .CrosEc | .GenericAcpi | .None => "",
+    }
+}
+
+fn discovered_batteries_for_rules(inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    if !caps.batteries.is_empty() {
+        return caps.batteries
+    }
+    let fallback: Vec<str> = []
+    for s in inv.power_supplies {
+        if s.scope == Option.Some("Device") {
+            continue
+        }
+        if s.name.starts_with("BAT") {
+            fallback.push(s.name.clone())
+        }
+    }
+    fallback
+}
+
+fn discovered_mains_for_rules(inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    if !caps.mains.is_empty() {
+        return caps.mains
+    }
+    let fallback: Vec<str> = []
+    for s in inv.power_supplies {
+        if s.scope == Option.Some("Device") {
+            continue
+        }
+        if is_mains_supply_name(s.name) {
+            fallback.push(s.name.clone())
+        }
+    }
+    fallback
+}
+
+/// Generates minimal device-scoped `/etc/udev/rules.d/90-prana.rules` granting group `wheel`
+/// mode `0664` strictly on the managed sysfs attributes discovered in `inv`.
+/// Supports IdeaPad (`ideapad_acpi`), ThinkPad (`thinkpad_acpi`), ASUS (`asus-nb-wmi`),
+/// Dell (`dell-laptop`), ChromeOS/Framework (`cros_ec`), standard `platform_profile`,
+/// discovered `*:kbd_backlight` LEDs, standard `BAT*/charge_control_{start,end}_threshold`,
+/// and CPU `energy_performance_preference`.
+pub fn generate_udev_rules_for_inventory(inv: prana.hw.discovery.SysfsInventory) -> str {
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    let out = std.bytes.Bytes.new()
+    out.push_str("# /etc/udev/rules.d/90-prana.rules\n")
+    out.push_str("# Minimal privilege boundary for prana (platform backend: ${inv.platform.kind}).\n")
+    out.push_str("# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n")
+    out.push_str("# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n")
+
+    if caps.platform_backend == prana.hw.discovery.PlatformBackendKind.IdeapadAcpi {
+        let dir_rel = caps.ideapad_dir ?? ideapad_dir_rel()
+        let dev_name = basename_or(dir_rel, "VPC2004:00")
+        let base_sys = "/$dir_rel"
+        let paths = "$base_sys/conservation_mode $base_sys/camera_power $base_sys/fn_lock $base_sys/usb_charging"
+        out.push_str("\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\n")
+        out.push_str("ACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"$dev_name\", DRIVER==\"ideapad_acpi\", RUN+=\"/usr/bin/chgrp wheel $paths\", RUN+=\"/usr/bin/chmod 0664 $paths\"\n")
+    } else if caps.platform_backend == prana.hw.discovery.PlatformBackendKind.CrosEc {
+        out.push_str("\n# cros_ec platform backend detected (standard power_supply/leds/platform-profile rules apply below)\n")
+    }
+
+    if caps.platform_profile_path.is_some() {
+        let filter = platform_profile_attr_filter(caps.platform_backend)
+        out.push_str("\n# ACPI platform profile\n")
+        out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ${filter}TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n")
+    }
+
+    if caps.kbd_backlight_path is .Some(kbd_rel) {
+        let led_name = basename_or(kbd_rel, "platform::kbd_backlight")
+        let bright = "/sys/class/leds/$led_name/brightness"
+        out.push_str("\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\n")
+        out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"$led_name\", TEST==\"$bright\", RUN+=\"/usr/bin/chgrp wheel $bright\", RUN+=\"/usr/bin/chmod 0664 $bright\"\n")
+    }
+
+    let bats = discovered_batteries_for_rules(inv)
+    if caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.StartEndThresholds {
+        let targets: Vec<str> = if bats.is_empty() { ["BAT*"] } else { bats.clone() }
+        out.push_str("\n# Standard Linux battery charge thresholds\n")
+        for bat in targets {
+            let start_p = "/sys/class/power_supply/$bat/charge_control_start_threshold"
+            let end_p = "/sys/class/power_supply/$bat/charge_control_end_threshold"
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel $start_p\", RUN+=\"/usr/bin/chmod 0664 $start_p\"\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel $end_p\", RUN+=\"/usr/bin/chmod 0664 $end_p\"\n")
+        }
+    }
+
+    out.push_str("\n# CPU energy_performance_preference (all cpu[0-9]* policies)\n")
+    out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n")
+
+    if caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.ChargeTypes
+        || caps.platform_backend == prana.hw.discovery.PlatformBackendKind.IdeapadAcpi
+    {
+        let bat_label = if bats.is_empty() { "BAT0" } else { bats[0u64].clone() }
+        out.push_str("\n# Optional (disabled by default): /sys/class/power_supply/$bat_label/charge_types (Fast/Standard/Long_Life)\n")
+        out.push_str("# Add a scoped power_supply rule manually only if you opt in to non-root charge_types writes.\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Discovers sysfs hardware under `root` via `SysfsRead` and generates scoped `90-prana.rules`.
+pub fn generate_udev_rules_at_ro(root: str) -> str needs { prana.sysfs.SysfsRead } {
+    let base = if root.is_empty() { "/" } else { root }
+    generate_udev_rules_for_inventory(prana.hw.discovery.probe_inventory_ro(base))
+}
+
+/// Discovers sysfs hardware under `root` and generates scoped `90-prana.rules`.
+pub fn generate_udev_rules(root: str) -> str needs { std.sys.Fs } {
+    provide { prana.sysfs.SysfsRead.FromFs } {
+        generate_udev_rules_at_ro(root)
+    }
+}
+
+/// Emits the default reference `90-prana.rules` for Lenovo IdeaPad/Yoga (`VPC2004:00`),
+/// delegating through `generate_udev_rules_for_inventory`.
+pub fn udev_rules_text() -> str {
+    generate_udev_rules_for_inventory(default_yoga_inventory())
+}
+
+/// Generates `/etc/udev/rules.d/91-prana-auto-power.rules` matching the AC mains adapter(s)
+/// discovered in `inv` (`ADP*`, `AC*`, `ACAD`, etc.). Both preset names are strictly validated.
+pub fn generate_auto_power_udev_rules_for_inventory(
+    inv: prana.hw.discovery.SysfsInventory,
+    ac_preset: str,
+    battery_preset: str,
+) -> str fails { CtlError } {
     let ac_spec = match resolve_preset(ac_preset) {
         .Some(s) => s,
         .None => fail CtlError.InvalidValue {
@@ -2193,5 +2673,42 @@ pub fn auto_power_udev_rules_text(ac_preset: str, battery_preset: str) -> str fa
             allowed: "quiet balanced performance",
         },
     }
-    "# /etc/udev/rules.d/91-prana-auto-power.rules\n# Automatic AC/battery power preset switching for Lenovo Yoga Pro 9 16IMH9 (LENOVO / 83DN).\n# Security: /usr/local/bin/prana MUST be a root-owned 0755 binary (never a symlink\n# to a user-writable path), because udev RUN+= executes as root.\nACTION==\"change\", SUBSYSTEM==\"power_supply\", KERNEL==\"ADP0\", TEST==\"/usr/local/bin/prana\", RUN+=\"/usr/local/bin/prana ctl auto-power --ac ${ac_spec.name} --battery ${bat_spec.name}\"\n"
+    let mains = discovered_mains_for_rules(inv)
+    let kernel_match = if mains.is_empty() {
+        "ADP*|AC*|ACAD"
+    } else {
+        std.text.join(mains, "|")
+    }
+    "# /etc/udev/rules.d/91-prana-auto-power.rules\n# Automatic AC/battery power preset switching for Linux systems with AC power_supply events.\n# Security: /usr/local/bin/prana MUST be a root-owned 0755 binary (never a symlink\n# to a user-writable path), because udev RUN+= executes as root.\nACTION==\"change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$kernel_match\", TEST==\"/usr/local/bin/prana\", RUN+=\"/usr/local/bin/prana ctl auto-power --ac ${ac_spec.name} --battery ${bat_spec.name}\"\n"
+}
+
+/// Discovers AC mains supply under `root` via `SysfsRead` and generates `91-prana-auto-power.rules`.
+pub fn generate_auto_power_udev_rules_at_ro(
+    root: str,
+    ac_preset: str,
+    battery_preset: str,
+) -> str needs { prana.sysfs.SysfsRead } fails { CtlError } {
+    let base = if root.is_empty() { "/" } else { root }
+    generate_auto_power_udev_rules_for_inventory(
+        prana.hw.discovery.probe_inventory_ro(base),
+        ac_preset,
+        battery_preset,
+    )?
+}
+
+/// Discovers AC mains supply under `root` and generates `91-prana-auto-power.rules`.
+pub fn generate_auto_power_udev_rules(
+    root: str,
+    ac_preset: str,
+    battery_preset: str,
+) -> str needs { std.sys.Fs } fails { CtlError } {
+    provide { prana.sysfs.SysfsRead.FromFs } {
+        generate_auto_power_udev_rules_at_ro(root, ac_preset, battery_preset)?
+    }
+}
+
+/// Emits the default reference `/etc/udev/rules.d/91-prana-auto-power.rules` (`ADP0`).
+/// Both preset names are strictly validated.
+pub fn auto_power_udev_rules_text(ac_preset: str, battery_preset: str) -> str fails { CtlError } {
+    generate_auto_power_udev_rules_for_inventory(default_yoga_inventory(), ac_preset, battery_preset)?
 }
