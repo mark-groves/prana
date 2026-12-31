@@ -19,6 +19,23 @@ pub struct BundleRedactionFile {
     redaction: prana.envelope.RedactionAttestation,
 }
 
+/// Bounded RPC timeout used when opportunistically probing the daemon for incident bundles.
+pub const DAEMON_BUNDLE_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
+
+/// Maximum number of recent telemetry ring samples requested for incident bundles.
+pub const DAEMON_BUNDLE_RING_LIMIT: u64 = 30u64
+
+/// Opportunistic daemon forensics captured into `<bundle>/daemon_context.json` when a live daemon is reachable.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DaemonContext {
+    schema_version: u64,
+    socket_path: str,
+    ring_samples: Vec<prana.watch.Sample>,
+    wake_bursts: Vec<prana.daemon.WakeBurst>,
+    leases: Vec<prana.daemon.LeaseRecord>,
+    rollback_history: Vec<prana.daemon.LeaseRollbackEvent>,
+}
+
 /// Request options for `prana bundle`.
 @derive(std.Eq, std.Show)
 pub struct BundleReq {
@@ -27,6 +44,7 @@ pub struct BundleReq {
     home_dir: Option<str> = Option.None,
     assets_dir: Option<str> = Option.None,
     config_dir: Option<str> = Option.None,
+    daemon_context: Option<DaemonContext> = Option.None,
 }
 
 /// Output summary emitted by `prana bundle`.
@@ -41,6 +59,69 @@ pub struct BundleReport {
     chain_count: u64,
     remediation_count: u64,
     redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Opportunistically queries a live `prana daemon` socket for recent telemetry ring samples,
+/// dGPU wake bursts, active leases, and rollback history using short bounded timeouts.
+/// Returns `Option.None` silently when the socket is absent, unreachable, or malformed.
+pub fn probe_daemon_context_opt(
+    socket_path: str,
+) -> Option<DaemonContext> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sock = socket_path.trim()
+    if sock.is_empty() {
+        return Option.None
+    }
+    let present = try {
+        std.sys.Fs.exists(sock)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present {
+        return Option.None
+    }
+
+    let ring_ok = false
+    let ring_samples: Vec<prana.watch.Sample> = []
+    let wake_bursts: Vec<prana.daemon.WakeBurst> = []
+    let ring_req = "{\"cmd\":\"ring\",\"limit\":$DAEMON_BUNDLE_RING_LIMIT}"
+    if (try {
+        prana.daemon.send_client_request_timeout(sock, ring_req, DAEMON_BUNDLE_TIMEOUT_NS)?
+    }) is .Ok(raw) {
+        if (try { std.json.decode<prana.daemon.RingResp>(raw.trim())? }) is .Ok(resp) {
+            if resp.ok {
+                ring_ok = true
+                ring_samples = resp.samples
+                wake_bursts = resp.wake_bursts
+            }
+        }
+    }
+
+    let leases_ok = false
+    let leases: Vec<prana.daemon.LeaseRecord> = []
+    let rollback_history: Vec<prana.daemon.LeaseRollbackEvent> = []
+    if (try {
+        prana.daemon.send_client_request_timeout(sock, "{\"cmd\":\"leases\"}", DAEMON_BUNDLE_TIMEOUT_NS)?
+    }) is .Ok(raw) {
+        if (try { std.json.decode<prana.daemon.LeasesResp>(raw.trim())? }) is .Ok(resp) {
+            if resp.ok {
+                leases_ok = true
+                leases = resp.leases
+                rollback_history = resp.rollback_history
+            }
+        }
+    }
+
+    if !ring_ok && !leases_ok {
+        return Option.None
+    }
+    Option.Some(DaemonContext {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        socket_path: sock,
+        ring_samples,
+        wake_bursts,
+        leases,
+        rollback_history,
+    })
 }
 
 priv fn empty_gpu_clients_report() -> prana.hw.gpu_clients.GpuClientsReport {
@@ -119,6 +200,9 @@ priv fn write_bundle_outputs_ro(
         "remediation_plan.json",
         "redaction.json",
     ]
+    if req.daemon_context.is_some() {
+        artifacts.push("daemon_context.json")
+    }
     let redaction = prana.envelope.default_redaction()
     let redaction_file = BundleRedactionFile {
         schema_version: prana.envelope.SCHEMA_VERSION,
@@ -131,6 +215,9 @@ priv fn write_bundle_outputs_ro(
     write_text_file(out_dir, "doctor_issues.json", encode_pretty<prana.doctor.IssuesReport>(issues_rep))?
     write_text_file(out_dir, "explain.json", encode_pretty<prana.explain.Report>(explain_rep))?
     write_text_file(out_dir, "remediation_plan.json", encode_pretty<RemediationPlan>(plan))?
+    if req.daemon_context is .Some(dctx) {
+        write_text_file(out_dir, "daemon_context.json", encode_pretty<DaemonContext>(dctx))?
+    }
     write_text_file(out_dir, "redaction.json", encode_pretty<BundleRedactionFile>(redaction_file))?
 
     BundleReport {
