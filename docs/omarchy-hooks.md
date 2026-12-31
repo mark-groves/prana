@@ -1,30 +1,42 @@
-# Omarchy Hooks, Display Helper & Bar Widget Integration
+# Omarchy Hooks, Native Display Engine & Bar Widget Integration
 
 All Omarchy integrations are strictly opt-in, live under user-owned paths
 (`~/.config/omarchy/` or `~/.agents/`), and **never modify
 `/usr/share/omarchy/`**.
 
-## 1. Low-Battery Drop-In Hook (`hooks/battery-low-prana.sh`)
-
-Invoked automatically by `omarchy-hook battery-low <percentage>` when placed in
-`~/.config/omarchy/hooks/battery-low.d/`. It runs with `set -euo pipefail`,
-strict argv arrays, and zero unquoted expansions:
-
-1. Applies `power-saver` temporarily via `powerprofilesctl set power-saver`
-   (if `powerprofilesctl` is active, without overwriting your saved Omarchy
-   battery preference; set `PRANA_BATTERY_HOOK_NO_PPD=1` to skip) and runs
-   `prana ctl preset quiet --json`.
-2. Drops `eDP-1` to `60Hz` via `hyprctl keyword monitor` while honoring saved
-   position, scale, and transform from
-   `${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/settings`.
-3. Captures a redacted `prana bundle` under
-   `${XDG_STATE_HOME:-$HOME/.local/state}/prana/bundles/battery-low-<UTC-TS>`.
-4. Sends a plain-text notification via `omarchy-notification-send`
-   (`--body-text`, `-u critical` at `<= 10%`, `-u normal` otherwise).
-
-Install (opt-in):
+You can audit and install all user-owned Tier-1 units, completions, skill
+symlinks, and hooks in one guided step:
 
 ```sh
+prana setup          # dry-run audit (default)
+prana setup --apply  # installs ONLY user-owned Tier-1 files; prints Tier-2 udev commands
+```
+
+## 1. Native Low-Battery Hook (`prana hook battery-low` & `hooks/battery-low-prana.sh`)
+
+`prana hook battery-low <PCT>` is the native pure-Blood replacement for the old
+bash+`jq`+`awk` low-battery script (zero external JSON/text-parsing
+dependencies). `hooks/battery-low-prana.sh` is preserved as a thin compatibility
+shim delegating to `exec "${PRANA_BIN:-prana}" hook battery-low ...`:
+
+1. Applies `power-saver` via `powerprofilesctl` when active (without clobbering
+   your saved Omarchy preference) and applies `prana ctl preset quiet`.
+2. Drops the primary internal panel to `60Hz` + `misc:vrr 0` via
+   `prana display ac-switch`, reading
+   `${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/settings` natively in
+   Blood (read-only; preserving saved position, scale, and transform).
+3. Captures a redacted `prana bundle` under
+   `${XDG_STATE_HOME:-$HOME/.local/state}/prana/bundles/battery-low-<UTC-TS>`.
+4. Sends a strict-argv desktop notification via `prana notify` (preferring
+   `omarchy-notification-send` with safe actions and falling back to
+   `notify-send --` on non-Omarchy DEs).
+
+Preview or install:
+
+```sh
+prana hook battery-low 10 --dry-run
+prana setup --apply --components omarchy-hooks
+# Or install the thin shim manually:
 install -m 0755 hooks/battery-low-prana.sh ~/.config/omarchy/hooks/battery-low.d/prana.sh
 ```
 
@@ -34,75 +46,62 @@ Revert:
 rm -f ~/.config/omarchy/hooks/battery-low.d/prana.sh
 ```
 
-## 2. AC / Battery Display Refresh & VRR Helper (`hooks/prana-display-ac.sh`)
+## 2. Native Display Engine (`prana display status|ac-switch` & `hooks/prana-display-ac.sh`)
 
-Opt-in helper that switches `eDP-1` between `60Hz` (`misc:vrr 0`) on battery
-and `165Hz` (`misc:vrr 2`, fullscreen only) on AC without requiring root. It
-reads `${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/settings`
-read-only (never overwriting it or `hypr/monitors.lua`) and skips cleanly if
-the target refresh rate is not listed in `availableModes`.
+`prana display status` combines zero-alloc EDID/DisplayID 2.0 capabilities,
+`/sys/class/backlight/*` percentages, and live Wayland compositor modes
+(Hyprland `hyprctl monitors -j`, KDE Plasma `kscreen-doctor -j`, wlroots
+`wlr-randr --json`, or clean headless fallback).
 
-Install into `~/.local/bin/` (opt-in):
-
-```sh
-install -Dm755 hooks/prana-display-ac.sh ~/.local/bin/prana-display-ac
-```
+`prana display ac-switch [auto|ac|battery]` switches refresh rate and VRR based
+on `prana`'s canonical `detect_mains_online_ro` while reading Omarchy's
+`monitors/settings` file natively in Blood (auto-selecting the highest native
+refresh rate on AC when `--ac-hz auto`). `hooks/prana-display-ac.sh` is
+preserved as a thin compatibility shim calling `exec prana display ac-switch ...`.
 
 Preview without changing your display:
 
 ```sh
-prana-display-ac battery --dry-run
-prana-display-ac ac --dry-run
-prana-display-ac auto --dry-run
+prana display status
+prana display ac-switch battery --dry-run
+prana display ac-switch ac --dry-run
+prana display ac-switch auto --dry-run
 ```
 
-Environment overrides:
+Shim environment overrides (all forwarded to `prana display ac-switch`):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PRANA_DISPLAY_OUTPUT` | `eDP-1` | Target Hyprland connector name |
+| `PRANA_BIN` | `prana` | Path/name of the `prana` binary |
+| `PRANA_DISPLAY_OUTPUT` | `auto` | Target output (`auto` selects primary internal `eDP-*`/`LVDS-*` panel) |
 | `PRANA_BATTERY_HZ` | `60` | Refresh rate on battery |
-| `PRANA_AC_HZ` | `165` | Refresh rate on AC |
-| `PRANA_POWER_SUPPLY_DIR` | `/sys/class/power_supply` | Alternate power-supply path for testing |
+| `PRANA_AC_HZ` | `auto` | Refresh rate on AC (`auto` picks highest native Hz, or explicit integer) |
 
-Revert:
+## 3. Omarchy Palette Auto-Sync in `prana watch` Cockpit
 
-```sh
-rm -f ~/.local/bin/prana-display-ac
-```
-
-## 3. Blood Toolchain Update Hook (`post-update.d`)
-
-`~/.config/omarchy/hooks/post-update.d/blood-update` runs
-`"$BLOOD_BIN" update </dev/null` during `omarchy update`, skipping cleanly if
-absent and exiting `0` with a warning on offline/transient failures.
+When launched on a TTY, the zero-FFI interactive `prana watch` cockpit
+opportunistically reads
+`${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/current/theme/colors.toml`
+(`accent`, `green`/`color2`, `yellow`/`color3`, `red`/`color1`,
+`muted`/`color8`) for 24-bit ANSI colors, falling back cleanly to ANSI-16 on
+non-Omarchy desktops and strictly honoring `NO_COLOR`, `TERM=dumb`, and
+`--color never`.
 
 ## 4. Minimal udev Rules & Auto-Power Switching
 
-- `prana ctl udev-rules`: prints dynamic, device-scoped `90-prana.rules`
-  granting `wheel` `0664` strictly on the managed sysfs attributes discovered
-  on the current host (`platform_profile`, CPU EPP, discovered
-  `*:kbd_backlight`, `BAT*/charge_control_{start,end}_threshold`, and
-  `ideapad_acpi` toggles where present; `charge_types` remains comment-only
-  opt-in). See [udev-rules.md](udev-rules.md).
-- `prana ctl auto-power-rules --ac balanced --battery quiet`: prints
-  `91-prana-auto-power.rules` matching the discovered AC mains adapter(s)
-  (requires a root-owned `0755` binary at `/usr/local/bin/prana`).
-
-> [!NOTE]
-> On non-Omarchy desktop environments, `prana notify` falls back cleanly from
-> `omarchy-notification-send` to standard Linux `notify-send --` with strict argv
-> invocation (`--` prevents option injection from title/body, zero shell
-> interpolation).
+- `prana ctl udev-rules`: generates device-scoped `90-prana.rules` including
+  `/sys/class/backlight/<dev>/brightness` alongside `platform_profile`, CPU EPP,
+  `*:kbd_backlight`, battery charge thresholds, and `ideapad_acpi` toggles. See
+  [udev-rules.md](udev-rules.md).
+- `prana ctl auto-power-rules --ac balanced --battery quiet`: generates
+  `91-prana-auto-power.rules` matching discovered AC mains adapters (requires a
+  root-owned `0755` binary at `/usr/local/bin/prana`).
 
 ## 5. Companion Bar Widget (`omarchy-prana`)
 
-The `markgroves.prana` widget (`v0.2.0`) fetches state via one atomic
-`prana status --json` call (falling back to the legacy 4 probes automatically if
-an older `prana` exits `2`), renders package temperature, `thermald` PL1 clamp,
-battery `charge_type`, and PPD drift badges, surfaces structured `error.code` /
-`error.message` from control stdout JSON, and exposes read-only/refresh
-`ShellIpc` methods on target `markgroves.prana`:
+The `markgroves.prana` widget fetches state via one atomic `prana status --json`
+call and renders package temperature, `thermald` PL1 clamp, battery
+`charge_type`, and PPD drift badges:
 
 ```sh
 omarchy plugin add https://github.com/mark-groves/omarchy-prana --enable

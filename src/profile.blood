@@ -1,0 +1,2150 @@
+namespace prana.profile
+
+/// Current schema version for `$XDG_CONFIG_HOME/prana/profiles.json`.
+pub const PROFILES_SCHEMA_VERSION: u64 = 1u64
+/// Hard upper bound on `profiles.json` file size (256 KiB).
+pub const MAX_PROFILES_FILE_BYTES: u64 = 262144u64
+/// Hard upper bound on scene definitions per `profiles.json`.
+pub const MAX_SCENES: u64 = 64u64
+/// Minimum allowed composite daemon lease TTL in milliseconds (1 second).
+pub const MIN_SCENE_TTL_MS: u64 = 1000u64
+/// Maximum allowed composite daemon lease TTL in milliseconds (24 hours).
+pub const MAX_SCENE_TTL_MS: u64 = 86400000u64
+/// Minimum allowed display refresh rate in Hz.
+pub const MIN_DISPLAY_HZ: u64 = 24u64
+/// Maximum allowed display refresh rate in Hz.
+pub const MAX_DISPLAY_HZ: u64 = 500u64
+/// Maximum allowed VRR mode index (`0..=3`).
+pub const MAX_VRR_MODE: u64 = 3u64
+/// Maximum allowed display brightness percentage (`0..=100`).
+pub const MAX_BRIGHTNESS_PCT: u64 = 100u64
+/// Maximum allowed keyboard backlight level (`0..=10`).
+pub const MAX_KBD_LEVEL: u64 = 10u64
+
+const DEFAULT_VERIFY_MAX_POWER_INC_UW: u64 = 5000000u64
+const MAX_SCENE_NAME_LEN: u64 = 64u64
+
+/// Declarative composable Tier-1 hardware profile ("scene") specification.
+/// Strictly composes Tier-1 / user-session primitives; root, firmware, udev, and `--force`
+/// operations are unrepresentable in this schema.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct SceneSpec {
+    name: str,
+    description: Option<str> = Option.None,
+    preset: Option<str> = Option.None,
+    display_hz: Option<u64> = Option.None,
+    vrr: Option<u64> = Option.None,
+    brightness_pct: Option<u64> = Option.None,
+    kbd_level: Option<u64> = Option.None,
+    audio_mode: Option<str> = Option.None,
+    conservation: Option<bool> = Option.None,
+    charge_start_threshold: Option<u64> = Option.None,
+    charge_end_threshold: Option<u64> = Option.None,
+}
+
+/// Top-level schema for `$XDG_CONFIG_HOME/prana/profiles.json`.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ProfilesFile {
+    version: u64 = 1u64,
+    scenes: Vec<SceneSpec> = [],
+}
+
+/// Typed error for profile configuration loading, validation, and scene lookup.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidConfig { path: str, detail: str },
+    InvalidInput { detail: str },
+    SceneNotFound { name: str },
+    Io { path: str, detail: str },
+}
+
+/// Formats a profile `Error` into a human-readable diagnostic message.
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        .InvalidConfig { path, detail } => {
+            if path.is_empty() {
+                "invalid profiles config: $detail"
+            } else {
+                "invalid profiles config at $path: $detail"
+            }
+        }
+        .InvalidInput { detail } => "invalid scene request: $detail",
+        .SceneNotFound { name } => "unknown scene '$name'",
+        .Io { path, detail } => "profiles I/O error on $path: $detail",
+    }
+}
+
+/// Outcome of a single knob, lease, or external subsystem step within a scene application.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct StepOutcome {
+    step: str,
+    target: str,
+    previous: Option<str> = Option.None,
+    applied: Option<str> = Option.None,
+    dry_run: bool = false,
+    succeeded: bool = true,
+    lease_id: Option<u64> = Option.None,
+    note: str = "",
+}
+
+/// Mockable capability service for external scene steps (display brightness, display refresh/VRR,
+/// audio mode, and time-bounded daemon lease creation/reversion).
+pub service SceneHost {
+    fn apply_brightness_pct(root: str, pct: u64, dry_run: bool) -> Result<StepOutcome, str>;
+    fn apply_display(root: str, hz: Option<u64>, vrr: Option<u64>, dry_run: bool) -> Result<StepOutcome, str>;
+    fn revert_display(prev_state: str) -> Result<(), str> {
+        let _ = prev_state
+        Result.Ok(())
+    }
+    fn apply_audio(mode: str, dry_run: bool) -> Result<StepOutcome, str>;
+    fn create_daemon_lease(socket_path: str, knob: str, value: str, ttl_ms: u64) -> Result<u64, str>;
+    fn revert_daemon_lease(socket_path: str, id: u64) -> Result<(), str>;
+}
+
+/// A resolved scene specification paired with its origin (`"builtin"` or `"config"`).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct ResolvedScene {
+    source: str,
+    overrides_builtin: bool = false,
+    spec: SceneSpec,
+}
+
+/// Result returned by `list_scenes`.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct ListReport {
+    schema_version: u64,
+    config_path: Option<str>,
+    config_loaded: bool,
+    scene_count: u64,
+    scenes: Vec<ResolvedScene>,
+}
+
+/// Result returned by `show_scene`.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct ShowReport {
+    schema_version: u64,
+    config_path: Option<str>,
+    config_loaded: bool,
+    source: str,
+    overrides_builtin: bool = false,
+    scene: SceneSpec,
+}
+
+/// Request payload for `apply_scene`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ApplyReq {
+    root: str = "/",
+    name: str,
+    config_path: Option<str> = Option.None,
+    dry_run: bool = false,
+    ttl_ms: Option<u64> = Option.None,
+    verify_seconds: u64 = 0u64,
+    socket_path: str = "",
+}
+
+/// Result returned by `apply_scene`.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct ApplyReport {
+    schema_version: u64,
+    name: str,
+    source: str,
+    config_path: Option<str>,
+    dry_run: bool,
+    lease_mode: bool,
+    ttl_ms: Option<u64> = Option.None,
+    verify_seconds: u64 = 0u64,
+    succeeded: bool,
+    rolled_back: bool = false,
+    rollback_succeeded: bool = false,
+    rollback_error: Option<str> = Option.None,
+    error: Option<str> = Option.None,
+    lease_ids: Vec<u64> = [],
+    reverted_lease_ids: Vec<u64> = [],
+    steps: Vec<StepOutcome> = [],
+    sample_count: u64 = 0u64,
+    mean_battery_power_uw: Option<u64> = Option.None,
+    p95_battery_power_uw: Option<u64> = Option.None,
+    dgpu_wake_samples: u64 = 0u64,
+    note: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeaseCreateWireReq {
+    cmd: str,
+    knob: str,
+    value: str,
+    ttl_ms: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeaseRevertWireReq {
+    cmd: str,
+    id: u64,
+}
+
+struct PlannedLease {
+    knob: str,
+    value: str,
+}
+
+struct ExpectedKnob {
+    knob: str,
+    expected: str,
+}
+
+struct VerificationResult {
+    sample_count: u64,
+    mean_battery_power_uw: Option<u64>,
+    p95_battery_power_uw: Option<u64>,
+    dgpu_wake_samples: u64,
+    failure_reason: Option<str>,
+}
+
+priv fn join_posix(base: str, leaf: str) -> str {
+    std.path.join_in(std.path.PathFlavor.Posix, base, leaf)
+}
+
+priv fn has_ascii_control_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_valid_identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_SCENE_NAME_LEN || s == "." || s == ".." {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 // '.'
+            || b == 95u8 // '_'
+            || b == 45u8 // '-'
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_valid_preset(p: str) -> bool {
+    match p {
+        "quiet" | "balanced" | "performance" => true,
+        _ => false,
+    }
+}
+
+priv fn format_display_target(hz: Option<u64>, vrr: Option<u64>) -> str {
+    let parts: Vec<str> = []
+    if hz is .Some(h) {
+        parts.push("${h}Hz")
+    }
+    if vrr is .Some(v) {
+        parts.push("vrr=$v")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn resolve_audio_config_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return Option.Some(xt)
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".config"))
+        }
+    }
+    Option.None
+}
+
+priv fn resolve_audio_assets_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return Option.Some(join_posix(xt, "prana/audio"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/share/prana/audio"))
+        }
+    }
+    Option.None
+}
+
+priv fn resolve_socket_path(raw: str) -> Option<str> needs { std.sys.Env } {
+    let trimmed = raw.trim()
+    if !trimmed.is_empty() {
+        return Option.Some(trimmed)
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(rt) {
+        let r = rt.trim()
+        if !r.is_empty() {
+            return Option.Some(join_posix(r, "prana.sock"))
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(st) {
+        let s = st.trim()
+        if !s.is_empty() {
+            return Option.Some(join_posix(s, "prana/prana.sock"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            return Option.Some(join_posix(h, ".local/state/prana/prana.sock"))
+        }
+    }
+    Option.None
+}
+
+priv fn parse_lease_create_response(raw: str) -> Result<u64, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Result.Err("empty response from daemon for lease_create")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => return Result.Err("malformed JSON response from daemon for lease_create"),
+    }
+    if !ok {
+        let msg = match (try { cur.opt_str("error")? }) {
+            .Ok(.Some(e)) if !e.is_empty() => e,
+            _ => "daemon rejected lease_create: $trimmed",
+        }
+        return Result.Err(msg)
+    }
+    match (try { std.json.decode<prana.daemon.LeaseCreateResp>(trimmed)? }) {
+        .Ok(resp) => Result.Ok(resp.lease.id),
+        .Err(_) => Result.Err("failed to decode lease_create response from daemon"),
+    }
+}
+
+priv fn parse_lease_revert_response(raw: str) -> Result<(), str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Result.Err("empty response from daemon for lease_revert")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => return Result.Err("malformed JSON response from daemon for lease_revert"),
+    }
+    if ok {
+        return Result.Ok(())
+    }
+    let top_err: Option<str> = match (try { cur.opt_str("error")? }) {
+        .Ok(.Some(e)) if !e.is_empty() => Option.Some(e),
+        _ => Option.None,
+    }
+    if top_err is .Some(e) {
+        return Result.Err(e)
+    }
+    match (try { std.json.decode<prana.daemon.LeaseRevertResp>(trimmed)? }) {
+        .Ok(resp) => match resp.rollback.error {
+            .Some(e) => Result.Err(e),
+            .None => Result.Err("daemon lease_revert reported failure for lease #${resp.rollback.id}"),
+        },
+        .Err(_) => Result.Err("daemon rejected lease_revert: $trimmed"),
+    }
+}
+
+/// Default live `SceneHost` wired to `prana.ctl.Knob.BacklightBrightness` for panel brightness,
+/// `prana.display.ac_switch` for display refresh/VRR switching, `prana.audio.set_mode` for
+/// restart-free audio presets, and `prana.daemon.send_client_request` for composite leases.
+pub layer LiveSceneHost: SceneHost needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    prana.audio.Host,
+    prana.display.Host,
+} {
+    fn apply_brightness_pct(root: str, pct: u64, dry_run: bool) -> Result<StepOutcome, str> {
+        let rep = try {
+            prana.ctl.apply_knob_checked(
+                prana.ctl.Knob.BacklightBrightness,
+                prana.ctl.StrCtlReq {
+                    root: root.clone(),
+                    value: "${pct}%",
+                    dry_run,
+                    force: false,
+                    expect_previous: Option.None,
+                },
+            )?
+        } catch {
+            e => return Result.Err(e.describe()),
+        }
+        Result.Ok(StepOutcome {
+            step: "backlight_brightness",
+            target: "${pct}%",
+            previous: rep.previous,
+            applied: rep.actual,
+            dry_run: rep.dry_run,
+            succeeded: true,
+            lease_id: Option.None,
+            note: rep.note,
+        })
+    }
+
+    fn apply_display(root: str, hz: Option<u64>, vrr: Option<u64>, dry_run: bool) -> Result<StepOutcome, str> {
+        let target = format_display_target(hz, vrr)
+        let rep = try {
+            prana.display.apply_scene_display(prana.display.SceneDisplayReq {
+                root: root.clone(),
+                output: "auto",
+                hz,
+                vrr,
+                dry_run,
+                monitor_settings_path: Option.None,
+            })?
+        } catch {
+            e => return Result.Err(e.describe()),
+        }
+        let applied_parts: Vec<str> = []
+        if rep.monitor_applied {
+            if rep.target_mode is .Some(m) {
+                applied_parts.push(m)
+            }
+        }
+        if rep.vrr_applied {
+            if rep.target_vrr is .Some(v) {
+                applied_parts.push("vrr=$v")
+            }
+        }
+        let applied_val: Option<str> = if !applied_parts.is_empty() {
+            Option.Some(std.text.join(applied_parts, ", "))
+        } else {
+            Option.None
+        }
+        // Encode captured prior display rule & VRR in `previous` for LIFO rollback if audio fails.
+        let prev_parts: Vec<str> = []
+        if rep.monitor_applied {
+            if rep.prev_rule is .Some(pr) {
+                prev_parts.push("rule=$pr")
+            }
+        }
+        if rep.vrr_applied {
+            if rep.prev_vrr is .Some(pv) {
+                prev_parts.push("vrr=$pv")
+            }
+        }
+        let prev_encoded: Option<str> = if prev_parts.is_empty() {
+            Option.None
+        } else {
+            Option.Some(std.text.join(prev_parts, "|"))
+        }
+        let note = match rep.skipped_reason {
+            .Some(reason) => "skipped: $reason",
+            .None => if rep.dry_run {
+                "dry run: would apply display settings ($target)"
+            } else {
+                "applied display settings ($target)"
+            },
+        }
+        Result.Ok(StepOutcome {
+            step: "display",
+            target,
+            previous: prev_encoded,
+            applied: applied_val,
+            dry_run: rep.dry_run,
+            succeeded: true,
+            lease_id: Option.None,
+            note,
+        })
+    }
+
+    fn revert_display(prev_state: str) -> Result<(), str> {
+        let prev_rule: Option<str> = Option.None
+        let prev_vrr: Option<u64> = Option.None
+        for part in std.text.split(prev_state, "|") {
+            let p = part.trim()
+            if p.starts_with("rule=") {
+                prev_rule = Option.Some(p[5u64..p.len()].clone())
+            } else if p.starts_with("vrr=") {
+                prev_vrr = prana.util.parse_u64_opt(p[4u64..p.len()])
+            }
+        }
+        if prev_rule.is_none() && prev_vrr.is_none() {
+            return Result.Err("no prior display rule/VRR captured for rollback")
+        }
+        prana.display.restore_scene_display(prev_rule, prev_vrr)
+    }
+
+    fn apply_audio(mode: str, dry_run: bool) -> Result<StepOutcome, str> {
+        let cfg_dir = match resolve_audio_config_dir() {
+            .Some(d) => d,
+            .None => return Result.Err("neither XDG_CONFIG_HOME nor HOME is set for audio config"),
+        }
+        let assets_dir = match resolve_audio_assets_dir() {
+            .Some(d) => d,
+            .None => return Result.Err("neither XDG_DATA_HOME nor HOME is set for audio assets"),
+        }
+        let rep = try {
+            prana.audio.set_mode(prana.audio.SetReq {
+                mode: mode.clone(),
+                assets_dir,
+                config_dir: cfg_dir,
+                dry_run,
+                no_restart: false,
+            })?
+        } catch {
+            e => return Result.Err(e.describe()),
+        }
+        Result.Ok(StepOutcome {
+            step: "audio",
+            target: rep.requested,
+            previous: rep.previous,
+            applied: rep.active,
+            dry_run: rep.dry_run,
+            succeeded: true,
+            lease_id: Option.None,
+            note: rep.note,
+        })
+    }
+
+    fn create_daemon_lease(socket_path: str, knob: str, value: str, ttl_ms: u64) -> Result<u64, str> {
+        let sock = socket_path.trim()
+        if sock.is_empty() {
+            return Result.Err("daemon socket path is empty")
+        }
+        let wire = std.json.encode<LeaseCreateWireReq>(LeaseCreateWireReq {
+            cmd: "lease_create",
+            knob: knob.clone(),
+            value: value.clone(),
+            ttl_ms,
+        })
+        let resp = try {
+            prana.daemon.send_client_request(sock, wire)?
+        } catch {
+            e => return Result.Err(e.describe()),
+        }
+        parse_lease_create_response(resp)
+    }
+
+    fn revert_daemon_lease(socket_path: str, id: u64) -> Result<(), str> {
+        let sock = socket_path.trim()
+        if sock.is_empty() {
+            return Result.Err("daemon socket path is empty")
+        }
+        let wire = std.json.encode<LeaseRevertWireReq>(LeaseRevertWireReq {
+            cmd: "lease_revert",
+            id,
+        })
+        let resp = try {
+            prana.daemon.send_client_request(sock, wire)?
+        } catch {
+            e => return Result.Err(e.describe()),
+        }
+        parse_lease_revert_response(resp)
+    }
+}
+
+/// Returns the default user config path for composable scenes:
+/// `$XDG_CONFIG_HOME/prana/profiles.json` or `$HOME/.config/prana/profiles.json`.
+pub fn default_profiles_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return Option.Some(join_posix(xt, "prana/profiles.json"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".config/prana/profiles.json"))
+        }
+    }
+    Option.None
+}
+
+/// Returns the built-in example scenes (`travel`, `docked`, `studio`, `gaming`) provided
+/// when `$XDG_CONFIG_HOME/prana/profiles.json` does not exist yet or does not override them.
+pub fn builtin_default_scenes() -> Vec<SceneSpec> {
+    [
+        SceneSpec {
+            name: "travel",
+            description: Option.Some("Battery endurance on the go: quiet preset, 60 Hz, VRR off, dimmed display, keyboard backlight off"),
+            preset: Option.Some("quiet"),
+            display_hz: Option.Some(60u64),
+            vrr: Option.Some(0u64),
+            brightness_pct: Option.Some(40u64),
+            kbd_level: Option.Some(0u64),
+        },
+        SceneSpec {
+            name: "docked",
+            description: Option.Some("Desk AC workflow: balanced preset, 120 Hz, VRR on, battery conservation enabled"),
+            preset: Option.Some("balanced"),
+            display_hz: Option.Some(120u64),
+            vrr: Option.Some(1u64),
+            brightness_pct: Option.Some(75u64),
+            kbd_level: Option.Some(1u64),
+            conservation: Option.Some(true),
+        },
+        SceneSpec {
+            name: "studio",
+            description: Option.Some("Creative and music listening: balanced preset, 120 Hz fixed refresh, music audio mode"),
+            preset: Option.Some("balanced"),
+            display_hz: Option.Some(120u64),
+            vrr: Option.Some(0u64),
+            brightness_pct: Option.Some(70u64),
+            kbd_level: Option.Some(1u64),
+            audio_mode: Option.Some("music"),
+        },
+        SceneSpec {
+            name: "gaming",
+            description: Option.Some("Maximum responsiveness: performance preset, 165 Hz, VRR fullscreen, dynamic audio"),
+            preset: Option.Some("performance"),
+            display_hz: Option.Some(165u64),
+            vrr: Option.Some(2u64),
+            brightness_pct: Option.Some(90u64),
+            kbd_level: Option.Some(2u64),
+            audio_mode: Option.Some("dynamic"),
+        },
+    ]
+}
+
+/// Validates a single `SceneSpec`, returning `Option.Some(reason)` on any violation.
+pub fn validate_scene_spec(scene: SceneSpec) -> Option<str> {
+    if !is_valid_identifier(scene.name) {
+        return Option.Some("invalid scene name '${scene.name}' (must be non-empty [A-Za-z0-9._-]+)")
+    }
+    if scene.description is .Some(desc) && has_ascii_control_chars(desc) {
+        return Option.Some("scene '${scene.name}': description must not contain ASCII control characters")
+    }
+    if scene.preset is .Some(p) && !is_valid_preset(p) {
+        return Option.Some("scene '${scene.name}': invalid preset '$p' (expected quiet, balanced, or performance)")
+    }
+    if scene.display_hz is .Some(hz) && (hz < MIN_DISPLAY_HZ || hz > MAX_DISPLAY_HZ) {
+        return Option.Some("scene '${scene.name}': display_hz=$hz out of range ($MIN_DISPLAY_HZ..=$MAX_DISPLAY_HZ)")
+    }
+    if scene.vrr is .Some(v) && v > MAX_VRR_MODE {
+        return Option.Some("scene '${scene.name}': vrr=$v out of range (0..=$MAX_VRR_MODE)")
+    }
+    if scene.brightness_pct is .Some(b) && b > MAX_BRIGHTNESS_PCT {
+        return Option.Some("scene '${scene.name}': brightness_pct=$b out of range (0..=$MAX_BRIGHTNESS_PCT)")
+    }
+    if scene.kbd_level is .Some(k) && k > MAX_KBD_LEVEL {
+        return Option.Some("scene '${scene.name}': kbd_level=$k out of range (0..=$MAX_KBD_LEVEL)")
+    }
+    if scene.audio_mode is .Some(m) && !is_valid_identifier(m) {
+        return Option.Some("scene '${scene.name}': invalid audio_mode '$m' (must be non-empty [A-Za-z0-9._-]+)")
+    }
+    if scene.charge_start_threshold is .Some(s) && prana.util.ChargeStartPct.check(s).is_none() {
+        return Option.Some("scene '${scene.name}': charge_start_threshold=$s out of range (0..=99)")
+    }
+    if scene.charge_end_threshold is .Some(e) && prana.util.ChargeEndPct.check(e).is_none() {
+        return Option.Some("scene '${scene.name}': charge_end_threshold=$e out of range (1..=100)")
+    }
+    if scene.charge_start_threshold is .Some(s) {
+        if scene.charge_end_threshold is .Some(e) && s >= e {
+            return Option.Some("scene '${scene.name}': charge_start_threshold ($s) must be < charge_end_threshold ($e)")
+        }
+    }
+    Option.None
+}
+
+/// Validates a decoded `ProfilesFile`, checking schema version, scene count, unique names,
+/// and strict per-scene field bounds.
+pub fn validate_profiles_file(pf: ProfilesFile) -> Option<str> {
+    if pf.version != PROFILES_SCHEMA_VERSION {
+        return Option.Some("unsupported profiles schema version ${pf.version} (expected $PROFILES_SCHEMA_VERSION)")
+    }
+    if pf.scenes.len() > MAX_SCENES {
+        return Option.Some("too many scenes (${pf.scenes.len()} > max $MAX_SCENES)")
+    }
+    let seen: Vec<str> = []
+    for scene in pf.scenes {
+        if validate_scene_spec(scene) is .Some(err) {
+            return Option.Some(err)
+        }
+        if seen.contains(scene.name) {
+            return Option.Some("duplicate scene name '${scene.name}'")
+        }
+        seen.push(scene.name.clone())
+    }
+    Option.None
+}
+
+/// Loads and strictly validates a `ProfilesFile` from `path`.
+/// Returns `Option.None` if `path` does not exist yet. Refuses symlinks, non-regular files,
+/// files exceeding 256 KiB, invalid UTF-8, unknown JSON fields, or invalid scene definitions.
+pub fn load_profiles_file(path: str) -> Option<ProfilesFile> needs { std.sys.Fs } fails { Error } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let st = try {
+        std.sys.Fs.lstat(trimmed)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => return Option.None,
+            other => fail Error.Io {
+                path: if ep.is_empty() { trimmed } else { ep },
+                detail: "failed to stat profiles file: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail Error.Io {
+            path: trimmed,
+            detail: "refusing to follow symlink at profiles file path",
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail Error.Io {
+            path: trimmed,
+            detail: "profiles path is not a regular file",
+        }
+    }
+    if st.len > MAX_PROFILES_FILE_BYTES {
+        fail Error.InvalidConfig {
+            path: trimmed,
+            detail: "profiles file exceeds $MAX_PROFILES_FILE_BYTES byte limit",
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(trimmed)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => return Option.None,
+            other => fail Error.Io {
+                path: if ep.is_empty() { trimmed } else { ep },
+                detail: "failed to read profiles file: ${std.sys.IoKind.message(other)}",
+            },
+        },
+        std.Malformed { at } => fail Error.InvalidConfig {
+            path: trimmed,
+            detail: "profiles file contains invalid UTF-8 at byte $at",
+        },
+    }
+    if raw.len() > MAX_PROFILES_FILE_BYTES {
+        fail Error.InvalidConfig {
+            path: trimmed,
+            detail: "profiles file exceeds $MAX_PROFILES_FILE_BYTES byte limit",
+        }
+    }
+    let pf = try {
+        std.json.decode<ProfilesFile>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidConfig {
+            path: trimmed,
+            detail: "invalid profiles JSON (check schema and reject unknown fields)",
+        },
+    }
+    if validate_profiles_file(pf) is .Some(msg) {
+        fail Error.InvalidConfig {
+            path: trimmed,
+            detail: msg,
+        }
+    }
+    Option.Some(pf)
+}
+
+priv fn resolve_effective_config_path(config_path: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if config_path is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            return Option.Some(t)
+        }
+    }
+    default_profiles_path()
+}
+
+priv fn find_scene_in_vec(scenes: Vec<SceneSpec>, name: str) -> Option<SceneSpec> {
+    for s in scenes {
+        if s.name == name {
+            return Option.Some(s.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn load_merged_scenes(config_path: Option<str>) -> (Option<str>, bool, Vec<ResolvedScene>) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let eff_path = resolve_effective_config_path(config_path)
+    let loaded_opt: Option<ProfilesFile> = match eff_path {
+        .Some(p) => load_profiles_file(p)?,
+        .None => Option.None,
+    }
+    let builtins = builtin_default_scenes()
+    let config_loaded = loaded_opt.is_some()
+    let config_scenes: Vec<SceneSpec> = match loaded_opt {
+        .Some(pf) => pf.scenes,
+        .None => [],
+    }
+
+    let merged: Vec<ResolvedScene> = []
+    let builtin_names: Vec<str> = []
+    for b in builtins {
+        builtin_names.push(b.name.clone())
+        match find_scene_in_vec(config_scenes, b.name) {
+            .Some(user_spec) => merged.push(ResolvedScene {
+                source: "config",
+                overrides_builtin: true,
+                spec: user_spec,
+            }),
+            .None => merged.push(ResolvedScene {
+                source: "builtin",
+                overrides_builtin: false,
+                spec: b.clone(),
+            }),
+        }
+    }
+    for u in config_scenes {
+        if !builtin_names.contains(u.name) {
+            merged.push(ResolvedScene {
+                source: "config",
+                overrides_builtin: false,
+                spec: u.clone(),
+            })
+        }
+    }
+    (eff_path, config_loaded, merged)
+}
+
+/// Lists all available scenes, merging built-in defaults with `$XDG_CONFIG_HOME/prana/profiles.json`
+/// (with user-defined scenes overriding built-ins of the same name).
+pub fn list_scenes(config_path: Option<str>) -> ListReport needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let (eff_path, config_loaded, scenes) = load_merged_scenes(config_path)?
+    ListReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        config_path: eff_path,
+        config_loaded,
+        scene_count: scenes.len(),
+        scenes,
+    }
+}
+
+/// Resolves and returns one scene by `name` (searching user config first, then built-in defaults).
+pub fn show_scene(name: str, config_path: Option<str>) -> ShowReport needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let target = name.trim()
+    if target.is_empty() {
+        fail Error.InvalidInput { detail: "scene name must not be empty" }
+    }
+    let (eff_path, config_loaded, scenes) = load_merged_scenes(config_path)?
+    for entry in scenes {
+        if entry.spec.name == target {
+            return ShowReport {
+                schema_version: prana.envelope.SCHEMA_VERSION,
+                config_path: eff_path,
+                config_loaded,
+                source: entry.source.clone(),
+                overrides_builtin: entry.overrides_builtin,
+                scene: entry.spec.clone(),
+            }
+        }
+    }
+    fail Error.SceneNotFound { name: target }
+}
+
+priv fn should_write_charge_end_first(
+    cur_start: Option<u64>,
+    cur_end: Option<u64>,
+    new_start: u64,
+    new_end: u64,
+) -> bool {
+    if cur_end is .Some(ce) && new_start >= ce {
+        return true
+    }
+    if cur_start is .Some(cs) && new_end <= cs {
+        return false
+    }
+    match cur_end {
+        .Some(ce) => new_end > ce,
+        .None => false,
+    }
+}
+
+priv fn is_discharging_pair(base_status: Option<str>, sample_status: Option<str>) -> bool {
+    match (base_status, sample_status) {
+        (.Some(bs), .Some(ss)) => bs == "Discharging" && ss == "Discharging",
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn compute_mean_u64(values: Vec<u64>) -> Option<u64> {
+    let n = values.len()
+    if n == 0u64 {
+        return Option.None
+    }
+    let quot_sum: u64 = 0u64
+    let rem_sum: u64 = 0u64
+    for v in values {
+        quot_sum = quot_sum + (v / n)
+        rem_sum = rem_sum + (v % n)
+        if rem_sum >= n {
+            quot_sum = quot_sum + 1u64
+            rem_sum = rem_sum - n
+        }
+    }
+    Option.Some(quot_sum)
+}
+
+priv fn compute_p95_u64(values: Vec<u64>) -> Option<u64> {
+    if values.is_empty() {
+        return Option.None
+    }
+    let sorted = values.clone()
+    sorted.sort_by(prana.util.cmp_u64)
+    let n = sorted.len()
+    let rank = (n * 95u64 + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    Option.Some(sorted[idx])
+}
+
+priv fn verify_scene_window_ro(
+    root: str,
+    baseline: prana.ctl.VerifySnapshot,
+    expected_knobs: Vec<ExpectedKnob>,
+    verify_seconds: u64,
+) -> VerificationResult needs { prana.sysfs.Read, std.sys.Clock } {
+    let total_ticks = verify_seconds * 2u64
+    let sample_count: u64 = 0u64
+    let dgpu_wake_samples: u64 = 0u64
+    let powers: Vec<u64> = []
+    let failure_reason: Option<str> = Option.None
+
+    let tick: u64 = 0u64
+    while tick < total_ticks {
+        std.sys.Clock.sleep(std.time.millis(prana.ctl.VERIFY_SAMPLE_INTERVAL_MS.to_i64()))
+        let snap = prana.ctl.snapshot_verify_state_ro(root, "platform_profile")
+        sample_count = sample_count + 1u64
+
+        if is_discharging_pair(baseline.battery_status, snap.battery_status) {
+            if snap.battery_power_uw is .Some(pw) {
+                powers.push(pw)
+            }
+        }
+
+        let dgpu_woke = baseline.dgpu_status != Option.Some("active")
+            && snap.dgpu_status == Option.Some("active")
+        if dgpu_woke {
+            dgpu_wake_samples = dgpu_wake_samples + 1u64
+            failure_reason = Option.Some("dGPU woke active during verification window ($dgpu_wake_samples sample(s))")
+            break
+        }
+
+        for ek in expected_knobs {
+            let cur_snap = prana.ctl.snapshot_verify_state_ro(root, ek.knob)
+            match cur_snap.value {
+                .Some(cur) if cur == ek.expected => {}
+                .Some(cur) => {
+                    failure_reason = Option.Some(
+                        "knob '${ek.knob}' drifted during verification window (expected '${ek.expected}', actual '$cur')"
+                    )
+                    break
+                }
+                .None => {
+                    failure_reason = Option.Some(
+                        "knob '${ek.knob}' became unreadable during verification window"
+                    )
+                    break
+                }
+            }
+        }
+        if failure_reason.is_some() {
+            break
+        }
+        tick = tick + 1u64
+    }
+
+    let mean_uw = compute_mean_u64(powers)
+    let p95_uw = compute_p95_u64(powers)
+    if failure_reason.is_none() {
+        if baseline.battery_power_uw is .Some(base_uw) {
+            if mean_uw is .Some(m_uw) && m_uw > base_uw && (m_uw - base_uw) > DEFAULT_VERIFY_MAX_POWER_INC_UW {
+                let delta = m_uw - base_uw
+                failure_reason = Option.Some(
+                    "mean battery power increased by $delta uW (limit $DEFAULT_VERIFY_MAX_POWER_INC_UW uW across ${powers.len()} samples)"
+                )
+            } else if p95_uw is .Some(p_uw) && p_uw > base_uw && (p_uw - base_uw) > DEFAULT_VERIFY_MAX_POWER_INC_UW {
+                let delta = p_uw - base_uw
+                failure_reason = Option.Some(
+                    "p95 battery power increased by $delta uW (limit $DEFAULT_VERIFY_MAX_POWER_INC_UW uW across ${powers.len()} samples)"
+                )
+            }
+        }
+    }
+
+    VerificationResult {
+        sample_count,
+        mean_battery_power_uw: mean_uw,
+        p95_battery_power_uw: p95_uw,
+        dgpu_wake_samples,
+        failure_reason,
+    }
+}
+
+priv fn step_from_action(rep: prana.ctl.ActionReport) -> StepOutcome {
+    StepOutcome {
+        step: rep.knob.clone(),
+        target: rep.requested.clone(),
+        previous: rep.previous.clone(),
+        applied: rep.actual.clone(),
+        dry_run: rep.dry_run,
+        succeeded: true,
+        lease_id: Option.None,
+        note: rep.note.clone(),
+    }
+}
+
+priv fn apply_charge_start_step_in_journal(
+    root: str,
+    val: u64,
+    dry_run: bool,
+    mut steps: Vec<StepOutcome>,
+    mut expected_knobs: Vec<ExpectedKnob>,
+) -> Option<str> needs { prana.sysfs.Read, prana.sysfs.Write } {
+    try {
+        let rep = prana.ctl.set_charge_start_threshold_checked_cap(prana.ctl.U64CtlReq {
+            root: root.clone(),
+            value: val,
+            dry_run,
+            force: false,
+            expect_previous: Option.None,
+        })?
+        steps.push(step_from_action(rep))
+        if !dry_run {
+            let exp = rep.actual ?? rep.requested
+            expected_knobs.push(ExpectedKnob {
+                knob: "charge_control_start_threshold",
+                expected: exp,
+            })
+        }
+        Option.None
+    } catch {
+        e => {
+            let msg = e.describe()
+            steps.push(StepOutcome {
+                step: "charge_control_start_threshold",
+                target: "$val",
+                dry_run,
+                succeeded: false,
+                note: msg.clone(),
+            })
+            Option.Some(msg)
+        }
+    }
+}
+
+priv fn apply_charge_end_step_in_journal(
+    root: str,
+    val: u64,
+    dry_run: bool,
+    mut steps: Vec<StepOutcome>,
+    mut expected_knobs: Vec<ExpectedKnob>,
+) -> Option<str> needs { prana.sysfs.Read, prana.sysfs.Write } {
+    try {
+        let rep = prana.ctl.set_charge_end_threshold_checked_cap(prana.ctl.U64CtlReq {
+            root: root.clone(),
+            value: val,
+            dry_run,
+            force: false,
+            expect_previous: Option.None,
+        })?
+        steps.push(step_from_action(rep))
+        if !dry_run {
+            let exp = rep.actual ?? rep.requested
+            expected_knobs.push(ExpectedKnob {
+                knob: "charge_control_end_threshold",
+                expected: exp,
+            })
+        }
+        Option.None
+    } catch {
+        e => {
+            let msg = e.describe()
+            steps.push(StepOutcome {
+                step: "charge_control_end_threshold",
+                target: "$val",
+                dry_run,
+                succeeded: false,
+                note: msg.clone(),
+            })
+            Option.Some(msg)
+        }
+    }
+}
+
+priv fn apply_charge_thresholds_in_journal(
+    root: str,
+    start_opt: Option<u64>,
+    end_opt: Option<u64>,
+    dry_run: bool,
+    mut steps: Vec<StepOutcome>,
+    mut expected_knobs: Vec<ExpectedKnob>,
+) -> Option<str> needs { prana.sysfs.Read, prana.sysfs.Write } {
+    match (start_opt, end_opt) {
+        (.Some(ns), .Some(ne)) => {
+            let cur_s = prana.ctl.read_charge_threshold_ro(root, "charge_control_start_threshold")
+            let cur_e = prana.ctl.read_charge_threshold_ro(root, "charge_control_end_threshold")
+            let end_first = should_write_charge_end_first(cur_s, cur_e, ns, ne)
+            if dry_run {
+                // When both thresholds are changing in dry-run, the first planned write does not
+                // mutate sysfs, so validate presence/readability on both attributes and record
+                // the exact safe write ordering without falsely tripping on the unmutated peer.
+                match (cur_s, cur_e) {
+                    (.Some(cs), .Some(ce)) => {
+                        let s_step = StepOutcome {
+                            step: "charge_control_start_threshold",
+                            target: "$ns",
+                            previous: Option.Some("$cs"),
+                            applied: Option.None,
+                            dry_run: true,
+                            succeeded: true,
+                            note: "dry run: would write '$ns' (0..=99)",
+                        }
+                        let e_step = StepOutcome {
+                            step: "charge_control_end_threshold",
+                            target: "$ne",
+                            previous: Option.Some("$ce"),
+                            applied: Option.None,
+                            dry_run: true,
+                            succeeded: true,
+                            note: "dry run: would write '$ne' (1..=100)",
+                        }
+                        if end_first {
+                            steps.push(e_step)
+                            steps.push(s_step)
+                        } else {
+                            steps.push(s_step)
+                            steps.push(e_step)
+                        }
+                        return Option.None
+                    }
+                    (.None, _) => {
+                        return apply_charge_start_step_in_journal(root, ns, true, mut steps, mut expected_knobs)
+                    }
+                    (_, .None) => {
+                        return apply_charge_end_step_in_journal(root, ne, true, mut steps, mut expected_knobs)
+                    }
+                }
+            }
+            if end_first {
+                if apply_charge_end_step_in_journal(root, ne, false, mut steps, mut expected_knobs) is .Some(err) {
+                    return Option.Some(err)
+                }
+                apply_charge_start_step_in_journal(root, ns, false, mut steps, mut expected_knobs)
+            } else {
+                if apply_charge_start_step_in_journal(root, ns, false, mut steps, mut expected_knobs) is .Some(err) {
+                    return Option.Some(err)
+                }
+                apply_charge_end_step_in_journal(root, ne, false, mut steps, mut expected_knobs)
+            }
+        }
+        (.Some(ns), .None) => apply_charge_start_step_in_journal(root, ns, dry_run, mut steps, mut expected_knobs),
+        (.None, .Some(ne)) => apply_charge_end_step_in_journal(root, ne, dry_run, mut steps, mut expected_knobs),
+        (.None, .None) => Option.None,
+    }
+}
+
+priv fn apply_external_steps(
+    root: str,
+    scene: SceneSpec,
+    include_brightness: bool,
+    dry_run: bool,
+    mut steps: Vec<StepOutcome>,
+) -> Option<str> needs { SceneHost } {
+    if include_brightness {
+        if scene.brightness_pct is .Some(pct) {
+            match SceneHost.apply_brightness_pct(root, pct, dry_run) {
+                .Ok(step) => steps.push(step),
+                .Err(msg) => {
+                    steps.push(StepOutcome {
+                        step: "backlight_brightness",
+                        target: "${pct}%",
+                        dry_run,
+                        succeeded: false,
+                        note: msg.clone(),
+                    })
+                    return Option.Some("backlight_brightness failed: $msg")
+                }
+            }
+        }
+    }
+    if scene.display_hz.is_some() || scene.vrr.is_some() {
+        let disp_target = format_display_target(scene.display_hz, scene.vrr)
+        match SceneHost.apply_display(root, scene.display_hz, scene.vrr, dry_run) {
+            .Ok(step) => steps.push(step),
+            .Err(msg) => {
+                steps.push(StepOutcome {
+                    step: "display",
+                    target: disp_target,
+                    dry_run,
+                    succeeded: false,
+                    note: msg.clone(),
+                })
+                return Option.Some("display failed: $msg")
+            }
+        }
+    }
+    if scene.audio_mode is .Some(mode) {
+        match SceneHost.apply_audio(mode, dry_run) {
+            .Ok(step) => steps.push(step),
+            .Err(msg) => {
+                steps.push(StepOutcome {
+                    step: "audio",
+                    target: mode.clone(),
+                    dry_run,
+                    succeeded: false,
+                    note: msg.clone(),
+                })
+                return Option.Some("audio failed: $msg")
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn find_applied_brightness_prev(steps: Vec<StepOutcome>) -> Option<str> {
+    for st in steps {
+        if st.step == "backlight_brightness" && st.succeeded && !st.dry_run {
+            if st.previous is .Some(prev) && !prev.trim().is_empty() {
+                return Option.Some(prev.trim())
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn find_applied_step_by_name(steps: Vec<StepOutcome>, step_name: str) -> Option<StepOutcome> {
+    let i = steps.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let st = steps[i]
+        if st.step == step_name && st.succeeded && !st.dry_run && st.applied.is_some() {
+            return Option.Some(st.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn rollback_applied_display_step(steps: Vec<StepOutcome>) -> (bool, Option<str>) needs { SceneHost } {
+    match find_applied_step_by_name(steps, "display") {
+        .None => (true, Option.None),
+        .Some(disp_step) => match disp_step.previous {
+            .Some(prev_state) if !prev_state.trim().is_empty() => {
+                match SceneHost.revert_display(prev_state) {
+                    .Ok(_) => (true, Option.None),
+                    .Err(msg) => (false, Option.Some("display rollback: $msg")),
+                }
+            }
+            _ => (false, Option.Some("display mutation could not be rolled back (prior compositor state unavailable)")),
+        },
+    }
+}
+
+priv fn build_direct_failure_report(
+    req: ApplyReq,
+    scene_name: str,
+    source: str,
+    eff_path: Option<str>,
+    steps: Vec<StepOutcome>,
+    err_msg: str,
+    ver: Option<VerificationResult>,
+) -> ApplyReport needs { std.sys.Fs, prana.sysfs.Read, prana.sysfs.Write.JournalControl, SceneHost } {
+    let had_writes = !prana.sysfs.Write.Journal.entries().is_empty()
+    let brightness_prev: Option<str> = if !req.dry_run { find_applied_brightness_prev(steps) } else { Option.None }
+    let had_display = !req.dry_run && find_applied_step_by_name(steps, "display").is_some()
+    let root = if req.root.trim().is_empty() { "/" } else { req.root.clone() }
+    let (rolled_back, rollback_succeeded, rollback_error): (bool, bool, Option<str>) =
+        if !req.dry_run && (had_writes || brightness_prev.is_some() || had_display) {
+            let rb_errs: Vec<str> = []
+            // Strict LIFO rollback: 1) display (applied last), 2) external brightness if any, 3) sysfs journal.
+            if had_display {
+                let (d_ok, d_err) = rollback_applied_display_step(steps)
+                if !d_ok {
+                    rb_errs.push(d_err ?? "display rollback failed")
+                }
+            }
+            if brightness_prev is .Some(prev_raw) {
+                let inv = prana.hw.discovery.probe_inventory_ro(root)
+                if prana.ctl.select_primary_backlight(inv.backlights).is_some() {
+                    // Use a clean direct write outside the active Journal so rollback is never re-journaled.
+                    let cur_ok: Option<str> = match (try {
+                        prana.ctl.apply_knob_checked(
+                            prana.ctl.Knob.BacklightBrightness,
+                            prana.ctl.StrCtlReq {
+                                root: root.clone(),
+                                value: prev_raw.clone(),
+                                dry_run: false,
+                                force: false,
+                                expect_previous: Option.None,
+                            },
+                        )?
+                    }) {
+                        .Ok(_) => Option.None,
+                        .Err(e) => Option.Some("brightness rollback: ${e.describe()}"),
+                    }
+                    if cur_ok is .Some(be) {
+                        rb_errs.push(be)
+                    }
+                }
+            }
+            if had_writes {
+                let (j_ok, j_err) = prana.ctl.rollback_journal_and_verify()
+                if !j_ok {
+                    rb_errs.push(j_err ?? "sysfs journal rollback failed")
+                }
+            }
+            if rb_errs.is_empty() {
+                (true, true, Option.None)
+            } else {
+                (true, false, Option.Some(std.text.join(rb_errs, "; ")))
+            }
+        } else {
+            (false, false, Option.None)
+        }
+    let (sample_count, mean_uw, p95_uw, dgpu_wakes): (u64, Option<u64>, Option<u64>, u64) = match ver {
+        .Some(v) => (v.sample_count, v.mean_battery_power_uw, v.p95_battery_power_uw, v.dgpu_wake_samples),
+        .None => (0u64, Option.None, Option.None, 0u64),
+    }
+    let note = if rolled_back {
+        if rollback_succeeded {
+            "scene '$scene_name' failed ($err_msg); rolled back all sysfs writes in LIFO order"
+        } else {
+            let detail = prana.util.opt_str_or(rollback_error, "unknown rollback error")
+            "scene '$scene_name' failed ($err_msg); rollback incomplete ($detail)"
+        }
+    } else if req.dry_run {
+        "dry run for scene '$scene_name' failed: $err_msg"
+    } else {
+        "scene '$scene_name' failed before modifying sysfs: $err_msg"
+    }
+    ApplyReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        name: scene_name.clone(),
+        source: source.clone(),
+        config_path: eff_path.clone(),
+        dry_run: req.dry_run,
+        lease_mode: false,
+        ttl_ms: Option.None,
+        verify_seconds: req.verify_seconds,
+        succeeded: false,
+        rolled_back,
+        rollback_succeeded,
+        rollback_error,
+        error: Option.Some(err_msg.clone()),
+        lease_ids: [],
+        reverted_lease_ids: [],
+        steps: steps.clone(),
+        sample_count,
+        mean_battery_power_uw: mean_uw,
+        p95_battery_power_uw: p95_uw,
+        dgpu_wake_samples: dgpu_wakes,
+        note,
+    }
+}
+
+priv fn apply_scene_direct(
+    req: ApplyReq,
+    scene: SceneSpec,
+    source: str,
+    eff_path: Option<str>,
+) -> ApplyReport needs { std.sys.Fs, std.sys.Clock, SceneHost } {
+    let root = if req.root.trim().is_empty() { "/" } else { req.root.clone() }
+    provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        provide { prana.sysfs.Write.Journal } {
+            let baseline = prana.ctl.snapshot_verify_state_ro(root, "platform_profile")
+            let steps: Vec<StepOutcome> = []
+            let expected_knobs: Vec<ExpectedKnob> = []
+
+            // 1. Power preset (platform_profile + CPU EPP)
+            if scene.preset is .Some(preset_name) {
+                let preset_err: Option<str> = try {
+                    let prep = prana.ctl.set_preset_checked_in_journal_cap(prana.ctl.StrCtlReq {
+                        root: root.clone(),
+                        value: preset_name.clone(),
+                        dry_run: req.dry_run,
+                        force: false,
+                        expect_previous: Option.None,
+                    })?
+                    let prev_preset = prana.ctl.infer_active_preset(
+                        prep.profile.previous,
+                        prep.epp.previous ?? "missing",
+                    ) ?? "custom"
+                    steps.push(StepOutcome {
+                        step: "preset",
+                        target: prep.preset.clone(),
+                        previous: Option.Some(prev_preset),
+                        applied: if req.dry_run { Option.None } else { Option.Some(prep.preset.clone()) },
+                        dry_run: req.dry_run,
+                        succeeded: true,
+                        lease_id: Option.None,
+                        note: prep.note.clone(),
+                    })
+                    if !req.dry_run {
+                        let exp_prof = prep.profile.actual ?? prep.profile_target
+                        let exp_epp = prep.epp.actual ?? prep.epp_target
+                        expected_knobs.push(ExpectedKnob { knob: "platform_profile", expected: exp_prof })
+                        expected_knobs.push(ExpectedKnob { knob: "cpu_epp", expected: exp_epp })
+                    }
+                    Option.None
+                } catch {
+                    e => {
+                        let msg = e.describe()
+                        steps.push(StepOutcome {
+                            step: "preset",
+                            target: preset_name.clone(),
+                            dry_run: req.dry_run,
+                            succeeded: false,
+                            note: msg.clone(),
+                        })
+                        Option.Some(msg)
+                    }
+                }
+                if preset_err is .Some(err_msg) {
+                    return build_direct_failure_report(req, scene.name, source, eff_path, steps, err_msg, Option.None)
+                }
+            }
+
+            // 2. Conservation mode (IdeaPad-guarded Tier-1; never uses --force)
+            if scene.conservation is .Some(enabled) {
+                let target_s = if enabled { "1" } else { "0" }
+                let cons_err: Option<str> = try {
+                    let rep = prana.ctl.set_conservation_checked_cap(prana.ctl.BoolCtlReq {
+                        root: root.clone(),
+                        value: enabled,
+                        dry_run: req.dry_run,
+                        force: false,
+                        expect_previous: Option.None,
+                    })?
+                    steps.push(step_from_action(rep))
+                    if !req.dry_run {
+                        let exp = rep.actual ?? rep.requested
+                        expected_knobs.push(ExpectedKnob { knob: "conservation_mode", expected: exp })
+                    }
+                    Option.None
+                } catch {
+                    e => {
+                        let msg = e.describe()
+                        steps.push(StepOutcome {
+                            step: "conservation_mode",
+                            target: target_s,
+                            dry_run: req.dry_run,
+                            succeeded: false,
+                            note: msg.clone(),
+                        })
+                        Option.Some(msg)
+                    }
+                }
+                if cons_err is .Some(err_msg) {
+                    return build_direct_failure_report(req, scene.name, source, eff_path, steps, err_msg, Option.None)
+                }
+            }
+
+            // 3. Battery charge thresholds (ordered safely so start < end holds at every step)
+            if apply_charge_thresholds_in_journal(
+                root,
+                scene.charge_start_threshold,
+                scene.charge_end_threshold,
+                req.dry_run,
+                mut steps,
+                mut expected_knobs,
+            ) is .Some(err_msg) {
+                return build_direct_failure_report(req, scene.name, source, eff_path, steps, err_msg, Option.None)
+            }
+
+            // 4. Keyboard backlight level
+            if scene.kbd_level is .Some(level) {
+                let kbd_err: Option<str> = try {
+                    let rep = prana.ctl.set_kbd_backlight_checked_cap(prana.ctl.U64CtlReq {
+                        root: root.clone(),
+                        value: level,
+                        dry_run: req.dry_run,
+                        force: false,
+                        expect_previous: Option.None,
+                    })?
+                    steps.push(step_from_action(rep))
+                    if !req.dry_run {
+                        let exp = rep.actual ?? rep.requested
+                        expected_knobs.push(ExpectedKnob { knob: "kbd_backlight", expected: exp })
+                    }
+                    Option.None
+                } catch {
+                    e => {
+                        let msg = e.describe()
+                        steps.push(StepOutcome {
+                            step: "kbd_backlight",
+                            target: "$level",
+                            dry_run: req.dry_run,
+                            succeeded: false,
+                            note: msg.clone(),
+                        })
+                        Option.Some(msg)
+                    }
+                }
+                if kbd_err is .Some(err_msg) {
+                    return build_direct_failure_report(req, scene.name, source, eff_path, steps, err_msg, Option.None)
+                }
+            }
+
+            // 4b. Panel backlight brightness (before --verify-seconds so power/drift guard observes it)
+            if scene.brightness_pct is .Some(pct) {
+                match SceneHost.apply_brightness_pct(root, pct, req.dry_run) {
+                    .Ok(step) => {
+                        if !req.dry_run {
+                            if step.applied is .Some(app_raw) && !app_raw.trim().is_empty() {
+                                // Only track sysfs brightness drift when a real backlight exists under `root`.
+                                let inv_bl = prana.hw.discovery.probe_inventory_ro(root)
+                                if prana.ctl.select_primary_backlight(inv_bl.backlights).is_some() {
+                                    expected_knobs.push(ExpectedKnob {
+                                        knob: "backlight_brightness",
+                                        expected: app_raw.trim(),
+                                    })
+                                }
+                            }
+                        }
+                        steps.push(step)
+                    }
+                    .Err(msg) => {
+                        steps.push(StepOutcome {
+                            step: "backlight_brightness",
+                            target: "${pct}%",
+                            dry_run: req.dry_run,
+                            succeeded: false,
+                            note: msg.clone(),
+                        })
+                        return build_direct_failure_report(
+                            req,
+                            scene.name,
+                            source,
+                            eff_path,
+                            steps,
+                            "backlight_brightness failed: $msg",
+                            Option.None,
+                        )
+                    }
+                }
+            }
+
+            // 5. Optional post-write verification window with automatic LIFO rollback
+            let ver_opt: Option<VerificationResult> = if !req.dry_run && req.verify_seconds > 0u64 {
+                let ver = verify_scene_window_ro(root, baseline, expected_knobs, req.verify_seconds)
+                if ver.failure_reason is .Some(reason) {
+                    let reason_owned = reason.clone()
+                    return build_direct_failure_report(req, scene.name, source, eff_path, steps, reason_owned, Option.Some(ver))
+                }
+                Option.Some(ver)
+            } else {
+                Option.None
+            }
+
+            // 6. External SceneHost steps (display refresh/VRR, audio mode)
+            if apply_external_steps(root, scene, false, req.dry_run, mut steps) is .Some(err_msg) {
+                return build_direct_failure_report(req, scene.name, source, eff_path, steps, err_msg, ver_opt)
+            }
+
+            prana.sysfs.Write.Journal.clear()
+            let (sample_count, mean_uw, p95_uw, dgpu_wakes): (u64, Option<u64>, Option<u64>, u64) = match ver_opt {
+                .Some(v) => (v.sample_count, v.mean_battery_power_uw, v.p95_battery_power_uw, v.dgpu_wake_samples),
+                .None => (0u64, Option.None, Option.None, 0u64),
+            }
+            let note = if req.dry_run {
+                "dry run: planned ${steps.len()} step(s) for scene '${scene.name}'"
+            } else if req.verify_seconds > 0u64 {
+                "applied and verified ${steps.len()} step(s) for scene '${scene.name}' (${sample_count} samples)"
+            } else {
+                "applied ${steps.len()} step(s) for scene '${scene.name}'"
+            }
+            ApplyReport {
+                schema_version: prana.envelope.SCHEMA_VERSION,
+                name: scene.name.clone(),
+                source: source.clone(),
+                config_path: eff_path.clone(),
+                dry_run: req.dry_run,
+                lease_mode: false,
+                ttl_ms: Option.None,
+                verify_seconds: req.verify_seconds,
+                succeeded: true,
+                rolled_back: false,
+                rollback_succeeded: false,
+                rollback_error: Option.None,
+                error: Option.None,
+                lease_ids: [],
+                reverted_lease_ids: [],
+                steps,
+                sample_count,
+                mean_battery_power_uw: mean_uw,
+                p95_battery_power_uw: p95_uw,
+                dgpu_wake_samples: dgpu_wakes,
+                note,
+            }
+        }
+    }
+}
+
+priv fn plan_composite_leases(root: str, scene: SceneSpec) -> Vec<PlannedLease> needs { prana.sysfs.Read } {
+    let out: Vec<PlannedLease> = []
+    if scene.preset is .Some(p) {
+        out.push(PlannedLease { knob: "preset", value: p.clone() })
+    }
+    if scene.conservation is .Some(c) {
+        out.push(PlannedLease { knob: "conservation_mode", value: if c { "1" } else { "0" } })
+    }
+    match (scene.charge_start_threshold, scene.charge_end_threshold) {
+        (.Some(ns), .Some(ne)) => {
+            let cur_s = prana.ctl.read_charge_threshold_ro(root, "charge_control_start_threshold")
+            let cur_e = prana.ctl.read_charge_threshold_ro(root, "charge_control_end_threshold")
+            if should_write_charge_end_first(cur_s, cur_e, ns, ne) {
+                out.push(PlannedLease { knob: "charge_control_end_threshold", value: "$ne" })
+                out.push(PlannedLease { knob: "charge_control_start_threshold", value: "$ns" })
+            } else {
+                out.push(PlannedLease { knob: "charge_control_start_threshold", value: "$ns" })
+                out.push(PlannedLease { knob: "charge_control_end_threshold", value: "$ne" })
+            }
+        }
+        (.Some(ns), .None) => out.push(PlannedLease { knob: "charge_control_start_threshold", value: "$ns" }),
+        (.None, .Some(ne)) => out.push(PlannedLease { knob: "charge_control_end_threshold", value: "$ne" }),
+        (.None, .None) => {}
+    }
+    if scene.kbd_level is .Some(k) {
+        out.push(PlannedLease { knob: "kbd_backlight", value: "$k" })
+    }
+    if scene.brightness_pct is .Some(b) {
+        out.push(PlannedLease { knob: "backlight_brightness", value: "${b}%" })
+    }
+    out
+}
+
+priv fn revert_leases_lifo(
+    socket_path: str,
+    created: Vec<u64>,
+) -> (Vec<u64>, Vec<u64>, bool, Option<str>) needs { SceneHost } {
+    let reverted: Vec<u64> = []
+    let remaining: Vec<u64> = []
+    let errs: Vec<str> = []
+    let i = created.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let id = created[i]
+        match SceneHost.revert_daemon_lease(socket_path, id) {
+            .Ok(_) => reverted.push(id),
+            .Err(msg) => {
+                remaining.push(id)
+                errs.push("lease #$id: $msg")
+            }
+        }
+    }
+    let ok = errs.is_empty()
+    let err_opt: Option<str> = if ok { Option.None } else { Option.Some(std.text.join(errs, "; ")) }
+    (reverted, remaining, ok, err_opt)
+}
+
+priv fn build_lease_failure_report(
+    req: ApplyReq,
+    scene_name: str,
+    ttl_ms: u64,
+    socket_path: str,
+    source: str,
+    eff_path: Option<str>,
+    steps: Vec<StepOutcome>,
+    created_lease_ids: Vec<u64>,
+    err_msg: str,
+    ver: Option<VerificationResult>,
+) -> ApplyReport needs { SceneHost } {
+    let had_display = !req.dry_run && find_applied_step_by_name(steps, "display").is_some()
+    let (rolled_back, rollback_succeeded, rollback_error, remaining_ids, reverted_ids): (
+        bool,
+        bool,
+        Option<str>,
+        Vec<u64>,
+        Vec<u64>,
+    ) = if !req.dry_run && (!created_lease_ids.is_empty() || had_display) {
+        let rb_errs: Vec<str> = []
+        if had_display {
+            let (d_ok, d_err) = rollback_applied_display_step(steps)
+            if !d_ok {
+                rb_errs.push(d_err ?? "display rollback failed")
+            }
+        }
+        let (rev, rem, l_ok, l_err): (Vec<u64>, Vec<u64>, bool, Option<str>) = if !created_lease_ids.is_empty() {
+            revert_leases_lifo(socket_path, created_lease_ids)
+        } else {
+            ([], [], true, Option.None)
+        }
+        if !l_ok {
+            rb_errs.push(l_err ?? "lease rollback failed")
+        }
+        if rb_errs.is_empty() {
+            (true, true, Option.None, rem, rev)
+        } else {
+            (true, false, Option.Some(std.text.join(rb_errs, "; ")), rem, rev)
+        }
+    } else {
+        (false, false, Option.None, created_lease_ids.clone(), [])
+    }
+    let (sample_count, mean_uw, p95_uw, dgpu_wakes): (u64, Option<u64>, Option<u64>, u64) = match ver {
+        .Some(v) => (v.sample_count, v.mean_battery_power_uw, v.p95_battery_power_uw, v.dgpu_wake_samples),
+        .None => (0u64, Option.None, Option.None, 0u64),
+    }
+    let note = if rolled_back {
+        if rollback_succeeded {
+            "composite lease scene '$scene_name' failed ($err_msg); reverted ${reverted_ids.len()} lease(s) in LIFO order"
+        } else {
+            let detail = prana.util.opt_str_or(rollback_error, "unknown rollback error")
+            "composite lease scene '$scene_name' failed ($err_msg); lease rollback incomplete ($detail)"
+        }
+    } else if req.dry_run {
+        "dry run for composite lease scene '$scene_name' failed: $err_msg"
+    } else {
+        "composite lease scene '$scene_name' failed before creating any leases: $err_msg"
+    }
+    ApplyReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        name: scene_name.clone(),
+        source: source.clone(),
+        config_path: eff_path.clone(),
+        dry_run: req.dry_run,
+        lease_mode: true,
+        ttl_ms: Option.Some(ttl_ms),
+        verify_seconds: req.verify_seconds,
+        succeeded: false,
+        rolled_back,
+        rollback_succeeded,
+        rollback_error,
+        error: Option.Some(err_msg.clone()),
+        lease_ids: remaining_ids,
+        reverted_lease_ids: reverted_ids,
+        steps: steps.clone(),
+        sample_count,
+        mean_battery_power_uw: mean_uw,
+        p95_battery_power_uw: p95_uw,
+        dgpu_wake_samples: dgpu_wakes,
+        note,
+    }
+}
+
+priv fn apply_scene_composite_leases(
+    req: ApplyReq,
+    scene: SceneSpec,
+    source: str,
+    eff_path: Option<str>,
+    ttl_ms: u64,
+) -> ApplyReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SceneHost } fails { Error } {
+    if ttl_ms < MIN_SCENE_TTL_MS || ttl_ms > MAX_SCENE_TTL_MS {
+        fail Error.InvalidInput {
+            detail: "ttl_ms=$ttl_ms out of range ($MIN_SCENE_TTL_MS..=$MAX_SCENE_TTL_MS)",
+        }
+    }
+    let root = if req.root.trim().is_empty() { "/" } else { req.root.clone() }
+    let (planned_leases, baseline) = provide { prana.sysfs.Read.FromFs } {
+        (
+            plan_composite_leases(root, scene),
+            prana.ctl.snapshot_verify_state_ro(root, "platform_profile"),
+        )
+    }
+
+    let steps: Vec<StepOutcome> = []
+    if req.dry_run {
+        for pl in planned_leases {
+            steps.push(StepOutcome {
+                step: pl.knob.clone(),
+                target: pl.value.clone(),
+                previous: Option.None,
+                applied: Option.None,
+                dry_run: true,
+                succeeded: true,
+                lease_id: Option.None,
+                note: "dry run: would create daemon lease '${pl.knob}'='${pl.value}' (ttl_ms=$ttl_ms)",
+            })
+        }
+        if apply_external_steps(root, scene, false, true, mut steps) is .Some(err_msg) {
+            return build_lease_failure_report(req, scene.name, ttl_ms, "", source, eff_path, steps, [], err_msg, Option.None)
+        }
+        return ApplyReport {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            name: scene.name.clone(),
+            source: source.clone(),
+            config_path: eff_path.clone(),
+            dry_run: true,
+            lease_mode: true,
+            ttl_ms: Option.Some(ttl_ms),
+            verify_seconds: req.verify_seconds,
+            succeeded: true,
+            rolled_back: false,
+            rollback_succeeded: false,
+            rollback_error: Option.None,
+            error: Option.None,
+            lease_ids: [],
+            reverted_lease_ids: [],
+            steps: steps.clone(),
+            note: "dry run: would create ${planned_leases.len()} daemon lease(s) (ttl_ms=$ttl_ms) across ${steps.len()} step(s) for scene '${scene.name}'",
+        }
+    }
+
+    let socket_path = match resolve_socket_path(req.socket_path) {
+        .Some(s) => s,
+        .None => {
+            if !planned_leases.is_empty() {
+                fail Error.InvalidInput {
+                    detail: "no daemon socket path resolved (pass --socket or set XDG_RUNTIME_DIR/XDG_STATE_HOME/HOME)",
+                }
+            }
+            ""
+        }
+    }
+
+    let created_ids: Vec<u64> = []
+    for pl in planned_leases {
+        match SceneHost.create_daemon_lease(socket_path, pl.knob, pl.value, ttl_ms) {
+            .Ok(id) => {
+                created_ids.push(id)
+                steps.push(StepOutcome {
+                    step: pl.knob.clone(),
+                    target: pl.value.clone(),
+                    previous: Option.None,
+                    applied: Option.Some(pl.value.clone()),
+                    dry_run: false,
+                    succeeded: true,
+                    lease_id: Option.Some(id),
+                    note: "created daemon lease #$id (ttl_ms=$ttl_ms)",
+                })
+            }
+            .Err(msg) => {
+                steps.push(StepOutcome {
+                    step: pl.knob.clone(),
+                    target: pl.value.clone(),
+                    dry_run: false,
+                    succeeded: false,
+                    lease_id: Option.None,
+                    note: msg.clone(),
+                })
+                return build_lease_failure_report(
+                    req,
+                    scene.name,
+                    ttl_ms,
+                    socket_path,
+                    source,
+                    eff_path,
+                    steps,
+                    created_ids,
+                    "daemon lease '${pl.knob}' failed: $msg",
+                    Option.None,
+                )
+            }
+        }
+    }
+
+    let ver_opt: Option<VerificationResult> = if req.verify_seconds > 0u64 {
+        let lease_expected: Vec<ExpectedKnob> = []
+        for pl in planned_leases {
+            // Track exact concrete knob values for drift verification (preset expands via live readback).
+            if pl.knob != "preset" && pl.knob != "backlight_brightness" {
+                lease_expected.push(ExpectedKnob {
+                    knob: pl.knob.clone(),
+                    expected: pl.value.clone(),
+                })
+            }
+        }
+        let ver = provide { prana.sysfs.Read.FromFs } {
+            verify_scene_window_ro(root, baseline, lease_expected, req.verify_seconds)
+        }
+        if ver.failure_reason is .Some(reason) {
+            let reason_owned = reason.clone()
+            return build_lease_failure_report(
+                req,
+                scene.name,
+                ttl_ms,
+                socket_path,
+                source,
+                eff_path,
+                steps,
+                created_ids,
+                reason_owned,
+                Option.Some(ver),
+            )
+        }
+        Option.Some(ver)
+    } else {
+        Option.None
+    }
+
+    if apply_external_steps(root, scene, false, false, mut steps) is .Some(err_msg) {
+        return build_lease_failure_report(
+            req,
+            scene.name,
+            ttl_ms,
+            socket_path,
+            source,
+            eff_path,
+            steps,
+            created_ids,
+            err_msg,
+            ver_opt,
+        )
+    }
+
+    let (sample_count, mean_uw, p95_uw, dgpu_wakes): (u64, Option<u64>, Option<u64>, u64) = match ver_opt {
+        .Some(v) => (v.sample_count, v.mean_battery_power_uw, v.p95_battery_power_uw, v.dgpu_wake_samples),
+        .None => (0u64, Option.None, Option.None, 0u64),
+    }
+    ApplyReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        name: scene.name.clone(),
+        source: source.clone(),
+        config_path: eff_path.clone(),
+        dry_run: false,
+        lease_mode: true,
+        ttl_ms: Option.Some(ttl_ms),
+        verify_seconds: req.verify_seconds,
+        succeeded: true,
+        rolled_back: false,
+        rollback_succeeded: false,
+        rollback_error: Option.None,
+        error: Option.None,
+        lease_ids: created_ids.clone(),
+        reverted_lease_ids: [],
+        steps: steps.clone(),
+        sample_count,
+        mean_battery_power_uw: mean_uw,
+        p95_battery_power_uw: p95_uw,
+        dgpu_wake_samples: dgpu_wakes,
+        note: "created ${created_ids.len()} daemon lease(s) (ttl_ms=$ttl_ms) across ${steps.len()} step(s) for scene '${scene.name}'",
+    }
+}
+
+/// Applies a named composable Tier-1 scene either directly under a single `prana.sysfs.Write.Journal`
+/// (with automatic LIFO rollback on any mid-scene or verification failure) or as a set of atomic
+/// time-bounded daemon leases when `req.ttl_ms` is set.
+pub fn apply_scene(req: ApplyReq) -> ApplyReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SceneHost } fails { Error } {
+    if prana.util.VerifySeconds.check(req.verify_seconds).is_none() {
+        fail Error.InvalidInput {
+            detail: "verify_seconds=${req.verify_seconds} out of range (0..=${prana.ctl.MAX_VERIFY_SECONDS})",
+        }
+    }
+    let shown = show_scene(req.name, req.config_path)?
+    match req.ttl_ms {
+        .Some(ttl) => apply_scene_composite_leases(req, shown.scene, shown.source, shown.config_path, ttl)?,
+        .None => apply_scene_direct(req, shown.scene, shown.source, shown.config_path),
+    }
+}
+
+priv fn summarize_scene_knobs(s: SceneSpec) -> str {
+    let parts: Vec<str> = []
+    if s.preset is .Some(p) {
+        parts.push("preset=$p")
+    }
+    if s.display_hz is .Some(hz) {
+        parts.push("${hz}Hz")
+    }
+    if s.vrr is .Some(v) {
+        parts.push("vrr=$v")
+    }
+    if s.brightness_pct is .Some(b) {
+        parts.push("brightness=${b}%")
+    }
+    if s.kbd_level is .Some(k) {
+        parts.push("kbd=$k")
+    }
+    if s.audio_mode is .Some(a) {
+        parts.push("audio=$a")
+    }
+    if s.conservation is .Some(c) {
+        let label = if c { "on" } else { "off" }
+        parts.push("conservation=$label")
+    }
+    if s.charge_start_threshold is .Some(st) {
+        parts.push("charge_start=${st}%")
+    }
+    if s.charge_end_threshold is .Some(et) {
+        parts.push("charge_end=${et}%")
+    }
+    if parts.is_empty() {
+        "no knobs"
+    } else {
+        std.text.join(parts, ", ")
+    }
+}
+
+priv fn format_u64_list(ids: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for id in ids {
+        parts.push("#$id")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Formats a `ListReport` as human-readable terminal text.
+pub fn format_list_text(r: ListReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana profile list (${r.scene_count} scenes)\n")
+    let cfg_label = match r.config_path {
+        .Some(p) => if r.config_loaded { "$p (loaded)" } else { "$p (not found; using built-in defaults)" },
+        .None => "unset (using built-in defaults)",
+    }
+    out.push_str("Config : $cfg_label\n")
+    if r.scenes.is_empty() {
+        out.push_str("Scenes : none\n")
+    } else {
+        out.push_str("\nScenes:\n")
+        for entry in r.scenes {
+            let tag = if entry.overrides_builtin {
+                "config, overrides builtin"
+            } else {
+                entry.source.clone()
+            }
+            let summary = summarize_scene_knobs(entry.spec)
+            out.push_str("  - ${entry.spec.name} [$tag]: $summary\n")
+            if entry.spec.description is .Some(desc) && !desc.trim().is_empty() {
+                out.push_str("    $desc\n")
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Formats a `ShowReport` as human-readable terminal text.
+pub fn format_show_text(r: ShowReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana profile show ${r.scene.name}\n")
+    let src_tag = if r.overrides_builtin {
+        "${r.source} (overrides builtin)"
+    } else {
+        r.source.clone()
+    }
+    out.push_str("Source : $src_tag\n")
+    if r.config_path is .Some(p) {
+        let state = if r.config_loaded { "loaded" } else { "not found" }
+        out.push_str("Config : $p ($state)\n")
+    }
+    if r.scene.description is .Some(desc) && !desc.trim().is_empty() {
+        out.push_str("Desc   : $desc\n")
+    }
+    out.push_str("Knobs  :\n")
+    let any = false
+    if r.scene.preset is .Some(p) {
+        out.push_str("  preset                 : $p\n")
+        any = true
+    }
+    if r.scene.display_hz is .Some(hz) {
+        out.push_str("  display_hz             : ${hz} Hz\n")
+        any = true
+    }
+    if r.scene.vrr is .Some(v) {
+        out.push_str("  vrr                    : $v\n")
+        any = true
+    }
+    if r.scene.brightness_pct is .Some(b) {
+        out.push_str("  brightness_pct         : ${b}%\n")
+        any = true
+    }
+    if r.scene.kbd_level is .Some(k) {
+        out.push_str("  kbd_level              : $k\n")
+        any = true
+    }
+    if r.scene.audio_mode is .Some(a) {
+        out.push_str("  audio_mode             : $a\n")
+        any = true
+    }
+    if r.scene.conservation is .Some(c) {
+        let label = if c { "on (1)" } else { "off (0)" }
+        out.push_str("  conservation           : $label\n")
+        any = true
+    }
+    if r.scene.charge_start_threshold is .Some(st) {
+        out.push_str("  charge_start_threshold : ${st}%\n")
+        any = true
+    }
+    if r.scene.charge_end_threshold is .Some(et) {
+        out.push_str("  charge_end_threshold   : ${et}%\n")
+        any = true
+    }
+    if !any {
+        out.push_str("  (none)\n")
+    }
+    out.finish()
+}
+
+/// Formats an `ApplyReport` as human-readable terminal text.
+pub fn format_apply_text(r: ApplyReport) -> str {
+    let out = std.text.Builder.new()
+    let mode_tag = if r.dry_run {
+        if r.lease_mode { "lease dry-run" } else { "dry-run" }
+    } else if r.succeeded {
+        if r.lease_mode { "lease" } else { "applied" }
+    } else if r.rolled_back {
+        "rolled back"
+    } else {
+        "failed"
+    }
+    out.push_str("prana profile apply ${r.name} ($mode_tag)\n")
+    out.push_str("Source : ${r.source}\n")
+    if r.ttl_ms is .Some(ttl) {
+        out.push_str("Lease  : ttl_ms=$ttl\n")
+    }
+    if !r.lease_ids.is_empty() {
+        out.push_str("Leases : ${format_u64_list(r.lease_ids)}\n")
+    }
+    if !r.reverted_lease_ids.is_empty() {
+        out.push_str("Reverted: ${format_u64_list(r.reverted_lease_ids)}\n")
+    }
+    if r.verify_seconds > 0u64 {
+        let power_s = match r.mean_battery_power_uw {
+            .Some(uw) => ", mean=${prana.util.format_watts_uw(uw)}",
+            .None => "",
+        }
+        out.push_str("Verify : ${r.verify_seconds}s (${r.sample_count} samples, dgpu_wakes=${r.dgpu_wake_samples}$power_s)\n")
+    }
+    if !r.steps.is_empty() {
+        out.push_str("Steps  :\n")
+        for st in r.steps {
+            let tag = if !st.succeeded {
+                "[fail]"
+            } else if st.dry_run {
+                "[plan]"
+            } else {
+                "[ok]"
+            }
+            let detail = match (st.previous, st.applied) {
+                (.Some(prev), .Some(app)) => "$prev -> $app",
+                (.Some(prev), .None) => "$prev -> ${st.target}",
+                (.None, .Some(app)) => app,
+                (.None, .None) => st.target.clone(),
+            }
+            let lease_suffix = match st.lease_id {
+                .Some(id) => " (lease #$id)",
+                .None => "",
+            }
+            let note_suffix = if st.note.is_empty() { "" } else { " — ${st.note}" }
+            out.push_str("  $tag ${st.step}: $detail$lease_suffix$note_suffix\n")
+        }
+    }
+    if r.rolled_back {
+        if r.rollback_succeeded {
+            out.push_str("Rollback: [ok] restored prior state in LIFO order\n")
+        } else {
+            out.push_str("Rollback: [fail] ${prana.util.opt_str_or(r.rollback_error, "incomplete")}\n")
+        }
+    }
+    if r.error is .Some(err) {
+        out.push_str("Error  : $err\n")
+    }
+    out.push_str("Note   : ${r.note}\n")
+    out.finish()
+}

@@ -1,0 +1,1222 @@
+namespace prana.audio
+
+/// Strict subprocess timeout (`5s`) for live PipeWire/WirePlumber runtime inspection and control.
+pub const AUDIO_RUNTIME_TIMEOUT_NS: u64 = 5000000000u64
+
+/// Maximum accepted stdout size (`8 MiB`) from `pw-dump` to prevent unbounded memory growth.
+pub const MAX_PW_DUMP_BYTES: u64 = 8388608u64
+
+/// Maximum accepted stdout size (`1 MiB`) from `wpctl` and `pw-cli`.
+pub const MAX_PW_CMD_BYTES: u64 = 1048576u64
+
+/// Mockable capability service for live PipeWire (`pw-dump`, `pw-cli`) and WirePlumber (`wpctl`) calls.
+pub service PipewireRuntimeHost {
+    fn pw_dump_json() -> str fails { Error };
+    fn run_wpctl(args: Vec<str>) -> str fails { Error };
+    fn run_pw_cli(args: Vec<str>) -> str fails { Error };
+}
+
+priv fn run_bounded_runtime_cmd(
+    program: str,
+    args: Vec<str>,
+    max_bytes: u64,
+) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = AUDIO_RUNTIME_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail Error.CommandFailed { program: program.clone(), detail: e.path.clone() },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => {}
+        _ => fail format_exit_failure(program, out),
+    }
+    if out.stdout.len() > max_bytes {
+        fail Error.CommandFailed {
+            program: program.clone(),
+            detail: "stdout (${out.stdout.len()} bytes) exceeds limit ($max_bytes bytes)",
+        }
+    }
+    out.stdout
+}
+
+/// Live `PipewireRuntimeHost` backed by direct argv execution of `pw-dump`, `wpctl`, and `pw-cli`
+/// with strict `5s` timeouts and bounded stdout caps.
+pub layer LivePipewireRuntimeHost: PipewireRuntimeHost needs { std.sys.Process } {
+    fn pw_dump_json() -> str fails { Error } {
+        run_bounded_runtime_cmd("pw-dump", [], MAX_PW_DUMP_BYTES)?
+    }
+    fn run_wpctl(args: Vec<str>) -> str fails { Error } {
+        run_bounded_runtime_cmd("wpctl", args, MAX_PW_CMD_BYTES)?
+    }
+    fn run_pw_cli(args: Vec<str>) -> str fails { Error } {
+        run_bounded_runtime_cmd("pw-cli", args, MAX_PW_CMD_BYTES)?
+    }
+}
+
+/// Audio sink, source, or duplex node extracted from `pw-dump`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct NodeInfo {
+    id: u64,
+    name: str,
+    description: str,
+    media_class: str,
+    state: str,
+    sample_rate: Option<u64>,
+    quantum: Option<u64>,
+    xrun_count: u64,
+    error_count: u64,
+    is_default: bool,
+    is_bluetooth: bool,
+}
+
+/// Live PipeWire sinks, sources, clock settings, and Dummy Output status (`prana audio sinks`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct SinksReport {
+    default_sink: Option<str>,
+    default_source: Option<str>,
+    default_clock_rate: Option<u64>,
+    default_clock_quantum: Option<u64>,
+    dummy_output_active: bool,
+    sinks: Vec<NodeInfo>,
+    sources: Vec<NodeInfo>,
+}
+
+/// Selectable Bluetooth profile entry parsed from PipeWire `EnumProfile`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BtProfileOption {
+    index: u64,
+    name: str,
+    description: str,
+    available: bool,
+    codec: Option<str>,
+}
+
+/// Connected Bluetooth audio device discovered from PipeWire `bluez5` objects.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BtDeviceInfo {
+    device_id: u64,
+    device_name: str,
+    description: str,
+    node_name: Option<str>,
+    active_profile: Option<str>,
+    active_codec: Option<str>,
+    available_profiles: Vec<BtProfileOption>,
+    hfp_stuck_warning: bool,
+}
+
+/// Connected Bluetooth audio devices and stuck-HFP warning summary (`prana audio bt`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct BtReport {
+    devices: Vec<BtDeviceInfo>,
+    hfp_stuck_count: u64,
+}
+
+/// Live PipeWire runtime health summary (`prana audio health`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct HealthReport {
+    healthy: bool,
+    dummy_output_active: bool,
+    sink_count: u64,
+    source_count: u64,
+    total_xruns: u64,
+    total_errors: u64,
+    default_sink: Option<str>,
+    default_source: Option<str>,
+    default_clock_rate: Option<u64>,
+    default_clock_quantum: Option<u64>,
+    bt_device_count: u64,
+    bt_hfp_stuck_count: u64,
+    issues: Vec<str>,
+}
+
+/// Request payload for `prana audio bt codec <NAME> [--device ID] [--dry-run]`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BtCodecReq {
+    codec: str,
+    device_id: Option<u64> = Option.None,
+    dry_run: bool = false,
+}
+
+/// Result of switching (or dry-running) a Bluetooth audio device's A2DP codec profile.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BtCodecReport {
+    device_id: u64,
+    device_name: str,
+    description: str,
+    requested_codec: str,
+    previous_profile: Option<str>,
+    previous_codec: Option<str>,
+    target_profile: str,
+    target_profile_index: u64,
+    target_codec: Option<str>,
+    active_profile: Option<str>,
+    active_codec: Option<str>,
+    command_argv: Vec<str>,
+    dry_run: bool,
+    applied: bool,
+    verified: bool,
+    note: str,
+}
+
+struct RawBtNodeLink {
+    device_id: Option<u64>,
+    node_name: str,
+    media_class: str,
+    bluez_codec: Option<str>,
+}
+
+struct RawAudioNode {
+    info: NodeInfo,
+    device_id: Option<u64>,
+}
+
+struct ParsedPwDump {
+    default_clock_rate: Option<u64>,
+    default_clock_quantum: Option<u64>,
+    default_sink: Option<str>,
+    default_source: Option<str>,
+    nodes: Vec<RawAudioNode>,
+    sinks: Vec<NodeInfo>,
+    sources: Vec<NodeInfo>,
+    dummy_output_active: bool,
+    has_real_sink: bool,
+    bt_devices: Vec<BtDeviceInfo>,
+    bt_hfp_stuck_count: u64,
+}
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match (try { std.json.Value.get(v, key)? }) {
+        .Ok(found) => Option.Some(found),
+        .Err(_) => Option.None,
+    }
+}
+
+fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+fn json_as_nonempty_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() { Option.None } else { Option.Some(t) }
+        }
+        _ => Option.None,
+    }
+}
+
+fn json_as_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => prana.util.parse_u64_opt(value.text),
+        .Str { value } => prana.util.parse_u64_opt(value),
+        _ => Option.None,
+    }
+}
+
+fn json_field_str(v: std.json.Value, key: str) -> Option<str> {
+    match json_get(v, key) {
+        .Some(inner) => json_as_str(inner),
+        .None => Option.None,
+    }
+}
+
+fn json_field_nonempty_str(v: std.json.Value, key: str) -> Option<str> {
+    match json_get(v, key) {
+        .Some(inner) => json_as_nonempty_str(inner),
+        .None => Option.None,
+    }
+}
+
+fn json_field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match json_get(v, key) {
+        .Some(inner) => json_as_u64(inner),
+        .None => Option.None,
+    }
+}
+
+fn parse_fraction_u64(raw: str) -> (Option<u64>, Option<u64>) {
+    let trimmed = raw.trim()
+    let slash = try {
+        std.text.find(trimmed, "/")?
+    } catch {
+        std.NotFound {} => return (Option.None, Option.None),
+    }
+    let num = prana.util.parse_u64_opt(trimmed[0u64..slash])
+    let den: Option<u64> = if slash + 1u64 < trimmed.len() {
+        prana.util.parse_u64_opt(trimmed[(slash + 1u64)..trimmed.len()])
+    } else {
+        Option.None
+    }
+    (num, den)
+}
+
+fn extract_metadata_target_name(val: std.json.Value) -> Option<str> {
+    match val {
+        .Object { .. } => json_field_nonempty_str(val, "name"),
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() {
+                return Option.None
+            }
+            if t.starts_with("{") {
+                if (try { std.json.Value.parse(t)? }) is .Ok(inner) {
+                    if json_field_nonempty_str(inner, "name") is .Some(n) {
+                        return Option.Some(n)
+                    }
+                }
+            }
+            Option.Some(t)
+        }
+        _ => Option.None,
+    }
+}
+
+fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+fn contains_codec_token(lower: str, token: str) -> bool {
+    if token.is_empty() || lower.len() < token.len() {
+        return false
+    }
+    let hay: [u8] = lower
+    let pos: u64 = 0u64
+    while pos + token.len() <= lower.len() {
+        let found = try {
+            std.text.find_from(lower, token, pos)?
+        } catch {
+            std.NotFound {} => return false,
+        }
+        let left_ok = found == 0u64 || !is_ascii_alnum_byte(hay[found - 1u64])
+        let after = found + token.len()
+        let right_ok = after >= hay.len() || !is_ascii_alnum_byte(hay[after])
+        if left_ok && right_ok {
+            return true
+        }
+        pos = found + 1u64
+    }
+    false
+}
+
+fn parse_bt_codec_text(text: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(text)
+    if contains_codec_token(low, "aptx_hd")
+        || contains_codec_token(low, "aptx-hd")
+        || contains_codec_token(low, "aptx hd")
+    {
+        return Option.Some("aptX HD")
+    }
+    if contains_codec_token(low, "aptx") {
+        return Option.Some("aptX")
+    }
+    if contains_codec_token(low, "ldac") {
+        return Option.Some("LDAC")
+    }
+    if contains_codec_token(low, "aac") {
+        return Option.Some("AAC")
+    }
+    if contains_codec_token(low, "sbc_xq")
+        || contains_codec_token(low, "sbc-xq")
+        || contains_codec_token(low, "sbc xq")
+    {
+        return Option.Some("SBC-XQ")
+    }
+    if contains_codec_token(low, "msbc") {
+        return Option.Some("mSBC")
+    }
+    if contains_codec_token(low, "cvsd") {
+        return Option.Some("CVSD")
+    }
+    if contains_codec_token(low, "lc3") {
+        return Option.Some("LC3")
+    }
+    if contains_codec_token(low, "sbc") {
+        return Option.Some("SBC")
+    }
+    Option.None
+}
+
+fn parse_bt_codec(profile_name: str, description: str) -> Option<str> {
+    match parse_bt_codec_text(profile_name) {
+        .Some(c) => Option.Some(c),
+        .None => parse_bt_codec_text(description),
+    }
+}
+
+fn is_hfp_profile(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.starts_with("headset-head-unit")
+        || low.starts_with("headset_head_unit")
+        || low.starts_with("handsfree")
+}
+
+fn is_a2dp_sink_profile(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.starts_with("a2dp-sink")
+        || low.starts_with("a2dp_sink")
+        || low.starts_with("bap-sink")
+        || low.starts_with("bap_sink")
+}
+
+fn parse_profile_available(entry: std.json.Value) -> bool {
+    match json_get(entry, "available") {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => std.text.ascii_lower_str(value.trim()) != "no",
+        _ => true,
+    }
+}
+
+fn is_dummy_sink_node(n: NodeInfo) -> bool {
+    let name_low = std.text.ascii_lower_str(n.name.trim())
+    let desc_low = std.text.ascii_lower_str(n.description.trim())
+    name_low == "auto_null" || desc_low == "dummy output"
+}
+
+fn extract_node_format_rate(info: std.json.Value) -> Option<u64> {
+    let params = match json_get(info, "params") {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let format_val = match json_get(params, "Format") {
+        .Some(f) => f,
+        .None => match json_get(params, "EnumFormat") {
+            .Some(ef) => ef,
+            .None => return Option.None,
+        },
+    }
+    match format_val {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if json_field_u64(items[i], "rate") is .Some(r) && r > 0u64 {
+                    return Option.Some(r)
+                }
+                i = i + 1u64
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+fn extract_node_xruns(info: std.json.Value, props: Option<std.json.Value>) -> u64 {
+    if props is .Some(p) {
+        if json_field_u64(p, "xrun.count") is .Some(v) {
+            return v
+        }
+        if json_field_u64(p, "node.xrun-count") is .Some(v) {
+            return v
+        }
+        if json_field_u64(p, "xruns") is .Some(v) {
+            return v
+        }
+    }
+    if json_field_u64(info, "xrun_count") is .Some(v) {
+        return v
+    }
+    if json_field_u64(info, "xruns") is .Some(v) {
+        return v
+    }
+    0u64
+}
+
+fn extract_node_errors(info: std.json.Value, props: Option<std.json.Value>, state: str) -> u64 {
+    let count: u64 = 0u64
+    if props is .Some(p) {
+        if json_field_u64(p, "error.count") is .Some(v) {
+            count = v
+        } else if json_field_u64(p, "node.error-count") is .Some(v) {
+            count = v
+        }
+    }
+    if count == 0u64 {
+        if json_field_u64(info, "error_count") is .Some(v) {
+            count = v
+        } else if json_field_u64(info, "errors") is .Some(v) {
+            count = v
+        }
+    }
+    let has_error_msg = json_field_nonempty_str(info, "error").is_some()
+    if count == 0u64 && (has_error_msg || std.text.ascii_lower_str(state) == "error") {
+        count = 1u64
+    }
+    count
+}
+
+fn bluez_card_mac_suffix(device_name: str) -> Option<str> {
+    let prefix = "bluez_card."
+    if device_name.starts_with(prefix) && device_name.len() > prefix.len() {
+        Option.Some(device_name[prefix.len()..device_name.len()].clone())
+    } else {
+        Option.None
+    }
+}
+
+fn find_linked_bt_node(
+    device_id: u64,
+    device_name: str,
+    bt_nodes: Vec<RawBtNodeLink>,
+) -> Option<RawBtNodeLink> {
+    let fallback: Option<RawBtNodeLink> = Option.None
+    for bn in bt_nodes {
+        if bn.device_id == Option.Some(device_id) {
+            if bn.node_name.starts_with("bluez_output.") || bn.media_class == "Audio/Sink" {
+                return Option.Some(bn.clone())
+            }
+            if fallback.is_none() {
+                fallback = Option.Some(bn.clone())
+            }
+        }
+    }
+    if fallback.is_some() {
+        return fallback
+    }
+    if bluez_card_mac_suffix(device_name) is .Some(mac) {
+        let target_prefix = "bluez_output.$mac"
+        for bn in bt_nodes {
+            if bn.node_name.starts_with(target_prefix) {
+                return Option.Some(bn.clone())
+            }
+        }
+    }
+    Option.None
+}
+
+fn parse_pw_dump(raw: str) -> ParsedPwDump fails { Error } {
+    if raw.len() > MAX_PW_DUMP_BYTES {
+        fail Error.CommandFailed {
+            program: "pw-dump",
+            detail: "pw-dump JSON (${raw.len()} bytes) exceeds MAX_PW_DUMP_BYTES ($MAX_PW_DUMP_BYTES)",
+        }
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail Error.CommandFailed {
+            program: "pw-dump",
+            detail: "empty pw-dump output",
+        }
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail Error.CommandFailed {
+            program: "pw-dump",
+            detail: "malformed JSON from pw-dump",
+        },
+    }
+    let items = match root {
+        .List { items } => items,
+        _ => fail Error.CommandFailed {
+            program: "pw-dump",
+            detail: "expected top-level JSON array from pw-dump",
+        },
+    }
+
+    let core_clock_rate: Option<u64> = Option.None
+    let core_clock_quantum: Option<u64> = Option.None
+    let settings_rate: Option<u64> = Option.None
+    let settings_force_rate: Option<u64> = Option.None
+    let settings_quantum: Option<u64> = Option.None
+    let settings_force_quantum: Option<u64> = Option.None
+    let default_sink: Option<str> = Option.None
+    let configured_sink: Option<str> = Option.None
+    let default_source: Option<str> = Option.None
+    let configured_source: Option<str> = Option.None
+
+    // Pass 1: Core & Metadata objects so default sink/source and clock settings are known.
+    let i: u64 = 0u64
+    while i < items.len() {
+        let obj = items[i]
+        let obj_type = json_field_str(obj, "type") ?? ""
+        if obj_type == "PipeWire:Interface:Core" {
+            if json_get(obj, "info") is .Some(info) {
+                if json_get(info, "props") is .Some(props) {
+                    if json_field_u64(props, "default.clock.rate") is .Some(r) && r > 0u64 {
+                        core_clock_rate = Option.Some(r)
+                    } else if core_clock_rate.is_none() {
+                        if json_field_u64(props, "clock.rate") is .Some(r2) && r2 > 0u64 {
+                            core_clock_rate = Option.Some(r2)
+                        }
+                    }
+                    if json_field_u64(props, "default.clock.quantum") is .Some(q) && q > 0u64 {
+                        core_clock_quantum = Option.Some(q)
+                    } else if core_clock_quantum.is_none() {
+                        if json_field_u64(props, "clock.quantum") is .Some(q2) && q2 > 0u64 {
+                            core_clock_quantum = Option.Some(q2)
+                        }
+                    }
+                }
+            }
+        } else if obj_type == "PipeWire:Interface:Metadata" {
+            if json_get(obj, "metadata") is .Some(.List { items: entries }) {
+                let j: u64 = 0u64
+                while j < entries.len() {
+                    let entry = entries[j]
+                    let key = json_field_str(entry, "key") ?? ""
+                    if json_get(entry, "value") is .Some(val) {
+                        if key == "default.audio.sink" {
+                            if extract_metadata_target_name(val) is .Some(n) {
+                                default_sink = Option.Some(n)
+                            }
+                        } else if key == "default.configured.audio.sink" {
+                            if extract_metadata_target_name(val) is .Some(n) {
+                                configured_sink = Option.Some(n)
+                            }
+                        } else if key == "default.audio.source" {
+                            if extract_metadata_target_name(val) is .Some(n) {
+                                default_source = Option.Some(n)
+                            }
+                        } else if key == "default.configured.audio.source" {
+                            if extract_metadata_target_name(val) is .Some(n) {
+                                configured_source = Option.Some(n)
+                            }
+                        } else if key == "clock.force-rate" {
+                            if json_as_u64(val) is .Some(r) && r > 0u64 {
+                                settings_force_rate = Option.Some(r)
+                            }
+                        } else if key == "clock.rate" || key == "default.clock.rate" {
+                            if json_as_u64(val) is .Some(r) && r > 0u64 {
+                                settings_rate = Option.Some(r)
+                            }
+                        } else if key == "clock.force-quantum" {
+                            if json_as_u64(val) is .Some(q) && q > 0u64 {
+                                settings_force_quantum = Option.Some(q)
+                            }
+                        } else if key == "clock.quantum" || key == "default.clock.quantum" {
+                            if json_as_u64(val) is .Some(q) && q > 0u64 {
+                                settings_quantum = Option.Some(q)
+                            }
+                        }
+                    }
+                    j = j + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let final_default_sink = match default_sink {
+        .Some(s) => Option.Some(s),
+        .None => configured_sink,
+    }
+    let final_default_source = match default_source {
+        .Some(s) => Option.Some(s),
+        .None => configured_source,
+    }
+    let final_clock_rate = match settings_force_rate {
+        .Some(r) => Option.Some(r),
+        .None => match settings_rate {
+            .Some(r2) => Option.Some(r2),
+            .None => core_clock_rate,
+        },
+    }
+    let final_clock_quantum = match settings_force_quantum {
+        .Some(q) => Option.Some(q),
+        .None => match settings_quantum {
+            .Some(q2) => Option.Some(q2),
+            .None => core_clock_quantum,
+        },
+    }
+
+    // Pass 2: Audio nodes (`Audio/Sink`, `Audio/Source`, `Audio/Duplex`) + Bluetooth node links.
+    let nodes: Vec<RawAudioNode> = []
+    let bt_node_links: Vec<RawBtNodeLink> = []
+    let k: u64 = 0u64
+    while k < items.len() {
+        let obj = items[k]
+        let obj_type = json_field_str(obj, "type") ?? ""
+        if obj_type == "PipeWire:Interface:Node" {
+            let id = json_field_u64(obj, "id") ?? 0u64
+            let info_opt = json_get(obj, "info")
+            let props_opt = match info_opt {
+                .Some(inf) => match json_get(inf, "props") {
+                    .Some(p) => Option.Some(p),
+                    .None => json_get(obj, "props"),
+                },
+                .None => json_get(obj, "props"),
+            }
+            let media_class = match props_opt {
+                .Some(p) => json_field_str(p, "media.class") ?? "",
+                .None => "",
+            }
+            let is_sink_class = media_class == "Audio/Sink" || media_class == "Audio/Duplex"
+            let is_source_class = media_class == "Audio/Source" || media_class == "Audio/Duplex"
+            if is_sink_class || is_source_class {
+                let name = match props_opt {
+                    .Some(p) => json_field_str(p, "node.name") ?? "",
+                    .None => "",
+                }
+                let description = match props_opt {
+                    .Some(p) => match json_field_nonempty_str(p, "node.description") {
+                        .Some(d) => d,
+                        .None => match json_field_nonempty_str(p, "node.nick") {
+                            .Some(nk) => nk,
+                            .None => name.clone(),
+                        },
+                    },
+                    .None => name.clone(),
+                }
+                let state = match info_opt {
+                    .Some(inf) => json_field_nonempty_str(inf, "state") ?? "unknown",
+                    .None => "unknown",
+                }
+                let dev_id: Option<u64> = match props_opt {
+                    .Some(p) => json_field_u64(p, "device.id"),
+                    .None => Option.None,
+                }
+                let sample_rate: Option<u64> = Option.None
+                let quantum: Option<u64> = Option.None
+                if props_opt is .Some(p) {
+                    if json_field_u64(p, "audio.rate") is .Some(r) && r > 0u64 {
+                        sample_rate = Option.Some(r)
+                    } else if json_field_u64(p, "clock.rate") is .Some(r2) && r2 > 0u64 {
+                        sample_rate = Option.Some(r2)
+                    } else if json_field_str(p, "node.rate") is .Some(nr) {
+                        let (_, den) = parse_fraction_u64(nr)
+                        if den is .Some(r3) && r3 > 0u64 {
+                            sample_rate = Option.Some(r3)
+                        }
+                    }
+                    if json_field_u64(p, "clock.quantum") is .Some(q) && q > 0u64 {
+                        quantum = Option.Some(q)
+                    } else if json_field_u64(p, "node.quantum") is .Some(q2) && q2 > 0u64 {
+                        quantum = Option.Some(q2)
+                    }
+                    if json_field_str(p, "node.latency") is .Some(lat) {
+                        let (l_num, l_den) = parse_fraction_u64(lat)
+                        if quantum.is_none() {
+                            if l_num is .Some(q3) && q3 > 0u64 {
+                                quantum = Option.Some(q3)
+                            }
+                        }
+                        if sample_rate.is_none() {
+                            if l_den is .Some(r4) && r4 > 0u64 {
+                                sample_rate = Option.Some(r4)
+                            }
+                        }
+                    }
+                }
+                if sample_rate.is_none() {
+                    if info_opt is .Some(inf) {
+                        sample_rate = extract_node_format_rate(inf)
+                    }
+                }
+                let xrun_count = match info_opt {
+                    .Some(inf) => extract_node_xruns(inf, props_opt),
+                    .None => 0u64,
+                }
+                let error_count = match info_opt {
+                    .Some(inf) => extract_node_errors(inf, props_opt, state),
+                    .None => 0u64,
+                }
+                let is_default = (is_sink_class && final_default_sink == Option.Some(name.clone()))
+                    || (is_source_class && final_default_source == Option.Some(name.clone()))
+                let api_is_bt = match props_opt {
+                    .Some(p) => (json_field_str(p, "device.api") ?? "") == "bluez5",
+                    .None => false,
+                }
+                let is_bluetooth = name.starts_with("bluez_") || api_is_bt
+                if is_bluetooth {
+                    let bz_codec: Option<str> = match props_opt {
+                        .Some(p) => match json_field_nonempty_str(p, "api.bluez5.codec") {
+                            .Some(c) => parse_bt_codec_text(c),
+                            .None => Option.None,
+                        },
+                        .None => Option.None,
+                    }
+                    bt_node_links.push(RawBtNodeLink {
+                        device_id: dev_id,
+                        node_name: name.clone(),
+                        media_class: media_class.clone(),
+                        bluez_codec: bz_codec,
+                    })
+                }
+                nodes.push(RawAudioNode {
+                    info: NodeInfo {
+                        id,
+                        name,
+                        description,
+                        media_class,
+                        state,
+                        sample_rate,
+                        quantum,
+                        xrun_count,
+                        error_count,
+                        is_default,
+                        is_bluetooth,
+                    },
+                    device_id: dev_id,
+                })
+            }
+        }
+        k = k + 1u64
+    }
+
+    let sinks: Vec<NodeInfo> = []
+    let sources: Vec<NodeInfo> = []
+    let has_dummy_sink = false
+    let has_real_sink = false
+    let dummy_is_default = false
+    for rn in nodes {
+        let mc = rn.info.media_class
+        if mc == "Audio/Sink" || mc == "Audio/Duplex" {
+            if is_dummy_sink_node(rn.info) {
+                has_dummy_sink = true
+                if rn.info.is_default {
+                    dummy_is_default = true
+                }
+            } else {
+                has_real_sink = true
+            }
+            sinks.push(rn.info.clone())
+        }
+        if mc == "Audio/Source" || mc == "Audio/Duplex" {
+            sources.push(rn.info.clone())
+        }
+    }
+    let dummy_output_active = dummy_is_default
+        || final_default_sink == Option.Some("auto_null")
+        || (has_dummy_sink && !has_real_sink)
+
+    // Pass 3: Connected Bluetooth audio devices (`PipeWire:Interface:Device` with bluez5 / bluez_card.*).
+    let bt_devices: Vec<BtDeviceInfo> = []
+    let bt_hfp_stuck_count: u64 = 0u64
+    let m: u64 = 0u64
+    while m < items.len() {
+        let obj = items[m]
+        let obj_type = json_field_str(obj, "type") ?? ""
+        if obj_type == "PipeWire:Interface:Device" {
+            let info_opt = json_get(obj, "info")
+            let props_opt = match info_opt {
+                .Some(inf) => match json_get(inf, "props") {
+                    .Some(p) => Option.Some(p),
+                    .None => json_get(obj, "props"),
+                },
+                .None => json_get(obj, "props"),
+            }
+            let dev_api = match props_opt {
+                .Some(p) => json_field_str(p, "device.api") ?? "",
+                .None => "",
+            }
+            let dev_name = match props_opt {
+                .Some(p) => json_field_str(p, "device.name") ?? "",
+                .None => "",
+            }
+            if dev_api == "bluez5" || dev_name.starts_with("bluez_card.") {
+                let device_id = match json_field_u64(obj, "id") {
+                    .Some(id) if id > 0u64 => id,
+                    _ => {
+                        m = m + 1u64
+                        continue
+                    }
+                }
+                let description = match props_opt {
+                    .Some(p) => match json_field_nonempty_str(p, "device.description") {
+                        .Some(d) => d,
+                        .None => match json_field_nonempty_str(p, "device.alias") {
+                            .Some(a) => a,
+                            .None => dev_name.clone(),
+                        },
+                    },
+                    .None => dev_name.clone(),
+                }
+                let active_profile: Option<str> = Option.None
+                let active_profile_desc = ""
+                let available_profiles: Vec<BtProfileOption> = []
+
+                if info_opt is .Some(inf) {
+                    if json_get(inf, "params") is .Some(params) {
+                        if json_get(params, "Profile") is .Some(.List { items: profs }) {
+                            if profs.len() > 0u64 {
+                                active_profile = json_field_nonempty_str(profs[0u64], "name")
+                                active_profile_desc = json_field_str(profs[0u64], "description") ?? ""
+                            }
+                        }
+                        if json_get(params, "EnumProfile") is .Some(.List { items: eprofs }) {
+                            let pi: u64 = 0u64
+                            while pi < eprofs.len() {
+                                let ep = eprofs[pi]
+                                if json_field_u64(ep, "index") is .Some(idx) {
+                                    let pname = json_field_str(ep, "name") ?? ""
+                                    let pdesc = json_field_str(ep, "description") ?? ""
+                                    let avail = parse_profile_available(ep)
+                                    let pcodec = parse_bt_codec(pname, pdesc)
+                                    if !pname.is_empty() {
+                                        available_profiles.push(BtProfileOption {
+                                            index: idx,
+                                            name: pname,
+                                            description: pdesc,
+                                            available: avail,
+                                            codec: pcodec,
+                                        })
+                                    }
+                                }
+                                pi = pi + 1u64
+                            }
+                        }
+                    }
+                }
+
+                let linked = find_linked_bt_node(device_id, dev_name, bt_node_links)
+                let node_name: Option<str> = match linked {
+                    .Some(bn) => Option.Some(bn.node_name.clone()),
+                    .None => Option.None,
+                }
+                let active_codec: Option<str> = match active_profile {
+                    .Some(ap) => match parse_bt_codec(ap, active_profile_desc) {
+                        .Some(c) => Option.Some(c),
+                        .None => {
+                            let matched_enum: Option<str> = Option.None
+                            for ep in available_profiles {
+                                if ep.name == ap && ep.codec.is_some() {
+                                    matched_enum = ep.codec.clone()
+                                    break
+                                }
+                            }
+                            match matched_enum {
+                                .Some(c2) => Option.Some(c2),
+                                .None => match linked {
+                                    .Some(bn) => bn.bluez_codec.clone(),
+                                    .None => Option.None,
+                                },
+                            }
+                        }
+                    },
+                    .None => match linked {
+                        .Some(bn) => bn.bluez_codec.clone(),
+                        .None => Option.None,
+                    },
+                }
+
+                let has_available_a2dp = for ep in available_profiles {
+                    if ep.available && is_a2dp_sink_profile(ep.name) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let hfp_stuck_warning = match active_profile {
+                    .Some(ap) => is_hfp_profile(ap) && has_available_a2dp,
+                    .None => false,
+                }
+                if hfp_stuck_warning {
+                    bt_hfp_stuck_count = bt_hfp_stuck_count + 1u64
+                }
+
+                bt_devices.push(BtDeviceInfo {
+                    device_id,
+                    device_name: dev_name,
+                    description,
+                    node_name,
+                    active_profile,
+                    active_codec,
+                    available_profiles,
+                    hfp_stuck_warning,
+                })
+            }
+        }
+        m = m + 1u64
+    }
+
+    ParsedPwDump {
+        default_clock_rate: final_clock_rate,
+        default_clock_quantum: final_clock_quantum,
+        default_sink: final_default_sink,
+        default_source: final_default_source,
+        nodes,
+        sinks,
+        sources,
+        dummy_output_active,
+        has_real_sink,
+        bt_devices,
+        bt_hfp_stuck_count,
+    }
+}
+
+/// Queries live PipeWire sinks, sources, clock settings, and Dummy Output state (`prana audio sinks`).
+pub fn probe_sinks() -> SinksReport needs { PipewireRuntimeHost } fails { Error } {
+    let raw = PipewireRuntimeHost.pw_dump_json()?
+    let parsed = parse_pw_dump(raw)?
+    SinksReport {
+        default_sink: parsed.default_sink,
+        default_source: parsed.default_source,
+        default_clock_rate: parsed.default_clock_rate,
+        default_clock_quantum: parsed.default_clock_quantum,
+        dummy_output_active: parsed.dummy_output_active,
+        sinks: parsed.sinks,
+        sources: parsed.sources,
+    }
+}
+
+/// Queries live PipeWire runtime health: Dummy Output detection, xruns/errors, defaults,
+/// clock settings, and Bluetooth stuck-HFP warnings (`prana audio health`).
+pub fn probe_health() -> HealthReport needs { PipewireRuntimeHost } fails { Error } {
+    let raw = PipewireRuntimeHost.pw_dump_json()?
+    let parsed = parse_pw_dump(raw)?
+
+    let total_xruns: u64 = 0u64
+    let total_errors: u64 = 0u64
+    let error_nodes: Vec<str> = []
+    let xrun_nodes: Vec<str> = []
+    for rn in parsed.nodes {
+        total_xruns = std.u64.saturating_add(total_xruns, rn.info.xrun_count)
+        total_errors = std.u64.saturating_add(total_errors, rn.info.error_count)
+        if rn.info.xrun_count > 0u64 {
+            xrun_nodes.push("${rn.info.name}(${rn.info.xrun_count})")
+        }
+        if rn.info.error_count > 0u64 {
+            error_nodes.push("${rn.info.name}(${rn.info.error_count})")
+        }
+    }
+
+    let issues: Vec<str> = []
+    if parsed.dummy_output_active {
+        issues.push("Dummy Output (auto_null) is active; no real hardware audio sink is selected")
+    } else if !parsed.has_real_sink {
+        issues.push("no real audio output sink found in PipeWire")
+    }
+    if total_errors > 0u64 {
+        issues.push("PipeWire audio nodes reported $total_errors error(s): ${std.text.join(error_nodes, ", ")}")
+    }
+    if total_xruns > 0u64 {
+        issues.push("PipeWire audio nodes reported $total_xruns xrun(s): ${std.text.join(xrun_nodes, ", ")}")
+    }
+    for dev in parsed.bt_devices {
+        if dev.hfp_stuck_warning {
+            let prof = prana.util.opt_str_or(dev.active_profile, "headset-head-unit")
+            issues.push("Bluetooth device '${dev.description}' (id=${dev.device_id}) is stuck in HFP/HSP profile '$prof' while A2DP sink is available")
+        }
+    }
+
+    let healthy = issues.is_empty()
+    HealthReport {
+        healthy,
+        dummy_output_active: parsed.dummy_output_active,
+        sink_count: parsed.sinks.len(),
+        source_count: parsed.sources.len(),
+        total_xruns,
+        total_errors,
+        default_sink: parsed.default_sink,
+        default_source: parsed.default_source,
+        default_clock_rate: parsed.default_clock_rate,
+        default_clock_quantum: parsed.default_clock_quantum,
+        bt_device_count: parsed.bt_devices.len(),
+        bt_hfp_stuck_count: parsed.bt_hfp_stuck_count,
+        issues,
+    }
+}
+
+/// Queries connected Bluetooth audio devices, active/available codecs, and HFP-stuck warnings (`prana audio bt`).
+pub fn probe_bt() -> BtReport needs { PipewireRuntimeHost } fails { Error } {
+    let raw = PipewireRuntimeHost.pw_dump_json()?
+    let parsed = parse_pw_dump(raw)?
+    BtReport {
+        devices: parsed.bt_devices,
+        hfp_stuck_count: parsed.bt_hfp_stuck_count,
+    }
+}
+
+fn normalize_requested_bt_codec(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "ldac" => Option.Some("LDAC"),
+        "aptx" => Option.Some("aptX"),
+        "aptx-hd" | "aptx_hd" | "aptx hd" => Option.Some("aptX HD"),
+        "aac" => Option.Some("AAC"),
+        "sbc" => Option.Some("SBC"),
+        "sbc-xq" | "sbc_xq" | "sbc xq" => Option.Some("SBC-XQ"),
+        "lc3" => Option.Some("LC3"),
+        "a2dp" => Option.Some("A2DP"),
+        _ => Option.None,
+    }
+}
+
+fn bt_codec_rank(codec: Option<str>, profile_name: str) -> u64 {
+    match codec {
+        .Some("LDAC") => 90u64,
+        .Some("aptX HD") => 80u64,
+        .Some("aptX") => 70u64,
+        .Some("AAC") => 60u64,
+        .Some("SBC-XQ") => 55u64,
+        .Some("LC3") => 50u64,
+        .Some("SBC") => 40u64,
+        _ => if std.text.ascii_lower_str(profile_name) == "a2dp-sink" { 35u64 } else { 20u64 },
+    }
+}
+
+fn select_bt_profile_for_codec(
+    dev: BtDeviceInfo,
+    canonical_codec: str,
+) -> Option<BtProfileOption> {
+    if canonical_codec == "A2DP" {
+        let best: Option<BtProfileOption> = Option.None
+        let best_rank: u64 = 0u64
+        for ep in dev.available_profiles {
+            if !ep.available || !is_a2dp_sink_profile(ep.name) {
+                continue
+            }
+            let r = bt_codec_rank(ep.codec, ep.name)
+            if best.is_none() || r > best_rank {
+                best = Option.Some(ep.clone())
+                best_rank = r
+            }
+        }
+        return best
+    }
+    for ep in dev.available_profiles {
+        if !ep.available || !is_a2dp_sink_profile(ep.name) {
+            continue
+        }
+        if ep.codec == Option.Some(canonical_codec.clone()) {
+            return Option.Some(ep.clone())
+        }
+    }
+    Option.None
+}
+
+fn list_device_a2dp_codecs(dev: BtDeviceInfo) -> str {
+    let codecs: Vec<str> = []
+    for ep in dev.available_profiles {
+        if !ep.available || !is_a2dp_sink_profile(ep.name) {
+            continue
+        }
+        let label = match ep.codec {
+            .Some(c) => std.text.ascii_lower_str(c),
+            .None => ep.name.clone(),
+        }
+        let seen = for existing in codecs {
+            if existing == label {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            codecs.push(label)
+        }
+    }
+    if codecs.is_empty() {
+        "none (no available A2DP profiles)"
+    } else {
+        std.text.join(codecs, " ")
+    }
+}
+
+/// Switches a connected Bluetooth audio device to the requested A2DP codec profile via `wpctl set-profile`.
+/// Honors `req.dry_run`, executes via `PipewireRuntimeHost.run_wpctl`, and re-probes `pw-dump` to verify.
+pub fn set_bt_codec(req: BtCodecReq) -> BtCodecReport needs { PipewireRuntimeHost } fails { Error } {
+    let canonical = match normalize_requested_bt_codec(req.codec) {
+        .Some(c) => c,
+        .None => fail Error.InvalidMode {
+            mode: req.codec.trim(),
+            allowed: "ldac aptx aptx-hd aac sbc sbc-xq lc3 a2dp",
+        },
+    }
+
+    let before = probe_bt()?
+    let target_dev: BtDeviceInfo = match req.device_id {
+        .Some(did) => {
+            let found: Option<BtDeviceInfo> = Option.None
+            for d in before.devices {
+                if d.device_id == did {
+                    found = Option.Some(d.clone())
+                    break
+                }
+            }
+            match found {
+                .Some(d) => d,
+                .None => fail Error.MissingAsset {
+                    path: "bluetooth-device:$did",
+                    detail: "connected Bluetooth audio device id $did not found in PipeWire",
+                },
+            }
+        }
+        .None => {
+            if before.devices.is_empty() {
+                fail Error.MissingAsset {
+                    path: "bluetooth-device",
+                    detail: "no connected Bluetooth audio devices found in PipeWire",
+                }
+            }
+            before.devices[0u64].clone()
+        }
+    }
+
+    let chosen = match select_bt_profile_for_codec(target_dev, canonical) {
+        .Some(p) => p,
+        .None => fail Error.InvalidMode {
+            mode: req.codec.trim(),
+            allowed: list_device_a2dp_codecs(target_dev),
+        },
+    }
+
+    let dev_id_str = "${target_dev.device_id}"
+    let prof_idx_str = "${chosen.index}"
+    let wpctl_args: Vec<str> = ["set-profile", dev_id_str.clone(), prof_idx_str.clone()]
+    let command_argv: Vec<str> = ["wpctl", "set-profile", dev_id_str, prof_idx_str]
+
+    if req.dry_run {
+        return BtCodecReport {
+            device_id: target_dev.device_id,
+            device_name: target_dev.device_name,
+            description: target_dev.description,
+            requested_codec: canonical,
+            previous_profile: target_dev.active_profile.clone(),
+            previous_codec: target_dev.active_codec.clone(),
+            target_profile: chosen.name,
+            target_profile_index: chosen.index,
+            target_codec: chosen.codec,
+            active_profile: target_dev.active_profile,
+            active_codec: target_dev.active_codec,
+            command_argv,
+            dry_run: true,
+            applied: false,
+            verified: false,
+            note: "dry run: would run 'wpctl set-profile ${target_dev.device_id} ${chosen.index}' (${chosen.name})",
+        }
+    }
+
+    let _ = PipewireRuntimeHost.run_wpctl(wpctl_args)?
+
+    let after = probe_bt()?
+    let after_profile: Option<str> = Option.None
+    let after_codec: Option<str> = Option.None
+    for d in after.devices {
+        if d.device_id == target_dev.device_id {
+            after_profile = d.active_profile.clone()
+            after_codec = d.active_codec.clone()
+            break
+        }
+    }
+    let verified = after_profile == Option.Some(chosen.name.clone())
+        || (chosen.codec.is_some() && after_codec == chosen.codec)
+    let note = if verified {
+        "switched Bluetooth device '${target_dev.description}' (id=${target_dev.device_id}) to profile '${chosen.name}' (index ${chosen.index})"
+    } else {
+        "ran 'wpctl set-profile ${target_dev.device_id} ${chosen.index}' but active profile is now '${prana.util.opt_str_or(after_profile, "unknown")}' (expected '${chosen.name}')"
+    }
+
+    BtCodecReport {
+        device_id: target_dev.device_id,
+        device_name: target_dev.device_name,
+        description: target_dev.description,
+        requested_codec: canonical,
+        previous_profile: target_dev.active_profile,
+        previous_codec: target_dev.active_codec,
+        target_profile: chosen.name,
+        target_profile_index: chosen.index,
+        target_codec: chosen.codec,
+        active_profile: after_profile,
+        active_codec: after_codec,
+        command_argv,
+        dry_run: false,
+        applied: true,
+        verified,
+        note,
+    }
+}

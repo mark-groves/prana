@@ -1,0 +1,1875 @@
+namespace prana.setup
+
+const ALLOWED_COMPONENTS: str =
+    "daemon-unit completions skill omarchy-hooks audio-unit udev-rules auto-power-rules mcp-config"
+const MCP_CONFIG_SNIPPET: str =
+    "{\"mcpServers\":{\"prana\":{\"command\":\"prana\",\"args\":[\"mcp\"]}}}"
+const DEFAULT_FIX_VERIFY_SECONDS: u64 = 2u64
+const MAX_FIX_VERIFY_SECONDS: u64 = 30u64
+const DEFAULT_MAX_POWER_INCREASE_UW: u64 = 5000000u64
+
+const UDEV_RULES_INSTALL_CMD: str =
+    "prana ctl udev-rules | sudo tee /etc/udev/rules.d/90-prana.rules >/dev/null"
+const UDEV_RULES_RELOAD_TRIGGER_CMD: str =
+    "sudo udevadm control --reload-rules && sudo udevadm trigger"
+const AUTO_POWER_BIN_INSTALL_CMD: str =
+    "sudo install -m 0755 -o root -g root \"$$(command -v prana)\" /usr/local/bin/prana"
+const AUTO_POWER_RULES_INSTALL_CMD: str =
+    "prana ctl auto-power-rules | sudo tee /etc/udev/rules.d/91-prana-auto-power.rules >/dev/null"
+const UDEV_RULES_RELOAD_ONLY_CMD: str =
+    "sudo udevadm control --reload-rules"
+
+/// Typed error returned by guided `prana setup` validation, environment resolution, and Tier-1 I/O.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidComponent { name: str, allowed: str },
+    MissingEnv { detail: str },
+    Io { path: str, detail: str },
+}
+
+/// Formats a setup `Error` into a concise human-readable diagnostic message.
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        .InvalidComponent { name, allowed } => "invalid setup component '$name' (allowed: $allowed)",
+        .MissingEnv { detail } => "missing required environment setting: $detail",
+        .Io { path, detail } => "setup I/O error at $path: $detail",
+    }
+}
+
+/// Request payload for dry-run-first `prana setup` inspection and Tier-1 user installation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Req {
+    root: str = "/",
+    apply: bool = false,
+    components: Vec<str> = [],
+    home_dir: Option<str> = Option.None,
+    config_dir: Option<str> = Option.None,
+    data_dir: Option<str> = Option.None,
+    state_dir: Option<str> = Option.None,
+    shell: Option<str> = Option.None,
+    skill_source_dir: Option<str> = Option.None,
+}
+
+/// Audit and optional Tier-1 install outcome for a single `prana setup` component.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ComponentStatus {
+    id: str,
+    tier: str,
+    status: str,
+    target_path: str,
+    applied: bool,
+    detail: str,
+}
+
+/// Structured report emitted by `prana setup` (dry-run by default; Tier-1 user installs only on `--apply`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct Report {
+    schema_version: u64,
+    ok: bool,
+    root: str,
+    apply: bool,
+    is_omarchy: bool,
+    is_yoga_dolby: bool,
+    components: Vec<ComponentStatus>,
+    tier1_applied_count: u64,
+    tier1_missing_count: u64,
+    tier2_missing_count: u64,
+    tier2_manual_commands: Vec<str>,
+    mcp_config_snippet: str,
+}
+
+/// Request payload for `prana fix` and `prana doctor --fix` safe remediation planning/execution.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FixReq {
+    root: str = "/",
+    apply_safe: bool = false,
+    ids: Vec<str> = [],
+    yes: bool = false,
+    home_dir: Option<str> = Option.None,
+    verify_seconds: Option<u64> = Option.None,
+}
+
+/// Outcome of planning, applying, rolling back, or refusing one causal-chain remediation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FixActionResult {
+    id: str,
+    chain_id: str,
+    tier: str,
+    title: str,
+    status: str,
+    argv: Vec<str>,
+    rolled_back: bool = false,
+    polkit_reason: Option<str> = Option.None,
+    detail: str,
+}
+
+/// Grouped dry-run plan or `--apply-safe` execution report from `prana fix`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FixReport {
+    schema_version: u64,
+    ok: bool,
+    root: str,
+    apply_safe: bool,
+    chain_count: u64,
+    tier1_safe: Vec<FixActionResult>,
+    tier2_human_gated: Vec<FixActionResult>,
+    observe: Vec<FixActionResult>,
+    applied_count: u64,
+    rolled_back_count: u64,
+    refused_count: u64,
+    failed_count: u64,
+    unknown_ids: Vec<str>,
+}
+
+priv fn join_posix(base: str, leaf: str) -> str {
+    std.path.join_in(std.path.PathFlavor.Posix, base, leaf)
+}
+
+priv fn strip_trailing_slashes(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed == "/" {
+        return "/"
+    }
+    let end = trimmed.len()
+    while end > 1u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() {
+                Option.None
+            } else {
+                Option.Some(trimmed)
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn resolve_live_home(root: str) -> Option<str> needs { std.sys.Env } {
+    let t = root.trim()
+    if !t.is_empty() && t != "/" {
+        return Option.None
+    }
+    match env_nonempty("HOME") {
+        .Some(h) => Option.Some(strip_trailing_slashes(h)),
+        .None => Option.None,
+    }
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn file_present_non_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn regular_file_not_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_text_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn read_link_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_link(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn path_under_prefix(path: str, prefix: str) -> bool {
+    let norm_p = strip_trailing_slashes(path)
+    let norm_pfx = strip_trailing_slashes(prefix)
+    if norm_pfx.is_empty() || norm_pfx == "/" {
+        return false
+    }
+    norm_p == norm_pfx || norm_p.starts_with("$norm_pfx/")
+}
+
+priv fn has_bad_path_syntax(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("//") {
+        return true
+    }
+    for seg in std.text.split(path, "/") {
+        if seg == ".." || seg == "." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_deepest_real_path(path: str) -> str needs { std.sys.Fs } {
+    let norm = strip_trailing_slashes(path)
+    if norm == "/" {
+        return "/"
+    }
+    let cur = norm.clone()
+    let tail: Vec<str> = []
+    while true {
+        if (try { std.sys.Fs.resolve(cur)? }) is .Ok(resolved) {
+            let out = strip_trailing_slashes(resolved)
+            let i = tail.len()
+            while i > 0u64 {
+                i = i - 1u64
+                out = join_posix(out, tail[i])
+            }
+            return strip_trailing_slashes(out)
+        }
+        let leaf_opt: Option<str> = (try { std.path.file_name_in(std.path.PathFlavor.Posix, cur)? }).ok()
+        let parent_opt: Option<str> = (try { std.path.parent_in(std.path.PathFlavor.Posix, cur)? }).ok()
+        match (leaf_opt, parent_opt) {
+            (.Some(leaf), .Some(parent)) if parent != cur => {
+                tail.push(leaf)
+                cur = strip_trailing_slashes(parent)
+            }
+            _ => return norm,
+        }
+    }
+    norm
+}
+
+priv fn ensure_tier1_path_allowed(root: str, target_path: str) -> () needs { std.sys.Fs } fails { Error } {
+    if has_bad_path_syntax(target_path) {
+        fail Error.Io {
+            path: target_path.clone(),
+            detail: "refusing non-canonical or relative Tier-1 target path",
+        }
+    }
+    let real_target = resolve_deepest_real_path(target_path)
+    let forbidden: Vec<str> = [
+        "/usr/share/omarchy",
+        "/etc/udev/rules.d",
+        "/usr/local/bin",
+        prana.util.join_root(root, "usr/share/omarchy"),
+        prana.util.join_root(root, "etc/udev/rules.d"),
+        prana.util.join_root(root, "usr/local/bin"),
+    ]
+    for pfx in forbidden {
+        if path_under_prefix(target_path, pfx) || path_under_prefix(real_target, pfx) {
+            fail Error.Io {
+                path: target_path.clone(),
+                detail: "refusing Tier-1 write inside protected system path '$pfx'",
+            }
+        }
+        let real_pfx = resolve_deepest_real_path(pfx)
+        if path_under_prefix(real_target, real_pfx) {
+            fail Error.Io {
+                path: target_path.clone(),
+                detail: "refusing Tier-1 write resolving inside protected system path '$pfx'",
+            }
+        }
+    }
+}
+
+priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => fail Error.Io {
+            path: path.clone(),
+            detail: "target path has no parent directory",
+        },
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io {
+            path: if ep.is_empty() { parent } else { ep },
+            detail: "failed to create parent directory: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+}
+
+priv fn ensure_not_symlink_or_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match st_res {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(std.sys.IoError { kind, path: ep }) => fail Error.Io {
+            path: if ep.is_empty() { path.clone() } else { ep },
+            detail: "failed to stat target: ${std.sys.IoKind.message(kind)}",
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail Error.Io {
+                    path: path.clone(),
+                    detail: "refusing to overwrite symlink at Tier-1 target path",
+                }
+            }
+            if st.kind != std.sys.FileKind.File {
+                fail Error.Io {
+                    path: path.clone(),
+                    detail: "target path exists and is not a regular file",
+                }
+            }
+        }
+    }
+}
+
+priv fn write_tier1_file_atomic(
+    root: str,
+    path: str,
+    content: str,
+    mode: u32,
+) -> () needs { std.sys.Fs } fails { Error } {
+    ensure_tier1_path_allowed(root, path)?
+    ensure_parent_dir(path)?
+    ensure_tier1_path_allowed(root, path)?
+    ensure_not_symlink_or_dir(path)?
+    let bytes = std.bytes.of_str(content)
+    let af = try {
+        std.sys.AtomicFile.create(path, mode)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io {
+            path: if ep.is_empty() { path.clone() } else { ep },
+            detail: "failed to create atomic staging file: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(bytes.view_of())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match write_res {
+        .Ok(_) => {}
+        .Err(std.sys.IoError { kind, path: ep }) => {
+            af.abort()
+            fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to write atomic staging file: ${std.sys.IoKind.message(kind)}",
+            }
+        }
+    }
+    try {
+        af.commit()?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io {
+            path: if ep.is_empty() { path.clone() } else { ep },
+            detail: "failed to commit atomic file: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+}
+
+priv fn atomic_symlink_replace(
+    root: str,
+    target: str,
+    link_path: str,
+) -> () needs { std.sys.Fs } fails { Error } {
+    ensure_tier1_path_allowed(root, link_path)?
+    ensure_parent_dir(link_path)?
+    ensure_tier1_path_allowed(root, link_path)?
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, link_path)?
+    } catch {
+        std.NotFound {} => fail Error.Io {
+            path: link_path.clone(),
+            detail: "symlink path has no parent directory",
+        },
+    }
+    let leaf = try {
+        std.path.file_name_in(std.path.PathFlavor.Posix, link_path)?
+    } catch {
+        std.NotFound {} => fail Error.Io {
+            path: link_path.clone(),
+            detail: "symlink path has no file name",
+        },
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed("prana-setup-lnk")
+    let tmp_link = ""
+    let created = false
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let nonce = std.u64.wrapping_add(seed, attempt)
+        let cand = join_posix(parent, ".prana-lnk-$leaf-$pid-$nonce.tmp")
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.symlink(target, cand)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(_) => {
+                tmp_link = cand
+                created = true
+                break
+            }
+            .Err(err) => match err.kind {
+                .Exists => { attempt += 1u64 }
+                other => fail Error.Io {
+                    path: if err.path.is_empty() { cand } else { err.path },
+                    detail: "failed to create temporary symlink: ${std.sys.IoKind.message(other)}",
+                },
+            },
+        }
+    }
+    if !created {
+        fail Error.Io {
+            path: link_path.clone(),
+            detail: "failed to allocate temporary symlink for atomic swap",
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp_link, link_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let _ = try { std.sys.Fs.remove(tmp_link)?; true } catch { std.sys.IoError { .. } => false }
+            fail Error.Io {
+                path: if ep.is_empty() { link_path.clone() } else { ep },
+                detail: "failed to atomically replace symlink: ${std.sys.IoKind.message(kind)}",
+            }
+        }
+    }
+}
+
+priv fn all_component_ids() -> Vec<str> {
+    [
+        "daemon-unit",
+        "completions",
+        "skill",
+        "omarchy-hooks",
+        "audio-unit",
+        "udev-rules",
+        "auto-power-rules",
+        "mcp-config",
+    ]
+}
+
+priv fn is_valid_component(id: str) -> bool {
+    match id {
+        "daemon-unit"
+        | "completions"
+        | "skill"
+        | "omarchy-hooks"
+        | "audio-unit"
+        | "udev-rules"
+        | "auto-power-rules"
+        | "mcp-config" => true,
+        _ => false,
+    }
+}
+
+priv fn resolve_selected_components(raw_list: Vec<str>) -> Vec<str> fails { Error } {
+    if raw_list.is_empty() {
+        return all_component_ids()
+    }
+    let out: Vec<str> = []
+    for raw in raw_list {
+        let trimmed = raw.trim()
+        let norm = std.text.ascii_lower_str(trimmed)
+        if !is_valid_component(norm) {
+            fail Error.InvalidComponent {
+                name: trimmed,
+                allowed: ALLOWED_COMPONENTS,
+            }
+        }
+        if !out.contains(norm) {
+            out.push(norm)
+        }
+    }
+    out
+}
+
+priv struct Dirs {
+    root: str,
+    home_dir: str,
+    config_dir: str,
+    data_dir: str,
+    state_dir: str,
+}
+
+priv fn opt_nonempty_path(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() {
+                Option.None
+            } else {
+                Option.Some(strip_trailing_slashes(t))
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn validate_abs_clean_dir(label: str, path: str) -> str fails { Error } {
+    if has_bad_path_syntax(path) {
+        fail Error.Io {
+            path: path.clone(),
+            detail: "invalid $label path (must be absolute without '.' / '..' / '//')",
+        }
+    }
+    strip_trailing_slashes(path)
+}
+
+priv fn resolve_setup_dirs(req: Req) -> Dirs needs { std.sys.Env } fails { Error } {
+    let root = if req.root.trim().is_empty() {
+        "/"
+    } else {
+        strip_trailing_slashes(req.root)
+    }
+    let home_dir = match opt_nonempty_path(req.home_dir) {
+        .Some(h) => validate_abs_clean_dir("home_dir", h)?,
+        .None => match env_nonempty("HOME") {
+            .Some(h) => validate_abs_clean_dir("HOME", h)?,
+            .None => fail Error.MissingEnv {
+                detail: "HOME is unset and home_dir was not provided",
+            },
+        },
+    }
+    let config_dir = match opt_nonempty_path(req.config_dir) {
+        .Some(c) => validate_abs_clean_dir("config_dir", c)?,
+        .None => match env_nonempty("XDG_CONFIG_HOME") {
+            .Some(c) => validate_abs_clean_dir("XDG_CONFIG_HOME", c)?,
+            .None => join_posix(home_dir, ".config"),
+        },
+    }
+    let data_dir = match opt_nonempty_path(req.data_dir) {
+        .Some(d) => validate_abs_clean_dir("data_dir", d)?,
+        .None => match env_nonempty("XDG_DATA_HOME") {
+            .Some(d) => validate_abs_clean_dir("XDG_DATA_HOME", d)?,
+            .None => join_posix(home_dir, ".local/share"),
+        },
+    }
+    let state_dir = match opt_nonempty_path(req.state_dir) {
+        .Some(s) => validate_abs_clean_dir("state_dir", s)?,
+        .None => match env_nonempty("XDG_STATE_HOME") {
+            .Some(s) => validate_abs_clean_dir("XDG_STATE_HOME", s)?,
+            .None => join_posix(home_dir, ".local/state"),
+        },
+    }
+    Dirs {
+        root,
+        home_dir,
+        config_dir,
+        data_dir,
+        state_dir,
+    }
+}
+
+priv fn extract_shell_basename(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    try {
+        std.path.file_name_in(std.path.PathFlavor.Posix, trimmed)?
+    } catch {
+        std.NotFound {} => trimmed,
+    }
+}
+
+priv fn detect_setup_shell(req_shell: Option<str>) -> (cli.Shell, str) needs { std.sys.Env } {
+    let raw_opt: Option<str> = match req_shell {
+        .Some(s) if !s.trim().is_empty() => Option.Some(s.trim()),
+        _ => env_nonempty("SHELL"),
+    }
+    let base = match raw_opt {
+        .Some(raw) => extract_shell_basename(raw),
+        .None => "",
+    }
+    match prana.cli.parse_shell(base) {
+        .Some(cli.Shell.Bash) => (cli.Shell.Bash, "bash"),
+        .Some(cli.Shell.Zsh) => (cli.Shell.Zsh, "zsh"),
+        .Some(cli.Shell.Fish) => (cli.Shell.Fish, "fish"),
+        .None => (cli.Shell.Bash, "bash"),
+    }
+}
+
+priv fn detect_is_omarchy(dirs: Dirs) -> bool needs { std.sys.Fs } {
+    path_exists_quiet(prana.util.join_root(dirs.root, "usr/share/omarchy"))
+        || path_exists_quiet(join_posix(dirs.home_dir, ".local/share/omarchy"))
+        || path_exists_quiet(join_posix(dirs.data_dir, "omarchy"))
+        || path_exists_quiet(join_posix(dirs.config_dir, "omarchy"))
+        || path_exists_quiet(join_posix(dirs.state_dir, "omarchy"))
+}
+
+priv fn detect_is_yoga_dolby(dirs: Dirs) -> bool needs { std.sys.Fs } {
+    let inv = provide { prana.sysfs.Read.FromFs } {
+        prana.hw.discovery.probe_inventory_ro(dirs.root)
+    }
+    if inv.has_tas2781 {
+        return true
+    }
+    file_present_non_dir(join_posix(dirs.data_dir, "prana/audio/${prana.audio.MUSIC_CONF}"))
+}
+
+priv fn omarchy_battery_hook_shim() -> str {
+    "#!/usr/bin/env bash\nset -euo pipefail\nexec \"$${PRANA_BIN:-prana}\" hook battery-low \"$$@\"\n"
+}
+
+priv fn resolve_dir_canonical_opt(raw: str) -> str needs { std.sys.Fs } {
+    try {
+        let resolved = std.sys.Fs.resolve(raw)?
+        if resolved.starts_with("/") { resolved } else { strip_trailing_slashes(raw) }
+    } catch {
+        std.sys.IoError { .. } => strip_trailing_slashes(raw),
+    }
+}
+
+priv fn has_skill_manifest(dir: str) -> bool needs { std.sys.Fs } {
+    file_present_non_dir(join_posix(dir, "SKILL.md"))
+}
+
+priv fn resolve_skill_source_dir(
+    dirs: Dirs,
+    explicit: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if opt_nonempty_path(explicit) is .Some(dir) {
+        if has_skill_manifest(dir) {
+            return Option.Some(resolve_dir_canonical_opt(dir))
+        }
+    }
+    let self_opt: Option<str> = (try { std.sys.Process.self_path()? }).ok()
+    if self_opt is .Some(exe_path) {
+        let parent_opt: Option<str> = (try {
+            std.path.parent_in(std.path.PathFlavor.Posix, exe_path)?
+        }).ok()
+        if parent_opt is .Some(bin_dir) {
+            let direct = join_posix(bin_dir, "skill")
+            if has_skill_manifest(direct) {
+                return Option.Some(resolve_dir_canonical_opt(direct))
+            }
+            let grand_opt: Option<str> = (try {
+                std.path.parent_in(std.path.PathFlavor.Posix, bin_dir)?
+            }).ok()
+            if grand_opt is .Some(parent_dir) {
+                let sibling = join_posix(parent_dir, "skill")
+                if has_skill_manifest(sibling) {
+                    return Option.Some(resolve_dir_canonical_opt(sibling))
+                }
+            }
+        }
+    }
+    let data_skill = join_posix(dirs.data_dir, "prana/skill")
+    if has_skill_manifest(data_skill) {
+        return Option.Some(resolve_dir_canonical_opt(data_skill))
+    }
+    Option.None
+}
+
+priv struct ManagedFileSpec {
+    root: str,
+    id: str,
+    target_path: str,
+    desired_content: str,
+    mode: u32,
+    apply: bool,
+    installed_hint: str,
+    missing_hint: str,
+}
+
+priv fn setup_managed_file_component(spec: ManagedFileSpec) -> ComponentStatus needs { std.sys.Fs } fails { Error } {
+    let exists = file_present_non_dir(spec.target_path)
+    let up_to_date = if exists {
+        match read_text_quiet(spec.target_path) {
+            .Some(cur) => cur == spec.desired_content,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    if exists && up_to_date {
+        return ComponentStatus {
+            id: spec.id.clone(),
+            tier: "tier1_user",
+            status: "installed",
+            target_path: spec.target_path.clone(),
+            applied: false,
+            detail: "already installed and up to date",
+        }
+    }
+    if !spec.apply {
+        return ComponentStatus {
+            id: spec.id.clone(),
+            tier: "tier1_user",
+            status: if exists { "installed" } else { "missing" },
+            target_path: spec.target_path.clone(),
+            applied: false,
+            detail: if exists {
+                "installed (differs from latest generated content; re-run with --apply to refresh)"
+            } else {
+                spec.missing_hint.clone()
+            },
+        }
+    }
+    write_tier1_file_atomic(spec.root, spec.target_path, spec.desired_content, spec.mode)?
+    ComponentStatus {
+        id: spec.id.clone(),
+        tier: "tier1_user",
+        status: "installed",
+        target_path: spec.target_path.clone(),
+        applied: true,
+        detail: spec.installed_hint.clone(),
+    }
+}
+
+priv fn setup_daemon_unit(dirs: Dirs, apply: bool) -> ComponentStatus needs { std.sys.Fs } fails { Error } {
+    let target = join_posix(dirs.config_dir, "systemd/user/prana-daemon.service")
+    setup_managed_file_component(ManagedFileSpec {
+        root: dirs.root.clone(),
+        id: "daemon-unit",
+        target_path: target,
+        desired_content: prana.daemon.daemon_unit_text(),
+        mode: 0o644u32,
+        apply,
+        installed_hint: "installed prana-daemon.service (enable with: systemctl --user daemon-reload && systemctl --user enable --now prana-daemon.service)",
+        missing_hint: "would install prana-daemon.service (re-run with --apply)",
+    })?
+}
+
+priv fn setup_completions(
+    dirs: Dirs,
+    req_shell: Option<str>,
+    apply: bool,
+) -> ComponentStatus needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let (sh, sh_name) = detect_setup_shell(req_shell)
+    let target = match sh {
+        .Bash => join_posix(dirs.data_dir, "bash-completion/completions/prana"),
+        .Zsh => join_posix(dirs.data_dir, "zsh/site-functions/_prana"),
+        .Fish => join_posix(dirs.config_dir, "fish/completions/prana.fish"),
+    }
+    let script = prana.cli.generate_completions(sh)
+    setup_managed_file_component(ManagedFileSpec {
+        root: dirs.root.clone(),
+        id: "completions",
+        target_path: target,
+        desired_content: script,
+        mode: 0o644u32,
+        apply,
+        installed_hint: "installed $sh_name completions",
+        missing_hint: "would install $sh_name completions (re-run with --apply)",
+    })?
+}
+
+priv fn setup_skill(
+    dirs: Dirs,
+    skill_source_dir: Option<str>,
+    apply: bool,
+) -> ComponentStatus needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let target = join_posix(dirs.home_dir, ".agents/skills/prana")
+    let source_opt = resolve_skill_source_dir(dirs, skill_source_dir)
+
+    let lstat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lstat(target)?)
+    } catch {
+        e => Result.Err(e),
+    }
+
+    match lstat_res {
+        .Ok(st) if st.kind == std.sys.FileKind.Dir => {
+            if has_skill_manifest(target) {
+                return ComponentStatus {
+                    id: "skill",
+                    tier: "tier1_user",
+                    status: "installed",
+                    target_path: target,
+                    applied: false,
+                    detail: "skill directory with SKILL.md already present (preserved as-is)",
+                }
+            }
+            return ComponentStatus {
+                id: "skill",
+                tier: "tier1_user",
+                status: "missing",
+                target_path: target,
+                applied: false,
+                detail: "directory exists at target without SKILL.md; refusing to overwrite directory",
+            }
+        }
+        .Ok(st) if st.kind == std.sys.FileKind.Symlink => {
+            let link_target_opt = read_link_opt(target)
+            let link_valid = match link_target_opt {
+                .Some(lt) if !lt.is_empty() => has_skill_manifest(target),
+                _ => false,
+            }
+            let link_display = match link_target_opt {
+                .Some(lt) if !lt.is_empty() => lt,
+                _ => "(unreadable)",
+            }
+            if link_valid {
+                match source_opt {
+                    .Some(src) if link_target_opt != Option.Some(src.clone()) && apply => {
+                        atomic_symlink_replace(dirs.root, src, target)?
+                        return ComponentStatus {
+                            id: "skill",
+                            tier: "tier1_user",
+                            status: "installed",
+                            target_path: target,
+                            applied: true,
+                            detail: "updated skill symlink -> $src",
+                        }
+                    }
+                    _ => {
+                        return ComponentStatus {
+                            id: "skill",
+                            tier: "tier1_user",
+                            status: "installed",
+                            target_path: target,
+                            applied: false,
+                            detail: "skill symlink already installed -> $link_display",
+                        }
+                    }
+                }
+            }
+            // Broken symlink: repair on --apply if source is available.
+            match source_opt {
+                .Some(src) => {
+                    if !apply {
+                        return ComponentStatus {
+                            id: "skill",
+                            tier: "tier1_user",
+                            status: "missing",
+                            target_path: target,
+                            applied: false,
+                            detail: "broken skill symlink -> $link_display; would relink -> $src (re-run with --apply)",
+                        }
+                    }
+                    atomic_symlink_replace(dirs.root, src, target)?
+                    return ComponentStatus {
+                        id: "skill",
+                        tier: "tier1_user",
+                        status: "installed",
+                        target_path: target,
+                        applied: true,
+                        detail: "repaired skill symlink -> $src",
+                    }
+                }
+                .None => {
+                    return ComponentStatus {
+                        id: "skill",
+                        tier: "tier1_user",
+                        status: "missing",
+                        target_path: target,
+                        applied: false,
+                        detail: "broken skill symlink and no skill/SKILL.md source directory found",
+                    }
+                }
+            }
+        }
+        .Ok(_) => {
+            return ComponentStatus {
+                id: "skill",
+                tier: "tier1_user",
+                status: "missing",
+                target_path: target,
+                applied: false,
+                detail: "non-symlink entry exists at skill target; refusing to overwrite",
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(std.sys.IoError { kind, path: ep }) => fail Error.Io {
+            path: if ep.is_empty() { target } else { ep },
+            detail: "failed to inspect skill target: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+
+    match source_opt {
+        .Some(src) => {
+            if !apply {
+                return ComponentStatus {
+                    id: "skill",
+                    tier: "tier1_user",
+                    status: "missing",
+                    target_path: target,
+                    applied: false,
+                    detail: "would symlink $target -> $src (re-run with --apply)",
+                }
+            }
+            atomic_symlink_replace(dirs.root, src, target)?
+            ComponentStatus {
+                id: "skill",
+                tier: "tier1_user",
+                status: "installed",
+                target_path: target,
+                applied: true,
+                detail: "symlinked $target -> $src",
+            }
+        }
+        .None => ComponentStatus {
+            id: "skill",
+            tier: "tier1_user",
+            status: "missing",
+            target_path: target,
+            applied: false,
+            detail: "skill source directory with SKILL.md not found (pass skill_source_dir or install to ${dirs.data_dir}/prana/skill)",
+        },
+    }
+}
+
+priv fn setup_omarchy_hooks(
+    dirs: Dirs,
+    is_omarchy: bool,
+    apply: bool,
+) -> ComponentStatus needs { std.sys.Fs } fails { Error } {
+    let target = join_posix(dirs.config_dir, "omarchy/hooks/battery-low.d/prana.sh")
+    if !is_omarchy {
+        return ComponentStatus {
+            id: "omarchy-hooks",
+            tier: "tier1_user",
+            status: "not_applicable",
+            target_path: target,
+            applied: false,
+            detail: "Omarchy desktop environment not detected on this host",
+        }
+    }
+    setup_managed_file_component(ManagedFileSpec {
+        root: dirs.root.clone(),
+        id: "omarchy-hooks",
+        target_path: target,
+        desired_content: omarchy_battery_hook_shim(),
+        mode: 0o755u32,
+        apply,
+        installed_hint: "installed user-owned Omarchy battery-low hook shim (0755; /usr/share/omarchy untouched)",
+        missing_hint: "would install user-owned Omarchy battery-low hook shim (re-run with --apply)",
+    })?
+}
+
+priv fn setup_audio_unit(
+    dirs: Dirs,
+    is_yoga_dolby: bool,
+    apply: bool,
+) -> ComponentStatus needs { std.sys.Fs } fails { Error } {
+    let unit_path = join_posix(dirs.config_dir, "systemd/user/${prana.audio.PRANA_FILTER_UNIT}")
+    let conf_path = join_posix(dirs.config_dir, "pipewire/${prana.audio.DEFAULT_FILTER_CONF}")
+    if !is_yoga_dolby {
+        return ComponentStatus {
+            id: "audio-unit",
+            tier: "tier1_user",
+            status: "not_applicable",
+            target_path: unit_path,
+            applied: false,
+            detail: "TAS2781 / Lenovo Yoga Dolby speaker assets not detected on this host",
+        }
+    }
+    let unit_text = prana.audio.filter_unit_text()
+    let conf_text = prana.audio.filter_host_conf_text()
+
+    let unit_exists = file_present_non_dir(unit_path)
+    let conf_exists = file_present_non_dir(conf_path)
+    let unit_match = unit_exists && (read_text_quiet(unit_path) == Option.Some(unit_text.clone()))
+    let conf_match = conf_exists && (read_text_quiet(conf_path) == Option.Some(conf_text.clone()))
+
+    if unit_match && conf_match {
+        return ComponentStatus {
+            id: "audio-unit",
+            tier: "tier1_user",
+            status: "installed",
+            target_path: unit_path,
+            applied: false,
+            detail: "already installed and up to date ($unit_path and $conf_path)",
+        }
+    }
+    if !apply {
+        let both_present = unit_exists && conf_exists
+        return ComponentStatus {
+            id: "audio-unit",
+            tier: "tier1_user",
+            status: if both_present { "installed" } else { "missing" },
+            target_path: unit_path,
+            applied: false,
+            detail: if both_present {
+                "installed ($unit_path and $conf_path; differs from latest generated config, re-run with --apply to refresh)"
+            } else {
+                "would install $unit_path and $conf_path (re-run with --apply)"
+            },
+        }
+    }
+    if !unit_match {
+        write_tier1_file_atomic(dirs.root, unit_path, unit_text, 0o644u32)?
+    }
+    if !conf_match {
+        write_tier1_file_atomic(dirs.root, conf_path, conf_text, 0o644u32)?
+    }
+    ComponentStatus {
+        id: "audio-unit",
+        tier: "tier1_user",
+        status: "installed",
+        target_path: unit_path,
+        applied: true,
+        detail: "installed $unit_path and $conf_path (enable with: systemctl --user daemon-reload && systemctl --user enable --now ${prana.audio.PRANA_FILTER_UNIT})",
+    }
+}
+
+priv fn push_unique(mut list: Vec<str>, item: str) {
+    if !list.contains(item) {
+        list.push(item.clone())
+    }
+}
+
+priv fn setup_udev_rules(
+    dirs: Dirs,
+    mut manual_cmds: Vec<str>,
+) -> ComponentStatus needs { std.sys.Fs } {
+    let target = prana.util.join_root(dirs.root, "etc/udev/rules.d/90-prana.rules")
+    if file_present_non_dir(target) {
+        return ComponentStatus {
+            id: "udev-rules",
+            tier: "tier2_root",
+            status: "installed",
+            target_path: target,
+            applied: false,
+            detail: "present (Tier-2 root read-only audit; never modified by prana setup)",
+        }
+    }
+    push_unique(mut manual_cmds, UDEV_RULES_INSTALL_CMD)
+    push_unique(mut manual_cmds, UDEV_RULES_RELOAD_TRIGGER_CMD)
+    ComponentStatus {
+        id: "udev-rules",
+        tier: "tier2_root",
+        status: "missing",
+        target_path: target,
+        applied: false,
+        detail: "Tier-2 root step (never auto-applied); review and run manual commands",
+    }
+}
+
+priv fn setup_auto_power_rules(
+    dirs: Dirs,
+    mut manual_cmds: Vec<str>,
+) -> ComponentStatus needs { std.sys.Fs } {
+    let rules_path = prana.util.join_root(dirs.root, "etc/udev/rules.d/91-prana-auto-power.rules")
+    let bin_path = prana.util.join_root(dirs.root, "usr/local/bin/prana")
+    let rules_present = file_present_non_dir(rules_path)
+    let bin_present = regular_file_not_symlink(bin_path)
+    if rules_present && bin_present {
+        return ComponentStatus {
+            id: "auto-power-rules",
+            tier: "tier2_root",
+            status: "installed",
+            target_path: rules_path,
+            applied: false,
+            detail: "present alongside $bin_path (Tier-2 root read-only audit; never modified by prana setup)",
+        }
+    }
+    push_unique(mut manual_cmds, AUTO_POWER_BIN_INSTALL_CMD)
+    push_unique(mut manual_cmds, AUTO_POWER_RULES_INSTALL_CMD)
+    push_unique(mut manual_cmds, UDEV_RULES_RELOAD_ONLY_CMD)
+    let missing_parts: Vec<str> = []
+    if !rules_present {
+        missing_parts.push(rules_path.clone())
+    }
+    if !bin_present {
+        missing_parts.push("$bin_path (must be a root-owned regular file, not a symlink)")
+    }
+    ComponentStatus {
+        id: "auto-power-rules",
+        tier: "tier2_root",
+        status: "missing",
+        target_path: rules_path,
+        applied: false,
+        detail: "Tier-2 root step (never auto-applied); missing ${std.text.join(missing_parts, " and ")}",
+    }
+}
+
+priv fn setup_mcp_config(dirs: Dirs) -> ComponentStatus needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        join_posix(dirs.config_dir, "prana/mcp.json"),
+        join_posix(dirs.home_dir, ".claude.json"),
+        join_posix(dirs.config_dir, "Claude/claude_desktop_config.json"),
+        join_posix(dirs.home_dir, ".cursor/mcp.json"),
+        join_posix(dirs.home_dir, ".codex/config.toml"),
+        join_posix(dirs.config_dir, "opencode/opencode.json"),
+    ]
+    for cand in candidates {
+        if !file_present_non_dir(cand) {
+            continue
+        }
+        if read_text_quiet(cand) is .Some(text) {
+            if text.contains("prana") && text.contains("mcp") {
+                return ComponentStatus {
+                    id: "mcp-config",
+                    tier: "tier1_user",
+                    status: "installed",
+                    target_path: cand.clone(),
+                    applied: false,
+                    detail: "prana MCP server entry detected in $cand (read-only audit)",
+                }
+            }
+        }
+    }
+    ComponentStatus {
+        id: "mcp-config",
+        tier: "tier1_user",
+        status: "missing",
+        target_path: join_posix(dirs.config_dir, "prana/mcp.json"),
+        applied: false,
+        detail: "no prana MCP entry detected; paste mcp_config_snippet into your MCP client config (read-only; never blindly overwritten)",
+    }
+}
+
+/// Audits all (or selected) `prana` user and root setup components, dry-run by default.
+/// When `req.apply` is `true`, atomically installs ONLY user-owned Tier-1 components
+/// (`~/.config/...`, `~/.local/share/...`, `~/.agents/...`) and NEVER modifies `/usr/share/omarchy/`,
+/// `/etc/udev/rules.d/*`, or `/usr/local/bin/prana`, emitting audited manual commands for Tier-2.
+pub fn run_setup(req: Req) -> Report needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let selected = resolve_selected_components(req.components)?
+    let dirs = resolve_setup_dirs(req)?
+    let is_omarchy = detect_is_omarchy(dirs)
+    let is_yoga_dolby = detect_is_yoga_dolby(dirs)
+
+    let components: Vec<ComponentStatus> = []
+    let manual_cmds: Vec<str> = []
+
+    for id in selected {
+        let comp = match id {
+            "daemon-unit" => setup_daemon_unit(dirs, req.apply)?,
+            "completions" => setup_completions(dirs, req.shell, req.apply)?,
+            "skill" => setup_skill(dirs, req.skill_source_dir, req.apply)?,
+            "omarchy-hooks" => setup_omarchy_hooks(dirs, is_omarchy, req.apply)?,
+            "audio-unit" => setup_audio_unit(dirs, is_yoga_dolby, req.apply)?,
+            "udev-rules" => setup_udev_rules(dirs, mut manual_cmds),
+            "auto-power-rules" => setup_auto_power_rules(dirs, mut manual_cmds),
+            "mcp-config" => setup_mcp_config(dirs),
+            other => fail Error.InvalidComponent {
+                name: other.clone(),
+                allowed: ALLOWED_COMPONENTS,
+            },
+        }
+        components.push(comp)
+    }
+
+    let tier1_applied_count: u64 = 0u64
+    let tier1_missing_count: u64 = 0u64
+    let tier2_missing_count: u64 = 0u64
+    for c in components {
+        if c.tier == "tier1_user" {
+            if c.applied {
+                tier1_applied_count += 1u64
+            }
+            if c.status == "missing" {
+                tier1_missing_count += 1u64
+            }
+        } else if c.tier == "tier2_root" && c.status == "missing" {
+            tier2_missing_count += 1u64
+        }
+    }
+
+    Report {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        root: dirs.root,
+        apply: req.apply,
+        is_omarchy,
+        is_yoga_dolby,
+        components,
+        tier1_applied_count,
+        tier1_missing_count,
+        tier2_missing_count,
+        tier2_manual_commands: manual_cmds,
+        mcp_config_snippet: MCP_CONFIG_SNIPPET,
+    }
+}
+
+/// Formats a `Report` into a concise human-readable plan or summary with Tier-2 manual commands.
+pub fn format_setup_text(r: Report) -> str {
+    let b = std.text.Builder.new()
+    let mode = if r.apply { "apply" } else { "dry-run" }
+    b.push_str("prana setup ($mode) — root=${r.root}\n")
+    b.push_str("host: omarchy=${r.is_omarchy}, yoga_dolby=${r.is_yoga_dolby}\n")
+    b.push_str("summary: tier1_applied=${r.tier1_applied_count}, tier1_missing=${r.tier1_missing_count}, tier2_missing=${r.tier2_missing_count}\n")
+
+    b.push_str("\n[Tier 1 user]\n")
+    let saw_t1 = false
+    for c in r.components {
+        if c.tier == "tier1_user" {
+            saw_t1 = true
+            let tag = if c.applied { " (applied)" } else { "" }
+            b.push_str("  - ${c.id}: ${c.status}$tag (${c.target_path}) — ${c.detail}\n")
+        }
+    }
+    if !saw_t1 {
+        b.push_str("  (none selected)\n")
+    }
+
+    b.push_str("\n[Tier 2 root (manual only)]\n")
+    let saw_t2 = false
+    for c in r.components {
+        if c.tier == "tier2_root" {
+            saw_t2 = true
+            b.push_str("  - ${c.id}: ${c.status} (${c.target_path}) — ${c.detail}\n")
+        }
+    }
+    if !saw_t2 {
+        b.push_str("  (none selected)\n")
+    }
+
+    if !r.tier2_manual_commands.is_empty() {
+        b.push_str("\nTier-2 root manual commands (copy-paste after review; never auto-run):\n")
+        for cmd in r.tier2_manual_commands {
+            b.push_str("  $cmd\n")
+        }
+    }
+
+    b.push_str("\nMCP client config snippet:\n")
+    b.push_str("  ${r.mcp_config_snippet}\n")
+
+    if !r.apply && r.tier1_missing_count > 0u64 {
+        b.push_str("\nHint: re-run with 'prana setup --apply' to install missing Tier-1 user components.\n")
+    }
+    b.finish()
+}
+
+// -----------------------------------------------------------------------------
+// Safe Remediation Engine (`prana fix` & `prana doctor --fix`)
+// -----------------------------------------------------------------------------
+
+priv struct CandidateRemediation {
+    chain_id: str,
+    rem: prana.explain.Remediation,
+}
+
+priv enum SafeCtlTarget {
+    Preset(str),
+    Knob { knob: prana.ctl.Knob, value: str },
+}
+
+priv struct ParsedSafeCtl {
+    target: SafeCtlTarget,
+    expect_previous: Option<str>,
+    verify_seconds: Option<u64>,
+}
+
+priv enum ParseSafeResult {
+    Supported(ParsedSafeCtl),
+    Unsupported(str),
+}
+
+priv fn join_argv(argv: Vec<str>) -> str {
+    if argv.is_empty() {
+        "(none)"
+    } else {
+        std.text.join(argv, " ")
+    }
+}
+
+priv fn is_forbidden_argv_token(tok: str) -> bool {
+    let lower = std.text.ascii_lower_str(tok.trim())
+    match lower {
+        "--force"
+        | "-f"
+        | "sudo"
+        | "pkexec"
+        | "udevadm"
+        | "systemctl"
+        | "fw"
+        | "udev-rules"
+        | "auto-power-rules"
+        | "stage"
+        | "unstage"
+        | "sh"
+        | "bash" => true,
+        _ => lower.starts_with("--force="),
+    }
+}
+
+priv fn parse_safe_ctl_argv(argv: Vec<str>) -> ParseSafeResult {
+    if argv.len() < 4u64 {
+        return ParseSafeResult.Unsupported("argv shorter than required 'prana ctl <target> <value>'")
+    }
+    for tok in argv {
+        if is_forbidden_argv_token(tok) {
+            return ParseSafeResult.Unsupported("forbidden token '$tok' in autonomous remediation argv")
+        }
+    }
+    if argv[0u64] != "prana" || argv[1u64] != "ctl" {
+        return ParseSafeResult.Unsupported("only 'prana ctl' Tier-1 commands are permitted")
+    }
+    let subcmd = argv[2u64].trim()
+    let val = argv[3u64].trim()
+    if val.is_empty() || val.starts_with("-") {
+        return ParseSafeResult.Unsupported("missing or invalid control value '$val'")
+    }
+
+    let target: SafeCtlTarget = if subcmd == "preset" {
+        let lower_val = std.text.ascii_lower_str(val)
+        match lower_val {
+            "quiet" | "balanced" | "performance" => SafeCtlTarget.Preset(lower_val),
+            _ => return ParseSafeResult.Unsupported("invalid preset '$val'"),
+        }
+    } else {
+        match prana.ctl.Knob.parse(subcmd) {
+            .Some(k) => SafeCtlTarget.Knob { knob: k, value: val },
+            .None => return ParseSafeResult.Unsupported("unsupported prana ctl subcommand '$subcmd'"),
+        }
+    }
+
+    let expect_previous: Option<str> = Option.None
+    let verify_seconds: Option<u64> = Option.None
+    let i: u64 = 4u64
+    while i < argv.len() {
+        let tok = argv[i].trim()
+        if tok == "--json" || tok == "-j" {
+            i += 1u64
+        } else if tok == "--expect-previous" {
+            if i + 1u64 >= argv.len() {
+                return ParseSafeResult.Unsupported("missing value for --expect-previous")
+            }
+            let prev_val = argv[i + 1u64].trim()
+            if prev_val.is_empty() || prev_val.starts_with("-") {
+                return ParseSafeResult.Unsupported("invalid value '$prev_val' for --expect-previous")
+            }
+            expect_previous = Option.Some(prev_val)
+            i += 2u64
+        } else if tok.starts_with("--expect-previous=") {
+            let prev_val = tok[18u64..tok.len()].trim()
+            if prev_val.is_empty() || prev_val.starts_with("-") {
+                return ParseSafeResult.Unsupported("invalid value '$prev_val' for --expect-previous")
+            }
+            expect_previous = Option.Some(prev_val)
+            i += 1u64
+        } else if tok == "--verify-seconds" {
+            if i + 1u64 >= argv.len() {
+                return ParseSafeResult.Unsupported("missing value for --verify-seconds")
+            }
+            match prana.util.parse_u64_opt(argv[i + 1u64]) {
+                .Some(secs) => { verify_seconds = Option.Some(secs) }
+                .None => return ParseSafeResult.Unsupported("invalid integer for --verify-seconds"),
+            }
+            i += 2u64
+        } else if tok.starts_with("--verify-seconds=") {
+            let raw_secs = tok[17u64..tok.len()]
+            match prana.util.parse_u64_opt(raw_secs) {
+                .Some(secs) => { verify_seconds = Option.Some(secs) }
+                .None => return ParseSafeResult.Unsupported("invalid integer for --verify-seconds"),
+            }
+            i += 1u64
+        } else {
+            return ParseSafeResult.Unsupported("disallowed or unrecognized flag '$tok'")
+        }
+    }
+
+    ParseSafeResult.Supported(ParsedSafeCtl {
+        target,
+        expect_previous,
+        verify_seconds,
+    })
+}
+
+priv fn cap_verify_seconds(override_opt: Option<u64>, argv_opt: Option<u64>) -> u64 {
+    let chosen = match override_opt {
+        .Some(v) => v,
+        .None => match argv_opt {
+            .Some(v) => v,
+            .None => DEFAULT_FIX_VERIFY_SECONDS,
+        },
+    }
+    if chosen > MAX_FIX_VERIFY_SECONDS {
+        MAX_FIX_VERIFY_SECONDS
+    } else {
+        chosen
+    }
+}
+
+priv fn build_fix_verify_guard(root: str) -> prana.ctl.VerifyGuard needs { std.sys.Fs } {
+    let forbid_dgpu_active = provide { prana.sysfs.Read.FromFs } {
+        let ac_online = match (try { prana.ctl.detect_ac_online_ro(root)? }) {
+            .Ok(v) => v,
+            .Err(_) => true,
+        }
+        if ac_online {
+            false
+        } else {
+            let snap = prana.ctl.snapshot_verify_state_ro(root, "platform_profile")
+            snap.dgpu_status == Option.Some("suspended")
+        }
+    }
+    prana.ctl.VerifyGuard {
+        max_battery_power_increase_uw: Option.Some(DEFAULT_MAX_POWER_INCREASE_UW),
+        forbid_dgpu_active,
+        forbid_ppd_drift: false,
+    }
+}
+
+priv fn format_human_gated_detail(rem: prana.explain.Remediation, refused: bool) -> str {
+    let reason = match rem.polkit_reason {
+        .Some(r) => r,
+        .None => "requires explicit human/root approval",
+    }
+    let cmd = join_argv(rem.argv)
+    if refused {
+        "refused Tier-2 human-gated remediation (never auto-executed); reason: $reason; manual command: $cmd"
+    } else {
+        "human-gated Tier-2 step (never auto-executed); reason: $reason; manual command: $cmd"
+    }
+}
+
+priv fn execute_safe_remediation(
+    root: str,
+    cand: CandidateRemediation,
+    override_verify_secs: Option<u64>,
+    guard: prana.ctl.VerifyGuard,
+) -> (FixActionResult, bool, bool, bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let rem = cand.rem
+    match parse_safe_ctl_argv(rem.argv) {
+        .Unsupported(reason) => (
+            FixActionResult {
+                id: rem.id.clone(),
+                chain_id: cand.chain_id.clone(),
+                tier: rem.tier.clone(),
+                title: rem.title.clone(),
+                status: "not_supported",
+                argv: rem.argv.clone(),
+                rolled_back: false,
+                polkit_reason: rem.polkit_reason.clone(),
+                detail: "refused unsupported/disallowed remediation argv: $reason",
+            },
+            false,
+            false,
+            true,
+            false,
+        ),
+        .Supported(parsed) => {
+            let verify_secs = cap_verify_seconds(override_verify_secs, parsed.verify_seconds)
+            match parsed.target {
+                .Preset(preset_name) => {
+                    let res: Result<prana.ctl.PresetVerifyOutcome, prana.ctl.CtlWriteError> = try {
+                        Result.Ok(prana.ctl.apply_and_verify_preset(
+                            root,
+                            prana.ctl.StrCtlReq {
+                                root: root.clone(),
+                                value: preset_name.clone(),
+                                dry_run: false,
+                                force: false,
+                                expect_previous: parsed.expect_previous.clone(),
+                            },
+                            verify_secs,
+                            guard,
+                        )?)
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match res {
+                        .Ok(out) => {
+                            if out.rolled_back {
+                                let rb_status = if out.rollback_succeeded { "rolled_back" } else { "failed" }
+                                let rb_note = match out.rollback_error {
+                                    .Some(err_s) => " (rollback error: $err_s)",
+                                    .None => " (rollback verified)",
+                                }
+                                (
+                                    FixActionResult {
+                                        id: rem.id.clone(),
+                                        chain_id: cand.chain_id.clone(),
+                                        tier: rem.tier.clone(),
+                                        title: rem.title.clone(),
+                                        status: rb_status,
+                                        argv: rem.argv.clone(),
+                                        rolled_back: true,
+                                        polkit_reason: rem.polkit_reason.clone(),
+                                        detail: "rolled back preset '${out.preset}': ${out.reason}$rb_note",
+                                    },
+                                    false,
+                                    true,
+                                    false,
+                                    !out.rollback_succeeded,
+                                )
+                            } else {
+                                (
+                                    FixActionResult {
+                                        id: rem.id.clone(),
+                                        chain_id: cand.chain_id.clone(),
+                                        tier: rem.tier.clone(),
+                                        title: rem.title.clone(),
+                                        status: "applied",
+                                        argv: rem.argv.clone(),
+                                        rolled_back: false,
+                                        polkit_reason: rem.polkit_reason.clone(),
+                                        detail: "applied preset '${out.preset}' (profile=${out.action.profile_target}, epp=${out.action.epp_target}; ${out.reason})",
+                                    },
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                )
+                            }
+                        }
+                        .Err(err) => (
+                            FixActionResult {
+                                id: rem.id.clone(),
+                                chain_id: cand.chain_id.clone(),
+                                tier: rem.tier.clone(),
+                                title: rem.title.clone(),
+                                status: "failed",
+                                argv: rem.argv.clone(),
+                                rolled_back: false,
+                                polkit_reason: rem.polkit_reason.clone(),
+                                detail: err.describe(),
+                            },
+                            false,
+                            false,
+                            false,
+                            true,
+                        ),
+                    }
+                }
+                .Knob { knob, value } => {
+                    let res: Result<prana.ctl.VerifyOutcome, prana.ctl.CtlWriteError> = try {
+                        Result.Ok(prana.ctl.apply_and_verify(
+                            root,
+                            knob.canonical_name(),
+                            prana.ctl.StrCtlReq {
+                                root: root.clone(),
+                                value: value.clone(),
+                                dry_run: false,
+                                force: false,
+                                expect_previous: parsed.expect_previous.clone(),
+                            },
+                            verify_secs,
+                            guard,
+                        )?)
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match res {
+                        .Ok(out) => {
+                            if out.rolled_back {
+                                let rb_status = if out.rollback_succeeded { "rolled_back" } else { "failed" }
+                                let rb_note = match out.rollback_error {
+                                    .Some(err_s) => " (rollback error: $err_s)",
+                                    .None => " (rollback verified)",
+                                }
+                                (
+                                    FixActionResult {
+                                        id: rem.id.clone(),
+                                        chain_id: cand.chain_id.clone(),
+                                        tier: rem.tier.clone(),
+                                        title: rem.title.clone(),
+                                        status: rb_status,
+                                        argv: rem.argv.clone(),
+                                        rolled_back: true,
+                                        polkit_reason: rem.polkit_reason.clone(),
+                                        detail: "rolled back ${out.knob}: ${out.reason}$rb_note",
+                                    },
+                                    false,
+                                    true,
+                                    false,
+                                    !out.rollback_succeeded,
+                                )
+                            } else {
+                                (
+                                    FixActionResult {
+                                        id: rem.id.clone(),
+                                        chain_id: cand.chain_id.clone(),
+                                        tier: rem.tier.clone(),
+                                        title: rem.title.clone(),
+                                        status: "applied",
+                                        argv: rem.argv.clone(),
+                                        rolled_back: false,
+                                        polkit_reason: rem.polkit_reason.clone(),
+                                        detail: "applied ${out.knob}=${out.action.requested} (${out.reason})",
+                                    },
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                )
+                            }
+                        }
+                        .Err(err) => (
+                            FixActionResult {
+                                id: rem.id.clone(),
+                                chain_id: cand.chain_id.clone(),
+                                tier: rem.tier.clone(),
+                                title: rem.title.clone(),
+                                status: "failed",
+                                argv: rem.argv.clone(),
+                                rolled_back: false,
+                                polkit_reason: rem.polkit_reason.clone(),
+                                detail: err.describe(),
+                            },
+                            false,
+                            false,
+                            false,
+                            true,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates live causal chains under `req.root` and either produces a grouped dry-run remediation
+/// plan (default) or, when `req.apply_safe` is `true`, executes ONLY `autonomous_safe` Tier-1
+/// remediations via `prana.ctl` with CAS + `VerifyGuard` auto-rollback while strictly refusing
+/// every `human_gated` remediation (even if explicitly selected or paired with `req.yes`).
+pub fn run_fix(req: FixReq) -> FixReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let base = if req.root.trim().is_empty() {
+        "/"
+    } else {
+        strip_trailing_slashes(req.root)
+    }
+    let home_dir: Option<str> = match opt_nonempty_path(req.home_dir) {
+        .Some(h) => Option.Some(h),
+        .None => resolve_live_home(base),
+    }
+
+    let exp = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        prana.explain.explain_at_with_home_ro(base, home_dir)
+    }
+
+    // Deduplicate remediations by ID while preserving causal-chain order.
+    let all_candidates: Vec<CandidateRemediation> = []
+    let seen_ids: Vec<str> = []
+    for chain in exp.chains {
+        for rem in chain.remediations {
+            if !seen_ids.contains(rem.id) {
+                seen_ids.push(rem.id.clone())
+                all_candidates.push(CandidateRemediation {
+                    chain_id: chain.id.clone(),
+                    rem: rem.clone(),
+                })
+            }
+        }
+    }
+
+    let requested_ids: Vec<str> = []
+    for raw_id in req.ids {
+        let trimmed = raw_id.trim()
+        if !trimmed.is_empty() && !requested_ids.contains(trimmed) {
+            requested_ids.push(trimmed)
+        }
+    }
+
+    let unknown_ids: Vec<str> = []
+    let selected: Vec<CandidateRemediation> = []
+    if requested_ids.is_empty() {
+        selected = all_candidates
+    } else {
+        for req_id in requested_ids {
+            if !seen_ids.contains(req_id) {
+                unknown_ids.push(req_id.clone())
+            }
+        }
+        for cand in all_candidates {
+            if requested_ids.contains(cand.rem.id) {
+                selected.push(cand.clone())
+            }
+        }
+    }
+
+    let tier1_safe: Vec<FixActionResult> = []
+    let tier2_human_gated: Vec<FixActionResult> = []
+    let observe: Vec<FixActionResult> = []
+    let applied_count: u64 = 0u64
+    let rolled_back_count: u64 = 0u64
+    let refused_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+
+    let _confirm_non_interactive = req.yes
+    let guard_opt: Option<prana.ctl.VerifyGuard> = if req.apply_safe {
+        Option.Some(build_fix_verify_guard(base))
+    } else {
+        Option.None
+    }
+
+    for cand in selected {
+        let rem = cand.rem
+        if !req.apply_safe {
+            if rem.tier == "autonomous_safe" {
+                tier1_safe.push(FixActionResult {
+                    id: rem.id.clone(),
+                    chain_id: cand.chain_id.clone(),
+                    tier: rem.tier.clone(),
+                    title: rem.title.clone(),
+                    status: "planned",
+                    argv: rem.argv.clone(),
+                    rolled_back: false,
+                    polkit_reason: rem.polkit_reason.clone(),
+                    detail: "planned Tier-1 safe remediation (re-run with --apply-safe): ${join_argv(rem.argv)}",
+                })
+            } else if rem.tier == "human_gated" {
+                tier2_human_gated.push(FixActionResult {
+                    id: rem.id.clone(),
+                    chain_id: cand.chain_id.clone(),
+                    tier: rem.tier.clone(),
+                    title: rem.title.clone(),
+                    status: "planned",
+                    argv: rem.argv.clone(),
+                    rolled_back: false,
+                    polkit_reason: rem.polkit_reason.clone(),
+                    detail: format_human_gated_detail(rem, false),
+                })
+            } else {
+                observe.push(FixActionResult {
+                    id: rem.id.clone(),
+                    chain_id: cand.chain_id.clone(),
+                    tier: rem.tier.clone(),
+                    title: rem.title.clone(),
+                    status: "planned",
+                    argv: rem.argv.clone(),
+                    rolled_back: false,
+                    polkit_reason: rem.polkit_reason.clone(),
+                    detail: "read-only observation command: ${join_argv(rem.argv)}",
+                })
+            }
+            continue
+        }
+
+        if rem.tier == "human_gated" {
+            refused_count += 1u64
+            tier2_human_gated.push(FixActionResult {
+                id: rem.id.clone(),
+                chain_id: cand.chain_id.clone(),
+                tier: rem.tier.clone(),
+                title: rem.title.clone(),
+                status: "refused_human_gated",
+                argv: rem.argv.clone(),
+                rolled_back: false,
+                polkit_reason: rem.polkit_reason.clone(),
+                detail: format_human_gated_detail(rem, true),
+            })
+        } else if rem.tier == "observe" {
+            observe.push(FixActionResult {
+                id: rem.id.clone(),
+                chain_id: cand.chain_id.clone(),
+                tier: rem.tier.clone(),
+                title: rem.title.clone(),
+                status: "skipped_observe",
+                argv: rem.argv.clone(),
+                rolled_back: false,
+                polkit_reason: rem.polkit_reason.clone(),
+                detail: "skipped read-only observation step; run manually: ${join_argv(rem.argv)}",
+            })
+        } else if rem.tier == "autonomous_safe" {
+            let guard = guard_opt ?? prana.ctl.VerifyGuard {
+                max_battery_power_increase_uw: Option.Some(DEFAULT_MAX_POWER_INCREASE_UW),
+                forbid_dgpu_active: false,
+                forbid_ppd_drift: false,
+            }
+            let (res_item, was_applied, was_rolled_back, was_refused, was_failed) =
+                execute_safe_remediation(base, cand, req.verify_seconds, guard)
+            if was_applied {
+                applied_count += 1u64
+            }
+            if was_rolled_back {
+                rolled_back_count += 1u64
+            }
+            if was_refused {
+                refused_count += 1u64
+            }
+            if was_failed {
+                failed_count += 1u64
+            }
+            tier1_safe.push(res_item)
+        } else {
+            // Fail-closed on any unrecognized remediation tier.
+            refused_count += 1u64
+            observe.push(FixActionResult {
+                id: rem.id.clone(),
+                chain_id: cand.chain_id.clone(),
+                tier: rem.tier.clone(),
+                title: rem.title.clone(),
+                status: "not_supported",
+                argv: rem.argv.clone(),
+                rolled_back: false,
+                polkit_reason: rem.polkit_reason.clone(),
+                detail: "refused remediation with unrecognized tier '${rem.tier}'",
+            })
+        }
+    }
+
+    let explicit_refused_only = req.apply_safe
+        && !req.ids.is_empty()
+        && applied_count == 0u64
+        && refused_count > 0u64
+    FixReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: failed_count == 0u64 && rolled_back_count == 0u64 && unknown_ids.is_empty() && !explicit_refused_only,
+        root: base,
+        apply_safe: req.apply_safe,
+        chain_count: exp.chains.len(),
+        tier1_safe,
+        tier2_human_gated,
+        observe,
+        applied_count,
+        rolled_back_count,
+        refused_count,
+        failed_count,
+        unknown_ids,
+    }
+}
+
+/// Formats a `FixReport` grouped into `[Tier 1 safe]`, `[Tier 2 human-gated]`, and `[Observe]`,
+/// clearly displaying `polkit_reason` and copy-paste manual commands for Tier-2 items.
+pub fn format_fix_text(r: FixReport) -> str {
+    let b = std.text.Builder.new()
+    let mode = if r.apply_safe { "apply-safe" } else { "plan (dry-run)" }
+    b.push_str("prana fix ($mode) — root=${r.root}, chains=${r.chain_count}\n")
+    b.push_str("summary: applied=${r.applied_count}, rolled_back=${r.rolled_back_count}, refused=${r.refused_count}, failed=${r.failed_count}\n")
+    if !r.unknown_ids.is_empty() {
+        b.push_str("unknown_ids: ${std.text.join(r.unknown_ids, ", ")}\n")
+    }
+
+    b.push_str("\n[Tier 1 safe]\n")
+    if r.tier1_safe.is_empty() {
+        b.push_str("  (none)\n")
+    } else {
+        for a in r.tier1_safe {
+            let rb_tag = if a.rolled_back { " (rolled back)" } else { "" }
+            b.push_str("  - ${a.id} [${a.status}$rb_tag] (${a.chain_id}): ${a.title}\n")
+            b.push_str("    command: ${join_argv(a.argv)}\n")
+            b.push_str("    detail: ${a.detail}\n")
+        }
+    }
+
+    b.push_str("\n[Tier 2 human-gated]\n")
+    if r.tier2_human_gated.is_empty() {
+        b.push_str("  (none)\n")
+    } else {
+        for a in r.tier2_human_gated {
+            b.push_str("  - ${a.id} [${a.status}] (${a.chain_id}): ${a.title}\n")
+            if a.polkit_reason is .Some(reason) {
+                b.push_str("    polkit_reason: $reason\n")
+            }
+            b.push_str("    manual command: ${join_argv(a.argv)}\n")
+            b.push_str("    detail: ${a.detail}\n")
+        }
+    }
+
+    b.push_str("\n[Observe]\n")
+    if r.observe.is_empty() {
+        b.push_str("  (none)\n")
+    } else {
+        for a in r.observe {
+            b.push_str("  - ${a.id} [${a.status}] (${a.chain_id}): ${a.title}\n")
+            b.push_str("    command: ${join_argv(a.argv)}\n")
+        }
+    }
+
+    if !r.apply_safe && !r.tier1_safe.is_empty() {
+        b.push_str("\nHint: re-run with 'prana fix --apply-safe' to apply Tier-1 safe remediations (Tier-2 human-gated steps are always refused).\n")
+    }
+    b.finish()
+}

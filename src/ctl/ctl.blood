@@ -208,6 +208,10 @@ pub struct StatusReport {
     epp_choices: Vec<str>,
     kbd_brightness: Option<u64>,
     kbd_max_brightness: Option<u64>,
+    backlight_name: Option<str> = Option.None,
+    backlight_brightness: Option<u64> = Option.None,
+    backlight_max_brightness: Option<u64> = Option.None,
+    backlight_pct: Option<u64> = Option.None,
     knobs: Vec<KnobStatus>,
 }
 
@@ -397,6 +401,121 @@ fn discover_kbd_backlight_dir_ro(root: str) -> str needs { prana.sysfs.Read } {
         }
     }
     fallback ?? "sys/class/leds/platform::kbd_backlight"
+}
+
+/// Computes rounded backlight percentage (`0..=100`) from raw `brightness` and `max_brightness`
+/// using exact 128-bit arithmetic (never overflows even at `u64::MAX`).
+pub fn backlight_raw_to_pct(cur: u64, max_b: u64) -> u64 {
+    if max_b == 0u64 {
+        return 0u64
+    }
+    if cur >= max_b {
+        return 100u64
+    }
+    let pct = try {
+        let (q, rem) = std.u64.div_rem_wide(std.u64.mul_wide(cur, 100u64), max_b)?
+        let half = (max_b / 2u64) + (max_b & 1u64)
+        if rem >= half { q + 1u64 } else { q }
+    } catch {
+        std.DivByZero {} | std.Overflow {} => 100u64,
+    }
+    if pct > 100u64 { 100u64 } else { pct }
+}
+
+/// Computes rounded raw backlight value for `pct` (`0..=100`, clamped above `100`) against `max_b`
+/// using exact overflow-safe integer rounding `(pct * max_b + 50) / 100`.
+pub fn backlight_pct_to_raw(pct: u64, max_b: u64) -> u64 {
+    if max_b == 0u64 || pct == 0u64 {
+        return 0u64
+    }
+    if pct >= 100u64 {
+        return max_b
+    }
+    let q = max_b / 100u64
+    let r = max_b % 100u64
+    let raw = pct * q + (pct * r + 50u64) / 100u64
+    if raw > max_b { max_b } else { raw }
+}
+
+fn backlight_type_rank(bl_type: Option<str>) -> u64 {
+    match bl_type {
+        .Some("raw") => 0u64,
+        .Some("platform") => 1u64,
+        .Some("firmware") => 2u64,
+        _ => 3u64,
+    }
+}
+
+fn is_valid_backlight(dev: prana.hw.discovery.BacklightDevice) -> bool {
+    match (dev.brightness, dev.max_brightness) {
+        (.Some(_), .Some(mb)) => mb > 0u64,
+        _ => false,
+    }
+}
+
+/// Selects the primary display backlight from discovered sysfs backlight devices,
+/// preferring `raw` > `platform` > `firmware` > other among valid devices with readable
+/// `brightness` and `max_brightness > 0`.
+pub fn select_primary_backlight(
+    devices: Vec<prana.hw.discovery.BacklightDevice>,
+) -> Option<prana.hw.discovery.BacklightDevice> {
+    let best: Option<prana.hw.discovery.BacklightDevice> = Option.None
+    let best_rank: u64 = 99u64
+    for d in devices {
+        if !is_valid_backlight(d) {
+            continue
+        }
+        let rank = backlight_type_rank(d.backlight_type)
+        if best.is_none() || rank < best_rank {
+            best = Option.Some(d.clone())
+            best_rank = rank
+        }
+    }
+    best
+}
+
+fn select_any_backlight(
+    devices: Vec<prana.hw.discovery.BacklightDevice>,
+) -> Option<prana.hw.discovery.BacklightDevice> {
+    let best: Option<prana.hw.discovery.BacklightDevice> = Option.None
+    let best_rank: u64 = 99u64
+    for d in devices {
+        let rank = backlight_type_rank(d.backlight_type)
+        if best.is_none() || rank < best_rank {
+            best = Option.Some(d.clone())
+            best_rank = rank
+        }
+    }
+    best
+}
+
+fn discover_backlights_ro(root: str) -> Vec<prana.hw.discovery.BacklightDevice> needs { prana.sysfs.Read } {
+    let bl_dir = prana.util.join_root(root, "sys/class/backlight")
+    let names = prana.sysfs.list_sorted_names_ro(bl_dir)
+    let out: Vec<prana.hw.discovery.BacklightDevice> = []
+    for name in names {
+        let dir = std.path.join_in(std.path.PathFlavor.Posix, bl_dir, name)
+        out.push(prana.hw.discovery.BacklightDevice {
+            name: name.clone(),
+            backlight_type: prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "type")),
+            brightness: prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "brightness")),
+            max_brightness: prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "max_brightness")),
+            actual_brightness: prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "actual_brightness")),
+            bl_power: prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "bl_power")),
+        })
+    }
+    out
+}
+
+fn discover_primary_backlight_name_ro(root: str) -> Option<str> needs { prana.sysfs.Read } {
+    let devs = discover_backlights_ro(root)
+    match select_primary_backlight(devs) {
+        .Some(d) => Option.Some(d.name),
+        .None => match select_any_backlight(devs) {
+            .Some(d) => Option.Some(d.name),
+            .None => Option.None,
+        },
+    }
 }
 
 struct BatteryCandidate {
@@ -741,6 +860,46 @@ pub fn probe_status_at_cap(root: str) -> StatusReport needs { prana.sysfs.Read, 
         needs_root: kbd_read_root || kbd_access.needs_root,
     })
 
+    let bl_devs = discover_backlights_ro(root)
+    let primary_bl = match select_primary_backlight(bl_devs) {
+        .Some(d) => Option.Some(d),
+        .None => select_any_backlight(bl_devs),
+    }
+    let backlight_name: Option<str> = Option.None
+    let backlight_brightness: Option<u64> = Option.None
+    let backlight_max_brightness: Option<u64> = Option.None
+    let backlight_pct: Option<u64> = Option.None
+    if primary_bl is .Some(bl) {
+        backlight_name = Option.Some(bl.name.clone())
+        let bl_path = prana.util.join_root(root, "sys/class/backlight/${bl.name}/brightness")
+        let (bl_raw, bl_status_raw, bl_read_root) = read_opt_trimmed(bl_path)
+        backlight_brightness = parse_opt_u64(bl_raw)
+        backlight_max_brightness = bl.max_brightness
+        if backlight_brightness is .Some(cur_b) {
+            if backlight_max_brightness is .Some(max_b) && max_b > 0u64 {
+                backlight_pct = Option.Some(backlight_raw_to_pct(cur_b, max_b))
+            }
+        }
+        let bl_status = if bl_status_raw == "ok" && backlight_brightness.is_none() {
+            "malformed"
+        } else {
+            bl_status_raw.clone()
+        }
+        let bl_access = if bl_status_raw == "missing" {
+            WriteAccess { writable: false, needs_root: false }
+        } else {
+            check_write_access(bl_path)
+        }
+        knobs.push(KnobStatus {
+            name: "backlight_brightness",
+            path: bl_path,
+            value: bl_raw,
+            status: bl_status,
+            writable: bl_access.writable,
+            needs_root: bl_read_root || bl_access.needs_root,
+        })
+    }
+
     let cpu_dir = prana.util.join_root(root, cpu_dir_rel())
     let epp_values: Vec<CpuEppValue> = []
     let cpu_count: u64 = 0
@@ -869,6 +1028,10 @@ pub fn probe_status_at_cap(root: str) -> StatusReport needs { prana.sysfs.Read, 
         epp_choices,
         kbd_brightness,
         kbd_max_brightness,
+        backlight_name,
+        backlight_brightness,
+        backlight_max_brightness,
+        backlight_pct,
         knobs,
     }
 }

@@ -172,6 +172,56 @@ fn emit_snapshot_error(cmd: str, err: prana.snapshot.Error, json: bool) -> u8 ne
     prana.envelope.emit_error(env, rc, json)
 }
 
+fn emit_display_error(cmd: str, err: prana.display.Error, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (env, rc) = prana.display.map_display_error(cmd, err)
+    prana.envelope.emit_error(env, rc, json)
+}
+
+fn emit_setup_error(cmd: str, err: prana.setup.Error, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (code, rc): (str, u8) = match err {
+        .InvalidComponent { .. } => ("INVALID_VALUE", prana.envelope.EXIT_INVALID),
+        .MissingEnv { .. } => ("MISSING_ENV", prana.envelope.EXIT_FAIL),
+        .Io { .. } => ("IO_ERROR", prana.envelope.EXIT_FAIL),
+    }
+    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+        command: cmd.clone(),
+        code,
+        message: err.describe(),
+        detail: err.describe(),
+    })
+    prana.envelope.emit_error(env, rc, json)
+}
+
+fn emit_profile_error(cmd: str, err: prana.profile.Error, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (code, rc): (str, u8) = match err {
+        .InvalidConfig { .. } | .InvalidInput { .. } => ("INVALID_VALUE", prana.envelope.EXIT_INVALID),
+        .SceneNotFound { .. } => ("NOT_FOUND", prana.envelope.EXIT_INVALID),
+        .Io { .. } => ("IO_ERROR", prana.envelope.EXIT_FAIL),
+    }
+    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+        command: cmd.clone(),
+        code,
+        message: err.describe(),
+        detail: err.describe(),
+    })
+    prana.envelope.emit_error(env, rc, json)
+}
+
+fn split_csv_arg(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    for part in std.text.split(trimmed, ",") {
+        let item = part.trim()
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}
+
 priv fn emit_ctl_action(report: prana.ctl.ActionReport, json: bool, color_enabled: bool) -> u8 needs { std.sys.Stdio } {
     if json {
         write_stdout(encode_pretty<prana.ctl.ActionReport>(report))
@@ -323,6 +373,7 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand, color_enabled: bool) -> u8 needs 
         .ChargeStartThreshold { value, common } => run_tier1_knob(prana.ctl.Knob.ChargeControlStartThreshold, "$value", common, color_enabled),
         .ChargeEndThreshold { value, common } => run_tier1_knob(prana.ctl.Knob.ChargeControlEndThreshold, "$value", common, color_enabled),
         .Kbd { level, common } => run_tier1_knob(prana.ctl.Knob.KbdBacklight, "$level", common, color_enabled),
+        .Brightness { value, common } => run_tier1_knob(prana.ctl.Knob.BacklightBrightness, value, common, color_enabled),
         .Preset { preset, common } => {
             if validate_verify_seconds("preset", common.verify_seconds, common.json) is .Some(rc) {
                 return rc
@@ -464,7 +515,7 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand, color_enabled: bool) -> u8 needs 
 }
 
 fn dispatch_audio(audio_cmd: prana.cli.AudioCommand, color_enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
-    provide { prana.audio.SystemdAudioHost } {
+    provide { prana.audio.SystemdAudioHost, prana.audio.LivePipewireRuntimeHost } {
         match audio_cmd {
             .Status { assets_dir, config_dir, json, sysroot } => {
                 let assets = match resolve_audio_assets_dir(assets_dir) {
@@ -500,6 +551,42 @@ fn dispatch_audio(audio_cmd: prana.cli.AudioCommand, color_enabled: bool) -> u8 
                     write_stdout(encode_pretty<prana.audio.StatusReport>(report))
                 } else {
                     write_human_stdout(prana.audio.format.format_status_text(report), color_enabled)
+                }
+            }
+            .List { assets_dir, config_dir, json, sysroot } => {
+                let assets = match resolve_audio_assets_dir(assets_dir) {
+                    .Some(d) => d,
+                    .None => {
+                        let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana audio list",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_DATA_HOME nor HOME is set; pass --assets-dir DIR",
+                            detail: "XDG_DATA_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                    }
+                }
+                let cfg = match resolve_config_dir(config_dir) {
+                    .Some(d) => d,
+                    .None => {
+                        let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana audio list",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_CONFIG_HOME nor HOME is set; pass --config-dir DIR",
+                            detail: "XDG_CONFIG_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                    }
+                }
+                let report = prana.audio.list_presets(prana.audio.StatusReq {
+                    assets_dir: assets,
+                    config_dir: cfg,
+                    sysroot: sysroot.clone(),
+                })
+                if json {
+                    write_stdout(encode_pretty<prana.audio.ListReport>(report))
+                } else {
+                    write_human_stdout(prana.audio.format.format_list_text(report), color_enabled)
                 }
             }
             .Set { mode, assets_dir, config_dir, dry_run, no_restart, json } => {
@@ -545,6 +632,206 @@ fn dispatch_audio(audio_cmd: prana.cli.AudioCommand, color_enabled: bool) -> u8 
                 }
             }
             .Unit => write_stdout(prana.audio.filter_unit_text()),
+            .Sinks { json } => {
+                let report = try {
+                    prana.audio.probe_sinks()?
+                } catch {
+                    e => return emit_audio_error("sinks", e, json),
+                }
+                if json {
+                    write_stdout(encode_pretty<prana.audio.SinksReport>(report))
+                } else {
+                    write_human_stdout(prana.audio.format.format_sinks_text(report), color_enabled)
+                }
+            }
+            .Health { json } => {
+                let report = try {
+                    prana.audio.probe_health()?
+                } catch {
+                    e => return emit_audio_error("health", e, json),
+                }
+                let io_rc = if json {
+                    write_stdout(encode_pretty<prana.audio.HealthReport>(report))
+                } else {
+                    write_human_stdout(prana.audio.format.format_health_text(report), color_enabled)
+                }
+                if io_rc != 0u8 {
+                    io_rc
+                } else if !report.healthy {
+                    prana.envelope.EXIT_FAIL
+                } else {
+                    prana.envelope.EXIT_OK
+                }
+            }
+            .Bt(bt_cmd) => match bt_cmd {
+                .Status { json } => {
+                    let report = try {
+                        prana.audio.probe_bt()?
+                    } catch {
+                        e => return emit_audio_error("bt", e, json),
+                    }
+                    if json {
+                        write_stdout(encode_pretty<prana.audio.BtReport>(report))
+                    } else {
+                        write_human_stdout(prana.audio.format.format_bt_text(report), color_enabled)
+                    }
+                }
+                .Codec { codec, device, dry_run, json } => {
+                    let report = try {
+                        prana.audio.set_bt_codec(prana.audio.BtCodecReq {
+                            codec: codec.clone(),
+                            device_id: device,
+                            dry_run,
+                        })?
+                    } catch {
+                        e => return emit_audio_error("bt codec", e, json),
+                    }
+                    let io_rc = if json {
+                        write_stdout(encode_pretty<prana.audio.BtCodecReport>(report))
+                    } else {
+                        write_human_stdout(prana.audio.format.format_bt_codec_text(report), color_enabled)
+                    }
+                    if io_rc != 0u8 {
+                        io_rc
+                    } else if !dry_run && !report.verified {
+                        prana.envelope.EXIT_FAIL
+                    } else {
+                        prana.envelope.EXIT_OK
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn dispatch_display(
+    disp_cmd: prana.cli.DisplayCommand,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    provide { prana.display.LiveDisplayHost } {
+        match disp_cmd {
+            .Status { json, sysroot } => {
+                let report = prana.display.probe_status(sysroot)
+                if json {
+                    write_stdout(encode_pretty<prana.display.StatusReport>(report))
+                } else {
+                    write_human_stdout(prana.display.format_status_text(report), color_enabled)
+                }
+            }
+            .AcSwitch { mode, output, ac_hz, battery_hz, vrr_ac, vrr_battery, dry_run, json, sysroot } => {
+                let report = try {
+                    prana.display.ac_switch(prana.display.AcSwitchReq {
+                        root: sysroot.clone(),
+                        mode: mode.clone(),
+                        output: output.clone(),
+                        ac_hz: ac_hz.clone(),
+                        battery_hz,
+                        vrr_ac,
+                        vrr_battery,
+                        dry_run,
+                        monitor_settings_path: Option.None,
+                    })?
+                } catch {
+                    e => return emit_display_error("prana display ac-switch", e, json),
+                }
+                if json {
+                    write_stdout(encode_pretty<prana.display.AcSwitchReport>(report))
+                } else {
+                    write_human_stdout(prana.display.format_ac_switch_text(report), color_enabled)
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_hook(
+    hook_cmd: prana.cli.HookCommand,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    provide { prana.display.LiveDisplayHost, prana.snapshot.PathNotifyHost } {
+        match hook_cmd {
+            .BatteryLow { pct, output, bundle_root, dry_run, json, sysroot } => {
+                let report = try {
+                    prana.display.run_battery_low_hook(prana.display.BatteryLowReq {
+                        root: sysroot.clone(),
+                        pct: pct.clone(),
+                        output: output.clone(),
+                        dry_run,
+                        bundle_root: opt_non_empty(bundle_root),
+                        monitor_settings_path: Option.None,
+                    })?
+                } catch {
+                    e => return emit_display_error("prana hook battery-low", e, json),
+                }
+                if json {
+                    write_stdout(encode_pretty<prana.display.BatteryLowReport>(report))
+                } else {
+                    write_human_stdout(prana.display.format_battery_low_text(report), color_enabled)
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_profile(
+    prof_cmd: prana.cli.ProfileCommand,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net } {
+    match prof_cmd {
+        .List { config, json } => {
+            let report = try {
+                prana.profile.list_scenes(opt_non_empty(config))?
+            } catch {
+                e => return emit_profile_error("prana profile list", e, json),
+            }
+            if json {
+                write_stdout(encode_pretty<prana.profile.ListReport>(report))
+            } else {
+                write_human_stdout(prana.profile.format_list_text(report), color_enabled)
+            }
+        }
+        .Show { name, config, json } => {
+            let report = try {
+                prana.profile.show_scene(name, opt_non_empty(config))?
+            } catch {
+                e => return emit_profile_error("prana profile show", e, json),
+            }
+            if json {
+                write_stdout(encode_pretty<prana.profile.ShowReport>(report))
+            } else {
+                write_human_stdout(prana.profile.format_show_text(report), color_enabled)
+            }
+        }
+        .Apply { name, config, dry_run, ttl_ms, verify_seconds, socket, json, sysroot } => {
+            let report = provide { prana.audio.SystemdAudioHost, prana.display.LiveDisplayHost } {
+                provide { prana.profile.LiveSceneHost } {
+                    try {
+                        prana.profile.apply_scene(prana.profile.ApplyReq {
+                            root: sysroot.clone(),
+                            name: name.clone(),
+                            config_path: opt_non_empty(config),
+                            dry_run,
+                            ttl_ms,
+                            verify_seconds,
+                            socket_path: socket.clone(),
+                        })?
+                    } catch {
+                        e => return emit_profile_error("prana profile apply", e, json),
+                    }
+                }
+            }
+            let io_rc = if json {
+                write_stdout(encode_pretty<prana.profile.ApplyReport>(report))
+            } else {
+                write_human_stdout(prana.profile.format_apply_text(report), color_enabled)
+            }
+            if io_rc != 0u8 {
+                io_rc
+            } else if !report.succeeded {
+                prana.envelope.EXIT_FAIL
+            } else {
+                prana.envelope.EXIT_OK
+            }
         }
     }
 }
@@ -2320,7 +2607,19 @@ priv fn emit_passport_report(
     }
 }
 
-fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net, std.tasks.Tasks } {
+priv fn dispatch(
+    cmd: prana.cli.Command,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net, std.sys.Tty, std.tasks.Tasks } {
+    let color_mode = if color_enabled { prana.term.ColorMode.Always } else { prana.term.ColorMode.Never }
+    dispatch_with_color(cmd, color_mode, color_enabled)
+}
+
+fn dispatch_with_color(
+    cmd: prana.cli.Command,
+    color_mode: prana.term.ColorMode,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net, std.sys.Tty, std.tasks.Tasks } {
     match cmd {
         .Status { json, sysroot, assets_dir, config_dir } => {
             let home_dir = resolve_live_home(sysroot)
@@ -2366,8 +2665,39 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
                 prana.envelope.EXIT_OK
             }
         }
-        .Doctor { json, only_issues, sysroot } => {
+        .Doctor { json, only_issues, fix, sysroot } => {
             let home_dir = resolve_live_home(sysroot)
+            if fix {
+                let report = provide { prana.sysfs.Read.FromFs } {
+                    prana.doctor.probe_at_with_home_parallel_ro(sysroot, home_dir)
+                }
+                let fix_report = prana.setup.run_fix(prana.setup.FixReq {
+                    root: sysroot.clone(),
+                    apply_safe: false,
+                    ids: [],
+                    yes: false,
+                    home_dir,
+                    verify_seconds: Option.None,
+                })
+                let io_rc = if json {
+                    write_stdout(encode_pretty<prana.setup.FixReport>(fix_report))
+                } else {
+                    let doc_txt = if only_issues {
+                        prana.doctor.format_doctor_issues_text(prana.doctor.to_issues_report(report))
+                    } else {
+                        prana.doctor.format_doctor_text(report)
+                    }
+                    let fix_txt = prana.setup.format_fix_text(fix_report)
+                    write_human_stdout("${doc_txt}\n${fix_txt}", color_enabled)
+                }
+                return if io_rc != 0u8 {
+                    io_rc
+                } else if report.summary.fail > 0u64 {
+                    prana.envelope.EXIT_FAIL
+                } else {
+                    prana.envelope.EXIT_OK
+                }
+            }
             let report = provide { prana.sysfs.Read.FromFs } {
                 prana.doctor.probe_at_with_home_parallel_ro(sysroot, home_dir)
             }
@@ -2572,6 +2902,56 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
         .Fw(fw_cmd) => dispatch_fw(fw_cmd, color_enabled),
         .Ctl(ctl_cmd) => dispatch_ctl(ctl_cmd, color_enabled),
         .Audio(audio_cmd) => dispatch_audio(audio_cmd, color_enabled),
+        .Display(disp_cmd) => dispatch_display(disp_cmd, color_enabled),
+        .Hook(hook_cmd) => dispatch_hook(hook_cmd, color_enabled),
+        .Setup { apply, components, shell, json, sysroot } => {
+            let report = try {
+                prana.setup.run_setup(prana.setup.Req {
+                    root: sysroot.clone(),
+                    apply,
+                    components: split_csv_arg(components),
+                    home_dir: Option.None,
+                    config_dir: Option.None,
+                    data_dir: Option.None,
+                    state_dir: Option.None,
+                    shell: opt_non_empty(shell),
+                    skill_source_dir: Option.None,
+                })?
+            } catch {
+                e => return emit_setup_error("prana setup", e, json),
+            }
+            if json {
+                write_stdout(encode_pretty<prana.setup.Report>(report))
+            } else {
+                write_human_stdout(prana.setup.format_setup_text(report), color_enabled)
+            }
+        }
+        .Fix { apply_safe, id, yes, json, sysroot } => {
+            let home_dir = resolve_live_home(sysroot)
+            let report = prana.setup.run_fix(prana.setup.FixReq {
+                root: sysroot.clone(),
+                apply_safe,
+                ids: split_csv_arg(id),
+                yes,
+                home_dir,
+                verify_seconds: Option.None,
+            })
+            let io_rc = if json {
+                write_stdout(encode_pretty<prana.setup.FixReport>(report))
+            } else {
+                write_human_stdout(prana.setup.format_fix_text(report), color_enabled)
+            }
+            if io_rc != 0u8 {
+                io_rc
+            } else if !report.unknown_ids.is_empty() {
+                prana.envelope.EXIT_INVALID
+            } else if !report.ok || report.failed_count > 0u64 {
+                prana.envelope.EXIT_FAIL
+            } else {
+                prana.envelope.EXIT_OK
+            }
+        }
+        .Profile(prof_cmd) => dispatch_profile(prof_cmd, color_enabled),
         .Gpu(gpu_cmd) => dispatch_gpu(gpu_cmd, color_enabled),
         .Mcp { allow_write, socket, sysroot, assets_dir, config_dir } => {
             prana.mcp.run_mcp(prana.mcp.Config {
@@ -2667,14 +3047,20 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
             }
             emit_passport_report(report, markdown, json, color_enabled)
         }
-        .Watch { interval_ms, count, json, no_clear, ring, sysroot } => {
-            prana.watch.run_watch(prana.watch.Req {
+        .Watch { interval_ms, count, json, no_clear, plain, daemon, socket, ring, assets_dir, config_dir, sysroot } => {
+            prana.watch.run_watch_tty(prana.watch.Req {
                 root: sysroot.clone(),
                 interval_ms,
                 count,
                 json,
                 no_clear,
                 ring_size: ring,
+                plain,
+                daemon,
+                socket_path: socket.clone(),
+                color_mode,
+                assets_dir: assets_dir.clone(),
+                config_dir: config_dir.clone(),
             })
         }
         .Completions { shell } => {
@@ -2697,7 +3083,7 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
 fn dispatch_cli(
     cli_args: prana.cli.Cli,
     want_json: bool,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Poll, std.sys.Net, std.sys.Tty, std.tasks.Tasks } {
     let color_mode = match prana.term.parse_color_mode(cli_args.color) {
         .Some(m) => m,
         .None => {
@@ -2711,7 +3097,7 @@ fn dispatch_cli(
         }
     }
     let color_enabled = !want_json && prana.term.should_color(color_mode, 1i32)
-    dispatch(cli_args.command, color_enabled)
+    dispatch_with_color(cli_args.command, color_mode, color_enabled)
 }
 
 fn resolve_program_name() -> str needs { std.sys.Process } {

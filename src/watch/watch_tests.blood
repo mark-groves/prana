@@ -1030,3 +1030,1182 @@ test "sample_once_ro ignores missing USB-PD online, skips secondary Not charging
         assert s_ucsi2.usb_pd_negotiated_max_uw == Option.None
     }
 }
+
+// -----------------------------------------------------------------------------
+// Interactive Cockpit Tests (sparklines, Omarchy palette, layout, hotkeys, TTY)
+// -----------------------------------------------------------------------------
+
+fn populate_cockpit_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    populate_watch_sysfs(root)?
+    write_text_mem(
+        "$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences",
+        "default performance balance_performance balance_power power\n",
+    )?
+}
+
+@derive(Copy)
+struct MockTtyState {
+    cols: u16,
+    rows: u16,
+    fail_raw_mode: bool,
+    raw_calls: u64,
+    restore_calls: u64,
+    winsize_calls: u64,
+    restored_matched: bool,
+    saved_magic: u64,
+}
+
+fn mock_tty_state(cols: u16, rows: u16) -> MockTtyState {
+    MockTtyState {
+        cols,
+        rows,
+        fail_raw_mode: false,
+        raw_calls: 0u64,
+        restore_calls: 0u64,
+        winsize_calls: 0u64,
+        restored_matched: false,
+        saved_magic: 0x5052_414e_4154_5459u64,
+    }
+}
+
+layer MockTty(
+    state: std.sync.Shared<std.sync.Mutex<MockTtyState>>,
+): std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<MockTtyState, std.sys.Winsize>(state, |mut st: MockTtyState| {
+            st.winsize_calls = st.winsize_calls + 1u64
+            std.sys.Winsize {
+                rows: st.rows,
+                cols: st.cols,
+                x_pixels: 0u16,
+                y_pixels: 0u16,
+            }
+        })
+    }
+
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        let (should_fail, magic) = std.sync.Shared.with_mutex<MockTtyState, (bool, u64)>(
+            state,
+            |mut st: MockTtyState| {
+                st.raw_calls = st.raw_calls + 1u64
+                (st.fail_raw_mode, st.saved_magic)
+            },
+        )
+        if should_fail {
+            fail std.sys.io_of(std.os.ENOTTY, "<stdin>")
+        }
+        std.sys.TtyMode {
+            words: [magic, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        }
+    }
+
+    fn restore(_fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<MockTtyState, ()>(state, |mut st: MockTtyState| {
+            st.restore_calls = st.restore_calls + 1u64
+            if mode.words[0u64] == st.saved_magic {
+                st.restored_matched = true
+            }
+        })
+    }
+}
+
+struct MockAudioState {
+    restart_audio_calls: u64,
+    restart_units: Vec<str>,
+}
+
+layer MockAudioHost(
+    state: std.sync.Shared<std.sync.Mutex<MockAudioState>>,
+): prana.audio.Host {
+    fn restart_audio() -> () fails { prana.audio.Error } {
+        std.sync.Shared.with_mutex<MockAudioState, ()>(state, |mut st: MockAudioState| {
+            st.restart_audio_calls = st.restart_audio_calls + 1u64
+        })
+    }
+
+    fn restart_unit(unit: str) -> () fails { prana.audio.Error } {
+        std.sync.Shared.with_mutex<MockAudioState, ()>(state, |mut st: MockAudioState| {
+            st.restart_units.push(unit.clone())
+        })
+    }
+}
+
+layer SysfsWriteMemFs(): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+layer ReadOnlyConservationFs(): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.contains("conservation_mode") && (how is .WriteOnly) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+@derive(Copy)
+struct DrivenPollState {
+    ticks_left: u64,
+    resize_on_tick: u64,
+    resize_cols: u16,
+    resize_rows: u16,
+    waits: u64,
+}
+
+layer DrivenCockpitPoll(
+    poll_state: std.sync.Shared<std.sync.Mutex<DrivenPollState>>,
+    tty_state: std.sync.Shared<std.sync.Mutex<MockTtyState>>,
+): std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl, std.sys.Stdio.CaptureControl } {
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: std.Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let _ = std.sys.Poll.wait(mut p, mut out, Option.Some(0u64))?
+        if std.sys.Stdio.Capture.stdin_left() > 0u64 {
+            out.push(std.sys.PollEvent {
+                token: std.sys.Token { raw: 1u64 },
+                readable: true,
+                writable: false,
+                hangup: false,
+                error: false,
+            })
+            return out.len()
+        }
+        let (advance_tick, do_resize, rcols, rrows) = std.sync.Shared.with_mutex<DrivenPollState, (bool, bool, u16, u16)>(
+            poll_state,
+            |mut st: DrivenPollState| {
+                st.waits = st.waits + 1u64
+                if st.ticks_left > 0u64 {
+                    st.ticks_left = st.ticks_left - 1u64
+                    let resz = st.resize_on_tick > 0u64 && st.waits == st.resize_on_tick
+                    (true, resz, st.resize_cols, st.resize_rows)
+                } else {
+                    (false, false, 0u16, 0u16)
+                }
+            },
+        )
+        if do_resize {
+            std.sync.Shared.with_mutex<MockTtyState, ()>(tty_state, |mut ts: MockTtyState| {
+                ts.cols = rcols
+                ts.rows = rrows
+            })
+        }
+        if advance_tick {
+            let step = match timeout_ns {
+                .Some(ns) if ns > 0u64 => ns,
+                _ => 1000000000u64,
+            }
+            std.sys.Clock.Test.advance(std.time.nanos(step))
+            return out.len()
+        }
+        // Exhausted scripted ticks with empty stdin -> deliver stdin EOF for clean termination.
+        out.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: 1u64 },
+            readable: true,
+            writable: false,
+            hangup: true,
+            error: false,
+        })
+        out.len()
+    }
+    ..
+}
+
+struct CannedDaemonState {
+    replies: Vec<str>,
+    server_fds: Vec<std.os.Fd>,
+}
+
+layer CannedDaemonUnix(
+    state: std.sync.Shared<std.sync.Mutex<CannedDaemonState>>,
+): std.sys.Unix needs { std.sys.Unix, std.sys.Net } {
+    fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } {
+        let (client, server) = std.sys.Unix.pair()?
+        let reply = std.sync.Shared.with_mutex<CannedDaemonState, str>(state, |mut st: CannedDaemonState| {
+            if st.replies.is_empty() {
+                "{\"ok\":false,\"cmd\":\"\",\"error\":\"empty\"}\n"
+            } else {
+                let first = st.replies[0u64].clone()
+                let rest: Vec<str> = []
+                let i: u64 = 1u64
+                while i < st.replies.len() {
+                    rest.push(st.replies[i].clone())
+                    i = i + 1u64
+                }
+                st.replies = rest
+                first
+            }
+        })
+        let bytes = std.text.into_bytes(move reply)
+        let _ = try { std.sys.Net.send_from(server, bytes, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+        // Keep `server` open until the test finishes so `client` can write its request without EPIPE.
+        std.sync.Shared.with_mutex<CannedDaemonState, ()>(state, |mut st: CannedDaemonState| {
+            st.server_fds.push(move server)
+        })
+        client
+    }
+    ..
+}
+
+test "render_sparkline handles empty, single, flat, ascending, descending, truncation, and huge u64 values" {
+    assert render_sparkline([], 10u64) == ""
+    assert render_sparkline([1u64, 2u64, 3u64], 0u64) == ""
+    assert render_sparkline([0u64], 5u64) == "▁"
+    assert render_sparkline([42u64], 5u64) == "▄"
+    assert render_sparkline([0u64, 0u64, 0u64, 0u64], 8u64) == "▁▁▁▁"
+    assert render_sparkline([50u64, 50u64, 50u64, 50u64], 8u64) == "▄▄▄▄"
+    assert render_sparkline([0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64], 8u64) == "▁▂▃▄▅▆▇█"
+    assert render_sparkline([7u64, 6u64, 5u64, 4u64, 3u64, 2u64, 1u64, 0u64], 8u64) == "█▇▆▅▄▃▂▁"
+    // Truncates to the last `width` values: tail [4, 5, 6, 7] scales across 0..=7 -> ▁▃▅█.
+    assert render_sparkline([100u64, 0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64], 4u64) == "▁▃▅█"
+    // Extreme u64 values must scale without overflowing.
+    let huge = render_sparkline([0u64, std.u64.MAX / 2u64, std.u64.MAX], 3u64)
+    assert huge == "▁▄█"
+
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        populate_watch_sysfs("/sd")?
+        let st = State.with_ring(4u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = sample_once("/sd", 1u64, mut st)
+        assert sample_dgpu_duty_pct(s1) == Option.Some(100u64)
+        let s_delta = Sample {
+            dgpu_delta_active_ms: Option.Some(1500u64),
+            dgpu_delta_suspended_ms: Option.Some(500u64),
+            ..s1.clone()
+        }
+        assert sample_dgpu_duty_pct(s_delta) == Option.Some(75u64)
+        let s_none = Sample {
+            dgpu_status: Option.None,
+            dgpu_delta_active_ms: Option.None,
+            dgpu_delta_suspended_ms: Option.None,
+            ..s1.clone()
+        }
+        assert sample_dgpu_duty_pct(s_none) == Option.None
+    }
+}
+
+test "Omarchy colors.toml parsing supports truecolor, fallback keys, invalid hex rejection, and NO_COLOR/TERM=dumb/Never" {
+    assert parse_hex_rgb("#89b4fa") == Option.Some(Rgb { r: 137u8, g: 180u8, b: 250u8 })
+    assert parse_hex_rgb("#F38BA8") == Option.Some(Rgb { r: 243u8, g: 139u8, b: 168u8 })
+    assert parse_hex_rgb("#000000") == Option.Some(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    assert parse_hex_rgb("#fff") == Option.None
+    assert parse_hex_rgb("89b4fa") == Option.None
+    assert parse_hex_rgb("#1234567") == Option.None
+    assert parse_hex_rgb("#zzzzzz") == Option.None
+
+    // Fallback keys color1/color2/color3/color8 + inline comments + single/double quotes.
+    let toml_fb = "# Omarchy theme\naccent = \"#89b4fa\" # blue\ncolor1 = \"#f38ba8\"\ncolor2 = '#a6e3a1'\ncolor3 = \"#f9e2af\"\ncolor8 = \"#6c7086\"\n"
+    let pal_fb = parse_omarchy_colors_toml(toml_fb, true)
+    assert pal_fb.enabled
+    assert pal_fb.truecolor
+    assert pal_fb.accent == "\x1b[38;2;137;180;250m"
+    assert pal_fb.red == "\x1b[38;2;243;139;168m"
+    assert pal_fb.green == "\x1b[38;2;166;227;161m"
+    assert pal_fb.yellow == "\x1b[38;2;249;226;175m"
+    assert pal_fb.muted == "\x1b[38;2;108;112;134m"
+
+    // Explicit `green` overrides `color2` regardless of ordering; invalid hex falls back to ANSI-16.
+    let toml_override = "color2 = \"#112233\"\ngreen = \"#445566\"\naccent = \"#nothex\"\n"
+    let pal_ov = parse_omarchy_colors_toml(toml_override, true)
+    assert pal_ov.truecolor
+    assert pal_ov.green == "\x1b[38;2;68;85;102m"
+    assert pal_ov.accent == "\x1b[36m"
+
+    // Completely malformed TOML falls back cleanly to ANSI-16 (`truecolor == false`).
+    let pal_bad = parse_omarchy_colors_toml("accent = \"#xyz\"\ncolor1 = \"bad\"\n", true)
+    assert pal_bad == cockpit_palette_ansi16()
+
+    // Disabled color emits zero SGR escape codes even with valid TOML.
+    let pal_off = parse_omarchy_colors_toml(toml_fb, false)
+    assert pal_off == cockpit_palette_plain()
+    assert pal_off.accent == ""
+    assert pal_off.reset == ""
+
+    // Env + MemFs loading: XDG_STATE_HOME, NO_COLOR, TERM=dumb, ColorMode.Never.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Fs.make_dir_all("/state/omarchy/current/theme")?
+        write_text_mem("/state/omarchy/current/theme/colors.toml", toml_fb)?
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+
+        let loaded = load_cockpit_palette(prana.term.ColorMode.Auto)
+        assert loaded.truecolor
+        assert loaded.accent == "\x1b[38;2;137;180;250m"
+
+        // ColorMode.Never -> plain (zero escapes).
+        let never_pal = load_cockpit_palette(prana.term.ColorMode.Never)
+        assert !never_pal.enabled
+        assert never_pal == cockpit_palette_plain()
+
+        // NO_COLOR non-empty -> plain.
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        let no_color_pal = load_cockpit_palette(prana.term.ColorMode.Auto)
+        assert !no_color_pal.enabled
+        assert no_color_pal == cockpit_palette_plain()
+
+        // TERM=dumb -> plain.
+        std.sys.Env.Test.unset("NO_COLOR")
+        std.sys.Env.Test.set("TERM", "dumb")
+        let dumb_pal = load_cockpit_palette(prana.term.ColorMode.Auto)
+        assert !dumb_pal.enabled
+        assert dumb_pal == cockpit_palette_plain()
+    }
+}
+
+test "render_cockpit_frame renders sparklines, overlays, pause, toast, daemon bursts, and live lease TTLs across 80x24, 120x40, and 60x16" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        populate_cockpit_sysfs("/lay")?
+        let req = Req {
+            root: "/lay",
+            interval_ms: 1000u64,
+            count: 0u64,
+            json: false,
+            no_clear: false,
+            daemon: true,
+        }
+        let cockpit = cockpit_state_new(req, cockpit_palette_plain(), 80u64, 24u64)
+        assert cockpit.watch_state.ring_capacity == DEFAULT_COCKPIT_RING_SIZE
+
+        // Collect 3 ticks with varying battery power, RAPL energy, temp, and fan RPM.
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        collect_next_cockpit_sample(mut cockpit)
+        write_text_mem("/lay/sys/class/power_supply/BAT0/power_now", "18000000\n")?
+        write_text_mem("/lay/sys/class/powercap/intel-rapl:0/energy_uj", "16000000\n")?
+        write_text_mem("/lay/sys/class/hwmon/hwmon4/temp1_input", "62000\n")?
+        write_text_mem("/lay/sys/class/hwmon/hwmon3/fan1_input", "3600\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        collect_next_cockpit_sample(mut cockpit)
+        write_text_mem("/lay/sys/class/power_supply/BAT0/power_now", "29000000\n")?
+        write_text_mem("/lay/sys/class/powercap/intel-rapl:0/energy_uj", "28000000\n")?
+        write_text_mem("/lay/sys/class/hwmon/hwmon4/temp1_input", "71500\n")?
+        write_text_mem("/lay/sys/class/hwmon/hwmon3/fan1_input", "4200\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        collect_next_cockpit_sample(mut cockpit)
+
+        cockpit.paused = true
+        cockpit.daemon_connected = true
+        cockpit.wake_bursts = [
+            prana.daemon.WakeBurst {
+                sample_index: 12u64,
+                monotonic_ns: 1000000000u64,
+                delta_active_ms: 450u64,
+                clients: ["chrome"],
+            },
+        ]
+        let now_ns = std.sys.Clock.now()
+        cockpit.active_leases = lease_records_to_views(
+            [
+                prana.daemon.LeaseRecord {
+                    id: 7u64,
+                    knob: "preset",
+                    previous: "balanced",
+                    applied: "quiet",
+                    created_at_ns: now_ns,
+                    expires_at_ns: now_ns + 30000000000u64,
+                    owner: "manual",
+                },
+            ],
+            now_ns,
+        )
+        assert cockpit.active_leases[0u64].remaining_ms == 30000u64
+        decrement_lease_ttls(mut cockpit.active_leases, 1500u64)
+        assert cockpit.active_leases[0u64].remaining_ms == 28500u64
+        assert format_ttl_ms(28500u64) == "28.5s"
+        assert format_ttl_ms(125000u64) == "2m05s"
+        assert format_ttl_ms(3900000u64) == "1h05m"
+        assert format_ttl_ms(750u64) == "750ms"
+
+        set_toast(mut cockpit, ToastKind.Ok, "preset -> quiet")
+
+        // 80x24 layout with plain palette: zero ANSI escapes, all 5 sparklines, leases, bursts, toast.
+        let frame_80 = render_cockpit_frame(cockpit)
+        assert !frame_80.contains("\x1b")
+        assert frame_80.contains("[PAUSED]")
+        assert frame_80.contains("[daemon]")
+        assert frame_80.contains("Bat W ")
+        assert frame_80.contains("CPU W ")
+        assert frame_80.contains("Temp  ")
+        assert frame_80.contains("Fans  ")
+        assert frame_80.contains("dGPU %")
+        assert frame_80.contains("▁")
+        assert frame_80.contains("█")
+        assert frame_80.contains("Lease #7: preset=quiet (prev:balanced) TTL 28.5s [manual]")
+        assert frame_80.contains("Bursts : #12 +450ms[chrome]")
+        assert frame_80.contains("[OK] preset -> quiet")
+        let lines_80: Vec<str> = []
+        for l in frame_80.lines() { lines_80.push(l.clone()) }
+        assert lines_80.len() <= 24u64
+
+        // 120x40 wide layout shows range annotations and full hotkey labels.
+        cockpit.cols = 120u64
+        cockpit.rows = 40u64
+        let frame_120 = render_cockpit_frame(cockpit)
+        assert frame_120.contains("[Space]pause")
+        assert frame_120.contains("[0..100%]")
+        assert frame_120.contains("LENOVO 83DN")
+        let lines_120: Vec<str> = []
+        for l in frame_120.lines() { lines_120.push(l.clone()) }
+        assert lines_120.len() <= 40u64
+
+        // Narrow 60x16 and sub-minimum 20x8 (clamped to 60x16) render without overflow or panic.
+        cockpit.cols = 60u64
+        cockpit.rows = 16u64
+        let frame_60 = render_cockpit_frame(cockpit)
+        assert frame_60.contains("Bat W ")
+        assert frame_60.contains("[1-3]set")
+        let lines_60: Vec<str> = []
+        for l in frame_60.lines() { lines_60.push(l.clone()) }
+        assert lines_60.len() <= 16u64
+
+        cockpit.cols = 20u64
+        cockpit.rows = 8u64
+        let frame_tiny = render_cockpit_frame(cockpit)
+        assert frame_tiny.contains("Terminal too small") || frame_tiny.contains("Terminal")
+        let lines_tiny: Vec<str> = []
+        for l in frame_tiny.lines() { lines_tiny.push(l.clone()) }
+        assert lines_tiny.len() <= 8u64
+
+        // Explain drawer renders on both 80x24 and narrow 60x16.
+        cockpit.cols = 80u64
+        cockpit.rows = 24u64
+        let exp = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            prana.explain.explain_at_with_home_ro("/lay", Option.None)
+        }
+        cockpit.overlay = CockpitOverlay.Explain(exp)
+        let frame_exp = render_cockpit_frame(cockpit)
+        assert frame_exp.contains("Explain Causal Chains")
+        assert frame_exp.contains("GPU_WAKE_LOCK")
+
+        cockpit.cols = 60u64
+        cockpit.rows = 16u64
+        let frame_exp_60 = render_cockpit_frame(cockpit)
+        assert frame_exp_60.contains("Explain Causal Chains")
+        let lines_exp_60: Vec<str> = []
+        for l in frame_exp_60.lines() { lines_exp_60.push(l.clone()) }
+        assert lines_exp_60.len() <= 16u64
+
+        // Probe-burst overlay renders power mean/p95, dGPU duty %, CPU/Wake procs.
+        cockpit.cols = 80u64
+        cockpit.rows = 24u64
+        cockpit.overlay = CockpitOverlay.ProbeBurst(prana.explain.ProbeBurstReport {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            ok: true,
+            root: "/lay",
+            seconds: 3u64,
+            sample_count: 6u64,
+            interval_ms: 500u64,
+            mean_power_uw: Option.Some(21500000u64),
+            p95_power_uw: Option.Some(26000000u64),
+            rapl_mean_power_uw: Option.Some(8500000u64),
+            dgpu_active_duty_pct: 82u64,
+            new_gpu_clients: [],
+            persistent_gpu_clients: [],
+            pkg_temp_start_mc: Option.Some(54000i64),
+            pkg_temp_end_mc: Option.Some(59000i64),
+            pkg_temp_delta_mc: Option.Some(5000i64),
+            observability_gap: Option.None,
+            chains: [],
+            top_cpu_procs: [
+                prana.explain.BurstProcessDelta {
+                    pid: 4242u64,
+                    comm: "chrome",
+                    cpu_ticks_delta: 300u64,
+                    cpu_pct_x10: 425u64,
+                    voluntary_ctxt_switches_delta: 900u64,
+                    voluntary_ctxt_switches_per_sec: 300u64,
+                },
+            ],
+            top_ctxt_switch_procs: [
+                prana.explain.BurstProcessDelta {
+                    pid: 1337u64,
+                    comm: "pipewire",
+                    cpu_ticks_delta: 10u64,
+                    cpu_pct_x10: 15u64,
+                    voluntary_ctxt_switches_delta: 1800u64,
+                    voluntary_ctxt_switches_per_sec: 600u64,
+                },
+            ],
+            redaction: prana.envelope.default_redaction(),
+        })
+        let frame_burst = render_cockpit_frame(cockpit)
+        assert frame_burst.contains("Probe-Burst (3s, 6 samples)")
+        assert frame_burst.contains("mean=21.50 W")
+        assert frame_burst.contains("p95=26.00 W")
+        assert frame_burst.contains("active_duty=82%")
+        assert frame_burst.contains("chrome(4242) 42.5%")
+        assert frame_burst.contains("pipewire(1337) 600/s")
+
+        // Terminal frame framing uses \x1b[H, \x1b[K\r\n, and \x1b[J for raw-mode safety.
+        let wire = format_terminal_frame(frame_burst)
+        assert wire.starts_with("\x1b[H")
+        assert wire.contains("\x1b[K\r\n")
+        assert wire.ends_with("\x1b[J")
+    }
+}
+
+test "decode_input_bytes and apply_cockpit_key_cap handle presets, conservation gating, audio restart-free cycling, explain, probe-burst, bundle, pause, and quit" {
+    // Arrow keys (\x1b[A/\x1b[B/\x1b[C/\x1b[D) must NOT misfire letter hotkeys; bare ESC -> Dismiss.
+    let arrow_and_keys = decode_input_bytes(std.bytes.of_str("\x1b[A\x1b[B\x1b[C\x1b[D123caebs q\x03"))
+    assert arrow_and_keys == [
+        CockpitKey.PresetQuiet,
+        CockpitKey.PresetBalanced,
+        CockpitKey.PresetPerformance,
+        CockpitKey.ToggleConservation,
+        CockpitKey.CycleAudio,
+        CockpitKey.ToggleExplain,
+        CockpitKey.ToggleProbeBurst,
+        CockpitKey.SaveBundle,
+        CockpitKey.TogglePause,
+        CockpitKey.Quit,
+        CockpitKey.Quit,
+    ]
+    assert decode_input_bytes([27u8]) == [CockpitKey.Dismiss]
+
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        populate_cockpit_sysfs("/hk")?
+        std.sys.Fs.make_dir_all("/state_hk")?
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state_hk")
+        std.sys.Clock.Test.advance(std.time.seconds(1700000000i64))
+
+        // Prepare Dolby audio assets without a restart-free unit first.
+        std.sys.Fs.make_dir_all("/audio_assets")?
+        write_text_mem("/audio_assets/Dolby_Music_Balanced.conf", "# music\n")?
+        write_text_mem("/audio_assets/Dolby_Music_Balanced.irs", "RIFF")?
+        write_text_mem("/audio_assets/Dolby_Dynamic_Balanced.conf", "# dynamic\n")?
+        write_text_mem("/audio_assets/Dolby_Dynamic_Balanced.irs", "RIFF")?
+        std.sys.Fs.make_dir_all("/audio_cfg/pipewire/pipewire.conf.d")?
+
+        let audio_state = std.sync.Shared.new_mutex<MockAudioState>(MockAudioState {
+            restart_audio_calls: 0u64,
+            restart_units: [],
+        })
+        defer std.sync.Shared.release_mutex(move audio_state)
+
+        let req = Req {
+            root: "/hk",
+            interval_ms: 1000u64,
+            count: 0u64,
+            json: false,
+            no_clear: false,
+            assets_dir: "/audio_assets",
+            config_dir: "/audio_cfg",
+        }
+        let cockpit = cockpit_state_new(req, cockpit_palette_plain(), 80u64, 24u64)
+
+        provide { SysfsWriteMemFs(), MockAudioHost(audio_state) } {
+            // 1 / 2 / 3 presets apply cleanly on MemFs.
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.PresetQuiet) == KeyOutcome.RefreshSample
+            assert std.sys.Fs.read_text("/hk/sys/firmware/acpi/platform_profile")?.trim() == "low-power"
+            assert std.sys.Fs.read_text("/hk/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "power"
+
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.PresetBalanced) == KeyOutcome.RefreshSample
+            assert std.sys.Fs.read_text("/hk/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.PresetPerformance) == KeyOutcome.RefreshSample
+            assert std.sys.Fs.read_text("/hk/sys/firmware/acpi/platform_profile")?.trim() == "performance"
+
+            // `c` conservation mode gated when non-writable: leaves sysfs untouched + shows exact toast.
+            let ro_out = provide { ReadOnlyConservationFs() } {
+                apply_cockpit_key_cap(mut cockpit, CockpitKey.ToggleConservation)
+            }
+            assert ro_out == KeyOutcome.Redraw
+            assert std.sys.Fs.read_text("/hk/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")?.trim() == "1"
+            match cockpit.toast {
+                .Some(t) => assert t.message.contains("conservation_mode not writable (install udev rules)"),
+                .None => assert false,
+            }
+
+            // `c` when writable toggles 1 -> 0 -> 1.
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.ToggleConservation) == KeyOutcome.RefreshSample
+            assert std.sys.Fs.read_text("/hk/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")?.trim() == "0"
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.ToggleConservation) == KeyOutcome.RefreshSample
+            assert std.sys.Fs.read_text("/hk/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")?.trim() == "1"
+
+            // `a` refuses disruptive restart when restart-free unit is NOT installed.
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.CycleAudio) == KeyOutcome.Redraw
+            let (ra0, ru0) = std.sync.Shared.with_mutex<MockAudioState, (u64, u64)>(
+                audio_state,
+                |mut st: MockAudioState| (st.restart_audio_calls, st.restart_units.len()),
+            )
+            assert ra0 == 0u64 && ru0 == 0u64
+            match cockpit.toast {
+                .Some(t) => assert t.message.contains("restart-free"),
+                .None => assert false,
+            }
+
+            // Install restart-free unit -> `a` cycles music -> dynamic using restart_unit ONLY.
+            std.sys.Fs.make_dir_all("/audio_cfg/systemd/user")?
+            write_text_mem(
+                "/audio_cfg/systemd/user/prana-speaker-tuning.service",
+                prana.audio.filter_unit_text(),
+            )?
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.CycleAudio) == KeyOutcome.Redraw
+            assert cockpit.audio_active_mode == Option.Some("music")
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.CycleAudio) == KeyOutcome.Redraw
+            assert cockpit.audio_active_mode == Option.Some("dynamic")
+            let (ra1, ru1) = std.sync.Shared.with_mutex<MockAudioState, (u64, u64)>(
+                audio_state,
+                |mut st: MockAudioState| (st.restart_audio_calls, st.restart_units.len()),
+            )
+            assert ra1 == 0u64 && ru1 == 2u64
+
+            // `e` toggles inline explain causal-chain drawer; `e` again closes it.
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.ToggleExplain) == KeyOutcome.Redraw
+            assert cockpit.overlay is .Explain(_)
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.ToggleExplain) == KeyOutcome.Redraw
+            assert cockpit.overlay is .None
+
+            // `b` triggers 3s probe-burst overlay, `Esc` (`Dismiss`) closes it.
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.ToggleProbeBurst) == KeyOutcome.RunProbeBurst
+            execute_cockpit_probe_burst(mut cockpit)
+            assert cockpit.overlay is .ProbeBurst(_)
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.Dismiss) == KeyOutcome.Redraw
+            assert cockpit.overlay is .None
+
+            // `s` saves a redacted incident bundle under $XDG_STATE_HOME/prana/bundles/watch-<ts>.
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.SaveBundle) == KeyOutcome.Redraw
+            match cockpit.toast {
+                .Some(t) => {
+                    assert t.kind == ToastKind.Ok
+                    assert t.message.contains("/state_hk/prana/bundles/watch-")
+                }
+                .None => assert false,
+            }
+
+            // Space pauses and resumes sampling; q exits.
+            assert !cockpit.paused
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.TogglePause) == KeyOutcome.Redraw
+            assert cockpit.paused
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.TogglePause) == KeyOutcome.Redraw
+            assert !cockpit.paused
+            assert apply_cockpit_key_cap(mut cockpit, CockpitKey.Quit) == KeyOutcome.Quit
+        }
+    }
+}
+
+test "run_watch_cockpit_with_audio guarantees TTY/alt-screen restore on q, Ctrl+C, SIGINT, EOF, resize, and unreachable daemon" {
+    // 1. Keypress flow (`1`, Space, tick + resize 80x24 -> 120x40, `q`) restores TTY & leaves alt screen.
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Signals.Test,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+    } {
+        populate_cockpit_sysfs("/loop1")?
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("1 q")
+        std.sys.Clock.Test.advance(std.time.seconds(10i64))
+
+        let tty_st = std.sync.Shared.new_mutex<MockTtyState>(mock_tty_state(80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tty_st)
+        let poll_st = std.sync.Shared.new_mutex<DrivenPollState>(DrivenPollState {
+            ticks_left: 2u64,
+            resize_on_tick: 1u64,
+            resize_cols: 120u16,
+            resize_rows: 40u16,
+            waits: 0u64,
+        })
+        defer std.sync.Shared.release_mutex(move poll_st)
+        let audio_st = std.sync.Shared.new_mutex<MockAudioState>(MockAudioState {
+            restart_audio_calls: 0u64,
+            restart_units: [],
+        })
+        defer std.sync.Shared.release_mutex(move audio_st)
+
+        let rc = provide { SysfsWriteMemFs(), MockTty(tty_st), DrivenCockpitPoll(poll_st, tty_st), MockAudioHost(audio_st) } {
+            run_watch_cockpit_with_audio(Req {
+                root: "/loop1",
+                interval_ms: 1000u64,
+                count: 0u64,
+                json: false,
+                no_clear: false,
+                daemon: true,
+                socket_path: "/nonexistent/prana.sock",
+            })
+        }
+        assert rc == 0u8
+        assert std.sys.Signals.Test.open_count() == 0u64
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with(ALT_SCREEN_ENTER)
+        assert out.ends_with(ALT_SCREEN_LEAVE)
+        assert out.contains("daemon unreachable")
+        assert std.sys.Fs.read_text("/loop1/sys/firmware/acpi/platform_profile")?.trim() == "low-power"
+
+        let (raw_c, rest_c, matched, ws_c) = std.sync.Shared.with_mutex<MockTtyState, (u64, u64, bool, u64)>(
+            tty_st,
+            |mut st: MockTtyState| (st.raw_calls, st.restore_calls, st.restored_matched, st.winsize_calls),
+        )
+        assert raw_c == 1u64
+        assert rest_c == 1u64
+        assert matched
+        assert ws_c >= 2u64
+    }
+
+    // 2. Ctrl+C (0x03) restores TTY & leaves alt screen cleanly.
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Signals.Test,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+    } {
+        populate_cockpit_sysfs("/loop_ctrlc")?
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed([3u8])
+        let tty_st = std.sync.Shared.new_mutex<MockTtyState>(mock_tty_state(80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tty_st)
+        let poll_st = std.sync.Shared.new_mutex<DrivenPollState>(DrivenPollState {
+            ticks_left: 0u64,
+            resize_on_tick: 0u64,
+            resize_cols: 80u16,
+            resize_rows: 24u16,
+            waits: 0u64,
+        })
+        defer std.sync.Shared.release_mutex(move poll_st)
+        let audio_st = std.sync.Shared.new_mutex<MockAudioState>(MockAudioState {
+            restart_audio_calls: 0u64,
+            restart_units: [],
+        })
+        defer std.sync.Shared.release_mutex(move audio_st)
+
+        let rc = provide { SysfsWriteMemFs(), MockTty(tty_st), DrivenCockpitPoll(poll_st, tty_st), MockAudioHost(audio_st) } {
+            run_watch_cockpit_with_audio(Req {
+                root: "/loop_ctrlc",
+                interval_ms: 1000u64,
+                count: 0u64,
+                json: false,
+                no_clear: false,
+            })
+        }
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with(ALT_SCREEN_LEAVE)
+        let rest_c = std.sync.Shared.with_mutex<MockTtyState, u64>(tty_st, |mut st: MockTtyState| st.restore_calls)
+        assert rest_c == 1u64
+    }
+
+    // 3. Injected SIGINT and timer-tick + resize + EOF both exit cleanly with full restoration.
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Signals.Test,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+    } {
+        populate_cockpit_sysfs("/loop_sig")?
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Signals.Test.inject(std.sys.Signal.Int)
+        let tty_st = std.sync.Shared.new_mutex<MockTtyState>(mock_tty_state(80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tty_st)
+        let poll_st = std.sync.Shared.new_mutex<DrivenPollState>(DrivenPollState {
+            ticks_left: 2u64,
+            resize_on_tick: 1u64,
+            resize_cols: 100u16,
+            resize_rows: 30u16,
+            waits: 0u64,
+        })
+        defer std.sync.Shared.release_mutex(move poll_st)
+        let audio_st = std.sync.Shared.new_mutex<MockAudioState>(MockAudioState {
+            restart_audio_calls: 0u64,
+            restart_units: [],
+        })
+        defer std.sync.Shared.release_mutex(move audio_st)
+
+        let rc = provide { SysfsWriteMemFs(), MockTty(tty_st), DrivenCockpitPoll(poll_st, tty_st), MockAudioHost(audio_st) } {
+            run_watch_cockpit_with_audio(Req {
+                root: "/loop_sig",
+                interval_ms: 1000u64,
+                count: 0u64,
+                json: false,
+                no_clear: false,
+            })
+        }
+        assert rc == 0u8
+        assert std.sys.Signals.Test.open_count() == 0u64
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with(ALT_SCREEN_LEAVE)
+        let rest_c = std.sync.Shared.with_mutex<MockTtyState, u64>(tty_st, |mut st: MockTtyState| st.restore_calls)
+        assert rest_c == 1u64
+    }
+
+    // 4. Multi-tick timer firing + live resize + EOF restores TTY cleanly.
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Signals.Test,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+    } {
+        populate_cockpit_sysfs("/loop_eof")?
+        std.sys.Stdio.Capture.set_tty(true)
+        let tty_st = std.sync.Shared.new_mutex<MockTtyState>(mock_tty_state(80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tty_st)
+        let poll_st = std.sync.Shared.new_mutex<DrivenPollState>(DrivenPollState {
+            ticks_left: 2u64,
+            resize_on_tick: 1u64,
+            resize_cols: 120u16,
+            resize_rows: 40u16,
+            waits: 0u64,
+        })
+        defer std.sync.Shared.release_mutex(move poll_st)
+        let audio_st = std.sync.Shared.new_mutex<MockAudioState>(MockAudioState {
+            restart_audio_calls: 0u64,
+            restart_units: [],
+        })
+        defer std.sync.Shared.release_mutex(move audio_st)
+
+        let rc = provide { SysfsWriteMemFs(), MockTty(tty_st), DrivenCockpitPoll(poll_st, tty_st), MockAudioHost(audio_st) } {
+            run_watch_cockpit_with_audio(Req {
+                root: "/loop_eof",
+                interval_ms: 1000u64,
+                count: 0u64,
+                json: false,
+                no_clear: false,
+            })
+        }
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("#2")
+        assert out.contains("[Space]pause")
+        assert out.ends_with(ALT_SCREEN_LEAVE)
+        let (rest_c, ws_c) = std.sync.Shared.with_mutex<MockTtyState, (u64, u64)>(
+            tty_st,
+            |mut st: MockTtyState| (st.restore_calls, st.winsize_calls),
+        )
+        assert rest_c == 1u64
+        assert ws_c >= 3u64
+    }
+}
+
+test "sync_daemon_initial hydrates ring sparklines, wake bursts, and live leases via Unix RPC" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Env.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+    } {
+        populate_cockpit_sysfs("/d_sync")?
+        std.sys.Fs.make_dir_all("/run_d")?
+        write_text_mem("/run_d/prana.sock", "")?
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run_d")
+        assert resolve_cockpit_socket_path("") == Option.Some("/run_d/prana.sock")
+        assert resolve_cockpit_socket_path("/custom.sock") == Option.Some("/custom.sock")
+
+        std.sys.Clock.Test.advance(std.time.seconds(100i64))
+        let st = State.with_ring(4u64)
+        let hist1 = sample_once("/d_sync", 10u64, mut st)
+        write_text_mem("/d_sync/sys/class/power_supply/BAT0/power_now", "12000000\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let hist2 = sample_once("/d_sync", 11u64, mut st)
+
+        let ring_resp = std.json.encode<prana.daemon.RingResp>(prana.daemon.RingResp {
+            ok: true,
+            cmd: "ring",
+            samples: [hist1, hist2],
+            wake_bursts: [
+                prana.daemon.WakeBurst {
+                    sample_index: 11u64,
+                    monotonic_ns: std.sys.Clock.now(),
+                    delta_active_ms: 600u64,
+                    clients: ["blender"],
+                },
+            ],
+        })
+        let now_ns = std.sys.Clock.now()
+        let leases_resp = std.json.encode<prana.daemon.LeasesResp>(prana.daemon.LeasesResp {
+            ok: true,
+            cmd: "leases",
+            leases: [
+                prana.daemon.LeaseRecord {
+                    id: 3u64,
+                    knob: "conservation_mode",
+                    previous: "0",
+                    applied: "1",
+                    created_at_ns: now_ns,
+                    expires_at_ns: now_ns + 45000000000u64,
+                    owner: "policy",
+                },
+            ],
+            expired_rollbacks: 0u64,
+            failed_rollbacks: 0u64,
+            rollback_history: [],
+        })
+
+        let daemon_st = std.sync.Shared.new_mutex<CannedDaemonState>(CannedDaemonState {
+            replies: ["$ring_resp\n", "$leases_resp\n"],
+            server_fds: [],
+        })
+        defer std.sync.Shared.release_mutex_with<CannedDaemonState>(move daemon_st, |move st: CannedDaemonState| {
+            let CannedDaemonState { server_fds, .. } = move st
+            for fd in move server_fds {
+                std.sys.Net.close_quiet(move fd)
+            }
+        })
+
+        let cockpit = cockpit_state_new(
+            Req {
+                root: "/d_sync",
+                interval_ms: 1000u64,
+                count: 0u64,
+                json: false,
+                no_clear: false,
+                daemon: true,
+            },
+            cockpit_palette_plain(),
+            80u64,
+            24u64,
+        )
+        provide { CannedDaemonUnix(daemon_st) } {
+            sync_daemon_initial(mut cockpit)
+        }
+        assert cockpit.daemon_connected
+        assert cockpit.watch_state.ring.len() == 2u64
+        assert cockpit.wake_bursts.len() == 1u64
+        assert cockpit.wake_bursts[0u64].clients == ["blender"]
+        assert cockpit.active_leases.len() == 1u64
+        assert cockpit.active_leases[0u64].id == 3u64
+        assert cockpit.active_leases[0u64].remaining_ms == 45000u64
+    }
+}
+
+test "should_use_cockpit and run_watch_tty keep --plain, --json, --no-clear, --count, and non-TTY 100% backward-compatible" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.SystemProcess,
+        std.sys.Poll.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+    } {
+        populate_cockpit_sysfs("/compat")?
+        let base_req = Req {
+            root: "/compat",
+            interval_ms: 1000u64,
+            count: 0u64,
+            json: false,
+            no_clear: false,
+        }
+
+        // Non-TTY never enters cockpit.
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !should_use_cockpit(base_req)
+
+        // TTY enables cockpit ONLY when !json && !plain && !no_clear && count == 0.
+        std.sys.Stdio.Capture.set_tty(true)
+        assert should_use_cockpit(base_req)
+        assert !should_use_cockpit(Req { plain: true, ..base_req.clone() })
+        assert !should_use_cockpit(Req { json: true, ..base_req.clone() })
+        assert !should_use_cockpit(Req { no_clear: true, ..base_req.clone() })
+        assert !should_use_cockpit(Req { count: 1u64, ..base_req.clone() })
+
+        let tty_st = std.sync.Shared.new_mutex<MockTtyState>(mock_tty_state(80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tty_st)
+
+        // --plain with count=1 runs classic frame output without raw_mode or alt-screen.
+        let rc_plain = provide { MockTty(tty_st) } {
+            run_watch_tty(Req {
+                plain: true,
+                count: 1u64,
+                ..base_req.clone()
+            })
+        }
+        assert rc_plain == 0u8
+        let plain_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !plain_out.contains(ALT_SCREEN_ENTER)
+        assert plain_out.contains("prana watch  [")
+        assert std.sync.Shared.with_mutex<MockTtyState, u64>(tty_st, |mut st: MockTtyState| st.raw_calls) == 0u64
+
+        // --json with count=1 emits clean NDJSON line.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_json = provide { MockTty(tty_st) } {
+            run_watch_tty(Req {
+                json: true,
+                count: 1u64,
+                ..base_req.clone()
+            })
+        }
+        assert rc_json == 0u8
+        let json_out = std.sys.Stdio.Capture.stdout_text()?.trim()
+        let decoded = std.json.decode<Sample>(json_out)?
+        assert decoded.sample_index == 1u64
+
+        // Interactive TTY session enters cockpit via run_watch_tty and exits cleanly on 'q'.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("q")
+        let poll_st = std.sync.Shared.new_mutex<DrivenPollState>(DrivenPollState {
+            ticks_left: 0u64,
+            resize_on_tick: 0u64,
+            resize_cols: 80u16,
+            resize_rows: 24u16,
+            waits: 0u64,
+        })
+        defer std.sync.Shared.release_mutex(move poll_st)
+        let rc_cockpit = provide { MockTty(tty_st), DrivenCockpitPoll(poll_st, tty_st) } {
+            run_watch_tty(base_req)
+        }
+        assert rc_cockpit == 0u8
+        let cockpit_out = std.sys.Stdio.Capture.stdout_text()?
+        assert cockpit_out.starts_with(ALT_SCREEN_ENTER)
+        assert cockpit_out.ends_with(ALT_SCREEN_LEAVE)
+        let (rc_raw, rc_rest) = std.sync.Shared.with_mutex<MockTtyState, (u64, u64)>(
+            tty_st,
+            |mut st: MockTtyState| (st.raw_calls, st.restore_calls),
+        )
+        assert rc_raw == 1u64 && rc_rest == 1u64
+    }
+}
+
+test "run_watch_cockpit_with_audio validates interval before raw_mode, falls back on raw_mode failure, and runs live probe-burst overlay on b" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Signals.Test,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+    } {
+        populate_cockpit_sysfs("/edge")?
+        std.sys.Stdio.Capture.set_tty(true)
+
+        // 1. Invalid interval_ms returns EXIT_INVALID without touching Tty.raw_mode or alt-screen.
+        let tty_inv = std.sync.Shared.new_mutex<MockTtyState>(mock_tty_state(80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tty_inv)
+        let audio_st = std.sync.Shared.new_mutex<MockAudioState>(MockAudioState {
+            restart_audio_calls: 0u64,
+            restart_units: [],
+        })
+        defer std.sync.Shared.release_mutex(move audio_st)
+
+        let rc_inv = provide { MockTty(tty_inv), MockAudioHost(audio_st) } {
+            run_watch_cockpit_with_audio(Req {
+                root: "/edge",
+                interval_ms: 50u64,
+                count: 0u64,
+                json: false,
+                no_clear: false,
+            })
+        }
+        assert rc_inv == prana.envelope.EXIT_INVALID
+        assert std.sync.Shared.with_mutex<MockTtyState, u64>(tty_inv, |mut st: MockTtyState| st.raw_calls) == 0u64
+
+        // 2. raw_mode failure falls back cleanly to run_watch_signals (zero alt-screen, zero restore).
+        std.sys.Stdio.Capture.clear_stdout()
+        let tty_fail = std.sync.Shared.new_mutex<MockTtyState>(MockTtyState {
+            fail_raw_mode: true,
+            ..mock_tty_state(80u16, 24u16)
+        })
+        defer std.sync.Shared.release_mutex(move tty_fail)
+        let rc_fb = provide { MockTty(tty_fail), MockAudioHost(audio_st) } {
+            run_watch_cockpit_with_audio(Req {
+                root: "/edge",
+                interval_ms: 1000u64,
+                count: 1u64,
+                json: false,
+                no_clear: false,
+            })
+        }
+        assert rc_fb == 0u8
+        let fb_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !fb_out.contains(ALT_SCREEN_ENTER)
+        assert fb_out.contains("prana watch  [")
+        let (f_raw, f_rest) = std.sync.Shared.with_mutex<MockTtyState, (u64, u64)>(
+            tty_fail,
+            |mut st: MockTtyState| (st.raw_calls, st.restore_calls),
+        )
+        assert f_raw == 1u64 && f_rest == 0u64
+
+        // 3. Pressing `b` then `q` in the live loop runs 3s probe-burst overlay and restores TTY.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("bq")
+        let tty_b = std.sync.Shared.new_mutex<MockTtyState>(mock_tty_state(80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tty_b)
+        let poll_b = std.sync.Shared.new_mutex<DrivenPollState>(DrivenPollState {
+            ticks_left: 0u64,
+            resize_on_tick: 0u64,
+            resize_cols: 80u16,
+            resize_rows: 24u16,
+            waits: 0u64,
+        })
+        defer std.sync.Shared.release_mutex(move poll_b)
+        let rc_b = provide { MockTty(tty_b), DrivenCockpitPoll(poll_b, tty_b), MockAudioHost(audio_st) } {
+            run_watch_cockpit_with_audio(Req {
+                root: "/edge",
+                interval_ms: 1000u64,
+                count: 0u64,
+                json: false,
+                no_clear: false,
+            })
+        }
+        assert rc_b == 0u8
+        let b_out = std.sys.Stdio.Capture.stdout_text()?
+        assert b_out.contains("running 3s probe-burst...")
+        assert b_out.ends_with(ALT_SCREEN_LEAVE)
+        assert std.sync.Shared.with_mutex<MockTtyState, u64>(tty_b, |mut st: MockTtyState| st.restore_calls) == 1u64
+    }
+}
+
+test "adversarial: stateful CSI decoder ignores split arrow sequences, TERM=dumb skips cockpit, and TTY sanitizer strips control bytes" {
+    // 1. Split CSI right-arrow (\x1b[ then C) and up-arrow (\x1b then [A) MUST NOT fire C/A hotkeys!
+    let st = EscState.Normal
+    assert decode_input_bytes_stateful(mut st, std.bytes.of_str("\x1b[")).is_empty()
+    assert st == EscState.InCsi
+    assert decode_input_bytes_stateful(mut st, std.bytes.of_str("C")).is_empty()
+    assert st == EscState.Normal
+
+    assert decode_input_bytes_stateful(mut st, std.bytes.of_str("\x1b")).is_empty()
+    assert st == EscState.SawEsc
+    assert decode_input_bytes_stateful(mut st, std.bytes.of_str("[A")).is_empty()
+    assert st == EscState.Normal
+
+    // Alt+c (\x1b c) must not fire ToggleConservation or Dismiss
+    assert decode_input_bytes_stateful(mut st, std.bytes.of_str("\x1bc")).is_empty()
+    assert st == EscState.Normal
+
+    // Normal 'q' immediately after split CSI still decodes cleanly
+    assert decode_input_bytes_stateful(mut st, std.bytes.of_str("q")) == [CockpitKey.Quit]
+
+    // 2. TERM=dumb never enters interactive cockpit
+    let dumb_env = std.sys.EnvMap.from([("TERM", "dumb")])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move dumb_env) } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert !should_use_cockpit(Req {
+            root: "/",
+            interval_ms: 1000u64,
+            count: 0u64,
+            json: false,
+            no_clear: false,
+        })
+    }
+
+    // 3. Untrusted /proc/<pid>/comm escape sequences are neutralized before rendering
+    let dirty = sanitize_tty_text("evil\x1b]0;pwn\x07\r\ncomm")
+    assert !dirty.contains("\x1b")
+    assert !dirty.contains("\x07")
+    assert !dirty.contains("\r")
+    assert !dirty.contains("\n")
+    assert dirty.contains("evil") && dirty.contains("comm")
+}
