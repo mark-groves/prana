@@ -479,6 +479,61 @@ fn seed_bench_doctor_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.write("$root/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}", ind)?
 }
 
+priv fn run_bench_discovery_memfs(mut b: std.perf.Bencher) -> u64 needs { std.sys.Fs } {
+    let acc: u64 = 0u64
+    provide { prana.sysfs.Read.FromFs } {
+        while b.step() {
+            let inv = prana.hw.discovery.probe_inventory_ro("/bdoc")
+            acc = acc + inv.pci_devices.len() + inv.hwmons.len() + inv.power_supplies.len()
+        }
+    }
+    acc
+}
+
+/// Benchmarks sequential `probe_inventory_ro` sysfs discovery over an in-memory `MemFs` sysroot.
+pub fn bench_discovery_memfs(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs } {
+        let seeded = try {
+            seed_bench_doctor_sysfs("/bdoc")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !seeded {
+            return 0u64
+        }
+        run_bench_discovery_memfs(mut b)
+    }
+}
+
+priv fn run_bench_discovery_parallel_memfs(mut b: std.perf.Bencher) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let acc: u64 = 0u64
+    provide { prana.sysfs.Read.FromFs } {
+        while b.step() {
+            let inv = prana.hw.discovery.probe_inventory_parallel_ro("/bdoc")
+            acc = acc + inv.pci_devices.len() + inv.hwmons.len() + inv.power_supplies.len()
+        }
+    }
+    acc
+}
+
+/// Benchmarks `probe_inventory_parallel_ro` under `Tasks.Deterministic` over `MemFs`
+/// (measures cooperative task-fork overhead; Blood `bench` disallows host `PoolTasks`).
+pub fn bench_discovery_parallel_memfs(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let seeded = try {
+            seed_bench_doctor_sysfs("/bdoc")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !seeded {
+            return 0u64
+        }
+        run_bench_discovery_parallel_memfs(mut b)
+    }
+}
+
 fn run_bench_doctor_memfs(mut b: std.perf.Bencher) -> u64 needs { std.sys.Fs } {
     let acc: u64 = 0u64
     provide { prana.sysfs.Read.FromFs } {
@@ -506,7 +561,35 @@ pub fn bench_doctor_memfs(mut b: std.perf.Bencher) -> u64 {
     }
 }
 
-fn seed_bench_gpu_clients_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_bench_doctor_parallel_memfs(mut b: std.perf.Bencher) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let acc: u64 = 0u64
+    provide { prana.sysfs.Read.FromFs } {
+        while b.step() {
+            let (r, _) = prana.doctor.probe_doctor_with_inv_parallel_ro("/bdoc", Option.None)
+            acc = acc + r.findings.len() + r.summary.ok
+        }
+    }
+    acc
+}
+
+/// Benchmarks `probe_doctor_with_inv_parallel_ro` under `Tasks.Deterministic` over `MemFs`
+/// (measures cooperative task-fork overhead; Blood `bench` disallows host `PoolTasks`).
+pub fn bench_doctor_parallel_memfs(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let seeded = try {
+            seed_bench_doctor_sysfs("/bdoc")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !seeded {
+            return 0u64
+        }
+        run_bench_doctor_parallel_memfs(mut b)
+    }
+}
+
+priv fn seed_bench_gpu_clients_sysfs_n(root: str, pid_count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     bench_write_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
     bench_write_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
     std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
@@ -517,8 +600,9 @@ fn seed_bench_gpu_clients_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.symlink("../card1", "$root/dev/dri/by-path/pci-0000:01:00.0-card")?
     std.sys.Fs.symlink("../renderD129", "$root/dev/dri/by-path/pci-0000:01:00.0-render")?
 
+    let end_pid = 100u64 + pid_count
     let pid: u64 = 100u64
-    while pid < 120u64 {
+    while pid < end_pid {
         let fd_dir = "$root/proc/$pid/fd"
         std.sys.Fs.make_dir_all(fd_dir)?
         std.sys.Fs.symlink("/dev/null", "$fd_dir/0")?
@@ -528,7 +612,7 @@ fn seed_bench_gpu_clients_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.
             std.sys.Fs.symlink("/dev/nvidia0", "$fd_dir/3")?
             bench_write_mem("$root/proc/$pid/comm", "blender\n")?
             bench_write_mem("$root/proc/$pid/cmdline", "blender --gpu cuda")?
-        } else if pid == 112u64 {
+        } else if pid == 112u64 || pid == 148u64 {
             std.sys.Fs.symlink("/dev/dri/renderD129", "$fd_dir/3")?
             bench_write_mem("$root/proc/$pid/comm", "vkcube\n")?
             bench_write_mem("$root/proc/$pid/cmdline", "/usr/bin/vkcube")?
@@ -542,18 +626,28 @@ fn seed_bench_gpu_clients_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.
 
 fn run_bench_gpu_clients_memfs(mut b: std.perf.Bencher) -> u64 needs { std.sys.Fs } {
     let acc: u64 = 0u64
-    while b.step() {
-        let r = prana.hw.gpu_clients.probe_at("/bgpu")
-        acc = acc + r.scanned_pids + r.clients.len()
+    provide { prana.sysfs.Read.FromFs } {
+        let inv = prana.hw.discovery.probe_inventory_ro("/bgpu")
+        while b.step() {
+            let r = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
+                "/bgpu",
+                inv,
+                true,
+                Option.None,
+                Option.None,
+            )
+            acc = acc + r.scanned_pids + r.clients.len()
+        }
     }
     acc
 }
 
-/// Benchmarks `/proc/<pid>/fd` discrete GPU client scanning over a 20-PID `MemFs` tree.
+/// Benchmarks sequential `/proc/<pid>/fd` discrete GPU client scanning over a 64-PID `MemFs` tree
+/// with a pre-walked `SysfsInventory` (apples-to-apples baseline for `bench_gpu_clients_parallel_memfs`).
 pub fn bench_gpu_clients_memfs(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
         let seeded = try {
-            seed_bench_gpu_clients_sysfs("/bgpu")?
+            seed_bench_gpu_clients_sysfs_n("/bgpu", 64u64)?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -562,6 +656,41 @@ pub fn bench_gpu_clients_memfs(mut b: std.perf.Bencher) -> u64 {
             return 0u64
         }
         run_bench_gpu_clients_memfs(mut b)
+    }
+}
+
+priv fn run_bench_gpu_clients_parallel_memfs(mut b: std.perf.Bencher) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let acc: u64 = 0u64
+    provide { prana.sysfs.Read.FromFs } {
+        let inv = prana.hw.discovery.probe_inventory_parallel_ro("/bgpu_par")
+        while b.step() {
+            let r = prana.hw.gpu_clients.probe_with_inventory_opts_parallel_ro(
+                "/bgpu_par",
+                inv,
+                true,
+                Option.None,
+                Option.None,
+            )
+            acc = acc + r.scanned_pids + r.clients.len()
+        }
+    }
+    acc
+}
+
+/// Benchmarks `probe_with_inventory_opts_parallel_ro` under `Tasks.Deterministic` over a 64-PID `MemFs` tree
+/// (measures cooperative `par_map_dynamic` overhead; Blood `bench` disallows host `PoolTasks`).
+pub fn bench_gpu_clients_parallel_memfs(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let seeded = try {
+            seed_bench_gpu_clients_sysfs_n("/bgpu_par", 64u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !seeded {
+            return 0u64
+        }
+        run_bench_gpu_clients_parallel_memfs(mut b)
     }
 }
 

@@ -5,14 +5,14 @@ fn write_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 fn setup_dgpu_power(root: str, status: str, control: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let pdir = join_root(root, dgpu_power_rel())
+    let pdir = prana.util.join_root(root, dgpu_power_rel())
     std.sys.Fs.make_dir_all(pdir)?
     write_mem("$pdir/runtime_status", "$status\n")?
     write_mem("$pdir/control", "$control\n")?
 }
 
 fn setup_bypath(root: str, card_leaf: str, render_leaf: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bp = join_root(root, "dev/dri/by-path")
+    let bp = prana.util.join_root(root, "dev/dri/by-path")
     std.sys.Fs.make_dir_all(bp)?
     std.sys.Fs.symlink("../$card_leaf", "$bp/pci-0000:01:00.0-card")?
     std.sys.Fs.symlink("../$render_leaf", "$bp/pci-0000:01:00.0-render")?
@@ -363,5 +363,118 @@ test "probe_at does not match /dev/nvidia* nodes for vfio-pci or unbound NVIDIA 
         assert !r_unbound.matched_device_paths.contains("/dev/nvidiactl")
         assert r_unbound.matched_device_paths.is_empty()
         assert r_unbound.clients.is_empty()
+    }
+}
+
+test "strip_deleted_suffix and /dev/ fast-path filtering handle deleted nodes and ignore non-/dev/ FDs" {
+    let s1: str = "/dev/dri/renderD130 (deleted)"
+    assert strip_deleted_suffix(s1).to_owned() == "/dev/dri/renderD130"
+    let s2: str = "/dev/nvidia0"
+    assert strip_deleted_suffix(s2).to_owned() == "/dev/nvidia0"
+    let s3: str = " (deleted)"
+    assert strip_deleted_suffix(s3).to_owned() == ""
+    let s4: str = "/dev/nvidia0 (deleted) extra"
+    assert strip_deleted_suffix(s4).to_owned() == "/dev/nvidia0 (deleted) extra"
+
+    provide { std.sys.MemFs } {
+        setup_dgpu_power("/fastdev", "active", "auto")?
+        setup_bypath("/fastdev", "card2", "renderD130")?
+
+        std.sys.Fs.make_dir_all("/fastdev/proc/500/fd")?
+        std.sys.Fs.symlink("socket:[12345]", "/fastdev/proc/500/fd/1")?
+        std.sys.Fs.symlink("pipe:[67890]", "/fastdev/proc/500/fd/2")?
+        std.sys.Fs.symlink("anon_inode:[eventfd]", "/fastdev/proc/500/fd/3")?
+        std.sys.Fs.symlink("/usr/lib/libcuda.so.1 (deleted)", "/fastdev/proc/500/fd/4")?
+        std.sys.Fs.symlink("dev/nvidia0", "/fastdev/proc/500/fd/5")?
+        write_mem("/fastdev/proc/500/comm", "non-dev-proc\n")?
+
+        std.sys.Fs.make_dir_all("/fastdev/proc/501/fd")?
+        std.sys.Fs.symlink("socket:[999]", "/fastdev/proc/501/fd/1")?
+        std.sys.Fs.symlink("/dev/dri/renderD130 (deleted)", "/fastdev/proc/501/fd/2")?
+        std.sys.Fs.symlink("/dev/nvidia0 (deleted)", "/fastdev/proc/501/fd/3")?
+        write_mem("/fastdev/proc/501/comm", "dgpu-deleted\n")?
+
+        let r = probe_at("/fastdev")
+        assert r.scanned_pids == 2u64
+        assert r.clients.len() == 1u64
+        assert r.clients[0u64].pid == 501u64
+        assert r.clients[0u64].device_paths == ["/dev/dri/renderD130", "/dev/nvidia0"]
+    }
+}
+
+test "probe_with_inventory_opts_parallel_ro matches sequential probe under Deterministic and PoolTasks across >40 PIDs" {
+    provide { std.sys.MemFs } {
+        let root = "/par_gpu"
+        std.sys.Fs.make_dir_all("$root/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+        setup_bypath(root, "card2", "renderD130")?
+
+        std.sys.Fs.make_dir_all("$root/proc/self/fd")?
+        write_mem("$root/proc/meminfo", "MemTotal: 1024 kB\n")?
+
+        // Create 55 PIDs (100..=154) spanning multiple 32-PID par_map_dynamic chunks.
+        let pid: u64 = 100u64
+        while pid < 155u64 {
+            let pdir = "$root/proc/$pid"
+            if pid == 104u64 || pid == 137u64 {
+                // Gone PIDs: numeric /proc/<pid> exists without an fd/ directory.
+                std.sys.Fs.make_dir_all(pdir)?
+            } else {
+                std.sys.Fs.make_dir_all("$pdir/fd")?
+                std.sys.Fs.symlink("socket:[$pid]", "$pdir/fd/0")?
+                std.sys.Fs.symlink("/usr/lib/foo.so", "$pdir/fd/1")?
+                if pid % 11u64 == 0u64 {
+                    std.sys.Fs.symlink("/dev/dri/renderD130 (deleted)", "$pdir/fd/2")?
+                    std.sys.Fs.symlink("/dev/nvidia0", "$pdir/fd/3")?
+                    std.sys.Fs.symlink("/dev/nvidia0", "$pdir/fd/4")?
+                    write_mem("$pdir/comm", "render-$pid\n")?
+                    write_mem("$pdir/cmdline", "/usr/bin/render --pid $pid")?
+                } else if pid % 13u64 == 0u64 {
+                    std.sys.Fs.symlink("/dev/nvidiactl", "$pdir/fd/2")?
+                    std.sys.Fs.symlink("/dev/dri/card2", "$pdir/fd/3")?
+                    write_mem("$pdir/comm", "ctrl-$pid\n")?
+                    write_mem("$pdir/cmdline", "/usr/bin/ctrl-$pid")?
+                } else {
+                    std.sys.Fs.symlink("/dev/null", "$pdir/fd/2")?
+                    write_mem("$pdir/comm", "idle-$pid\n")?
+                }
+            }
+            pid += 1u64
+        }
+
+        let denied: Vec<str> = ["$root/proc/101/fd", "$root/proc/140/fd/0"]
+        provide { DenyProcReads(denied) } {
+            provide { prana.sysfs.Read.FromFs } {
+                let inv = prana.hw.discovery.probe_inventory_ro(root)
+                let seq_full = probe_with_inventory_opts_ro(root, inv, true, Option.None, Option.None)
+                let seq_fast = probe_with_inventory_opts_ro(root, inv, false, Option.None, Option.Some("active"))
+                let seq_at = probe_at_ro(root)
+                assert seq_full.scanned_pids == 55u64
+                assert seq_full.unreadable_pids == 2u64
+                assert seq_full.clients.len() == 7u64
+
+                provide { std.tasks.Tasks.Deterministic } {
+                    let par_full = probe_with_inventory_opts_parallel_ro(root, inv, true, Option.None, Option.None)
+                    let par_fast = probe_with_inventory_opts_parallel_ro(root, inv, false, Option.None, Option.Some("active"))
+                    let par_at = probe_at_parallel_ro(root)
+                    assert par_full == seq_full
+                    assert par_fast == seq_fast
+                    assert par_at == seq_at
+                }
+
+                provide { std.tasks.PoolTasks } {
+                    let par_full = probe_with_inventory_opts_parallel_ro(root, inv, true, Option.None, Option.None)
+                    let par_fast = probe_with_inventory_opts_parallel_ro(root, inv, false, Option.None, Option.Some("active"))
+                    let par_at = probe_at_parallel_ro(root)
+                    assert par_full == seq_full
+                    assert par_fast == seq_fast
+                    assert par_at == seq_at
+                }
+            }
+        }
     }
 }

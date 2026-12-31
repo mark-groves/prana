@@ -251,8 +251,8 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
 test "validate_verify_seconds and error envelope emitters return normalized exit codes and JSON envelopes" {
     provide { std.sys.Stdio.Capture } {
         assert validate_verify_seconds("profile", 0u64, true).is_none()
-        assert validate_verify_seconds("profile", MAX_VERIFY_SECONDS, true).is_none()
-        let rc_range = validate_verify_seconds("profile", MAX_VERIFY_SECONDS + 1u64, true)
+        assert validate_verify_seconds("profile", prana.ctl.MAX_VERIFY_SECONDS, true).is_none()
+        let rc_range = validate_verify_seconds("profile", prana.ctl.MAX_VERIFY_SECONDS + 1u64, true)
         assert rc_range == Option.Some(prana.envelope.EXIT_INVALID)
 
         let rc_ctl = emit_ctl_error("profile", prana.ctl.Error.Missing { path: "/sys/missing" }, true)
@@ -711,5 +711,210 @@ test "report_cli_usage normalizes --json CLI parse errors onto stdout with Error
         assert rc4 == prana.envelope.EXIT_OK
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert std.sys.Stdio.Capture.stdout_text()?.contains(prana.cli.PRANA_VERSION)
+    }
+}
+
+test "dispatch Status, Explain, Gpu Clients, and Bundle execute via PoolTasks over MemFs" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Env.Empty,
+        std.sys.Clock.Test,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let root = "/par_cli"
+        write_main_test_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/bios_version", "NKCN35WW\n")?
+        write_main_test_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_main_test_mem("$root/sys/class/power_supply/ADP0/online", "0\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/capacity", "82\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/power_now", "11000000\n")?
+        write_main_test_mem("$root/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_main_test_mem("$root/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+        write_main_test_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+        write_main_test_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_main_test_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_main_test_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_main_test_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+        std.sys.Fs.make_dir_all("$root/dev/dri/by-path")?
+        std.sys.Fs.symlink("../card1", "$root/dev/dri/by-path/pci-0000:01:00.0-card")?
+        std.sys.Fs.symlink("../renderD129", "$root/dev/dri/by-path/pci-0000:01:00.0-render")?
+        std.sys.Fs.make_dir_all("$root/proc/420/fd")?
+        std.sys.Fs.symlink("/dev/dri/renderD129", "$root/proc/420/fd/3")?
+        write_main_test_mem("$root/proc/420/comm", "vkcube\n")?
+        write_main_test_mem("$root/proc/420/cmdline", "/usr/bin/vkcube")?
+
+        let rc_status = dispatch(prana.cli.Command.Status {
+            json: true,
+            sysroot: root.clone(),
+            assets_dir: "",
+            config_dir: "",
+        }, false)
+        assert rc_status == prana.envelope.EXIT_OK
+        let status_rep = std.json.decode<prana.status.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert status_rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert status_rep.ok
+        assert status_rep.model.contains("83DN")
+        assert status_rep.platform_profile == Option.Some("balanced")
+        assert status_rep.dgpu_client_count == 1u64
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_explain = dispatch(prana.cli.Command.Explain {
+            json: true,
+            sysroot: root.clone(),
+        }, false)
+        assert rc_explain == prana.envelope.EXIT_OK
+        let explain_rep = std.json.decode<prana.explain.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert explain_rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert explain_rep.ok
+        assert explain_rep.root == root
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_gpu = dispatch(prana.cli.Command.Gpu(prana.cli.GpuCommand.Clients {
+            json: true,
+            sysroot: root.clone(),
+        }), false)
+        assert rc_gpu == prana.envelope.EXIT_OK
+        let gpu_rep = std.json.decode<prana.hw.gpu_clients.GpuClientsReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert gpu_rep.clients.len() == 1u64
+        assert gpu_rep.clients[0u64].pid == 420u64
+        assert gpu_rep.clients[0u64].comm == "vkcube"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_bundle = dispatch(prana.cli.Command.Bundle {
+            out: "/par_bundle_out",
+            json: true,
+            sysroot: root.clone(),
+            assets_dir: "",
+            config_dir: "",
+        }, false)
+        assert rc_bundle == prana.envelope.EXIT_OK
+        let bundle_rep = std.json.decode<prana.snapshot.BundleReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert bundle_rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert bundle_rep.ok
+        assert bundle_rep.out_dir == "/par_bundle_out"
+        assert std.sys.Fs.exists("/par_bundle_out/status.json")?
+        assert std.sys.Fs.exists("/par_bundle_out/explain.json")?
+    }
+}
+
+test "dispatch_ctl unifies Tier-1 knobs via run_tier1_knob with VerifySeconds bounds and dispatch_fw maps errors cleanly" {
+    provide {
+        std.sys.MemFs,
+        SysfsWriteSemantics,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Env.Empty,
+    } {
+        let root = "/ctl_m"
+        write_main_test_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "0\n")?
+        write_main_test_mem("$root/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_main_test_mem("$root/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/charge_control_start_threshold", "40\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+        write_main_test_mem("$root/sys/class/leds/platform::kbd_backlight/brightness", "0\n")?
+        write_main_test_mem("$root/sys/class/leds/platform::kbd_backlight/max_brightness", "2\n")?
+
+        let base_common = prana.cli.CtlCommonOptions {
+            json: true,
+            sysroot: root.clone(),
+        }
+
+        // Boolean knob: valid write.
+        let rc_cons = dispatch_ctl(prana.cli.CtlCommand.Conservation {
+            state: "on",
+            common: base_common.clone(),
+        }, false)
+        assert rc_cons == prana.envelope.EXIT_OK
+        let cons_rep = std.json.decode<prana.ctl.ActionReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cons_rep.knob == "conservation_mode"
+        assert cons_rep.actual == Option.Some("1")
+        assert prana.sysfs.read_trimmed("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+
+        // Boolean knob: invalid value maps to INVALID_VALUE + EXIT_INVALID.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_bad_bool = dispatch_ctl(prana.cli.CtlCommand.Conservation {
+            state: "bogus",
+            common: base_common.clone(),
+        }, false)
+        assert rc_bad_bool == prana.envelope.EXIT_INVALID
+        let bad_bool_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert bad_bool_env.command == "prana ctl conservation"
+        assert bad_bool_env.error.code == "INVALID_VALUE"
+
+        // String knob with --verify-seconds within 0..=300.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_prof = dispatch_ctl(prana.cli.CtlCommand.Profile {
+            value: "low-power",
+            common: prana.cli.CtlCommonOptions {
+                verify_seconds: 2u64,
+                ..base_common.clone()
+            },
+        }, false)
+        assert rc_prof == prana.envelope.EXIT_OK
+        let prof_vo = std.json.decode<prana.ctl.VerifyOutcome>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert prof_vo.knob == "platform_profile"
+        assert !prof_vo.rolled_back
+        assert prof_vo.verify_seconds == 2u64
+        assert prana.sysfs.read_trimmed("$root/sys/firmware/acpi/platform_profile")? == "low-power"
+
+        // Numeric knobs: kbd and charge-end-threshold.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_kbd = dispatch_ctl(prana.cli.CtlCommand.Kbd {
+            level: 2u64,
+            common: base_common.clone(),
+        }, false)
+        assert rc_kbd == prana.envelope.EXIT_OK
+        let kbd_rep = std.json.decode<prana.ctl.ActionReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert kbd_rep.knob == "kbd_backlight"
+        assert kbd_rep.actual == Option.Some("2")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_end = dispatch_ctl(prana.cli.CtlCommand.ChargeEndThreshold {
+            value: 85u64,
+            common: base_common.clone(),
+        }, false)
+        assert rc_end == prana.envelope.EXIT_OK
+        let end_rep = std.json.decode<prana.ctl.ActionReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert end_rep.knob == "charge_control_end_threshold"
+        assert end_rep.actual == Option.Some("85")
+
+        // Out-of-range --verify-seconds (> 300) rejected via VerifySeconds.check.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_oor = dispatch_ctl(prana.cli.CtlCommand.ChargeStartThreshold {
+            value: 50u64,
+            common: prana.cli.CtlCommonOptions {
+                verify_seconds: prana.ctl.MAX_VERIFY_SECONDS + 1u64,
+                ..base_common.clone()
+            },
+        }, false)
+        assert rc_oor == prana.envelope.EXIT_INVALID
+        let oor_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert oor_env.command == "prana ctl charge-start-threshold"
+        assert oor_env.error.code == "OUT_OF_RANGE"
+
+        // Collapsed dispatch_fw error mapping on missing inspect file.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_fw = dispatch_fw(prana.cli.FwCommand.Inspect {
+            path: "/no-such-fw.cap",
+            json: true,
+            sysroot: root.clone(),
+        }, false)
+        assert rc_fw == prana.envelope.EXIT_FAIL
+        let fw_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert fw_env.command == "prana fw inspect"
+        assert fw_env.error.code == "MISSING"
     }
 }

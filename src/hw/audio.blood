@@ -70,17 +70,6 @@ pub struct Report {
     cali_amp_count: Option<u64>,
 }
 
-fn parse_u64_opt(s: str) -> Option<u64> {
-    if s.is_empty() {
-        return Option.None
-    }
-    try {
-        Option.Some(std.num.parse_u64(s)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => Option.None,
-    }
-}
-
 fn parse_card_header(line: str) -> Option<AlsaCard> {
     let trimmed = line.trim()
     if trimmed.is_empty() {
@@ -97,7 +86,7 @@ fn parse_card_header(line: str) -> Option<AlsaCard> {
         NotFound {} => return Option.None,
     }
     let id_str = trimmed[0u64..lb].trim()
-    let id = match parse_u64_opt(id_str) {
+    let id = match prana.util.parse_u64_opt(id_str) {
         Option.Some(v) => v,
         Option.None => return Option.None,
     }
@@ -364,19 +353,41 @@ priv fn probe_bypass_script_at(root: str) -> BypassScriptInfo needs { std.sys.Fs
     }
 }
 
-/// Probes ALSA, PCI audio driver, TAS2781 ACPI/I2C nodes, firmware blobs, and modules under `root` via strictly read-only `SysfsRead`.
-pub fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
-    let (cards, sof_hda_dsp_present) = probe_cards(root)
-    let default_pci_drv = prana.sysfs.opt_link_basename_ro(std.path.join(root, "sys/bus/pci/devices/0000:00:1f.3/driver"))
-    let pci_driver: Option<str> = match default_pci_drv {
-        Option.Some(d) => Option.Some(d),
-        Option.None => match prana.hw.discovery.find_primary_audio_bdf_at_ro(root) {
-            Option.Some(bdf) => prana.sysfs.opt_link_basename_ro(
-                std.path.join(std.path.join(root, "sys/bus/pci/devices"), std.path.join(bdf, "driver"))
-            ),
-            Option.None => Option.None,
-        },
+priv fn resolve_pci_driver_from_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Option<str> needs { prana.sysfs.Read } {
+    if inv.pci_devices.is_empty() {
+        return prana.sysfs.opt_link_basename_ro(
+            std.path.join(root, "sys/bus/pci/devices/0000:00:1f.3/driver"),
+        )
     }
+    for p in inv.pci_devices {
+        if p.bdf == "0000:00:1f.3" && p.driver.is_some() {
+            return p.driver.clone()
+        }
+    }
+    let audio_devs = prana.hw.discovery.audio_devices_from_inventory(inv)
+    match prana.hw.discovery.find_primary_audio_bdf_from(audio_devs) {
+        Option.Some(bdf) => {
+            for p in inv.pci_devices {
+                if p.bdf == bdf {
+                    return p.driver.clone()
+                }
+            }
+            Option.None
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn probe_tail_ro(
+    root: str,
+    move cards: Vec<AlsaCard>,
+    sof_hda_dsp_present: bool,
+    move pci_driver: Option<str>,
+    read_cali: bool,
+) -> Report needs { prana.sysfs.Read } {
     let firmware: Vec<FirmwareFileStatus> = [
         probe_firmware_file(root, "TIAS2781RCA2.bin"),
         probe_firmware_file(root, "TIAS2781RCA4.bin"),
@@ -392,7 +403,11 @@ pub fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
     ]
     let (tas2781_i2c_blacklisted, tas2781_blacklist_file) = probe_tas2781_blacklist(root)
     let bypass = probe_bypass_script_at_ro(root)
-    let cali_amp_count = probe_cali_amp_count(root)
+    let cali_amp_count: Option<u64> = if read_cali {
+        probe_cali_amp_count(root)
+    } else {
+        Option.None
+    }
     Report {
         cards,
         sof_hda_dsp_present,
@@ -408,6 +423,35 @@ pub fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
         bypass_script_quad_amp: bypass.quad_amp,
         cali_amp_count,
     }
+}
+
+/// Probes ALSA, PCI audio driver, TAS2781 ACPI/I2C nodes, firmware blobs, and modules under `root`
+/// reusing `inv` to avoid re-walking PCI and gating UEFI `CALI_DATA` reads on `inv.has_tas2781`.
+pub fn probe_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Report needs { prana.sysfs.Read } {
+    let (cards, sof_hda_dsp_present) = probe_cards(root)
+    let pci_driver = resolve_pci_driver_from_inventory_ro(root, inv)
+    probe_tail_ro(root, move cards, sof_hda_dsp_present, move pci_driver, inv.has_tas2781)
+}
+
+/// Probes ALSA, PCI audio driver, TAS2781 ACPI/I2C nodes, firmware blobs, and modules under `root` via strictly read-only `SysfsRead`.
+priv fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
+    let (cards, sof_hda_dsp_present) = probe_cards(root)
+    let default_pci_drv = prana.sysfs.opt_link_basename_ro(std.path.join(root, "sys/bus/pci/devices/0000:00:1f.3/driver"))
+    let pci_driver: Option<str> = match default_pci_drv {
+        Option.Some(d) => Option.Some(d),
+        Option.None => match prana.hw.discovery.find_primary_audio_bdf_from(
+            prana.hw.discovery.audio_devices_from_inventory(prana.hw.discovery.probe_inventory_ro(root)),
+        ) {
+            Option.Some(bdf) => prana.sysfs.opt_link_basename_ro(
+                std.path.join(std.path.join(root, "sys/bus/pci/devices"), std.path.join(bdf, "driver"))
+            ),
+            Option.None => Option.None,
+        },
+    }
+    probe_tail_ro(root, move cards, sof_hda_dsp_present, move pci_driver, true)
 }
 
 /// Probes ALSA, PCI audio driver, TAS2781 ACPI/I2C nodes, firmware blobs, and modules under `root`.

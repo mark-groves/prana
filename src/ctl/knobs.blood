@@ -1,0 +1,1398 @@
+namespace prana.ctl
+
+/// Maximum allowed post-write verification window in seconds (`0..=300`; `0` disables verification).
+pub const MAX_VERIFY_SECONDS: u64 = 300u64
+
+/// Canonical Tier-1 single-knob hardware control identifier shared across CLI, daemon, MCP, and verify.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Knob {
+    ConservationMode,
+    CameraPower,
+    FnLock,
+    UsbCharging,
+    PlatformProfile,
+    CpuEpp,
+    KbdBacklight,
+    ChargeType,
+    ChargeControlStartThreshold,
+    ChargeControlEndThreshold,
+}
+
+/// Parses a canonical snake_case or CLI kebab-case Tier-1 knob identifier (case-insensitive).
+pub fn Knob.parse(raw: str) -> Option<Knob> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "conservation_mode" | "conservation" => Option.Some(Knob.ConservationMode),
+        "camera_power" | "camera" => Option.Some(Knob.CameraPower),
+        "fn_lock" | "fn-lock" => Option.Some(Knob.FnLock),
+        "usb_charging" | "usb-charging" => Option.Some(Knob.UsbCharging),
+        "platform_profile" | "profile" => Option.Some(Knob.PlatformProfile),
+        "cpu_epp" | "epp" => Option.Some(Knob.CpuEpp),
+        "kbd_backlight" | "kbd" => Option.Some(Knob.KbdBacklight),
+        "charge_type" | "charge-type" => Option.Some(Knob.ChargeType),
+        "charge_control_start_threshold" | "charge-start-threshold" => Option.Some(Knob.ChargeControlStartThreshold),
+        "charge_control_end_threshold" | "charge-end-threshold" => Option.Some(Knob.ChargeControlEndThreshold),
+        _ => Option.None,
+    }
+}
+
+/// Returns the canonical snake_case name for `k`.
+pub fn Knob.canonical_name(k: Knob) -> str {
+    match k {
+        .ConservationMode => "conservation_mode",
+        .CameraPower => "camera_power",
+        .FnLock => "fn_lock",
+        .UsbCharging => "usb_charging",
+        .PlatformProfile => "platform_profile",
+        .CpuEpp => "cpu_epp",
+        .KbdBacklight => "kbd_backlight",
+        .ChargeType => "charge_type",
+        .ChargeControlStartThreshold => "charge_control_start_threshold",
+        .ChargeControlEndThreshold => "charge_control_end_threshold",
+    }
+}
+
+/// Returns the CLI kebab-case subcommand name for `k`.
+pub fn Knob.cli_name(k: Knob) -> str {
+    match k {
+        .ConservationMode => "conservation",
+        .CameraPower => "camera",
+        .FnLock => "fn-lock",
+        .UsbCharging => "usb-charging",
+        .PlatformProfile => "profile",
+        .CpuEpp => "epp",
+        .KbdBacklight => "kbd",
+        .ChargeType => "charge-type",
+        .ChargeControlStartThreshold => "charge-start-threshold",
+        .ChargeControlEndThreshold => "charge-end-threshold",
+    }
+}
+
+/// Returns `false` for knobs whose raw sysfs read-back text cannot be written back verbatim
+/// during journal rollback (specifically `BAT*/charge_types`, where writing raw bracketed
+/// text fails with `EINVAL`), and `true` for all standard raw-rollback knobs.
+pub fn Knob.uses_raw_journal_rollback(k: Knob) -> bool {
+    match k {
+        .ChargeType => false,
+        .ConservationMode
+        | .CameraPower
+        | .FnLock
+        | .UsbCharging
+        | .PlatformProfile
+        | .CpuEpp
+        | .KbdBacklight
+        | .ChargeControlStartThreshold
+        | .ChargeControlEndThreshold => true,
+    }
+}
+
+fn ensure_target_model(root: str, force: bool) needs { prana.sysfs.Read } fails { Error } {
+    if force {
+        return
+    }
+    let dmi = prana.hw.dmi.probe_at_ro(root)
+    if !dmi.is_target_model {
+        fail Error.NotTargetModel {
+            vendor: dmi.sys_vendor,
+            product: dmi.product_name,
+        }
+    }
+}
+
+fn read_sysfs_for_ctl(path: str) -> str needs { prana.sysfs.Read } fails { Error } {
+    try {
+        prana.sysfs.read_trimmed_ro(path)?
+    } catch {
+        e => fail map_sysfs_error(e),
+    }
+}
+
+fn write_sysfs_for_ctl(path: str, value: str) needs { prana.sysfs.Write } fails { Error } {
+    try {
+        prana.sysfs.write_sysfs_cap(path, value)?
+    } catch {
+        e => fail map_sysfs_error(e),
+    }
+}
+
+fn collect_planned_paths(planned: Vec<prana.sysfs.PlannedWrite>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in planned {
+        out.push(p.path.clone())
+    }
+    out
+}
+
+fn rollback_journal_best_effort() -> Option<str> needs { prana.sysfs.Write.JournalControl } {
+    try {
+        let _ = prana.sysfs.Write.Journal.rollback()?
+        Option.None
+    } catch {
+        e => Option.Some(e.describe()),
+    }
+}
+
+fn append_ctl_rollback_error(err: Error, rb_detail: str) -> Error {
+    match err {
+        .Io { path, detail } => Error.Io {
+            path: path.clone(),
+            detail: "$detail (rollback incomplete: $rb_detail)",
+        },
+        .VerifyMismatch { path, expected, actual } => Error.VerifyMismatch {
+            path: path.clone(),
+            expected: expected.clone(),
+            actual: "$actual (rollback incomplete: $rb_detail)",
+        },
+        .Malformed { path, detail } => Error.Malformed {
+            path: path.clone(),
+            detail: "$detail (rollback incomplete: $rb_detail)",
+        },
+        .NeedsRoot { path } => Error.Io {
+            path: path.clone(),
+            detail: "needs root (rollback incomplete: $rb_detail)",
+        },
+        .Missing { path } => Error.Io {
+            path: path.clone(),
+            detail: "missing (rollback incomplete: $rb_detail)",
+        },
+        other => Error.Io {
+            path: "",
+            detail: "${other.describe()} (rollback incomplete: $rb_detail)",
+        },
+    }
+}
+
+fn is_allowed_charge_type(val: str) -> bool {
+    val == "Fast" || val == "Standard" || val == "Long_Life"
+}
+
+fn wrap_ctl_err(err: Error) -> CtlWriteError {
+    CtlWriteError.Ctl(err.clone())
+}
+
+priv fn unwrap_write_err_to_ctl(err: CtlWriteError, path: str) -> Error {
+    match err {
+        .Ctl(inner) => inner.clone(),
+        .StateConflict { knob: _, expected, actual } => Error.VerifyMismatch {
+            path: path.clone(),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        },
+    }
+}
+
+fn check_expect_previous(knob: str, expected_opt: Option<str>, actual: str) -> () fails { CtlWriteError } {
+    if expected_opt is .Some(raw_exp) {
+        let exp = raw_exp.trim()
+        if exp != actual {
+            fail CtlWriteError.StateConflict {
+                knob: knob.clone(),
+                expected: exp,
+                actual: actual.clone(),
+            }
+        }
+    }
+}
+
+fn check_writable_upfront(path: str) -> () needs { prana.sysfs.AccessProbe } fails { Error } {
+    let acc = check_write_access(path)
+    if !acc.writable {
+        if acc.needs_root {
+            fail Error.NeedsRoot { path: path.clone() }
+        }
+        fail Error.Io { path: path.clone(), detail: "target is not writable" }
+    }
+}
+
+fn set_bool_knob_checked_cap(req: BoolCtlReq, knob: str, attr: str) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    try {
+        ensure_target_model(req.root, req.force)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    let path = prana.util.join_root(req.root, "${discover_ideapad_dir_ro(req.root)}/$attr")
+    let previous = try {
+        read_sysfs_for_ctl(path)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    let normalized_exp: Option<str> = match req.expect_previous {
+        .Some(raw) => match prana.util.parse_bool_val(raw) {
+            .Some(true) => Option.Some("1"),
+            .Some(false) => Option.Some("0"),
+            .None => Option.Some(raw.clone()),
+        },
+        .None => Option.None,
+    }
+    check_expect_previous(knob, normalized_exp, previous)?
+    let requested = if req.value { "1" } else { "0" }
+    if req.dry_run {
+        return provide { prana.sysfs.Write.DryRun } {
+            try {
+                write_sysfs_for_ctl(path, requested)?
+            } catch {
+                e => fail wrap_ctl_err(e),
+            }
+            let target_paths = collect_planned_paths(prana.sysfs.Write.DryRun.planned())
+            prana.sysfs.Write.DryRun.clear()
+            ActionReport {
+                knob: knob.clone(),
+                path,
+                previous: Option.Some(previous),
+                requested,
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0,
+                target_paths,
+                note: "dry run: would write '$requested'",
+            }
+        }
+    }
+    let target_paths: Vec<str> = [path.clone()]
+    try {
+        write_sysfs_for_ctl(path, requested)?
+        let actual = read_sysfs_for_ctl(path)?
+        if actual != requested {
+            fail Error.VerifyMismatch {
+                path: path.clone(),
+                expected: requested.clone(),
+                actual,
+            }
+        }
+        ActionReport {
+            knob: knob.clone(),
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+priv fn set_bool_knob(req: BoolCtlReq, knob: str, attr: str) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    let path = prana.util.join_root(req.root, "${ideapad_dir_rel()}/$attr")
+    try {
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs } {
+            set_bool_knob_checked_cap(req, knob, attr)?
+        }
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+/// Capability-parameterized CAS-checked variant of `set_conservation`.
+pub fn set_conservation_checked_cap(req: BoolCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    set_bool_knob_checked_cap(req, "conservation_mode", "conservation_mode")?
+}
+
+/// Enables or disables battery conservation mode (`VPC2004:00/conservation_mode`).
+priv fn set_conservation(req: BoolCtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    set_bool_knob(req, "conservation_mode", "conservation_mode")?
+}
+
+/// Capability-parameterized CAS-checked variant of `set_camera`.
+pub fn set_camera_checked_cap(req: BoolCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    set_bool_knob_checked_cap(req, "camera_power", "camera_power")?
+}
+
+/// Enables or disables camera power (`VPC2004:00/camera_power`).
+priv fn set_camera(req: BoolCtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    set_bool_knob(req, "camera_power", "camera_power")?
+}
+
+/// Capability-parameterized CAS-checked variant of `set_fn_lock`.
+pub fn set_fn_lock_checked_cap(req: BoolCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    set_bool_knob_checked_cap(req, "fn_lock", "fn_lock")?
+}
+
+/// Enables or disables Fn-lock (`VPC2004:00/fn_lock`).
+priv fn set_fn_lock(req: BoolCtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    set_bool_knob(req, "fn_lock", "fn_lock")?
+}
+
+/// Capability-parameterized CAS-checked variant of `set_usb_charging`.
+pub fn set_usb_charging_checked_cap(req: BoolCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    set_bool_knob_checked_cap(req, "usb_charging", "usb_charging")?
+}
+
+/// Enables or disables always-on USB charging (`VPC2004:00/usb_charging`).
+priv fn set_usb_charging(req: BoolCtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    set_bool_knob(req, "usb_charging", "usb_charging")?
+}
+
+/// Capability-parameterized CAS-checked opt-in control for `BAT*/charge_types` (IdeaPad-specific).
+pub fn set_charge_type_checked_cap(req: StrCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    try {
+        ensure_target_model(req.root, req.force)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    let bat_name = discover_battery_for_attr_ro(req.root, "charge_types")
+    let path = prana.util.join_root(req.root, "sys/class/power_supply/$bat_name/charge_types")
+    let raw = try {
+        read_sysfs_for_ctl(path)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    let (active_opt, choices) = parse_charge_types(raw)
+    let wanted = req.value.trim()
+    if !is_allowed_charge_type(wanted) || !choices.contains(wanted) {
+        let allowed_list = if choices.is_empty() {
+            "Fast Standard Long_Life"
+        } else {
+            std.text.join(choices, " ")
+        }
+        fail CtlWriteError.Ctl(Error.InvalidValue {
+            knob: "charge_type",
+            value: wanted,
+            allowed: allowed_list,
+        })
+    }
+    let previous = match active_opt {
+        .Some(a) => a,
+        .None => raw.clone(),
+    }
+    check_expect_previous("charge_type", req.expect_previous, previous)?
+    if req.dry_run {
+        return provide { prana.sysfs.Write.DryRun } {
+            try {
+                write_sysfs_for_ctl(path, wanted)?
+            } catch {
+                e => fail wrap_ctl_err(e),
+            }
+            let target_paths = collect_planned_paths(prana.sysfs.Write.DryRun.planned())
+            prana.sysfs.Write.DryRun.clear()
+            ActionReport {
+                knob: "charge_type",
+                path,
+                previous: Option.Some(previous),
+                requested: wanted,
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0,
+                target_paths,
+                note: "dry run: would write '$wanted' (opt-in; not in default udev allowlist)",
+            }
+        }
+    }
+    let target_paths: Vec<str> = [path.clone()]
+    try {
+        write_sysfs_for_ctl(path, wanted)?
+        let after_raw = read_sysfs_for_ctl(path)?
+        let (after_active, _) = parse_charge_types(after_raw)
+        let actual = match after_active {
+            .Some(a) => a,
+            .None => after_raw,
+        }
+        if actual != wanted {
+            fail Error.VerifyMismatch {
+                path: path.clone(),
+                expected: wanted.clone(),
+                actual,
+            }
+        }
+        ActionReport {
+            knob: "charge_type",
+            path,
+            previous: Option.Some(previous),
+            requested: wanted,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// CAS-checked opt-in control for `BAT*/charge_types` (`Fast`, `Standard`, or `Long_Life`).
+/// Note: `BAT*/charge_types` is NOT in the default udev allowlist.
+priv fn set_charge_type_checked(req: StrCtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs } {
+        set_charge_type_checked_cap(req)?
+    }
+}
+
+fn set_charge_threshold_checked_cap(
+    req: U64CtlReq,
+    knob: str,
+    attr: str,
+) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    let is_start = attr == "charge_control_start_threshold"
+    let val: u64 = if is_start {
+        let pct: prana.util.ChargeStartPct = match prana.util.ChargeStartPct.check(req.value) {
+            .Some(v) => v,
+            .None => fail CtlWriteError.Ctl(Error.InvalidValue {
+                knob: knob.clone(),
+                value: "${req.value}",
+                allowed: "0..=99",
+            }),
+        }
+        let widened: u64 = pct
+        widened
+    } else {
+        let pct: prana.util.ChargeEndPct = match prana.util.ChargeEndPct.check(req.value) {
+            .Some(v) => v,
+            .None => if req.value > 100u64 {
+                fail CtlWriteError.Ctl(Error.OutOfRange {
+                    knob: knob.clone(),
+                    value: req.value,
+                    max: 100u64,
+                })
+            } else {
+                fail CtlWriteError.Ctl(Error.InvalidValue {
+                    knob: knob.clone(),
+                    value: "${req.value}",
+                    allowed: "1..=100",
+                })
+            },
+        }
+        let widened: u64 = pct
+        widened
+    }
+    let bat_name = discover_battery_for_attr_ro(req.root, attr)
+    let path = prana.util.join_root(req.root, "sys/class/power_supply/$bat_name/$attr")
+    let previous = try {
+        read_sysfs_for_ctl(path)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    // Enforce start < end against the companion threshold (if present on the same battery)
+    // BEFORE both --dry-run and live writes so dry-run never falsely succeeds on invalid pairs.
+    if is_start {
+        let end_path = prana.util.join_root(req.root, "sys/class/power_supply/$bat_name/charge_control_end_threshold")
+        if prana.sysfs.opt_u64_ro(end_path) is .Some(end_val) && val >= end_val {
+            let allowed_msg = if end_val > 0u64 {
+                let max_start = end_val - 1u64
+                "0..=$max_start (must be < current charge_control_end_threshold $end_val)"
+            } else {
+                "< current charge_control_end_threshold ($end_val)"
+            }
+            fail CtlWriteError.Ctl(Error.InvalidValue {
+                knob: knob.clone(),
+                value: "$val",
+                allowed: allowed_msg,
+            })
+        }
+    } else {
+        let start_path = prana.util.join_root(req.root, "sys/class/power_supply/$bat_name/charge_control_start_threshold")
+        if prana.sysfs.opt_u64_ro(start_path) is .Some(start_val) && val <= start_val {
+            let allowed_msg = if start_val < 100u64 {
+                let min_end = start_val + 1u64
+                "$min_end..=100 (must be > current charge_control_start_threshold $start_val)"
+            } else {
+                "> current charge_control_start_threshold ($start_val)"
+            }
+            fail CtlWriteError.Ctl(Error.InvalidValue {
+                knob: knob.clone(),
+                value: "$val",
+                allowed: allowed_msg,
+            })
+        }
+    }
+    check_expect_previous(knob, req.expect_previous, previous)?
+    let requested = "$val"
+    let range_hint = if is_start { "0..=99" } else { "1..=100" }
+    if req.dry_run {
+        return provide { prana.sysfs.Write.DryRun } {
+            try {
+                write_sysfs_for_ctl(path, requested)?
+            } catch {
+                e => fail wrap_ctl_err(e),
+            }
+            let target_paths = collect_planned_paths(prana.sysfs.Write.DryRun.planned())
+            prana.sysfs.Write.DryRun.clear()
+            ActionReport {
+                knob: knob.clone(),
+                path,
+                previous: Option.Some(previous),
+                requested,
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0,
+                target_paths,
+                note: "dry run: would write '$requested' ($range_hint)",
+            }
+        }
+    }
+    let target_paths: Vec<str> = [path.clone()]
+    try {
+        write_sysfs_for_ctl(path, requested)?
+        let actual_u64 = try {
+            prana.sysfs.read_u64_ro(path)?
+        } catch {
+            e => fail map_sysfs_error(e),
+        }
+        let actual = "$actual_u64"
+        if actual_u64 != val {
+            fail Error.VerifyMismatch {
+                path: path.clone(),
+                expected: requested.clone(),
+                actual,
+            }
+        }
+        ActionReport {
+            knob: knob.clone(),
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// Capability-parameterized CAS-checked control for standard Linux `BAT*/charge_control_start_threshold` (`0..=99`).
+pub fn set_charge_start_threshold_checked_cap(req: U64CtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    set_charge_threshold_checked_cap(req, "charge_control_start_threshold", "charge_control_start_threshold")?
+}
+
+/// CAS-checked control for standard Linux `BAT*/charge_control_start_threshold` (`0..=99`, works on any Linux laptop without `--force`).
+priv fn set_charge_start_threshold_checked(req: U64CtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs } {
+        set_charge_start_threshold_checked_cap(req)?
+    }
+}
+
+/// Sets standard Linux `BAT*/charge_control_start_threshold` (`0..=99`) without requiring `--force`.
+priv fn set_charge_start_threshold(req: U64CtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    let path = prana.util.join_root(req.root, "sys/class/power_supply/BAT0/charge_control_start_threshold")
+    try {
+        set_charge_start_threshold_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+/// Capability-parameterized CAS-checked control for standard Linux `BAT*/charge_control_end_threshold` (`1..=100`).
+pub fn set_charge_end_threshold_checked_cap(req: U64CtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    set_charge_threshold_checked_cap(req, "charge_control_end_threshold", "charge_control_end_threshold")?
+}
+
+/// CAS-checked control for standard Linux `BAT*/charge_control_end_threshold` (`1..=100`, works on any Linux laptop without `--force`).
+priv fn set_charge_end_threshold_checked(req: U64CtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs } {
+        set_charge_end_threshold_checked_cap(req)?
+    }
+}
+
+/// Sets standard Linux `BAT*/charge_control_end_threshold` (`1..=100`) without requiring `--force`.
+priv fn set_charge_end_threshold(req: U64CtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    let path = prana.util.join_root(req.root, "sys/class/power_supply/BAT0/charge_control_end_threshold")
+    try {
+        set_charge_end_threshold_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+fn prepare_profile(root: str, raw_value: str) -> (str, str, str) needs { prana.sysfs.Read } fails { Error } {
+    let choices_path = prana.util.join_root(root, platform_profile_choices_rel())
+    let choices_raw = read_sysfs_for_ctl(choices_path)?
+    let choices = std.text.split_whitespace(choices_raw)
+    let wanted = raw_value.trim()
+    if wanted.is_empty() || !choices.contains(wanted) {
+        fail Error.InvalidValue {
+            knob: "platform_profile",
+            value: wanted,
+            allowed: std.text.join(choices, " "),
+        }
+    }
+    let path = prana.util.join_root(root, platform_profile_rel())
+    let previous = read_sysfs_for_ctl(path)?
+    (path, wanted, previous)
+}
+
+fn apply_profile_prepared(path: str, wanted: str, previous: str, dry_run: bool) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { Error } {
+    if dry_run {
+        return provide { prana.sysfs.Write.DryRun } {
+            write_sysfs_for_ctl(path, wanted)?
+            let target_paths = collect_planned_paths(prana.sysfs.Write.DryRun.planned())
+            prana.sysfs.Write.DryRun.clear()
+            ActionReport {
+                knob: "platform_profile",
+                path: path.clone(),
+                previous: Option.Some(previous.clone()),
+                requested: wanted.clone(),
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0,
+                target_paths,
+                note: "dry run: would write '$wanted'",
+            }
+        }
+    }
+    let target_paths: Vec<str> = [path.clone()]
+    write_sysfs_for_ctl(path, wanted)?
+    let actual = read_sysfs_for_ctl(path)?
+    if actual != wanted {
+        fail Error.VerifyMismatch {
+            path: path.clone(),
+            expected: wanted.clone(),
+            actual,
+        }
+    }
+    ActionReport {
+        knob: "platform_profile",
+        path: path.clone(),
+        previous: Option.Some(previous.clone()),
+        requested: wanted.clone(),
+        actual: Option.Some(actual),
+        dry_run: false,
+        verified: true,
+        cpus_updated: 0,
+        target_paths,
+        note: "updated and verified",
+    }
+}
+
+/// Capability-parameterized CAS-checked variant of `set_profile` (standard Linux knob; no DMI model guard).
+pub fn set_profile_checked_cap(req: StrCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    let (path, wanted, previous) = try {
+        prepare_profile(req.root, req.value)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    check_expect_previous("platform_profile", req.expect_previous, previous)?
+    try {
+        apply_profile_prepared(path, wanted, previous, req.dry_run)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// CAS-checked variant of `set_profile` returning `CtlWriteError.StateConflict` on mismatch.
+priv fn set_profile_checked(req: StrCtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs } {
+        set_profile_checked_cap(req)?
+    }
+}
+
+/// Sets `/sys/firmware/acpi/platform_profile` after validating against `platform_profile_choices`.
+priv fn set_profile(req: StrCtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    let path = prana.util.join_root(req.root, platform_profile_rel())
+    try {
+        set_profile_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+fn parse_epp_numeric(s: str) -> Option<prana.util.EppLevel> {
+    if !prana.util.is_ascii_digits(s) {
+        return .None
+    }
+    match prana.util.parse_u64_opt(s) {
+        .Some(v) => prana.util.EppLevel.check(v),
+        .None => .None,
+    }
+}
+
+fn epp_numeric_alias(n: prana.util.EppLevel) -> Option<str> {
+    let raw: u64 = n
+    match raw {
+        0u64 => .Some("performance"),
+        16u64 => .Some("performance"),
+        64u64 => .Some("balance_performance"),
+        128u64 => .Some("balance_performance"),
+        179u64 => .Some("balance_power"),
+        192u64 => .Some("balance_power"),
+        255u64 => .Some("power"),
+        _ => .None,
+    }
+}
+
+fn epp_readback_matches(
+    wanted: str,
+    num_opt: Option<prana.util.EppLevel>,
+    actual: str,
+    choices: Vec<str>,
+) -> bool {
+    if actual == wanted {
+        return true
+    }
+    if wanted == "default" {
+        return choices.contains(actual) || parse_epp_numeric(actual).is_some()
+    }
+    if num_opt is .Some(n) {
+        if epp_numeric_alias(n) is .Some(alias) {
+            return actual == alias
+        }
+    }
+    false
+}
+
+struct PreparedEpp {
+    cpu_dir: str,
+    targets: Vec<CpuEppTarget>,
+    target_paths: Vec<str>,
+    wanted: str,
+    num_opt: Option<prana.util.EppLevel>,
+    choices: Vec<str>,
+    previous: str,
+}
+
+fn prepare_epp(root: str, raw_value: str) -> PreparedEpp needs { prana.sysfs.Read } fails { Error } {
+    let cpu_dir = prana.util.join_root(root, cpu_dir_rel())
+    let discovered = discover_cpu_epp_targets(root)?
+    let online_targets: Vec<CpuEppTarget> = []
+    for t in discovered {
+        if is_cpu_online_ro(cpu_dir, t.cpu) {
+            online_targets.push(t.clone())
+        }
+    }
+    if online_targets.is_empty() {
+        fail Error.NoCpusFound { path: cpu_dir }
+    }
+
+    let raw_wanted = raw_value.trim()
+    let num_opt = parse_epp_numeric(raw_wanted)
+    let numeric_ok = num_opt.is_some()
+    let wanted = match num_opt {
+        .Some(n) => {
+            let raw: u64 = n
+            "$raw"
+        }
+        .None => raw_wanted.clone(),
+    }
+    let choices_path = resolve_epp_choices_path(root, online_targets)
+    let choices: Vec<str> = if numeric_ok {
+        read_opt_choices(choices_path)
+    } else {
+        let raw = read_sysfs_for_ctl(choices_path)?
+        std.text.split_whitespace(raw)
+    }
+    if !numeric_ok && (wanted.is_empty() || !choices.contains(wanted)) {
+        let allowed_list = std.text.join(choices, " ")
+        fail Error.InvalidValue {
+            knob: "cpu_epp",
+            value: raw_wanted,
+            allowed: "$allowed_list or 0..=255",
+        }
+    }
+
+    let targets: Vec<CpuEppTarget> = []
+    let target_paths: Vec<str> = []
+    let prev_first = ""
+    let prev_mixed = false
+    for t in online_targets {
+        if !is_cpu_online_ro(cpu_dir, t.cpu) {
+            continue
+        }
+        let cur = read_sysfs_for_ctl(t.path)?
+        targets.push(t.clone())
+        target_paths.push(t.path.clone())
+        if prev_first.is_empty() {
+            prev_first = cur
+        } else if cur != prev_first {
+            prev_mixed = true
+        }
+    }
+    if targets.is_empty() {
+        fail Error.NoCpusFound { path: cpu_dir }
+    }
+    let previous = if prev_mixed { "mixed" } else { prev_first }
+    PreparedEpp {
+        cpu_dir,
+        targets,
+        target_paths,
+        wanted,
+        num_opt,
+        choices,
+        previous,
+    }
+}
+
+fn apply_epp_prepared(prep: PreparedEpp, dry_run: bool) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { Error } {
+    let summary_path = "${prep.cpu_dir}/cpu*/cpufreq/energy_performance_preference"
+    if dry_run {
+        return provide { prana.sysfs.Write.DryRun } {
+            for t in prep.targets {
+                if !is_cpu_online_ro(prep.cpu_dir, t.cpu) {
+                    continue
+                }
+                write_sysfs_for_ctl(t.path, prep.wanted)?
+            }
+            let planned = prana.sysfs.Write.DryRun.planned()
+            let target_paths = collect_planned_paths(planned)
+            let count = planned.len()
+            prana.sysfs.Write.DryRun.clear()
+            ActionReport {
+                knob: "cpu_epp",
+                path: summary_path,
+                previous: Option.Some(prep.previous.clone()),
+                requested: prep.wanted.clone(),
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0,
+                target_paths,
+                note: "dry run: would write '${prep.wanted}' to $count CPUs",
+            }
+        }
+    }
+
+    let updated: u64 = 0
+    let actual_first = ""
+    let actual_mixed = false
+    let applied_paths: Vec<str> = []
+    for t in prep.targets {
+        if !is_cpu_online_ro(prep.cpu_dir, t.cpu) {
+            continue
+        }
+        write_sysfs_for_ctl(t.path, prep.wanted)?
+        let actual = read_sysfs_for_ctl(t.path)?
+        if !epp_readback_matches(prep.wanted, prep.num_opt, actual, prep.choices) {
+            fail Error.VerifyMismatch {
+                path: t.path.clone(),
+                expected: prep.wanted.clone(),
+                actual,
+            }
+        }
+        if actual_first.is_empty() {
+            actual_first = actual
+        } else if actual != actual_first {
+            actual_mixed = true
+        }
+        applied_paths.push(t.path.clone())
+        updated = updated + 1
+    }
+    if updated == 0u64 {
+        fail Error.NoCpusFound { path: prep.cpu_dir.clone() }
+    }
+    let actual_summary = if actual_mixed { "mixed" } else { actual_first }
+
+    ActionReport {
+        knob: "cpu_epp",
+        path: summary_path,
+        previous: Option.Some(prep.previous.clone()),
+        requested: prep.wanted.clone(),
+        actual: Option.Some(actual_summary),
+        dry_run: false,
+        verified: true,
+        cpus_updated: updated,
+        target_paths: applied_paths,
+        note: "updated and verified $updated CPUs",
+    }
+}
+
+/// Capability-parameterized CAS-checked variant of `set_epp` inside a caller-owned `SysfsWrite.Journal`
+/// (standard Linux knob; works on any Linux CPU without requiring `--force`).
+pub fn set_epp_checked_in_journal_cap(req: StrCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe, prana.sysfs.Write.JournalControl } fails { CtlWriteError } {
+    let prep = try {
+        prepare_epp(req.root, req.value)?
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    check_expect_previous("cpu_epp", req.expect_previous, prep.previous)?
+    if req.dry_run {
+        return try {
+            apply_epp_prepared(prep, true)?
+        } catch {
+            e => fail wrap_ctl_err(e),
+        }
+    }
+    try {
+        for p in prep.target_paths {
+            check_writable_upfront(p)?
+        }
+        try {
+            apply_epp_prepared(prep, false)?
+        } catch {
+            err => {
+                match rollback_journal_best_effort() {
+                    .Some(rb_detail) => fail append_ctl_rollback_error(err, rb_detail),
+                    .None => fail err,
+                }
+            }
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// Capability-parameterized CAS-checked variant of `set_epp`.
+priv fn set_epp_checked_cap(req: StrCtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+    provide { prana.sysfs.Write.Journal } {
+        let res = set_epp_checked_in_journal_cap(req)?
+        prana.sysfs.Write.Journal.clear()
+        res
+    }
+}
+
+/// CAS-checked variant of `set_epp` returning `CtlWriteError.StateConflict` on mismatch.
+priv fn set_epp_checked(req: StrCtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        set_epp_checked_cap(req)?
+    }
+}
+
+/// Sets `energy_performance_preference` on all `cpu[0-9]*` policies sorted numerically.
+/// Accepts either a value listed in `cpu0/cpufreq/energy_performance_available_preferences`
+/// or a decimal integer in `0..=255`.
+priv fn set_epp(req: StrCtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    let summary_path = "${prana.util.join_root(req.root, cpu_dir_rel())}/cpu*/cpufreq/energy_performance_preference"
+    try {
+        set_epp_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, summary_path),
+    }
+}
+
+/// Capability-parameterized CAS-checked variant of `set_kbd_backlight`
+/// (standard Linux LED class knob; auto-discovers `*:kbd_backlight` without requiring `--force`).
+pub fn set_kbd_backlight_checked_cap(req: U64CtlReq) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    let kbd_dir_rel = discover_kbd_backlight_dir_ro(req.root)
+    let (max_b, path, previous) = try {
+        let max_path = prana.util.join_root(req.root, "$kbd_dir_rel/max_brightness")
+        let mb = try {
+            prana.sysfs.read_u64_ro(max_path)?
+        } catch {
+            e => fail map_sysfs_error(e),
+        }
+        if req.value > mb {
+            fail Error.OutOfRange {
+                knob: "kbd_backlight",
+                value: req.value,
+                max: mb,
+            }
+        }
+        let p = prana.util.join_root(req.root, "$kbd_dir_rel/brightness")
+        let prev = read_sysfs_for_ctl(p)?
+        (mb, p, prev)
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+    check_expect_previous("kbd_backlight", req.expect_previous, previous)?
+    let requested = "${req.value}"
+    if req.dry_run {
+        return provide { prana.sysfs.Write.DryRun } {
+            try {
+                write_sysfs_for_ctl(path, requested)?
+            } catch {
+                e => fail wrap_ctl_err(e),
+            }
+            let target_paths = collect_planned_paths(prana.sysfs.Write.DryRun.planned())
+            prana.sysfs.Write.DryRun.clear()
+            ActionReport {
+                knob: "kbd_backlight",
+                path,
+                previous: Option.Some(previous),
+                requested,
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0,
+                target_paths,
+                note: "dry run: would write '$requested' (max $max_b)",
+            }
+        }
+    }
+    let target_paths: Vec<str> = [path.clone()]
+    try {
+        write_sysfs_for_ctl(path, requested)?
+        let actual_u64 = try {
+            prana.sysfs.read_u64_ro(path)?
+        } catch {
+            e => fail map_sysfs_error(e),
+        }
+        let actual = "$actual_u64"
+        if actual_u64 != req.value {
+            fail Error.VerifyMismatch {
+                path: path.clone(),
+                expected: requested.clone(),
+                actual,
+            }
+        }
+        ActionReport {
+            knob: "kbd_backlight",
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0,
+            target_paths,
+            note: "updated and verified",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// CAS-checked variant of `set_kbd_backlight` returning `CtlWriteError.StateConflict` on mismatch.
+priv fn set_kbd_backlight_checked(req: U64CtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs } {
+        set_kbd_backlight_checked_cap(req)?
+    }
+}
+
+/// Sets keyboard backlight brightness (`0..=max_brightness`) on the discovered `*:kbd_backlight` LED.
+priv fn set_kbd_backlight(req: U64CtlReq) -> ActionReport needs { std.sys.Fs } fails { Error } {
+    let path = prana.util.join_root(req.root, "sys/class/leds/platform::kbd_backlight/brightness")
+    try {
+        set_kbd_backlight_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+fn parse_bool_for_knob(knob: Knob, raw: str) -> bool fails { CtlWriteError } {
+    match prana.util.parse_bool_val(raw) {
+        .Some(b) => b,
+        .None => fail CtlWriteError.Ctl(Error.InvalidValue {
+            knob: knob.canonical_name(),
+            value: raw.clone(),
+            allowed: "on off 1 0 true false",
+        }),
+    }
+}
+
+fn parse_strict_u64_for_knob(knob: str, raw: str, allowed: str) -> u64 fails { CtlWriteError } {
+    let trimmed = raw.trim()
+    if !prana.util.is_ascii_digits(trimmed) {
+        fail CtlWriteError.Ctl(Error.InvalidValue {
+            knob: knob.clone(),
+            value: raw.clone(),
+            allowed: allowed.clone(),
+        })
+    }
+    match prana.util.parse_u64_opt(trimmed) {
+        .Some(n) => n,
+        .None => fail CtlWriteError.Ctl(Error.InvalidValue {
+            knob: knob.clone(),
+            value: raw.clone(),
+            allowed: allowed.clone(),
+        }),
+    }
+}
+
+/// Applies any canonical Tier-1 single-knob hardware control inside a caller-owned
+/// `prana.sysfs.Write.Journal`, parsing boolean/numeric payloads and routing `cpu_epp`
+/// into the caller's journal without nested clearing.
+pub fn apply_knob_checked_in_journal_cap(
+    knob: Knob,
+    req: StrCtlReq,
+) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.Write.JournalControl, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+    match knob {
+        .ConservationMode => {
+            let val = parse_bool_for_knob(knob, req.value)?
+            set_conservation_checked_cap(BoolCtlReq {
+                root: req.root.clone(),
+                value: val,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        .CameraPower => {
+            let val = parse_bool_for_knob(knob, req.value)?
+            set_camera_checked_cap(BoolCtlReq {
+                root: req.root.clone(),
+                value: val,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        .FnLock => {
+            let val = parse_bool_for_knob(knob, req.value)?
+            set_fn_lock_checked_cap(BoolCtlReq {
+                root: req.root.clone(),
+                value: val,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        .UsbCharging => {
+            let val = parse_bool_for_knob(knob, req.value)?
+            set_usb_charging_checked_cap(BoolCtlReq {
+                root: req.root.clone(),
+                value: val,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        .PlatformProfile => set_profile_checked_cap(req)?,
+        .CpuEpp => set_epp_checked_in_journal_cap(req)?,
+        .ChargeType => set_charge_type_checked_cap(req)?,
+        .ChargeControlStartThreshold => {
+            let pct = parse_strict_u64_for_knob("charge_control_start_threshold", req.value, "0..=99")?
+            set_charge_start_threshold_checked_cap(U64CtlReq {
+                root: req.root.clone(),
+                value: pct,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        .ChargeControlEndThreshold => {
+            let pct = parse_strict_u64_for_knob("charge_control_end_threshold", req.value, "1..=100")?
+            set_charge_end_threshold_checked_cap(U64CtlReq {
+                root: req.root.clone(),
+                value: pct,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+        .KbdBacklight => {
+            let level = parse_strict_u64_for_knob("kbd_backlight", req.value, "0..=max_brightness")?
+            set_kbd_backlight_checked_cap(U64CtlReq {
+                root: req.root.clone(),
+                value: level,
+                dry_run: req.dry_run,
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+        }
+    }
+}
+
+/// Applies any canonical Tier-1 single-knob hardware control under an internal
+/// `prana.sysfs.Write.Journal`, clearing the journal on success.
+pub fn apply_knob_checked_cap(
+    knob: Knob,
+    req: StrCtlReq,
+) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+    provide { prana.sysfs.Write.Journal } {
+        let res = apply_knob_checked_in_journal_cap(knob, req)?
+        prana.sysfs.Write.Journal.clear()
+        res
+    }
+}
+
+/// Applies any canonical Tier-1 single-knob hardware control against `std.sys.Fs`.
+pub fn apply_knob_checked(knob: Knob, req: StrCtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        apply_knob_checked_cap(knob, req)?
+    }
+}
+
+/// Applies a unified power preset (`quiet`, `balanced`, or `performance`) inside an active
+/// caller-owned `SysfsWrite.Journal`, rolling back automatically on any mid-flight error and
+/// leaving the journal populated on success so `--verify-seconds` can roll back all written
+/// paths (including mixed per-CPU EPP states) in LIFO order.
+/// Inspects live `platform_profile_choices` (mapping `quiet` -> `"low-power"` or `"quiet"`).
+pub fn set_preset_checked_in_journal_cap(req: StrCtlReq) -> PresetActionReport needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe, prana.sysfs.Write.JournalControl } fails { CtlWriteError } {
+    let (spec, prof_path, prof_wanted, prof_prev, epp_prep) = try {
+        let choices = read_opt_choices(prana.util.join_root(req.root, platform_profile_choices_rel()))
+        let sp = match resolve_preset_for_choices(req.value, choices) {
+            .Some(s) => s,
+            .None => fail Error.InvalidValue {
+                knob: "preset",
+                value: req.value.trim(),
+                allowed: "quiet balanced performance",
+            },
+        }
+        let (pp, pw, pprev) = prepare_profile(req.root, sp.profile)?
+        let ep = prepare_epp(req.root, sp.epp)?
+        (sp, pp, pw, pprev, ep)
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+
+    let current_preset = match infer_active_preset(Option.Some(prof_prev.clone()), epp_prep.previous) {
+        .Some(name) => name,
+        .None => "custom",
+    }
+    check_expect_previous("preset", req.expect_previous, current_preset)?
+
+    if req.dry_run {
+        let prof_dry = try {
+            apply_profile_prepared(prof_path, prof_wanted, prof_prev, true)?
+        } catch {
+            e => fail wrap_ctl_err(e),
+        }
+        let epp_dry = try {
+            apply_epp_prepared(epp_prep, true)?
+        } catch {
+            e => fail wrap_ctl_err(e),
+        }
+        return PresetActionReport {
+            preset: spec.name.clone(),
+            profile_target: spec.profile.clone(),
+            epp_target: spec.epp.clone(),
+            profile: prof_dry,
+            epp: epp_dry,
+            dry_run: true,
+            verified: false,
+            note: "dry run: would apply preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
+        }
+    }
+
+    // Fail-closed upfront write-access checks across BOTH knobs before mutating either one,
+    // then run both mutations inside the caller's `SysfsWrite.Journal` so any mid-flight failure
+    // automatically rolls back both `platform_profile` and all already-updated CPUs in LIFO order.
+    try {
+        check_writable_upfront(prof_path)?
+        for p in epp_prep.target_paths {
+            check_writable_upfront(p)?
+        }
+        let (prof_res, epp_res) = try {
+            let pr = apply_profile_prepared(prof_path, prof_wanted, prof_prev, false)?
+            let er = apply_epp_prepared(epp_prep, false)?
+            (pr, er)
+        } catch {
+            err => {
+                match rollback_journal_best_effort() {
+                    .Some(rb_detail) => fail append_ctl_rollback_error(err, rb_detail),
+                    .None => fail err,
+                }
+            }
+        }
+        PresetActionReport {
+            preset: spec.name.clone(),
+            profile_target: spec.profile.clone(),
+            epp_target: spec.epp.clone(),
+            profile: prof_res,
+            epp: epp_res,
+            dry_run: false,
+            verified: true,
+            note: "applied preset '${spec.name}' (profile=${spec.profile}, epp=${spec.epp})",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// Capability-parameterized CAS-checked variant of `set_preset`.
+pub fn set_preset_checked_cap(req: StrCtlReq) -> PresetActionReport needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe } fails { CtlWriteError } {
+    provide { prana.sysfs.Write.Journal } {
+        let res = set_preset_checked_in_journal_cap(req)?
+        prana.sysfs.Write.Journal.clear()
+        res
+    }
+}
+
+/// CAS-checked unified power preset application (`quiet`, `balanced`, or `performance`).
+/// Resolves DMI, `platform_profile_choices`, CPU EPP targets, and previous values ONCE per call,
+/// verifies `expect_previous` against the active preset (or `"custom"`), and checks write access
+/// across ALL target files up front before mutating anything under `SysfsWrite.Journal`.
+pub fn set_preset_checked(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        set_preset_checked_cap(req)?
+    }
+}
+
+/// Applies a unified power preset (`quiet`, `balanced`, or `performance`), updating both
+/// `/sys/firmware/acpi/platform_profile` and all CPUs' `energy_performance_preference`.
+/// Resolves DMI, choices, CPU targets, and previous values once and fails closed up front.
+priv fn set_preset(req: StrCtlReq) -> PresetActionReport needs { std.sys.Fs } fails { Error } {
+    let path = prana.util.join_root(req.root, platform_profile_rel())
+    try {
+        set_preset_checked(req)?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, path),
+    }
+}
+
+/// Detects whether AC mains power is online under `root` via `SysfsRead`, checking discovered
+/// mains supplies (`ADP*`, `AC*`, `ACAD`, or `type=Mains`) before falling back to discovered
+/// battery status (`BAT*/status != "Discharging"`).
+pub fn detect_ac_online_ro(root: str) -> bool needs { prana.sysfs.Read } fails { Error } {
+    let mains_names = discover_mains_names_ro(root)
+    let saw_mains = false
+    let any_online = false
+    let first_missing_path = prana.util.join_root(root, "sys/class/power_supply/ADP0/online")
+    for name in mains_names {
+        let p = prana.util.join_root(root, "sys/class/power_supply/$name/online")
+        let res: Option<bool> = try {
+            Option.Some(prana.sysfs.read_bool_01_ro(p)?)
+        } catch {
+            prana.sysfs.Error.Missing { .. } => Option.None,
+            e => fail map_sysfs_error(e),
+        }
+        if res is .Some(v) {
+            saw_mains = true
+            if v {
+                any_online = true
+            }
+        }
+    }
+    if saw_mains {
+        return any_online
+    }
+    let bat_name = discover_battery_name_ro(root)
+    let bat_path = prana.util.join_root(root, "sys/class/power_supply/$bat_name/status")
+    let st = try {
+        prana.sysfs.read_trimmed_ro(bat_path)?
+    } catch {
+        prana.sysfs.Error.Missing { .. } => fail Error.Missing { path: first_missing_path },
+        e => fail map_sysfs_error(e),
+    }
+    st != "Discharging"
+}
+
+/// Capability-parameterized automatic AC/battery power preset selection.
+priv fn auto_power_cap(req: AutoPowerReq) -> AutoPowerReport needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe } fails { Error } {
+    let ac_spec = match resolve_preset(req.ac_preset) {
+        .Some(s) => s,
+        .None => fail Error.InvalidValue {
+            knob: "ac_preset",
+            value: req.ac_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    let bat_spec = match resolve_preset(req.battery_preset) {
+        .Some(s) => s,
+        .None => fail Error.InvalidValue {
+            knob: "battery_preset",
+            value: req.battery_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    let ac_online = detect_ac_online_ro(req.root)?
+    let selected = if ac_online { ac_spec.name.clone() } else { bat_spec.name.clone() }
+    let power_source = if ac_online { "ac" } else { "battery" }
+    let profile_path = prana.util.join_root(req.root, platform_profile_rel())
+    let action = try {
+        set_preset_checked_cap(StrCtlReq {
+            root: req.root.clone(),
+            value: selected.clone(),
+            dry_run: req.dry_run,
+            force: req.force,
+            expect_previous: req.expect_previous.clone(),
+        })?
+    } catch {
+        e => fail unwrap_write_err_to_ctl(e, profile_path),
+    }
+    AutoPowerReport {
+        power_source,
+        ac_online,
+        ac_preset: ac_spec.name,
+        battery_preset: bat_spec.name,
+        selected_preset: selected,
+        action,
+    }
+}
+
+/// Applies the configured AC or battery power preset based on live power supply state
+/// (discovered `ADP*`/`AC*`/`ACAD` mains supply, falling back to `BAT*/status`).
+priv fn auto_power(req: AutoPowerReq) -> AutoPowerReport needs { std.sys.Fs } fails { Error } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        auto_power_cap(req)?
+    }
+}

@@ -1,0 +1,178 @@
+namespace prana.daemon
+
+// -----------------------------------------------------------------------------
+// Unix-socket client helper for `prana daemon <subcommand>`
+// -----------------------------------------------------------------------------
+
+/// Connects to the daemon Unix socket at `socket_path`, sends one newline-delimited JSON
+/// request, and returns the single-line JSON response with bounded timeout.
+pub fn send_client_request(
+    socket_path: str,
+    req_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd = try {
+        std.sys.Unix.connect(socket_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { socket_path.clone() } else { path },
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { socket_path.clone() } else { path },
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            path: socket_path.clone(),
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(std.sys.InterestFlag.Writable),
+        )?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            path: socket_path.clone(),
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+
+    let wire = "${req_json.trim()}\n"
+    let payload = std.text.into_bytes(move wire)
+    let total = payload.len()
+    let sent: u64 = 0u64
+    let deadline = std.sys.Clock.now() + CLIENT_RPC_TIMEOUT_NS
+    let evs: Vec<std.sys.PollEvent> = []
+
+    while sent < total {
+        let n_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(fd, payload, sent)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { socket_path.clone() } else { path },
+                    detail: std.sys.IoKind.message(other),
+                },
+            },
+        }
+        match n_opt {
+            .Some(0u64) => fail Error.Io { path: socket_path.clone(), detail: "socket closed during write" },
+            .Some(n) => sent = sent + n,
+            .None => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail Error.Io { path: socket_path.clone(), detail: "timed out writing request" }
+                }
+                evs.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut evs, Option.Some(deadline - now))?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io {
+                        path: socket_path.clone(),
+                        detail: std.sys.IoKind.message(kind),
+                    },
+                }
+            }
+        }
+    }
+
+    try {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            path: socket_path.clone(),
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+
+    let resp_buf = std.bytes.Bytes.new()
+    let eof = false
+    while resp_buf.len() <= MAX_DAEMON_RESP_BYTES {
+        let remaining = (MAX_DAEMON_RESP_BYTES + 1u64) - resp_buf.len()
+        let chunk = if remaining < 8192u64 { remaining } else { 8192u64 }
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut resp_buf, chunk)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { socket_path.clone() } else { path },
+                    detail: std.sys.IoKind.message(other),
+                },
+            },
+        }
+        match got {
+            .Some(0u64) => {
+                eof = true
+                break
+            }
+            .Some(_) => {
+                if std.bytes.find_byte_opt(resp_buf.view_of(), 10u8) is .Some(nl) {
+                    if nl > MAX_DAEMON_RESP_BYTES {
+                        fail Error.Io {
+                            path: socket_path.clone(),
+                            detail: "daemon response exceeds 4 MiB limit",
+                        }
+                    }
+                    return extract_line_up_to(resp_buf, nl)
+                }
+                if resp_buf.len() > MAX_DAEMON_RESP_BYTES {
+                    fail Error.Io {
+                        path: socket_path.clone(),
+                        detail: "daemon response exceeds 4 MiB limit",
+                    }
+                }
+            }
+            .None => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail Error.Io { path: socket_path.clone(), detail: "timed out waiting for daemon response" }
+                }
+                evs.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut evs, Option.Some(deadline - now))?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io {
+                        path: socket_path.clone(),
+                        detail: std.sys.IoKind.message(kind),
+                    },
+                }
+            }
+        }
+    }
+
+    if !eof || resp_buf.len() > MAX_DAEMON_RESP_BYTES {
+        fail Error.Io {
+            path: socket_path.clone(),
+            detail: "daemon response exceeds 4 MiB limit",
+        }
+    }
+    if resp_buf.is_empty() {
+        fail Error.Io { path: socket_path.clone(), detail: "daemon closed connection without response" }
+    }
+    extract_line_up_to(resp_buf, resp_buf.len())
+}

@@ -1,0 +1,312 @@
+namespace prana.ctl
+
+priv fn default_yoga_inventory() -> prana.hw.discovery.SysfsInventory {
+    prana.hw.discovery.SysfsInventory {
+        pci_devices: [],
+        hwmons: [],
+        power_supplies: [
+            prana.hw.discovery.PowerSupplyEntry {
+                name: "ADP0",
+                supply_type: Option.Some("Mains"),
+                scope: Option.None,
+                present: Option.None,
+                online: Option.Some(true),
+            },
+            prana.hw.discovery.PowerSupplyEntry {
+                name: "BAT0",
+                supply_type: Option.Some("Battery"),
+                scope: Option.None,
+                present: Option.Some(true),
+                online: Option.None,
+            },
+        ],
+        drm_entries: [],
+        leds: ["platform::kbd_backlight"],
+        backlights: [],
+        platform: prana.hw.discovery.PlatformBackend {
+            kind: "ideapad_acpi",
+            driver: Option.Some("ideapad_acpi"),
+            device_path: Option.Some("sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"),
+            platform_profile_present: true,
+        },
+        ideapad_dir: Option.Some("sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"),
+        platform_profile_path: Option.Some("sys/firmware/acpi/platform_profile"),
+        platform_profile_names: ["ideapad-laptop"],
+        charge_threshold_kind: prana.hw.discovery.ChargeThresholdKind.ChargeTypes,
+        has_charge_types: true,
+        has_charge_thresholds: false,
+        cpu_vendor: prana.hw.discovery.CpuVendor.Intel,
+        chassis_type: Option.Some(10u64),
+        has_tas2781: true,
+        tas2781_i2c_parent_slot: Option.None,
+    }
+}
+
+fn is_safe_udev_attr_val(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.contains("..") {
+        return false
+    }
+    let first = s.byte(0u64)
+    if first == 45u8 || first == 46u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 58u8 || b == 45u8
+        if !is_upper && !is_lower && !is_digit && !is_punct {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn is_safe_udev_sysfs_rel_path(rel: str) -> bool {
+    if !rel.starts_with("sys/") || rel.ends_with("/") {
+        return false
+    }
+    let count: u64 = 0u64
+    for seg in std.text.split(rel, "/") {
+        if seg.is_empty() || seg == "." || seg == ".." || !is_safe_udev_attr_val(seg) {
+            return false
+        }
+        count = count + 1u64
+    }
+    count >= 2u64
+}
+
+fn discovered_batteries_for_rules(inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    if !caps.batteries.is_empty() {
+        return caps.batteries
+    }
+    let fallback: Vec<str> = []
+    for s in inv.power_supplies {
+        if s.scope == Option.Some("Device") {
+            continue
+        }
+        if s.name.starts_with("BAT") {
+            fallback.push(s.name.clone())
+        }
+    }
+    fallback
+}
+
+fn discovered_mains_for_rules(inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    if !caps.mains.is_empty() {
+        return caps.mains
+    }
+    let fallback: Vec<str> = []
+    for s in inv.power_supplies {
+        if s.scope == Option.Some("Device") {
+            continue
+        }
+        if prana.util.is_mains_supply_name(s.name) {
+            fallback.push(s.name.clone())
+        }
+    }
+    fallback
+}
+
+/// Generates minimal device-scoped `/etc/udev/rules.d/90-prana.rules` granting group `wheel`
+/// mode `0664` strictly on the managed sysfs attributes discovered in `inv`.
+/// Supports IdeaPad (`ideapad_acpi`), ThinkPad (`thinkpad_acpi`), ASUS (`asus-nb-wmi`),
+/// Dell (`dell-laptop`), ChromeOS/Framework (`cros_ec`), standard `platform_profile`,
+/// discovered `*:kbd_backlight` LEDs, standard `BAT*/charge_control_{start,end}_threshold`,
+/// and CPU `energy_performance_preference`.
+pub fn generate_udev_rules_for_inventory(inv: prana.hw.discovery.SysfsInventory) -> str {
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    let platform_kind_label = if is_safe_udev_attr_val(inv.platform.kind) {
+        inv.platform.kind.clone()
+    } else {
+        "unknown"
+    }
+    let out = std.text.Builder.new()
+    out.push_str("# /etc/udev/rules.d/90-prana.rules\n")
+    out.push_str("# Minimal privilege boundary for prana (platform backend: $platform_kind_label).\n")
+    out.push_str("# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n")
+    out.push_str("# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n")
+
+    if caps.platform_backend == prana.hw.discovery.PlatformBackendKind.IdeapadAcpi {
+        let dir_rel = caps.ideapad_dir ?? ideapad_dir_rel()
+        let ideapad_prefix = "sys/bus/platform/drivers/ideapad_acpi/"
+        let dev_name = if dir_rel.starts_with(ideapad_prefix) {
+            dir_rel[ideapad_prefix.len()..dir_rel.len()].clone()
+        } else {
+            ""
+        }
+        if is_safe_udev_sysfs_rel_path(dir_rel) && is_safe_udev_attr_val(dev_name) {
+            let base_sys = "/$dir_rel"
+            let ideapad_attrs: Vec<str> = ["conservation_mode", "camera_power", "fn_lock", "usb_charging"]
+            out.push_str("\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\n")
+            for attr in ideapad_attrs {
+                let attr_path = "$base_sys/$attr"
+                out.push_str("ACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"$dev_name\", DRIVER==\"ideapad_acpi\", TEST==\"$attr_path\", RUN+=\"/usr/bin/chgrp wheel -- $attr_path\", RUN+=\"/usr/bin/chmod 0664 -- $attr_path\"\n")
+            }
+        }
+    } else if caps.platform_backend == prana.hw.discovery.PlatformBackendKind.CrosEc {
+        out.push_str("\n# cros_ec platform backend detected (standard power_supply/leds/platform-profile rules apply below)\n")
+    }
+
+    if caps.platform_profile_path.is_some() {
+        out.push_str("\n# ACPI platform profile\n")
+        let profile_names: Vec<str> = []
+        for raw_name in inv.platform_profile_names {
+            let n = raw_name.trim()
+            if is_safe_udev_attr_val(n) && !profile_names.contains(n) {
+                profile_names.push(n)
+            }
+        }
+        if profile_names.is_empty() {
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel -- /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 -- /sys/firmware/acpi/platform_profile\"\n")
+        } else {
+            for pname in profile_names {
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"$pname\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel -- /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 -- /sys/firmware/acpi/platform_profile\"\n")
+            }
+        }
+    }
+
+    if caps.kbd_backlight_path is .Some(kbd_rel) {
+        let led_prefix = "sys/class/leds/"
+        let led_name = if kbd_rel.starts_with(led_prefix) {
+            kbd_rel[led_prefix.len()..kbd_rel.len()].clone()
+        } else {
+            ""
+        }
+        if is_safe_udev_attr_val(led_name) {
+            let bright = "/sys/class/leds/$led_name/brightness"
+            out.push_str("\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"$led_name\", TEST==\"$bright\", RUN+=\"/usr/bin/chgrp wheel -- $bright\", RUN+=\"/usr/bin/chmod 0664 -- $bright\"\n")
+        }
+    }
+
+    let raw_bats = discovered_batteries_for_rules(inv)
+    let safe_bats: Vec<str> = []
+    for bat in raw_bats {
+        if is_safe_udev_attr_val(bat) && !safe_bats.contains(bat) {
+            safe_bats.push(bat.clone())
+        }
+    }
+    if caps.has_charge_thresholds || caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.StartEndThresholds {
+        out.push_str("\n# Standard Linux battery charge thresholds\n")
+        if safe_bats.is_empty() {
+            let start_p = "/sys/class/power_supply/%k/charge_control_start_threshold"
+            let end_p = "/sys/class/power_supply/%k/charge_control_end_threshold"
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel -- $start_p\", RUN+=\"/usr/bin/chmod 0664 -- $start_p\"\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel -- $end_p\", RUN+=\"/usr/bin/chmod 0664 -- $end_p\"\n")
+        } else {
+            for bat in safe_bats {
+                let start_p = "/sys/class/power_supply/$bat/charge_control_start_threshold"
+                let end_p = "/sys/class/power_supply/$bat/charge_control_end_threshold"
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel -- $start_p\", RUN+=\"/usr/bin/chmod 0664 -- $start_p\"\n")
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel -- $end_p\", RUN+=\"/usr/bin/chmod 0664 -- $end_p\"\n")
+            }
+        }
+    }
+
+    out.push_str("\n# CPU energy_performance_preference (all cpu[0-9]* policies)\n")
+    out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel -- /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 -- /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n")
+
+    if caps.has_charge_types
+        || caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.ChargeTypes
+        || caps.platform_backend == prana.hw.discovery.PlatformBackendKind.IdeapadAcpi
+    {
+        let bat_label = if safe_bats.is_empty() { "BAT0" } else { safe_bats[0u64].clone() }
+        out.push_str("\n# Optional (disabled by default): /sys/class/power_supply/$bat_label/charge_types (Fast/Standard/Long_Life)\n")
+        out.push_str("# Add a scoped power_supply rule manually only if you opt in to non-root charge_types writes.\n")
+    }
+    out.finish()
+}
+
+/// Discovers sysfs hardware under `root` via `SysfsRead` and generates scoped `90-prana.rules`.
+pub fn generate_udev_rules_at_ro(root: str) -> str needs { prana.sysfs.Read } {
+    let base = if root.is_empty() { "/" } else { root }
+    generate_udev_rules_for_inventory(prana.hw.discovery.probe_inventory_ro(base))
+}
+
+/// Discovers sysfs hardware under `root` and generates scoped `90-prana.rules`.
+pub fn generate_udev_rules(root: str) -> str needs { std.sys.Fs } {
+    provide { prana.sysfs.Read.FromFs } {
+        generate_udev_rules_at_ro(root)
+    }
+}
+
+/// Emits the default reference `90-prana.rules` for Lenovo IdeaPad/Yoga (`VPC2004:00`),
+/// delegating through `generate_udev_rules_for_inventory`.
+priv fn udev_rules_text() -> str {
+    generate_udev_rules_for_inventory(default_yoga_inventory())
+}
+
+/// Generates `/etc/udev/rules.d/91-prana-auto-power.rules` matching the AC mains adapter(s)
+/// discovered in `inv` (`ADP*`, `AC*`, `ACAD`, etc.). Both preset names are strictly validated.
+pub fn generate_auto_power_udev_rules_for_inventory(
+    inv: prana.hw.discovery.SysfsInventory,
+    ac_preset: str,
+    battery_preset: str,
+) -> str fails { Error } {
+    let ac_spec = match resolve_preset(ac_preset) {
+        .Some(s) => s,
+        .None => fail Error.InvalidValue {
+            knob: "ac_preset",
+            value: ac_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    let bat_spec = match resolve_preset(battery_preset) {
+        .Some(s) => s,
+        .None => fail Error.InvalidValue {
+            knob: "battery_preset",
+            value: battery_preset.trim(),
+            allowed: "quiet balanced performance",
+        },
+    }
+    let raw_mains = discovered_mains_for_rules(inv)
+    let safe_mains: Vec<str> = []
+    for m in raw_mains {
+        if is_safe_udev_attr_val(m) && !safe_mains.contains(m) {
+            safe_mains.push(m.clone())
+        }
+    }
+    let kernel_match = if safe_mains.is_empty() {
+        "ADP*|AC*|ACAD"
+    } else {
+        std.text.join(safe_mains, "|")
+    }
+    "# /etc/udev/rules.d/91-prana-auto-power.rules\n# Automatic AC/battery power preset switching for Linux systems with AC power_supply events.\n# Security: /usr/local/bin/prana MUST be a root-owned 0755 binary (never a symlink\n# to a user-writable path), because udev RUN+= executes as root.\nACTION==\"change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$kernel_match\", TEST==\"/usr/local/bin/prana\", RUN+=\"/usr/local/bin/prana ctl auto-power --ac ${ac_spec.name} --battery ${bat_spec.name}\"\n"
+}
+
+/// Discovers AC mains supply under `root` via `SysfsRead` and generates `91-prana-auto-power.rules`.
+pub fn generate_auto_power_udev_rules_at_ro(
+    root: str,
+    ac_preset: str,
+    battery_preset: str,
+) -> str needs { prana.sysfs.Read } fails { Error } {
+    let base = if root.is_empty() { "/" } else { root }
+    generate_auto_power_udev_rules_for_inventory(
+        prana.hw.discovery.probe_inventory_ro(base),
+        ac_preset,
+        battery_preset,
+    )?
+}
+
+/// Discovers AC mains supply under `root` and generates `91-prana-auto-power.rules`.
+pub fn generate_auto_power_udev_rules(
+    root: str,
+    ac_preset: str,
+    battery_preset: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    provide { prana.sysfs.Read.FromFs } {
+        generate_auto_power_udev_rules_at_ro(root, ac_preset, battery_preset)?
+    }
+}
+
+/// Emits the default reference `/etc/udev/rules.d/91-prana-auto-power.rules` (`ADP0`).
+/// Both preset names are strictly validated.
+priv fn auto_power_udev_rules_text(ac_preset: str, battery_preset: str) -> str fails { Error } {
+    generate_auto_power_udev_rules_for_inventory(default_yoga_inventory(), ac_preset, battery_preset)?
+}

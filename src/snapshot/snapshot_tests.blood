@@ -825,3 +825,261 @@ test "create_snapshot rejects multi-level ancestor symlinks and guards suspended
         assert !std.sys.Fs.exists("/xe_snap/sys/class/hwmon/hwmon9/fan1_input")?
     }
 }
+
+@derive(std.Eq, std.Show)
+priv struct CapturedBundle {
+    report: BundleReport,
+    status_json: str,
+    doctor_issues_json: str,
+    explain_json: str,
+    remediation_plan_json: str,
+    redaction_json: str,
+}
+
+priv fn seed_bundle_parity_fixture(root: str, home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_snapshot_source(root, "NKCN32WW", "performance", "15000000", "active", "45")?
+    write_mem("$root/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:00:02.0/boot_vga", "1\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/i915", "$root/sys/bus/pci/devices/0000:00:02.0/driver")?
+    write_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+    write_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/power_now", "25000000\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/charge_types", "[Fast] Standard Long_Life\n")?
+    write_mem("$root/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\n")?
+    write_mem("$home/.local/state/omarchy/powerprofiles/battery", "power-saver\n")?
+    std.sys.Fs.make_dir_all("$root/proc/777/fd")?
+    write_mem("$root/proc/777/comm", "blender\n")?
+    std.sys.Fs.symlink("/dev/nvidia0", "$root/proc/777/fd/3")?
+}
+
+priv fn seed_igpu_only_bundle_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_mem("$root/sys/class/dmi/id/sys_vendor", "Framework\n")?
+    write_mem("$root/sys/class/dmi/id/product_name", "Laptop 13\n")?
+    write_mem("$root/sys/class/dmi/id/bios_version", "03.05\n")?
+    write_mem("$root/sys/class/dmi/id/chassis_type", "10\n")?
+    write_mem("$root/proc/cpuinfo", "vendor_id\t: GenuineIntel\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "intel_pstate\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/capacity", "80\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/power_now", "8000000\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "$root/sys/bus/pci/devices/0000:00:02.0/driver")?
+    // Non-display NVMe device at 0000:01:00.0 must not trigger dGPU client scanning.
+    write_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x010802\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x144d\n")?
+    std.sys.Fs.make_dir_all("$root/proc/999/fd")?
+    write_mem("$root/proc/999/comm", "dummy\n")?
+    std.sys.Fs.symlink("/dev/nvidia0", "$root/proc/999/fd/3")?
+    write_mem("$root/sys/power/mem_sleep", "[s2idle]\n")?
+    write_mem("$root/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "5000000\n")?
+}
+
+priv fn read_captured_bundle(
+    report: BundleReport,
+    out_dir: str,
+) -> CapturedBundle needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    CapturedBundle {
+        report: report.clone(),
+        status_json: std.sys.Fs.read_text("$out_dir/status.json")?,
+        doctor_issues_json: std.sys.Fs.read_text("$out_dir/doctor_issues.json")?,
+        explain_json: std.sys.Fs.read_text("$out_dir/explain.json")?,
+        remediation_plan_json: std.sys.Fs.read_text("$out_dir/remediation_plan.json")?,
+        redaction_json: std.sys.Fs.read_text("$out_dir/redaction.json")?,
+    }
+}
+
+test "create_bundle_ro walks PCI and proc once and create_bundle_parallel_ro matches under Deterministic and PoolTasks" {
+    let src = "/bpar_src"
+    let home = "/home/bpar"
+    let out = "/bpar_out"
+    let req = BundleReq {
+        root: src.clone(),
+        out_dir: out.clone(),
+        home_dir: Option.Some(home.clone()),
+    }
+
+    let pci_lists: u64 = 0u64
+    let proc_lists: u64 = 0u64
+    let seq = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_bundle_parity_fixture(src, home)?
+        let rep = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Read.Audit,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            let r = create_bundle_ro(req)?
+            for rec in prana.sysfs.Read.Audit.records() {
+                if rec.op == "list_dir" && rec.path == "$src/sys/bus/pci/devices" {
+                    pci_lists = pci_lists + 1u64
+                }
+                if rec.op == "list_dir" && rec.path == "$src/proc" {
+                    proc_lists = proc_lists + 1u64
+                }
+            }
+            r
+        }
+        read_captured_bundle(rep, out)?
+    }
+
+    // Single inventory walk (1 PCI dir listing) and single /proc GPU client scan shared across status + explain.
+    assert pci_lists == 1u64
+    assert proc_lists == 1u64
+    assert seq.report.chain_count >= 2u64
+    assert seq.report.issue_count >= 2u64
+    let seq_status = std.json.decode<prana.status.Report>(seq.status_json)?
+    assert seq_status.dgpu_client_count == 1u64
+    assert seq.explain_json.contains("blender")
+
+    // Parallel bundle under Tasks.Deterministic matches BundleReport and all 5 JSON manifests identically.
+    let det = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_bundle_parity_fixture(src, home)?
+        let rep = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.Tasks.Deterministic,
+        } {
+            create_bundle_parallel_ro(req)?
+        }
+        read_captured_bundle(rep, out)?
+    }
+    assert det == seq
+
+    // Parallel bundle under PoolTasks matches identically, walks PCI and /proc once, and fails fast on invalid --out.
+    let par_pci_lists: u64 = 0u64
+    let par_proc_lists: u64 = 0u64
+    let bad_out_reads: u64 = 0u64
+    let pool = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_bundle_parity_fixture(src, home)?
+        let rep = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Read.Audit,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.PoolTasks,
+        } {
+            let r = create_bundle_parallel_ro(req)?
+            for rec in prana.sysfs.Read.Audit.records() {
+                if rec.op == "list_dir" && rec.path == "$src/sys/bus/pci/devices" {
+                    par_pci_lists = par_pci_lists + 1u64
+                }
+                if rec.op == "list_dir" && rec.path == "$src/proc" {
+                    par_proc_lists = par_proc_lists + 1u64
+                }
+            }
+            r
+        }
+        let bad_err = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Read.Audit,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.PoolTasks,
+        } {
+            let err = try {
+                let _ = create_bundle_parallel_ro(BundleReq {
+                    root: src.clone(),
+                    out_dir: "/",
+                })?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+            bad_out_reads = prana.sysfs.Read.Audit.count()
+            err
+        }
+        assert bad_err is .InvalidArg { .. }
+        read_captured_bundle(rep, out)?
+    }
+    assert par_pci_lists == 1u64
+    assert par_proc_lists == 1u64
+    assert bad_out_reads == 0u64
+    assert pool == seq
+
+    // iGPU-only parity: neither sequential nor parallel bundle scans /proc, and all manifests match identically.
+    let igpu_src = "/bpar_igpu"
+    let igpu_out = "/bpar_igpu_out"
+    let igpu_req = BundleReq {
+        root: igpu_src.clone(),
+        out_dir: igpu_out.clone(),
+    }
+    let igpu_proc_lists: u64 = 0u64
+    let igpu_seq = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_igpu_only_bundle_fixture(igpu_src)?
+        let rep = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Read.Audit,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            let r = create_bundle_ro(igpu_req)?
+            for rec in prana.sysfs.Read.Audit.records() {
+                if rec.op == "list_dir" && rec.path == "$igpu_src/proc" {
+                    igpu_proc_lists = igpu_proc_lists + 1u64
+                }
+            }
+            r
+        }
+        read_captured_bundle(rep, igpu_out)?
+    }
+    assert igpu_proc_lists == 0u64
+
+    let igpu_det = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_igpu_only_bundle_fixture(igpu_src)?
+        let rep = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.Tasks.Deterministic,
+        } {
+            create_bundle_parallel_ro(igpu_req)?
+        }
+        read_captured_bundle(rep, igpu_out)?
+    }
+    assert igpu_det == igpu_seq
+
+    let igpu_pool = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_igpu_only_bundle_fixture(igpu_src)?
+        let rep = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.PoolTasks,
+        } {
+            create_bundle_parallel_ro(igpu_req)?
+        }
+        read_captured_bundle(rep, igpu_out)?
+    }
+    assert igpu_pool == igpu_seq
+}
+
+test "create_snapshot_parallel_ro validates --out fail-fast before sysfs reads and normalizes sysroot" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_bundle_parity_fixture("/snap_ff_src", "/snap_ff_home")?
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Audit, std.tasks.PoolTasks } {
+            let empty_err = try {
+                let _ = create_snapshot_parallel_ro("/snap_ff_src", "")?
+                false
+            } catch {
+                Error.InvalidArg { .. } => true,
+                _ => ?,
+            }
+            assert empty_err
+            let root_err = try {
+                let _ = create_snapshot_parallel_ro("/snap_ff_src", "/")?
+                false
+            } catch {
+                Error.InvalidArg { .. } => true,
+                _ => ?,
+            }
+            assert root_err
+            assert prana.sysfs.Read.Audit.count() == 0u64
+
+            let meta = create_snapshot_parallel_ro("  /snap_ff_src  ", "/snap_ff_out")?
+            assert meta.source_root == "/snap_ff_src"
+            assert meta.files_copied > 0u64
+        }
+    }
+}

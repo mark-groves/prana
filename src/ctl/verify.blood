@@ -1,0 +1,469 @@
+namespace prana.ctl
+
+fn snapshot_online_cpu_epps_ro(root: str) -> Option<Vec<CpuEppValue>> needs { prana.sysfs.Read } {
+    let cpu_dir = prana.util.join_root(root, cpu_dir_rel())
+    let targets: Vec<CpuEppTarget> = try {
+        discover_cpu_epp_targets(root)?
+    } catch {
+        Error.NotTargetModel { .. }
+        | Error.InvalidValue { .. }
+        | Error.OutOfRange { .. }
+        | Error.Missing { .. }
+        | Error.NeedsRoot { .. }
+        | Error.Malformed { .. }
+        | Error.Io { .. }
+        | Error.VerifyMismatch { .. }
+        | Error.NoCpusFound { .. } => return Option.None,
+    }
+    let out: Vec<CpuEppValue> = []
+    for t in targets {
+        if !is_cpu_online_ro(cpu_dir, t.cpu) {
+            continue
+        }
+        match prana.sysfs.opt_trimmed_ro(t.path) {
+            .Some(v) => out.push(CpuEppValue { cpu: t.cpu, value: v }),
+            .None => return Option.None,
+        }
+    }
+    if out.is_empty() { Option.None } else { Option.Some(out) }
+}
+
+fn summarize_cpu_epps(values: Vec<CpuEppValue>) -> Option<str> {
+    if values.is_empty() {
+        return Option.None
+    }
+    let first = values[0].value.clone()
+    let mixed = false
+    let i: u64 = 1u64
+    while i < values.len() {
+        if values[i].value != first {
+            mixed = true
+            break
+        }
+        i += 1u64
+    }
+    if mixed { Option.Some("mixed") } else { Option.Some(first) }
+}
+
+fn find_expected_cpu_epp(expected_per_cpu: Vec<CpuEppValue>, cpu: u64) -> Option<str> {
+    for e in expected_per_cpu {
+        if e.cpu == cpu {
+            return Option.Some(e.value.clone())
+        }
+    }
+    Option.None
+}
+
+fn check_cpu_epp_drift_ro(
+    root: str,
+    expected_per_cpu: Vec<CpuEppValue>,
+    fallback_expected: Option<str>,
+) -> Option<str> needs { prana.sysfs.Read } {
+    let cpu_dir = prana.util.join_root(root, cpu_dir_rel())
+    let targets: Vec<CpuEppTarget> = try {
+        discover_cpu_epp_targets(root)?
+    } catch {
+        Error.NotTargetModel { .. }
+        | Error.InvalidValue { .. }
+        | Error.OutOfRange { .. }
+        | Error.Missing { .. }
+        | Error.NeedsRoot { .. }
+        | Error.Malformed { .. }
+        | Error.Io { .. }
+        | Error.VerifyMismatch { .. }
+        | Error.NoCpusFound { .. } => {
+            return Option.Some("knob 'cpu_epp' became unreadable during verification window")
+        }
+    }
+    let checked: u64 = 0u64
+    let has_fallback = fallback_expected.is_some()
+    let fallback_str = match fallback_expected {
+        .Some(v) => v,
+        .None => "",
+    }
+    for t in targets {
+        if !is_cpu_online_ro(cpu_dir, t.cpu) {
+            continue
+        }
+        checked += 1u64
+        match prana.sysfs.opt_trimmed_ro(t.path) {
+            .Some(cur) => {
+                match find_expected_cpu_epp(expected_per_cpu, t.cpu) {
+                    .Some(exp) => {
+                        if cur != exp {
+                            return Option.Some("knob 'cpu_epp' drifted during verification window on cpu${t.cpu} (expected '$exp', actual '$cur')")
+                        }
+                    }
+                    .None => {
+                        if has_fallback && cur != fallback_str {
+                            return Option.Some("knob 'cpu_epp' drifted during verification window on cpu${t.cpu} (expected '$fallback_str', actual '$cur')")
+                        }
+                    }
+                }
+            }
+            .None => {
+                return Option.Some("knob 'cpu_epp' became unreadable during verification window on cpu${t.cpu}")
+            }
+        }
+    }
+    if checked == 0u64 {
+        Option.Some("knob 'cpu_epp' had no online CPUs during verification window")
+    } else {
+        Option.None
+    }
+}
+
+fn read_knob_value_quiet_ro(root: str, knob: str) -> Option<str> needs { prana.sysfs.Read } {
+    let parsed = match Knob.parse(knob) {
+        .Some(k) => k,
+        .None => return Option.None,
+    }
+    match parsed {
+        .ConservationMode => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "${discover_ideapad_dir_ro(root)}/conservation_mode")),
+        .CameraPower => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "${discover_ideapad_dir_ro(root)}/camera_power")),
+        .FnLock => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "${discover_ideapad_dir_ro(root)}/fn_lock")),
+        .UsbCharging => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "${discover_ideapad_dir_ro(root)}/usb_charging")),
+        .PlatformProfile => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, platform_profile_rel())),
+        .CpuEpp => match snapshot_online_cpu_epps_ro(root) {
+            .Some(vals) => summarize_cpu_epps(vals),
+            .None => Option.None,
+        },
+        .KbdBacklight => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "${discover_kbd_backlight_dir_ro(root)}/brightness")),
+        .ChargeType => {
+            let bat = discover_battery_for_attr_ro(root, "charge_types")
+            match prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "sys/class/power_supply/$bat/charge_types")) {
+                .Some(raw) => {
+                    let (active, _) = parse_charge_types(raw)
+                    active
+                }
+                .None => Option.None,
+            }
+        }
+        .ChargeControlStartThreshold => {
+            let bat = discover_battery_for_attr_ro(root, "charge_control_start_threshold")
+            prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "sys/class/power_supply/$bat/charge_control_start_threshold"))
+        }
+        .ChargeControlEndThreshold => {
+            let bat = discover_battery_for_attr_ro(root, "charge_control_end_threshold")
+            prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "sys/class/power_supply/$bat/charge_control_end_threshold"))
+        }
+    }
+}
+
+fn discover_dgpu_runtime_status_ro(root: str) -> Option<str> needs { prana.sysfs.Read } {
+    let displays = prana.hw.discovery.discover_display_devices_at_ro(root)
+    match prana.hw.discovery.find_primary_dgpu_bdf(displays) {
+        .Some(bdf) => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "sys/bus/pci/devices/$bdf/power/runtime_status")),
+        .None => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "sys/bus/pci/devices/0000:01:00.0/power/runtime_status")),
+    }
+}
+
+/// Capability-parameterized snapshot of battery power draw, battery status, dGPU runtime status,
+/// and current value for `knob` (reading all online CPUs for `cpu_epp`).
+pub fn snapshot_verify_state_ro(root: str, knob: str) -> VerifySnapshot needs { prana.sysfs.Read } {
+    let bat = discover_battery_name_ro(root)
+    let bat_dir = prana.util.join_root(root, "sys/class/power_supply/$bat")
+    VerifySnapshot {
+        battery_power_uw: prana.hw.power.read_battery_power_uw_ro(bat_dir),
+        battery_status: prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, bat_dir, "status")),
+        dgpu_status: discover_dgpu_runtime_status_ro(root),
+        value: read_knob_value_quiet_ro(root, knob),
+    }
+}
+
+/// Captures battery power draw, battery status, dGPU runtime status, and current value for `knob`.
+pub fn snapshot_verify_state(root: str, knob: str) -> VerifySnapshot needs { std.sys.Fs } {
+    provide { prana.sysfs.Read.FromFs } {
+        snapshot_verify_state_ro(root, knob)
+    }
+}
+
+fn evaluate_verify_guard(
+    knob: str,
+    expected_val: Option<str>,
+    baseline: VerifySnapshot,
+    after: VerifySnapshot,
+    guard: VerifyGuard,
+) -> Option<str> {
+    if expected_val is .Some(exp) {
+        match after.value {
+            .Some(cur) => {
+                if cur != exp {
+                    return Option.Some("knob '$knob' drifted during verification window (expected '$exp', actual '$cur')")
+                }
+            }
+            .None => {
+                return Option.Some("knob '$knob' became unreadable during verification window")
+            }
+        }
+    }
+    if guard.forbid_dgpu_active
+        && baseline.dgpu_status != Option.Some("active")
+        && after.dgpu_status == Option.Some("active")
+    {
+        return Option.Some("dGPU became active during verification window")
+    }
+    let discharging_only = match (baseline.battery_status, after.battery_status) {
+        (.Some(bs), .Some(as_)) => bs == "Discharging" && as_ == "Discharging",
+        (.None, .None) => true,
+        _ => false,
+    }
+    if discharging_only && guard.max_battery_power_increase_uw is .Some(max_inc) {
+        match (baseline.battery_power_uw, after.battery_power_uw) {
+            (.Some(base_uw), .Some(after_uw)) => {
+                if after_uw > base_uw && (after_uw - base_uw) > max_inc {
+                    let delta = after_uw - base_uw
+                    return Option.Some("battery power increased by $delta uW (limit $max_inc uW)")
+                }
+            }
+            _ => {}
+        }
+    }
+    Option.None
+}
+
+/// Rolls back every write recorded in the active `SysfsWrite.Journal` in LIFO order and
+/// verifies via `SysfsRead` readback that every unique written path matches its earliest
+/// recorded prior value. Any written path lacking a prior value or failing readback fails
+/// verification (`(false, Some(detail))`).
+pub fn rollback_journal_and_verify() -> (bool, Option<str>) needs { prana.sysfs.Read, prana.sysfs.Write.JournalControl } {
+    let recorded = prana.sysfs.Write.Journal.entries()
+    if recorded.is_empty() {
+        return (false, Option.Some("no journaled writes to roll back"))
+    }
+    try {
+        let restored = prana.sysfs.Write.Journal.rollback()?
+        let checked_paths: Vec<str> = []
+        let mismatch: Option<str> = Option.None
+        for entry in recorded {
+            let seen = for p in checked_paths {
+                if p == entry.path {
+                    break true
+                }
+            } else {
+                false
+            }
+            if seen {
+                continue
+            }
+            checked_paths.push(entry.path.clone())
+            match entry.previous {
+                Option.Some(prev) => {
+                    let expected = prev.trim()
+                    let actual = prana.sysfs.read_trimmed_ro(entry.path)?
+                    if actual != expected {
+                        mismatch = Option.Some(
+                            Error.VerifyMismatch {
+                                path: entry.path.clone(),
+                                expected,
+                                actual,
+                            }.describe()
+                        )
+                        break
+                    }
+                }
+                Option.None => {
+                    mismatch = Option.Some("no previous value was readable for rollback at ${entry.path}")
+                    break
+                }
+            }
+        }
+        match mismatch {
+            Option.Some(msg) => (false, Option.Some(msg)),
+            Option.None => {
+                if restored == 0u64 {
+                    (false, Option.Some("no previous values were readable for journal rollback"))
+                } else {
+                    (true, Option.None)
+                }
+            }
+        }
+    } catch {
+        e => (false, Option.Some(e.describe())),
+    }
+}
+
+/// Capability-parameterized Tier-1 apply + wait + re-measure + auto-rollback under `SysfsWrite.Journal`.
+/// For `cpu_epp`, checks drift across ALL online CPUs (not just `cpu0`) after the wait window.
+pub fn apply_and_verify_cap(
+    root: str,
+    knob: str,
+    req: StrCtlReq,
+    verify_seconds: u64,
+    guard: VerifyGuard,
+) -> VerifyOutcome needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe, std.sys.Clock } fails { CtlWriteError } {
+    let valid_secs: prana.util.VerifySeconds = match prana.util.VerifySeconds.check(verify_seconds) {
+        .Some(v) => v,
+        .None => fail CtlWriteError.Ctl(Error.OutOfRange {
+            knob: "verify_seconds",
+            value: verify_seconds,
+            max: MAX_VERIFY_SECONDS,
+        }),
+    }
+    let wait_secs: u64 = valid_secs
+    let parsed_knob = match Knob.parse(knob) {
+        .Some(k) => k,
+        .None => fail CtlWriteError.Ctl(Error.InvalidValue {
+            knob: "knob",
+            value: knob.clone(),
+            allowed: "conservation_mode camera_power fn_lock usb_charging platform_profile cpu_epp kbd_backlight charge_type charge_control_start_threshold charge_control_end_threshold",
+        }),
+    }
+    let canonical_knob = parsed_knob.canonical_name()
+    provide {
+        prana.sysfs.Write.Journal,
+    } {
+        let baseline = snapshot_verify_state_ro(root, canonical_knob)
+        let action = apply_knob_checked_in_journal_cap(parsed_knob, StrCtlReq {
+            root: root.clone(),
+            value: req.value.clone(),
+            dry_run: req.dry_run,
+            force: req.force,
+            expect_previous: req.expect_previous.clone(),
+        })?
+        if req.dry_run {
+            return VerifyOutcome {
+                knob: canonical_knob.clone(),
+                baseline: baseline.clone(),
+                after: baseline,
+                verify_seconds: wait_secs,
+                action,
+                rolled_back: false,
+                rollback_succeeded: false,
+                rollback_error: Option.None,
+                reason: "dry run: skipped wait and verification",
+            }
+        }
+
+        let post_apply_cpu_epps: Vec<CpuEppValue> = if parsed_knob == Knob.CpuEpp {
+            match snapshot_online_cpu_epps_ro(root) {
+                .Some(vals) => vals,
+                .None => [],
+            }
+        } else {
+            []
+        }
+
+        if wait_secs > 0u64 {
+            std.sys.Clock.sleep(std.time.seconds(wait_secs.to_i64()))
+        }
+        let after = snapshot_verify_state_ro(root, canonical_knob)
+        let expected_after: Option<str> = match action.actual {
+            .Some(a) => Option.Some(a.clone()),
+            .None => Option.Some(action.requested.clone()),
+        }
+        let epp_drift_reason: Option<str> = if parsed_knob == Knob.CpuEpp {
+            let fb_exp: Option<str> = match expected_after {
+                .Some(e) if e != "mixed" => Option.Some(e.clone()),
+                _ => Option.None,
+            }
+            check_cpu_epp_drift_ro(root, post_apply_cpu_epps, fb_exp)
+        } else {
+            Option.None
+        }
+        let guard_reason = match epp_drift_reason {
+            .Some(r) => Option.Some(r),
+            .None => evaluate_verify_guard(canonical_knob, expected_after, baseline, after, guard),
+        }
+        match guard_reason {
+            .None => {
+                prana.sysfs.Write.Journal.clear()
+                VerifyOutcome {
+                    knob: canonical_knob.clone(),
+                    baseline,
+                    after,
+                    verify_seconds: wait_secs,
+                    action,
+                    rolled_back: false,
+                    rollback_succeeded: false,
+                    rollback_error: Option.None,
+                    reason: "verified without regression",
+                }
+            }
+            .Some(reason) => {
+                // Knobs whose raw sysfs read-back text cannot be written back verbatim (such as
+                // `BAT*/charge_types`, which reads back with `[brackets]` while writes accept only
+                // the active token) are restored via the parsed previous token instead.
+                if !parsed_knob.uses_raw_journal_rollback() {
+                    prana.sysfs.Write.Journal.clear()
+                    let prev_val = match action.previous {
+                        .Some(p) => p.clone(),
+                        .None => {
+                            return VerifyOutcome {
+                                knob: canonical_knob.clone(),
+                                baseline,
+                                after,
+                                verify_seconds: wait_secs,
+                                action,
+                                rolled_back: true,
+                                rollback_succeeded: false,
+                                rollback_error: Option.Some("no previous value recorded"),
+                                reason,
+                            }
+                        }
+                    }
+                    let (rb_ok, rb_err): (bool, Option<str>) = try {
+                        let _ = apply_knob_checked_in_journal_cap(parsed_knob, StrCtlReq {
+                            root: root.clone(),
+                            value: prev_val,
+                            dry_run: false,
+                            force: req.force,
+                            expect_previous: Option.None,
+                        })?
+                        prana.sysfs.Write.Journal.clear()
+                        (true, Option.None)
+                    } catch {
+                        e => (false, Option.Some(e.describe())),
+                    }
+                    return VerifyOutcome {
+                        knob: canonical_knob.clone(),
+                        baseline,
+                        after,
+                        verify_seconds: wait_secs,
+                        action,
+                        rolled_back: true,
+                        rollback_succeeded: rb_ok,
+                        rollback_error: rb_err,
+                        reason,
+                    }
+                }
+
+                // For all standard sysfs knobs (including mixed per-CPU `cpu_epp`), roll back
+                // every written path to its exact prior value in LIFO order via `SysfsWrite.Journal`
+                // and verify every unique restored path via readback.
+                let (rb_ok, rb_err) = rollback_journal_and_verify()
+                VerifyOutcome {
+                    knob: canonical_knob.clone(),
+                    baseline,
+                    after,
+                    verify_seconds: wait_secs,
+                    action,
+                    rolled_back: true,
+                    rollback_succeeded: rb_ok,
+                    rollback_error: rb_err,
+                    reason,
+                }
+            }
+        }
+    }
+}
+
+/// Applies a Tier-1 control write under `SysfsWrite.Journal`, waits `verify_seconds` via
+/// `std.sys.Clock`, re-measures battery power and dGPU runtime status, and automatically
+/// rolls back in LIFO order via `SysfsWrite.Journal.rollback()` if `guard` detects a regression
+/// (including per-CPU restoration of mixed `cpu_epp` states).
+pub fn apply_and_verify(
+    root: str,
+    knob: str,
+    req: StrCtlReq,
+    verify_seconds: u64,
+    guard: VerifyGuard,
+) -> VerifyOutcome needs { std.sys.Fs, std.sys.Clock } fails { CtlWriteError } {
+    provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        apply_and_verify_cap(root, knob, req, verify_seconds, guard)?
+    }
+}
