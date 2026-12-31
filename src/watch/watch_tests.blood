@@ -650,3 +650,383 @@ test "sample_once_ro guards secondary suspended GPU hwmon via is_gpu_fan_hwmon_s
         assert !std.sync.Shared.with_mutex<bool, bool>(hit2, |mut touched: bool| touched)
     }
 }
+
+fn find_alert(alerts: Vec<Alert>, id: str) -> Option<Alert> {
+    for a in alerts {
+        if a.id == id {
+            return Option.Some(a.clone())
+        }
+    }
+    Option.None
+}
+
+test "sample_once reads USB-C PD wattage, formats PD watts, and emits PWR_UNDERPOWERED_CHARGER alerts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/pd_watch"
+        std.sys.Fs.make_dir_all("$root/sys/class/dmi/id")?
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "Framework\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "Laptop 13\n")?
+
+        std.sys.Fs.make_dir_all("$root/sys/class/power_supply/ADP0")?
+        write_text_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_text_mem("$root/sys/class/power_supply/ADP0/online", "1\n")?
+
+        std.sys.Fs.make_dir_all("$root/sys/class/power_supply/BAT0")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/status", "Charging\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/capacity", "60\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/power_now", "18000000\n")?
+
+        // 65W USB-PD charger contract (20V * 3.25A), currently drawing 45W (20V * 2.25A).
+        std.sys.Fs.make_dir_all("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/type", "USB_PD\n")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/scope", "System\n")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/online", "1\n")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_max", "20000000\n")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "3250000\n")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_now", "20000000\n")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_now", "2250000\n")?
+
+        let state = State.with_ring(4u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = sample_once(root, 1u64, mut state)
+        assert s1.ac_online == Option.Some(true)
+        assert s1.usb_pd_negotiated_max_uw == Option.Some(65000000u64)
+        assert s1.usb_pd_power_uw == Option.Some(45000000u64)
+        assert find_alert(s1.alerts, "PWR_UNDERPOWERED_CHARGER").is_none()
+        let f1 = prana.watch.format.format_frame(s1, 1000u64)
+        assert f1.contains("  |  PD: 65.00 W")
+
+        // Switch to 30W charger (20V * 1.5A) -> emits PWR_UNDERPOWERED_CHARGER warn and uses cached paths.
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "1500000\n")?
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_now", "1200000\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s2 = provide { ForbidUnusedWatchReads() } {
+            sample_once(root, 2u64, mut state)
+        }
+        assert s2.usb_pd_negotiated_max_uw == Option.Some(30000000u64)
+        assert s2.usb_pd_power_uw == Option.Some(24000000u64)
+        match find_alert(s2.alerts, "PWR_UNDERPOWERED_CHARGER") {
+            .Some(a) => {
+                assert a.severity == "warn"
+                assert a.message.contains("30.00 W")
+            }
+            .None => assert false,
+        }
+        let f2 = prana.watch.format.format_frame(s2, 1000u64)
+        assert f2.contains("  |  PD: 30.00 W")
+        assert f2.contains("WARN:")
+
+        // Switch back to 65W charger but battery is actively discharging while AC online -> emits PWR_UNDERPOWERED_CHARGER!
+        write_text_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "3250000\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s3 = sample_once(root, 3u64, mut state)
+        assert s3.ac_online == Option.Some(true)
+        assert s3.usb_pd_negotiated_max_uw == Option.Some(65000000u64)
+        match find_alert(s3.alerts, "PWR_UNDERPOWERED_CHARGER") {
+            .Some(a) => assert a.severity == "warn",
+            .None => assert false,
+        }
+
+        // Type-C sink port in "default" mode with partner present while AC online -> emits PWR_UNDERPOWERED_CHARGER!
+        let tc = "/pd_typec"
+        std.sys.Fs.make_dir_all("$tc/sys/class/power_supply/ADP0")?
+        write_text_mem("$tc/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_text_mem("$tc/sys/class/power_supply/ADP0/online", "1\n")?
+        std.sys.Fs.make_dir_all("$tc/sys/class/power_supply/BAT0")?
+        write_text_mem("$tc/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("$tc/sys/class/power_supply/BAT0/present", "1\n")?
+        write_text_mem("$tc/sys/class/power_supply/BAT0/status", "Charging\n")?
+        std.sys.Fs.make_dir_all("$tc/sys/class/typec/port0")?
+        write_text_mem("$tc/sys/class/typec/port0/power_role", "source [sink]\n")?
+        write_text_mem("$tc/sys/class/typec/port0/power_operation_mode", "default\n")?
+        std.sys.Fs.make_dir_all("$tc/sys/class/typec/port0-partner")?
+
+        let st_tc = State.with_ring(2u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_tc1 = sample_once(tc, 1u64, mut st_tc)
+        assert s_tc1.ac_online == Option.Some(true)
+        assert s_tc1.usb_pd_negotiated_max_uw == Option.None
+        assert s_tc1.usb_pd_power_uw == Option.None
+        match find_alert(s_tc1.alerts, "PWR_UNDERPOWERED_CHARGER") {
+            .Some(a) => assert a.severity == "warn",
+            .None => assert false,
+        }
+        // Without PD wattage, Power line must remain free of "  |  PD:".
+        assert !prana.watch.format.format_frame(s_tc1, 1000u64).contains("  |  PD:")
+
+        // When port0 switches to source role (powering a peripheral), default mode must NOT alert.
+        write_text_mem("$tc/sys/class/typec/port0/power_role", "[source] sink\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_tc2 = sample_once(tc, 2u64, mut st_tc)
+        assert find_alert(s_tc2.alerts, "PWR_UNDERPOWERED_CHARGER").is_none()
+
+        // Empty Type-C port (no partner dir) in default mode must NOT alert.
+        let tc_np = "/pd_typec_nopartner"
+        std.sys.Fs.make_dir_all("$tc_np/sys/class/power_supply/ADP0")?
+        write_text_mem("$tc_np/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_text_mem("$tc_np/sys/class/power_supply/ADP0/online", "1\n")?
+        std.sys.Fs.make_dir_all("$tc_np/sys/class/typec/port0")?
+        write_text_mem("$tc_np/sys/class/typec/port0/power_role", "source [sink]\n")?
+        write_text_mem("$tc_np/sys/class/typec/port0/power_operation_mode", "default\n")?
+        let st_np = State.with_ring(2u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_np = sample_once(tc_np, 1u64, mut st_np)
+        assert find_alert(s_np.alerts, "PWR_UNDERPOWERED_CHARGER").is_none()
+    }
+}
+
+test "sample_once_ro falls back ac_online to system-scoped USB-PD ignoring Device scope and inherits OEM fan priority" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // USB-C-only host (no Mains supply) with system USB-PD ports + Device-scoped peripheral charger.
+        let r = "/usbc_only"
+        std.sys.Fs.make_dir_all("$r/sys/class/power_supply/CROS_USBPD_CHARGER0")?
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER0/type", "USB_PD\n")?
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER0/online", "0\n")?
+
+        std.sys.Fs.make_dir_all("$r/sys/class/power_supply/CROS_USBPD_CHARGER1")?
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER1/type", "USB_PD\n")?
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER1/scope", "System\n")?
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER1/online", "1\n")?
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER1/voltage_max", "20000000\n")?
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER1/current_max", "3250000\n")?
+
+        // Device-scoped peripheral (2.5W) must be ignored for both ac_online and USB-PD wattage!
+        std.sys.Fs.make_dir_all("$r/sys/class/power_supply/peripheral_usb")?
+        write_text_mem("$r/sys/class/power_supply/peripheral_usb/type", "USB_C\n")?
+        write_text_mem("$r/sys/class/power_supply/peripheral_usb/scope", "Device\n")?
+        write_text_mem("$r/sys/class/power_supply/peripheral_usb/online", "1\n")?
+        write_text_mem("$r/sys/class/power_supply/peripheral_usb/voltage_max", "5000000\n")?
+        write_text_mem("$r/sys/class/power_supply/peripheral_usb/current_max", "500000\n")?
+
+        // Shared OEM/Super-I/O fan priority: framework_laptop (1) beats nct6798 (2) and custom_mb (3).
+        std.sys.Fs.make_dir_all("$r/sys/class/hwmon/hwmon0")?
+        write_text_mem("$r/sys/class/hwmon/hwmon0/name", "nct6798\n")?
+        write_text_mem("$r/sys/class/hwmon/hwmon0/fan1_input", "1500\n")?
+        std.sys.Fs.make_dir_all("$r/sys/class/hwmon/hwmon1")?
+        write_text_mem("$r/sys/class/hwmon/hwmon1/name", "framework_laptop\n")?
+        write_text_mem("$r/sys/class/hwmon/hwmon1/fan1_input", "2900\n")?
+
+        let st = State.with_ring(2u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r, 1u64, mut st)
+        }
+        assert s1.ac_online == Option.Some(true)
+        assert s1.usb_pd_negotiated_max_uw == Option.Some(65000000u64)
+        assert find_alert(s1.alerts, "PWR_UNDERPOWERED_CHARGER").is_none()
+        assert s1.fan1_rpm == Option.Some(2900u64)
+
+        // Unplug system USB-PD charger while Device-scoped peripheral stays online -> ac_online false, PD None.
+        write_text_mem("$r/sys/class/power_supply/CROS_USBPD_CHARGER1/online", "0\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s2 = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r, 2u64, mut st)
+        }
+        assert s2.ac_online == Option.Some(false)
+        assert s2.usb_pd_negotiated_max_uw == Option.None
+        assert s2.usb_pd_power_uw == Option.None
+
+        // Host with ONLY a Device-scoped USB supply -> ac_online stays Option.None.
+        let r_dev = "/usbc_dev_only"
+        std.sys.Fs.make_dir_all("$r_dev/sys/class/power_supply/mouse_dock")?
+        write_text_mem("$r_dev/sys/class/power_supply/mouse_dock/type", "USB\n")?
+        write_text_mem("$r_dev/sys/class/power_supply/mouse_dock/scope", "Device\n")?
+        write_text_mem("$r_dev/sys/class/power_supply/mouse_dock/online", "1\n")?
+
+        let st_dev = State.with_ring(2u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_dev = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r_dev, 1u64, mut st_dev)
+        }
+        assert s_dev.ac_online == Option.None
+        assert s_dev.usb_pd_negotiated_max_uw == Option.None
+        assert s_dev.usb_pd_power_uw == Option.None
+    }
+}
+
+test "sample_once tracks multi-tick CPU thermal_throttle deltas and emits THERMAL_BDPROCHOT_OR_VR_CLAMP only below 75C" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/tt_watch"
+        std.sys.Fs.make_dir_all("$root/sys/class/dmi/id")?
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+
+        std.sys.Fs.make_dir_all("$root/sys/class/hwmon/hwmon1")?
+        write_text_mem("$root/sys/class/hwmon/hwmon1/name", "coretemp\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon1/temp1_label", "Package id 0\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon1/temp1_input", "60000\n")?
+
+        std.sys.Fs.make_dir_all("$root/sys/devices/system/cpu/cpu0/thermal_throttle")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "10\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count", "4\n")?
+
+        std.sys.Fs.make_dir_all("$root/sys/devices/system/cpu/cpu1/thermal_throttle")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu1/thermal_throttle/package_throttle_count", "10\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu1/thermal_throttle/core_throttle_count", "6\n")?
+
+        let state = State.with_ring(4u64)
+
+        // Tick 1: baseline -> deltas are None, no BDPROCHOT alert, no THROTTLE in frame.
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = sample_once(root, 1u64, mut state)
+        assert s1.pkg_temp_mc == Option.Some(60000i64)
+        assert s1.pkg_throttle_count_delta == Option.None
+        assert s1.core_throttle_count_delta == Option.None
+        assert find_alert(s1.alerts, "THERMAL_BDPROCHOT_OR_VR_CLAMP").is_none()
+        assert !prana.watch.format.format_frame(s1, 1000u64).contains("THROTTLE")
+
+        // Tick 2: counters increment (+3 pkg, +5 core sum) at 60 C -> BDPROCHOT alert + THROTTLE rendering!
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "13\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu1/thermal_throttle/package_throttle_count", "13\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count", "6\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu1/thermal_throttle/core_throttle_count", "9\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s2 = sample_once(root, 2u64, mut state)
+        assert s2.pkg_throttle_count_delta == Option.Some(3u64)
+        assert s2.core_throttle_count_delta == Option.Some(5u64)
+        match find_alert(s2.alerts, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(a) => {
+                assert a.severity == "alert"
+                assert a.message.contains("60 C")
+                assert a.message.contains("BDPROCHOT")
+            }
+            .None => assert false,
+        }
+        let f2 = prana.watch.format.format_frame(s2, 1000u64)
+        assert f2.contains("  |  THROTTLE +3pkg/+5core")
+        assert f2.contains("ALERT:")
+
+        // Tick 3: no further increment -> zero deltas, no BDPROCHOT alert, no THROTTLE suffix.
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s3 = sample_once(root, 3u64, mut state)
+        assert s3.pkg_throttle_count_delta == Option.Some(0u64)
+        assert s3.core_throttle_count_delta == Option.Some(0u64)
+        assert find_alert(s3.alerts, "THERMAL_BDPROCHOT_OR_VR_CLAMP").is_none()
+        assert !prana.watch.format.format_frame(s3, 1000u64).contains("THROTTLE")
+
+        // Tick 4: counters increment at 95 C -> renders THROTTLE, but does NOT falsely emit BDPROCHOT alert!
+        write_text_mem("$root/sys/class/hwmon/hwmon1/temp1_input", "95000\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "16\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu1/thermal_throttle/package_throttle_count", "16\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count", "8\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s4 = sample_once(root, 4u64, mut state)
+        assert s4.pkg_temp_mc == Option.Some(95000i64)
+        assert s4.pkg_throttle_count_delta == Option.Some(3u64)
+        assert s4.core_throttle_count_delta == Option.Some(2u64)
+        assert find_alert(s4.alerts, "THERMAL_BDPROCHOT_OR_VR_CLAMP").is_none()
+        assert prana.watch.format.format_frame(s4, 1000u64).contains("  |  THROTTLE +3pkg/+2core")
+    }
+}
+
+test "Sample legacy schema v2 JSON decodes cleanly with defaulted additive fields" {
+    let legacy_json = "{\"sample_index\":1,\"monotonic_ns\":1000000000,\"elapsed_ms\":0,\"delta_ms\":null,\"local_time\":\"12:00:00\",\"model\":\"LENOVO 83DN\",\"ac_online\":true,\"battery_status\":\"Charging\",\"battery_pct\":80,\"battery_power_uw\":15000000,\"conservation_mode\":true,\"rapl_pkg_power_uw\":null,\"rapl_needs_root\":false,\"pkg_temp_mc\":52000,\"platform_profile\":\"balanced\",\"cpu_epp\":\"balance_performance\",\"active_preset\":\"balanced\",\"fan1_rpm\":2100,\"fan2_rpm\":2000,\"dgpu_status\":\"suspended\",\"dgpu_power_control\":\"auto\",\"dgpu_suspended_ms\":10000,\"dgpu_active_ms\":500,\"dgpu_delta_active_ms\":null,\"dgpu_delta_suspended_ms\":null,\"dgpu_clients\":[],\"dgpu_unreadable_pids\":0,\"dgpu_observability_gap\":null,\"alerts\":[]}"
+    let decoded = std.json.decode<Sample>(legacy_json)?
+    assert decoded.sample_index == 1u64
+    assert decoded.model == "LENOVO 83DN"
+    assert decoded.ac_online == Option.Some(true)
+    assert decoded.usb_pd_power_uw == Option.None
+    assert decoded.usb_pd_negotiated_max_uw == Option.None
+    assert decoded.pkg_throttle_count_delta == Option.None
+    assert decoded.core_throttle_count_delta == Option.None
+
+    let enriched = Sample {
+        usb_pd_power_uw: Option.Some(45000000u64),
+        usb_pd_negotiated_max_uw: Option.Some(65000000u64),
+        pkg_throttle_count_delta: Option.Some(2u64),
+        core_throttle_count_delta: Option.Some(4u64),
+        ..decoded
+    }
+    let encoded = std.json.encode<Sample>(enriched)
+    let roundtrip = std.json.decode<Sample>(encoded)?
+    assert roundtrip == enriched
+}
+
+test "sample_once_ro ignores missing USB-PD online, skips secondary Not charging hub on barrel AC, and supports Device-scoped ucsi ac_online" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // 1. USB-PD port with missing `online` file (Option.None) must NOT be treated as online/underpowered.
+        let r_missing = "/pd_missing_online"
+        std.sys.Fs.make_dir_all("$r_missing/sys/class/power_supply/ADP0")?
+        write_text_mem("$r_missing/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_text_mem("$r_missing/sys/class/power_supply/ADP0/online", "1\n")?
+        std.sys.Fs.make_dir_all("$r_missing/sys/class/power_supply/BAT0")?
+        write_text_mem("$r_missing/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("$r_missing/sys/class/power_supply/BAT0/present", "1\n")?
+        write_text_mem("$r_missing/sys/class/power_supply/BAT0/status", "Charging\n")?
+        std.sys.Fs.make_dir_all("$r_missing/sys/class/power_supply/ucsi-source-psy-USBC000:001")?
+        write_text_mem("$r_missing/sys/class/power_supply/ucsi-source-psy-USBC000:001/type", "USB\n")?
+        write_text_mem("$r_missing/sys/class/power_supply/ucsi-source-psy-USBC000:001/scope", "Device\n")?
+        write_text_mem("$r_missing/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_max", "5000000\n")?
+        write_text_mem("$r_missing/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "3000000\n")?
+
+        let st_missing = State.with_ring(2u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_missing = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r_missing, 1u64, mut st_missing)
+        }
+        assert s_missing.ac_online == Option.Some(true)
+        assert s_missing.usb_pd_negotiated_max_uw == Option.None
+        assert s_missing.usb_pd_power_uw == Option.None
+        assert find_alert(s_missing.alerts, "PWR_UNDERPOWERED_CHARGER").is_none()
+
+        // 2. Barrel ADP0 online + BAT0 Charging + secondary 15W USB-C hub (online=1, status=Not charging)
+        //    must NOT trigger PWR_UNDERPOWERED_CHARGER.
+        let r_hub = "/pd_secondary_hub"
+        std.sys.Fs.make_dir_all("$r_hub/sys/class/power_supply/ADP0")?
+        write_text_mem("$r_hub/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/ADP0/online", "1\n")?
+        std.sys.Fs.make_dir_all("$r_hub/sys/class/power_supply/BAT0")?
+        write_text_mem("$r_hub/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/BAT0/present", "1\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/BAT0/status", "Charging\n")?
+        std.sys.Fs.make_dir_all("$r_hub/sys/class/power_supply/ucsi-source-psy-USBC000:001")?
+        write_text_mem("$r_hub/sys/class/power_supply/ucsi-source-psy-USBC000:001/type", "USB\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/ucsi-source-psy-USBC000:001/scope", "Device\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/ucsi-source-psy-USBC000:001/online", "1\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/ucsi-source-psy-USBC000:001/status", "Not charging\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_max", "5000000\n")?
+        write_text_mem("$r_hub/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "3000000\n")?
+
+        let st_hub = State.with_ring(2u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_hub = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r_hub, 1u64, mut st_hub)
+        }
+        assert s_hub.ac_online == Option.Some(true)
+        assert s_hub.usb_pd_negotiated_max_uw == Option.None
+        assert find_alert(s_hub.alerts, "PWR_UNDERPOWERED_CHARGER").is_none()
+
+        // 3. Mains-less host with Linux ucsi_acpi Device-scoped ucsi-source-psy-* resolves ac_online cleanly.
+        let r_ucsi = "/ucsi_mainsless"
+        std.sys.Fs.make_dir_all("$r_ucsi/sys/class/power_supply/ucsi-source-psy-USBC000:001")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/ucsi-source-psy-USBC000:001/type", "USB\n")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/ucsi-source-psy-USBC000:001/scope", "Device\n")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/ucsi-source-psy-USBC000:001/online", "1\n")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_max", "20000000\n")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "3250000\n")?
+        std.sys.Fs.make_dir_all("$r_ucsi/sys/class/power_supply/peripheral_usb")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/peripheral_usb/type", "USB_C\n")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/peripheral_usb/scope", "Device\n")?
+        write_text_mem("$r_ucsi/sys/class/power_supply/peripheral_usb/online", "1\n")?
+
+        let st_ucsi = State.with_ring(2u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_ucsi1 = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r_ucsi, 1u64, mut st_ucsi)
+        }
+        assert s_ucsi1.ac_online == Option.Some(true)
+        assert s_ucsi1.usb_pd_negotiated_max_uw == Option.Some(65000000u64)
+        assert find_alert(s_ucsi1.alerts, "PWR_UNDERPOWERED_CHARGER").is_none()
+
+        write_text_mem("$r_ucsi/sys/class/power_supply/ucsi-source-psy-USBC000:001/online", "0\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s_ucsi2 = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r_ucsi, 2u64, mut st_ucsi)
+        }
+        assert s_ucsi2.ac_online == Option.Some(false)
+        assert s_ucsi2.usb_pd_negotiated_max_uw == Option.None
+    }
+}

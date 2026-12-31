@@ -48,6 +48,18 @@ pub struct PcieAspmInfo {
     available: Vec<str>,
 }
 
+/// Per-device PCIe endpoint runtime PM and link ASPM state
+/// (`sys/bus/pci/devices/<bdf>/power/control` and `link/{l1_aspm,l1_2_aspm,clkpm}`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct PcieEndpointPmInfo {
+    bdf: str,
+    driver: Option<str>,
+    power_control: Option<str>,
+    l1_aspm: Option<bool>,
+    l1_2_aspm: Option<bool>,
+    clkpm: Option<bool>,
+}
+
 /// Per-controller NVMe PM state from `sys/class/nvme/<dev>/power/` (NOT `<dev>/device/power/`).
 @derive(std.Json, std.Eq, std.Show)
 pub struct NvmeDevicePmInfo {
@@ -95,7 +107,8 @@ pub struct UsbAutosuspendInfo {
 }
 
 /// Generic Linux power-management snapshot (desktop- and vendor-agnostic):
-/// power daemons (PPD/tuned-ppd/TLP), PCIe ASPM, NVMe APST/PM QoS, zram0, and USB autosuspend.
+/// power daemons (PPD/tuned-ppd/TLP), PCIe ASPM, per-device PCIe endpoint PM,
+/// NVMe APST/PM QoS, zram0, and USB autosuspend.
 @derive(std.Json, std.Eq, std.Show)
 pub struct LinuxPmReport {
     power_profiles: PowerProfilesInfo,
@@ -103,6 +116,7 @@ pub struct LinuxPmReport {
     nvme_pm: NvmePmInfo,
     zram0: ZramInfo,
     usb_autosuspend: UsbAutosuspendInfo,
+    pcie_endpoints: Vec<PcieEndpointPmInfo> = [],
 }
 
 /// Combined strictly read-only Linux PM, Omarchy desktop policy, TAS2781 I2C PM, and sleep-history snapshot.
@@ -116,6 +130,7 @@ pub struct Report {
     zram0: ZramInfo,
     usb_autosuspend: UsbAutosuspendInfo,
     desktop_env: str = "generic",
+    pcie_endpoints: Vec<PcieEndpointPmInfo> = [],
 }
 
 fn parse_i64_opt(s: str) -> Option<i64> {
@@ -480,68 +495,140 @@ fn probe_generic_power_profiles(root: str) -> PowerProfilesInfo needs { prana.sy
     }
 }
 
-/// Aggregates AC mains online status across ALL discovered system-scoped mains supplies
-/// (online if ANY mains supply reports `online=1`, matching `ctl.detect_ac_online_ro`).
-fn detect_mains_online_ro(root: str) -> Option<bool> needs { prana.sysfs.Read } {
-    let ps_dir = std.path.join(root, "sys/class/power_supply")
-    let names = prana.sysfs.list_sorted_names_ro(ps_dir)
-    let saw_online = false
-    let any_online = false
-    for name in names {
-        let dir = std.path.join(ps_dir, name)
-        if prana.sysfs.opt_trimmed_ro(std.path.join(dir, "scope")) == Option.Some("Device") {
-            continue
+fn is_mains_supply(name: str, stype: Option<str>) -> bool {
+    stype == Option.Some("Mains")
+        || (stype.is_none() && prana.util.is_mains_supply_name(name))
+}
+
+@derive(Copy)
+struct MainsScanState {
+    saw_mains: bool = false,
+    saw_mains_online: bool = false,
+    any_mains_online: bool = false,
+    saw_usb_pd_online: bool = false,
+    any_usb_pd_online: bool = false,
+}
+
+priv fn resolve_mains_online(st: MainsScanState) -> Option<bool> {
+    if st.saw_mains {
+        if st.any_mains_online {
+            Option.Some(true)
+        } else if st.saw_mains_online {
+            Option.Some(false)
+        } else {
+            Option.None
         }
-        let stype = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "type"))
-        let is_mains = stype == Option.Some("Mains")
-            || (stype.is_none() && prana.util.is_mains_supply_name(name))
-        if !is_mains {
-            continue
-        }
-        match prana.sysfs.opt_bool_01_ro(std.path.join(dir, "online")) {
-            Option.Some(true) => {
-                saw_online = true
-                any_online = true
-            }
-            Option.Some(false) => {
-                saw_online = true
-            }
-            Option.None => {}
-        }
-    }
-    if any_online {
+    } else if st.any_usb_pd_online {
         Option.Some(true)
-    } else if saw_online {
+    } else if st.saw_usb_pd_online {
         Option.Some(false)
     } else {
         Option.None
     }
 }
 
-/// Overlays Omarchy's user-saved AC/battery powerprofile expectations onto a generic `PowerProfilesInfo`.
-fn overlay_omarchy_power_profiles(
-    root: str,
-    home_dir: Option<str>,
-    base: PowerProfilesInfo,
-) -> PowerProfilesInfo needs { prana.sysfs.Read } {
-    let omarchy_ac_profile: Option<str> = Option.None
-    let omarchy_battery_profile: Option<str> = Option.None
+/// Aggregates AC mains online status across ALL discovered system-scoped mains supplies
+/// (online if ANY mains supply reports `online=1`, matching `ctl.detect_ac_online_ro`).
+/// When no `Mains` supply exists, falls back to host USB-C PD supplies via
+/// `prana.hw.power.is_host_usb_pd_supply` (recognizing `ucsi-source-psy-*` even with
+/// `scope=Device` while ignoring `Device`-scoped peripherals).
+fn detect_mains_online_ro(root: str) -> Option<bool> needs { prana.sysfs.Read } {
+    let ps_dir = std.path.join(root, "sys/class/power_supply")
+    let names = prana.sysfs.list_sorted_names_ro(ps_dir)
+    let st = MainsScanState {}
+    for name in names {
+        let dir = std.path.join(ps_dir, name)
+        let scope = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "scope"))
+        let stype = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "type"))
+        if is_mains_supply(name, stype) {
+            if scope == Option.Some("Device") {
+                continue
+            }
+            st.saw_mains = true
+            match prana.sysfs.opt_bool_01_ro(std.path.join(dir, "online")) {
+                Option.Some(true) => {
+                    st.saw_mains_online = true
+                    st.any_mains_online = true
+                }
+                Option.Some(false) => {
+                    st.saw_mains_online = true
+                }
+                Option.None => {}
+            }
+        } else if prana.hw.power.is_host_usb_pd_supply(name, stype, scope) {
+            match prana.sysfs.opt_bool_01_ro(std.path.join(dir, "online")) {
+                Option.Some(true) => {
+                    st.saw_usb_pd_online = true
+                    st.any_usb_pd_online = true
+                }
+                Option.Some(false) => {
+                    st.saw_usb_pd_online = true
+                }
+                Option.None => {}
+            }
+        }
+    }
+    resolve_mains_online(st)
+}
+
+/// Aggregates AC mains online status from a pre-walked `SysfsInventory`,
+/// matching `detect_mains_online_ro` (including host USB-C PD fallback when no `Mains` exists).
+fn detect_mains_online_from_inventory(inv: prana.hw.discovery.SysfsInventory) -> Option<bool> {
+    let st = MainsScanState {}
+    for s in inv.power_supplies {
+        if is_mains_supply(s.name, s.supply_type) {
+            if s.scope == Option.Some("Device") {
+                continue
+            }
+            st.saw_mains = true
+            match s.online {
+                Option.Some(true) => {
+                    st.saw_mains_online = true
+                    st.any_mains_online = true
+                }
+                Option.Some(false) => {
+                    st.saw_mains_online = true
+                }
+                Option.None => {}
+            }
+        } else if prana.hw.power.is_host_usb_pd_supply(s.name, s.supply_type, s.scope) {
+            match s.online {
+                Option.Some(true) => {
+                    st.saw_usb_pd_online = true
+                    st.any_usb_pd_online = true
+                }
+                Option.Some(false) => {
+                    st.saw_usb_pd_online = true
+                }
+                Option.None => {}
+            }
+        }
+    }
+    resolve_mains_online(st)
+}
+
+fn read_omarchy_saved_profiles_ro(home_dir: Option<str>) -> (Option<str>, Option<str>) needs { prana.sysfs.Read } {
     match home_dir {
         Option.Some(home) => {
             let pp_dir = std.path.join(home, ".local/state/omarchy/powerprofiles")
-            omarchy_ac_profile = prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "ac"))
-            omarchy_battery_profile = prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "battery"))
+            (
+                prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "ac")),
+                prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "battery")),
+            )
         }
-        Option.None => {}
+        Option.None => (Option.None, Option.None),
     }
-    if omarchy_ac_profile.is_none() && omarchy_battery_profile.is_none() {
-        return base.clone()
-    }
+}
 
-    let ac_online = detect_mains_online_ro(root)
+fn apply_omarchy_power_profiles(
+    base: PowerProfilesInfo,
+    omarchy_ac_profile: Option<str>,
+    omarchy_battery_profile: Option<str>,
+    ac_online: Option<bool>,
+) -> PowerProfilesInfo {
     let expected_omarchy_profile: Option<str> = match ac_online {
-        Option.Some(true) => omarchy_ac_profile,
-        Option.Some(false) => omarchy_battery_profile,
+        Option.Some(true) => omarchy_ac_profile.clone(),
+        Option.Some(false) => omarchy_battery_profile.clone(),
         Option.None => Option.None,
     }
 
@@ -561,13 +648,41 @@ fn overlay_omarchy_power_profiles(
     }
 
     PowerProfilesInfo {
-        omarchy_ac_profile,
-        omarchy_battery_profile,
+        omarchy_ac_profile: omarchy_ac_profile.clone(),
+        omarchy_battery_profile: omarchy_battery_profile.clone(),
         expected_omarchy_profile,
         drift_detected: !drift_reasons.is_empty(),
         drift_reasons,
         ..base.clone()
     }
+}
+
+/// Overlays Omarchy's user-saved AC/battery powerprofile expectations onto a generic `PowerProfilesInfo`.
+fn overlay_omarchy_power_profiles(
+    root: str,
+    home_dir: Option<str>,
+    base: PowerProfilesInfo,
+) -> PowerProfilesInfo needs { prana.sysfs.Read } {
+    let (omarchy_ac_profile, omarchy_battery_profile) = read_omarchy_saved_profiles_ro(home_dir)
+    if omarchy_ac_profile.is_none() && omarchy_battery_profile.is_none() {
+        return base.clone()
+    }
+    let ac_online = detect_mains_online_ro(root)
+    apply_omarchy_power_profiles(base, omarchy_ac_profile, omarchy_battery_profile, ac_online)
+}
+
+/// Overlays Omarchy's user-saved AC/battery powerprofile expectations reusing `inv.power_supplies`.
+fn overlay_omarchy_power_profiles_from_inventory(
+    inv: prana.hw.discovery.SysfsInventory,
+    home_dir: Option<str>,
+    base: PowerProfilesInfo,
+) -> PowerProfilesInfo needs { prana.sysfs.Read } {
+    let (omarchy_ac_profile, omarchy_battery_profile) = read_omarchy_saved_profiles_ro(home_dir)
+    if omarchy_ac_profile.is_none() && omarchy_battery_profile.is_none() {
+        return base.clone()
+    }
+    let ac_online = detect_mains_online_from_inventory(inv)
+    apply_omarchy_power_profiles(base, omarchy_ac_profile, omarchy_battery_profile, ac_online)
 }
 
 fn probe_pcie_aspm(root: str) -> PcieAspmInfo needs { prana.sysfs.Read } {
@@ -587,6 +702,183 @@ fn probe_pcie_aspm(root: str) -> PcieAspmInfo needs { prana.sysfs.Read } {
             available: Vec.new<str>(),
         },
     }
+}
+
+fn is_gpu_pci_device(class_code: Option<str>, driver: Option<str>) -> bool {
+    let class_is_display = match class_code {
+        Option.Some(cls) => cls.starts_with("0x03") || cls.starts_with("0X03"),
+        Option.None => false,
+    }
+    if class_is_display {
+        return true
+    }
+    match driver {
+        Option.Some(drv) => drv == "nvidia"
+            || drv == "nouveau"
+            || drv == "amdgpu"
+            || drv == "radeon"
+            || drv == "i915"
+            || drv == "xe",
+        Option.None => false,
+    }
+}
+
+fn is_pci_bridge_class(class_code: Option<str>) -> bool {
+    match class_code {
+        Option.Some(cls) => cls.starts_with("0x0604") || cls.starts_with("0X0604"),
+        Option.None => false,
+    }
+}
+
+fn is_known_pcie_endpoint_driver(driver: Option<str>) -> bool {
+    match driver {
+        Option.Some(drv) => drv == "nvme"
+            || drv == "iwlwifi"
+            || drv == "rtsx_pci"
+            || drv == "mt7921e"
+            || drv == "mt7925e"
+            || drv == "ath11k_pci"
+            || drv == "ath12k"
+            || drv == "rtw89_pci"
+            || drv == "rtw88_pci",
+        Option.None => false,
+    }
+}
+
+fn cmp_pcie_endpoint_bdf(a: PcieEndpointPmInfo, b: PcieEndpointPmInfo) -> std.Ordering {
+    std.text.cmp(a.bdf, b.bdf)
+}
+
+fn probe_pcie_endpoint_device_ro(
+    dev_dir: str,
+    bdf: str,
+    class_code: Option<str>,
+    driver: Option<str>,
+) -> Option<PcieEndpointPmInfo> needs { prana.sysfs.Read } {
+    // Skip display/GPU PCI devices so we never duplicate GPU PM checks or touch GPU sysfs.
+    if is_gpu_pci_device(class_code, driver) {
+        return Option.None
+    }
+    let is_known_drv = is_known_pcie_endpoint_driver(driver)
+    let is_non_root_endpoint = !bdf.starts_with("0000:00:") && !is_pci_bridge_class(class_code)
+    if !is_known_drv && !is_non_root_endpoint {
+        return Option.None
+    }
+    let link_dir = std.path.join(dev_dir, "link")
+    let l1_aspm = prana.sysfs.opt_bool_01_ro(std.path.join(link_dir, "l1_aspm"))
+    let l1_2_aspm = prana.sysfs.opt_bool_01_ro(std.path.join(link_dir, "l1_2_aspm"))
+    let clkpm = prana.sysfs.opt_bool_01_ro(std.path.join(link_dir, "clkpm"))
+    let has_link_aspm = l1_aspm.is_some() || l1_2_aspm.is_some() || clkpm.is_some()
+    if !is_known_drv && !has_link_aspm {
+        return Option.None
+    }
+    let power_control = prana.sysfs.opt_trimmed_ro(std.path.join(dev_dir, "power/control"))
+    if power_control.is_none() && !has_link_aspm {
+        return Option.None
+    }
+    Option.Some(PcieEndpointPmInfo {
+        bdf: bdf.clone(),
+        driver: driver.clone(),
+        power_control,
+        l1_aspm,
+        l1_2_aspm,
+        clkpm,
+    })
+}
+
+struct PciEndpointCandidate {
+    dev_dir: str,
+    bdf: str,
+    class_code: Option<str>,
+    driver: Option<str>,
+}
+
+fn pci_slot_prefix(bdf: str) -> Option<str> {
+    if prana.util.is_pci_bdf(bdf) {
+        Option.Some(bdf[0u64..10u64].clone())
+    } else {
+        Option.None
+    }
+}
+
+fn is_in_gpu_slot(bdf: str, gpu_slots: Vec<str>) -> bool {
+    match pci_slot_prefix(bdf) {
+        Option.Some(slot) => gpu_slots.contains(slot),
+        Option.None => false,
+    }
+}
+
+/// Probes per-device PCIe endpoint runtime PM (`power/control`) and link ASPM state
+/// (`link/{l1_aspm,l1_2_aspm,clkpm}`) under `<root>/sys/bus/pci/devices` via strictly read-only `SysfsRead`.
+/// Skips display/GPU devices (`0x03*` or GPU drivers), multi-function GPU siblings sharing a GPU PCI slot,
+/// and PCI bridges (`0x0604*`).
+pub fn probe_pcie_endpoints_ro(root: str) -> Vec<PcieEndpointPmInfo> needs { prana.sysfs.Read } {
+    let pci_dir = prana.util.join_root(root, "sys/bus/pci/devices")
+    let names = prana.sysfs.list_sorted_names_ro(pci_dir)
+    let candidates: Vec<PciEndpointCandidate> = []
+    let gpu_slots: Vec<str> = []
+    for bdf in names {
+        let dev_dir = std.path.join(pci_dir, bdf)
+        let class_code = prana.sysfs.opt_trimmed_ro(std.path.join(dev_dir, "class"))
+        let driver = prana.sysfs.opt_link_basename_ro(std.path.join(dev_dir, "driver"))
+        if is_gpu_pci_device(class_code, driver) {
+            if pci_slot_prefix(bdf) is .Some(slot) {
+                if !gpu_slots.contains(slot) {
+                    gpu_slots.push(slot)
+                }
+            }
+            continue
+        }
+        candidates.push(PciEndpointCandidate {
+            dev_dir,
+            bdf: bdf.clone(),
+            class_code,
+            driver,
+        })
+    }
+    let out: Vec<PcieEndpointPmInfo> = []
+    for c in candidates {
+        if is_in_gpu_slot(c.bdf, gpu_slots) {
+            continue
+        }
+        match probe_pcie_endpoint_device_ro(c.dev_dir, c.bdf, c.class_code, c.driver) {
+            Option.Some(info) => out.push(info),
+            Option.None => {}
+        }
+    }
+    out
+}
+
+/// Probes per-device PCIe endpoint runtime PM and link ASPM state under `root`,
+/// reusing a pre-walked `SysfsInventory` to avoid a duplicate `/sys/bus/pci/devices` walk.
+pub fn probe_pcie_endpoints_from_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Vec<PcieEndpointPmInfo> needs { prana.sysfs.Read } {
+    let pci_dir = prana.util.join_root(root, "sys/bus/pci/devices")
+    let gpu_slots: Vec<str> = []
+    for p in inv.pci_devices {
+        if is_gpu_pci_device(p.class_code, p.driver) {
+            if pci_slot_prefix(p.bdf) is .Some(slot) {
+                if !gpu_slots.contains(slot) {
+                    gpu_slots.push(slot)
+                }
+            }
+        }
+    }
+    let out: Vec<PcieEndpointPmInfo> = []
+    for p in inv.pci_devices {
+        if is_in_gpu_slot(p.bdf, gpu_slots) {
+            continue
+        }
+        let dev_dir = std.path.join(pci_dir, p.bdf)
+        match probe_pcie_endpoint_device_ro(dev_dir, p.bdf, p.class_code, p.driver) {
+            Option.Some(info) => out.push(info),
+            Option.None => {}
+        }
+    }
+    out.sort_by(cmp_pcie_endpoint_bdf)
+    out
 }
 
 /// Extracts the last `/`-delimited PCI BDF segment from a sysfs path or symlink target.
@@ -777,8 +1069,8 @@ priv fn detect_desktop_env_ro(
 }
 
 /// Probes strictly generic Linux power-management state under `root` (PPD/tuned-ppd/TLP,
-/// PCIe ASPM, NVMe APST/PM QoS, zram0, USB autosuspend) without consulting Omarchy files
-/// or Lenovo Yoga TAS2781 I2C paths.
+/// PCIe ASPM, per-device PCIe endpoint PM, NVMe APST/PM QoS, zram0, USB autosuspend)
+/// without consulting Omarchy files or Lenovo Yoga TAS2781 I2C paths.
 pub fn probe_linux_pm_at_ro(root: str) -> LinuxPmReport needs { prana.sysfs.Read } {
     LinuxPmReport {
         power_profiles: probe_generic_power_profiles(root),
@@ -786,6 +1078,21 @@ pub fn probe_linux_pm_at_ro(root: str) -> LinuxPmReport needs { prana.sysfs.Read
         nvme_pm: probe_nvme_pm(root),
         zram0: probe_zram0(root),
         usb_autosuspend: probe_usb_autosuspend(root),
+        pcie_endpoints: probe_pcie_endpoints_ro(root),
+    }
+}
+
+fn probe_linux_pm_from_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> LinuxPmReport needs { prana.sysfs.Read } {
+    LinuxPmReport {
+        power_profiles: probe_generic_power_profiles(root),
+        pcie_aspm: probe_pcie_aspm(root),
+        nvme_pm: probe_nvme_pm(root),
+        zram0: probe_zram0(root),
+        usb_autosuspend: probe_usb_autosuspend(root),
+        pcie_endpoints: probe_pcie_endpoints_from_inventory_ro(root, inv),
     }
 }
 
@@ -831,6 +1138,34 @@ pub fn probe_at_with_home_ro(root: str, home_dir: Option<str>) -> Report needs {
         zram0: linux_pm.zram0,
         usb_autosuspend: linux_pm.usb_autosuspend,
         desktop_env,
+        pcie_endpoints: linux_pm.pcie_endpoints,
+    }
+}
+
+/// Probes generic Linux PM, Omarchy policy (when present), sleep history, and TAS2781 I2C PM
+/// under `root` via strictly read-only `SysfsRead`, reusing a pre-walked `SysfsInventory`
+/// so callers such as `doctor` avoid duplicate `/sys/bus/pci/devices` and `/sys/class/power_supply` walks.
+pub fn probe_with_inventory_and_home_ro(
+    root: str,
+    home_dir: Option<str>,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Report needs { prana.sysfs.Read } {
+    let linux_pm = probe_linux_pm_from_inventory_ro(root, inv)
+    let sleep_history = probe_sleep_history_at_ro(root)
+    let power_profiles = overlay_omarchy_power_profiles_from_inventory(inv, home_dir, linux_pm.power_profiles)
+    let omarchy_profile_present = power_profiles.omarchy_ac_profile.is_some()
+        || power_profiles.omarchy_battery_profile.is_some()
+    let desktop_env = detect_desktop_env_ro(root, home_dir, sleep_history.present, omarchy_profile_present)
+    Report {
+        sleep_history,
+        power_profiles,
+        pcie_aspm: linux_pm.pcie_aspm,
+        nvme_pm: linux_pm.nvme_pm,
+        tas2781_i2c_pm: probe_tas2781_i2c_pm(root),
+        zram0: linux_pm.zram0,
+        usb_autosuspend: linux_pm.usb_autosuspend,
+        desktop_env,
+        pcie_endpoints: linux_pm.pcie_endpoints,
     }
 }
 

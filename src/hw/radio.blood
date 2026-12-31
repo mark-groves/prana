@@ -1,0 +1,220 @@
+namespace prana.hw.radio
+
+/// Sanitized wireless rfkill switch state from `sys/class/rfkill/rfkill*`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RfkillEntry {
+    entry: str,
+    name: Option<str>,
+    rfkill_type: Option<str>,
+    soft_blocked: Option<bool>,
+    hard_blocked: Option<bool>,
+}
+
+/// Wi-Fi kernel driver power-management parameters (e.g. `iwlwifi` / `iwlmvm`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct WifiDriverPm {
+    driver: str,
+    power_save: Option<bool>,
+    power_level: Option<u64>,
+    iwlmvm_power_scheme: Option<u64>,
+    uapsd_disable: Option<u64>,
+}
+
+/// PCI runtime power-management state for a discovered wireless radio device.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PciPm {
+    bdf: str,
+    driver: str,
+    class_code: Option<str>,
+    power_control: Option<str>,
+    runtime_status: Option<str>,
+}
+
+/// Combined rfkill, Wi-Fi driver power-management, and PCI radio runtime PM snapshot.
+/// Sensitive identifiers (MAC addresses, BSSIDs, SSIDs, serial numbers, `uevent`) are never read.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Report {
+    rfkill: Vec<RfkillEntry> = [],
+    wifi_driver_pm: Option<WifiDriverPm> = Option.None,
+    pci_radios: Vec<PciPm> = [],
+    any_hard_blocked: bool = false,
+    any_soft_blocked: bool = false,
+    wifi_power_save_disabled: bool = false,
+}
+
+/// Returns an empty default radio power-management `Report`.
+pub fn empty_report() -> Report {
+    Report {}
+}
+
+fn normalize_root(root: str) -> str {
+    let trimmed = root.trim()
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn parse_kernel_bool(raw: str) -> Option<bool> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "y" | "1" | "true" => Option.Some(true),
+        "n" | "0" | "false" => Option.Some(false),
+        _ => Option.None,
+    }
+}
+
+fn opt_kernel_bool_ro(path: str) -> Option<bool> needs { prana.sysfs.Read } {
+    match prana.sysfs.opt_trimmed_ro(path) {
+        Option.Some(raw) => parse_kernel_bool(raw),
+        Option.None => Option.None,
+    }
+}
+
+fn is_radio_pci_class(class_code: Option<str>) -> bool {
+    match class_code {
+        Option.Some(c) => c.starts_with("0x0280") || c.starts_with("0X0280"),
+        Option.None => false,
+    }
+}
+
+fn is_radio_pci_driver(driver: Option<str>) -> bool {
+    match driver {
+        Option.Some(d) => {
+            d == "iwlwifi"
+                || d == "mt7921e"
+                || d == "mt7925e"
+                || d == "ath11k_pci"
+                || d == "ath12k"
+                || d == "rtw88_pci"
+                || d == "rtw89_pci"
+                || d == "brcmfmac"
+        }
+        Option.None => false,
+    }
+}
+
+fn probe_rfkill_ro(root: str) -> (Vec<RfkillEntry>, bool, bool) needs { prana.sysfs.Read } {
+    let rfkill_dir = std.path.join(root, "sys/class/rfkill")
+    let names = prana.sysfs.list_sorted_names_ro(rfkill_dir)
+    let entries: Vec<RfkillEntry> = Vec.new()
+    let any_hard_blocked = false
+    let any_soft_blocked = false
+    for entry in names {
+        if !entry.starts_with("rfkill") {
+            continue
+        }
+        let dir = std.path.join(rfkill_dir, entry)
+        let name = prana.sysfs.opt_nonempty_ro(std.path.join(dir, "name"))
+        let rfkill_type = prana.sysfs.opt_nonempty_ro(std.path.join(dir, "type"))
+        let soft_blocked = prana.sysfs.opt_bool_01_ro(std.path.join(dir, "soft"))
+        let hard_blocked = prana.sysfs.opt_bool_01_ro(std.path.join(dir, "hard"))
+        if hard_blocked == Option.Some(true) {
+            any_hard_blocked = true
+        }
+        if soft_blocked == Option.Some(true) {
+            any_soft_blocked = true
+        }
+        entries.push(RfkillEntry {
+            entry: entry.clone(),
+            name,
+            rfkill_type,
+            soft_blocked,
+            hard_blocked,
+        })
+    }
+    (entries, any_hard_blocked, any_soft_blocked)
+}
+
+fn probe_wifi_driver_pm_ro(root: str) -> Option<WifiDriverPm> needs { prana.sysfs.Read } {
+    let iwlwifi_exists = prana.sysfs.exists_quiet_ro(std.path.join(root, "sys/module/iwlwifi"))
+    let power_save = opt_kernel_bool_ro(std.path.join(root, "sys/module/iwlwifi/parameters/power_save"))
+    let power_level = prana.sysfs.opt_u64_ro(std.path.join(root, "sys/module/iwlwifi/parameters/power_level"))
+    let uapsd_disable = prana.sysfs.opt_u64_ro(std.path.join(root, "sys/module/iwlwifi/parameters/uapsd_disable"))
+    let iwlmvm_power_scheme = prana.sysfs.opt_u64_ro(std.path.join(root, "sys/module/iwlmvm/parameters/power_scheme"))
+
+    let any_param = power_save.is_some()
+        || power_level.is_some()
+        || uapsd_disable.is_some()
+        || iwlmvm_power_scheme.is_some()
+    if !iwlwifi_exists && !any_param {
+        return Option.None
+    }
+    Option.Some(WifiDriverPm {
+        driver: "iwlwifi",
+        power_save,
+        power_level,
+        iwlmvm_power_scheme,
+        uapsd_disable,
+    })
+}
+
+fn probe_pci_radios_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Vec<PciPm> needs { prana.sysfs.Read } {
+    let pci_dir = std.path.join(root, "sys/bus/pci/devices")
+    let out: Vec<PciPm> = Vec.new()
+    for p in inv.pci_devices {
+        if !is_radio_pci_class(p.class_code) && !is_radio_pci_driver(p.driver) {
+            continue
+        }
+        let power_dir = std.path.join(std.path.join(pci_dir, p.bdf), "power")
+        let power_control = prana.sysfs.opt_nonempty_ro(std.path.join(power_dir, "control"))
+        let runtime_status = prana.sysfs.opt_nonempty_ro(std.path.join(power_dir, "runtime_status"))
+        out.push(PciPm {
+            bdf: p.bdf.clone(),
+            driver: prana.util.opt_str_or(p.driver, "unknown"),
+            class_code: p.class_code.clone(),
+            power_control,
+            runtime_status,
+        })
+    }
+    out
+}
+
+/// Probes rfkill switches, Wi-Fi driver power-management parameters, and PCI radio runtime PM
+/// under `root` reusing a pre-walked `SysfsInventory` via strictly read-only `prana.sysfs.Read`.
+pub fn probe_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Report needs { prana.sysfs.Read } {
+    let base = normalize_root(root)
+    let (rfkill, any_hard_blocked, any_soft_blocked) = probe_rfkill_ro(base)
+    let wifi_driver_pm = probe_wifi_driver_pm_ro(base)
+    let pci_radios = probe_pci_radios_ro(base, inv)
+
+    let driver_ps_disabled = match wifi_driver_pm {
+        Option.Some(pm) => match pm.iwlmvm_power_scheme {
+            // Modern Intel Wi-Fi (iwlmvm) controls power saving via power_scheme
+            // (1=Active/CAM disables PS; 2=Balanced and 3=Low-Power are healthy
+            // even with upstream Linux's default iwlwifi.power_save=N).
+            Option.Some(scheme) => scheme == 1u64,
+            // Legacy iwldvm (without iwlmvm.power_scheme) uses iwlwifi.power_save directly.
+            Option.None => pm.power_save == Option.Some(false),
+        },
+        Option.None => false,
+    }
+    // Upstream iwlwifi keeps PCI power/control=on and manages D0i3 internally while associated;
+    // only flag PCI runtime PM disabled for non-iwlwifi radios.
+    let pci_pm_disabled = for r in pci_radios {
+        if r.driver != "iwlwifi" && r.power_control == Option.Some("on") {
+            break true
+        }
+    } else {
+        false
+    }
+    let wifi_power_save_disabled = driver_ps_disabled || pci_pm_disabled
+
+    Report {
+        rfkill,
+        wifi_driver_pm,
+        pci_radios,
+        any_hard_blocked,
+        any_soft_blocked,
+        wifi_power_save_disabled,
+    }
+}
+
+/// Probes rfkill switches, Wi-Fi driver power-management parameters, and PCI radio runtime PM
+/// under `root` via strictly read-only `prana.sysfs.Read`.
+priv fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
+    let inv = prana.hw.discovery.probe_inventory_ro(root)
+    probe_with_inventory_ro(root, inv)
+}

@@ -139,3 +139,479 @@ test "probe_at enriches sleep report with optional sleep-history.tsv while keepi
         }
     }
 }
+
+layer DenyAmdSmuFwInfoFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if std.text.ends_with(path, "/sys/kernel/debug/amd_pmc/smu_fw_info") {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+fn make_test_fadt(low_power_s0_idle_capable: bool) -> prana.hw.tables.FadtInfo {
+    prana.hw.tables.FadtInfo {
+        revision: 6u8,
+        minor_revision: 4u8,
+        oem_id: "LENOVO",
+        oem_table_id: "CB-01",
+        preferred_pm_profile_code: 2u8,
+        preferred_pm_profile: "Mobile",
+        flags: if low_power_s0_idle_capable { 1u32 << 21u32 } else { 0u32 },
+        hw_reduced_acpi: false,
+        low_power_s0_idle_capable,
+    }
+}
+
+fn write_wakeup_source(
+    root: str,
+    id: str,
+    name: str,
+    event_count: u64,
+    wakeup_count: u64,
+    prevent_ms: u64,
+    total_ms: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/sys/class/wakeup/$id"
+    std.sys.Fs.make_dir_all(dir)?
+    write_mem("$dir/name", "$name\n")?
+    write_mem("$dir/event_count", "$event_count\n")?
+    write_mem("$dir/wakeup_count", "$wakeup_count\n")?
+    write_mem("$dir/prevent_suspend_time_ms", "$prevent_ms\n")?
+    write_mem("$dir/total_time_ms", "$total_ms\n")?
+}
+
+test "probe_at parses full Intel pmc_core residency, package cstates, substates, blocking IPs, and ltr_show" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pmc/sys/kernel/debug/pmc_core")?
+        write_mem("/pmc/sys/kernel/debug/pmc_core/slp_s0_residency_usec", "98765432\n")?
+        write_mem(
+            "/pmc/sys/kernel/debug/pmc_core/package_cstate_show",
+            "Package C-state residencies:\nPackage C2 : 0x1234\nPackage C3 : 0x0\nPackage C6 : 0x20\nPackage C8 : 987654\nPackage C10 : 0x10000\n",
+        )?
+        write_mem(
+            "/pmc/sys/kernel/debug/pmc_core/substate_residencies",
+            "Substate   Residency\nS0i2.0     12345\nS0i2.1     0\nS0i3.0 : 98765\n",
+        )?
+        write_mem(
+            "/pmc/sys/kernel/debug/pmc_core/substate_live_status_registers",
+            "Element                  |    S0i2.0 |    S0i2.1 |    Status | Live\n-------------------------+-----------+-----------+-----------+-----\nPMC0:\nMPHY_CMN_LANE0           |  Required |  Required |  Ready    |    1\nXHCI                     |  Required |  Required |  Blocking |    0\nCNVI                     |  Required |  Required |  Not Ready|    0\nAUDIO                    |  Required |           |           |    0\nPCIE_SPA                 |           |           |           |    0\nGBE                      |  Required |  Required |  Ready    |    1\nPMC1:\nXHCI                     |  Required |  Required |  blocking |    0\n",
+        )?
+        write_mem(
+            "/pmc/sys/kernel/debug/pmc_core/ltr_show",
+            "SOUTHPORT_A              LTR: RAW: 0x88408840  Non-Snoop(ns): 65536    Snoop(ns): 65536\nCURRENT_PLATFORM         LTR: RAW: 0x40201     Non-Snoop(ns): 50000    Snoop(ns): 50000\nAGGREGATED_SYSTEM        LTR: RAW: 0x7fbfdfe   Non-Snoop(ns): 50000    Snoop(ns): 50000\nXHCI                     LTR: RAW: 0x8c048c04  Non-Snoop(ns): 131072   Snoop(ns): 131072\nISH                      LTR: RAW: 0x88108810  Non-Snoop(ns): 0        Snoop(ns): 16384\nSATA                     LTR: RAW: 0x88108810  Non-Snoop(ns): 1000000  Snoop(ns): 2000000\nLPSS                     LTR: RAW: 0x0         Non-Snoop(ns): 0        Snoop(ns): 0\n",
+        )?
+
+        let r = probe_at("/pmc")
+        assert r.pmc_core_status == "ok"
+        assert r.pmc_core.slp_s0_residency_usec == Option.Some(98765432u64)
+
+        assert r.pmc_core.package_cstates.len() == 5u64
+        assert r.pmc_core.package_cstates[0u64] == PackageCstateResidency { state: "PC2", value: 4660u64 }
+        assert r.pmc_core.package_cstates[1u64] == PackageCstateResidency { state: "PC3", value: 0u64 }
+        assert r.pmc_core.package_cstates[2u64] == PackageCstateResidency { state: "PC6", value: 32u64 }
+        assert r.pmc_core.package_cstates[3u64] == PackageCstateResidency { state: "PC8", value: 987654u64 }
+        assert r.pmc_core.package_cstates[4u64] == PackageCstateResidency { state: "PC10", value: 65536u64 }
+
+        assert r.pmc_core.substate_residencies.len() == 3u64
+        assert r.pmc_core.substate_residencies[0u64] == SubstateResidency { name: "S0i2.0", residency_us: 12345u64 }
+        assert r.pmc_core.substate_residencies[1u64] == SubstateResidency { name: "S0i2.1", residency_us: 0u64 }
+        assert r.pmc_core.substate_residencies[2u64] == SubstateResidency { name: "S0i3.0", residency_us: 98765u64 }
+
+        // LTR blockers exclude SOUTHPORT_*, CURRENT_PLATFORM, AGGREGATED_SYSTEM, >=1ms, and 0.
+        assert r.pmc_core.ltr_blocking_ips.len() == 2u64
+        assert r.pmc_core.ltr_blocking_ips[0u64] == "XHCI"
+        assert r.pmc_core.ltr_blocking_ips[1u64] == "ISH"
+
+        // blocking_ips holds only latched/substate blockers (deduplicating XHCI across PMC0/PMC1)
+        // and does NOT merge live-awake ltr_blocking_ips (ISH remains only in ltr_blocking_ips).
+        assert r.pmc_core.blocking_ips.len() == 3u64
+        assert r.pmc_core.blocking_ips[0u64] == "XHCI"
+        assert r.pmc_core.blocking_ips[1u64] == "CNVI"
+        assert r.pmc_core.blocking_ips[2u64] == "AUDIO"
+
+        // Verify fallback to substate_requirements when substate_live_status_registers has only raw hex.
+        std.sys.Fs.make_dir_all("/pmc_req/sys/kernel/debug/pmc_core")?
+        write_mem(
+            "/pmc_req/sys/kernel/debug/pmc_core/substate_live_status_registers",
+            "Substate_Status_Register_0: 0xffffffff\n",
+        )?
+        write_mem(
+            "/pmc_req/sys/kernel/debug/pmc_core/substate_requirements",
+            "Element | S0i2.0 | Live\nTHC     | Required | 0\nCSME    | Required | 1\n",
+        )?
+        let r_req = probe_at("/pmc_req")
+        assert r_req.pmc_core.blocking_ips.len() == 1u64
+        assert r_req.pmc_core.blocking_ips[0u64] == "THC"
+
+        // Direct pure parser call (used by explain.blood probe-burst PC8/PC10 deltas).
+        let direct = parse_package_cstate_show("Package C8 : 0x10\nPackage C10 : 123456\n")
+        assert direct.len() == 2u64
+        assert direct[0u64] == PackageCstateResidency { state: "PC8", value: 16u64 }
+        assert direct[1u64] == PackageCstateResidency { state: "PC10", value: 123456u64 }
+    }
+}
+
+test "probe_at parses AMD amd_pmc s0ix_stats and smu_fw_info ok, needs_root, and driver fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/amd/sys/devices/platform/AMDI0005:00")?
+        write_mem(
+            "/amd/sys/devices/platform/AMDI0005:00/s0ix_stats",
+            "=== S0ix statistics ===\nS0ix Entry Time: 1000000\nS0ix Exit Time: 2500000\nResidency Time: 1400000\nS0i3 Entry Count: 7\n",
+        )?
+        std.sys.Fs.make_dir_all("/amd/sys/kernel/debug/amd_pmc")?
+        write_mem(
+            "/amd/sys/kernel/debug/amd_pmc/smu_fw_info",
+            "=== SMU Statistics ===\nTable Version: 3\nSMU Program: 0\nSMU Firmware Version: 76.72.0\n",
+        )?
+
+        let r_ok = probe_at("/amd")
+        assert r_ok.amd_pmc.present
+        assert r_ok.amd_pmc.device == Option.Some("AMDI0005:00")
+        assert r_ok.amd_pmc.s0ix_residency_us == Option.Some(1400000u64)
+        // S0ix Entry/Exit Time are raw 48 MHz FCH ticks: (2500000 - 1000000) / 48 = 31250 us.
+        assert r_ok.amd_pmc.last_sleep_time_us == Option.Some(31250u64)
+        assert r_ok.amd_pmc.s0i3_entry_count == Option.Some(7u64)
+        assert r_ok.amd_pmc.smu_fw_version == Option.Some("76.72.0")
+        assert r_ok.amd_pmc.smu_program == Option.Some("0")
+        assert r_ok.amd_pmc.debugfs_status == "ok"
+
+        let r_denied = provide { DenyAmdSmuFwInfoFs } {
+            probe_at("/amd")
+        }
+        assert r_denied.amd_pmc.present
+        assert r_denied.amd_pmc.device == Option.Some("AMDI0005:00")
+        assert r_denied.amd_pmc.s0ix_residency_us == Option.Some(1400000u64)
+        assert r_denied.amd_pmc.smu_fw_version == Option.None
+        assert r_denied.amd_pmc.smu_program == Option.None
+        assert r_denied.amd_pmc.debugfs_status == "needs_root"
+
+        // Driver directory lookup skipping bind/unbind/uevent/module + explicit Time in S0i3 via debugfs fallback.
+        std.sys.Fs.make_dir_all("/amd_drv/sys/bus/platform/drivers/amd_pmc/AMDI0009:00")?
+        write_mem("/amd_drv/sys/bus/platform/drivers/amd_pmc/bind", "")?
+        write_mem("/amd_drv/sys/bus/platform/drivers/amd_pmc/unbind", "")?
+        write_mem("/amd_drv/sys/bus/platform/drivers/amd_pmc/uevent", "")?
+        std.sys.Fs.make_dir_all("/amd_drv/sys/bus/platform/drivers/amd_pmc/module")?
+        std.sys.Fs.make_dir_all("/amd_drv/sys/kernel/debug/amd_pmc")?
+        write_mem(
+            "/amd_drv/sys/kernel/debug/amd_pmc/s0ix_stats",
+            "Residency Time: 500000\nTime in S0i3: 480000\n",
+        )?
+        let r_drv = probe_at("/amd_drv")
+        assert r_drv.amd_pmc.present
+        assert r_drv.amd_pmc.device == Option.Some("AMDI0009:00")
+        assert r_drv.amd_pmc.s0ix_residency_us == Option.Some(500000u64)
+        assert r_drv.amd_pmc.last_sleep_time_us == Option.Some(480000u64)
+        assert r_drv.amd_pmc.debugfs_status == "missing"
+
+        // Denied smu_fw_info on an Intel/non-AMD host must not falsely report amd_pmc.present.
+        let r_intel = provide { DenyAmdSmuFwInfoFs } {
+            probe_at("/non_amd_host")
+        }
+        assert !r_intel.amd_pmc.present
+        assert r_intel.amd_pmc.debugfs_status == "missing"
+    }
+}
+
+test "probe_at parses Meteor Lake multi-PMC ltr_show prefixes and LTR_IGNORE without polluting blocking_ips" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mtl/sys/kernel/debug/pmc_core")?
+        write_mem(
+            "/mtl/sys/kernel/debug/pmc_core/ltr_show",
+            "0 PMC0:SOUTHPORT_A              LTR: RAW: 0x88408840  Non-Snoop(ns): 65536    Snoop(ns): 65536\n12 PMC0:CURRENT_PLATFORM        LTR: RAW: 0x40201     Non-Snoop(ns): 50000    Snoop(ns): 50000\n13 PMC0:AGGREGATED_SYSTEM       LTR: RAW: 0x7fbfdfe   Non-Snoop(ns): 50000    Snoop(ns): 50000\n4 PMC0:XHCI                     LTR: RAW: 0x8c048c04  Non-Snoop(ns): 131072   Snoop(ns): 131072  LTR_IGNORE: 1\n5 PMC1:CNVI                     LTR: RAW: 0x88108810  Non-Snoop(ns): 0        Snoop(ns): 16384\nPMC0:AUDIO                      LTR: RAW: 0x88108810  Non-Snoop(ns): 32768    Snoop(ns): 0       ltr_ignore: 1\nPMC1:ISH                        LTR: RAW: 0x88108810  Non-Snoop(ns): 32768    Snoop(ns): 0       LTR_IGNORE: 0\n",
+        )?
+
+        let r = probe_at("/mtl")
+        assert r.pmc_core_status == "ok"
+        assert r.pmc_core.ltr_blocking_ips == ["CNVI", "ISH"]
+        assert r.pmc_core.blocking_ips.is_empty()
+    }
+}
+
+test "probe_at parses upstream Linux substate_requirements Status column and ignores Live Status" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pmc_tab/sys/kernel/debug/pmc_core")?
+        write_mem(
+            "/pmc_tab/sys/kernel/debug/pmc_core/substate_live_status_registers",
+            "Substate_Status_Register_0: 0xffffffff\n",
+        )?
+        write_mem(
+            "/pmc_tab/sys/kernel/debug/pmc_core/substate_requirements",
+            "Element                       |    S0i2.0 |    S0i2.1 | Status | Live Status |\nXHCI                          |  Required |  Required |        |         Yes |\nCNVI                          |  Required |  Required |    Yes |             |\nMPHY_CMN_LANE0                |  Required |  Required |    Yes |         Yes |\nPMC0:USB2                     |  Required |           |     No |         Yes |\nPCIE_SPA                      |           |           |        |         Yes |\n",
+        )?
+
+        let r = probe_at("/pmc_tab")
+        assert r.pmc_core_status == "ok"
+        assert r.pmc_core.blocking_ips == ["XHCI", "USB2"]
+        assert r.pmc_core.ltr_blocking_ips.is_empty()
+    }
+}
+
+test "probe_at reads AMD amd_pmc sysfs smu_fw_version/smu_program, real smu_fw_info fallbacks, and 48 MHz ticks" {
+    provide { std.sys.MemFs } {
+        // 1. World-readable sysfs smu_fw_version/smu_program work even when debugfs smu_fw_info is denied,
+        //    and S0ix Entry/Exit Time 48 MHz FCH ticks convert to microseconds via (exit - entry) / 48.
+        std.sys.Fs.make_dir_all("/amd_real/sys/bus/platform/drivers/amd_pmc/AMDI0009:00")?
+        write_mem("/amd_real/sys/bus/platform/drivers/amd_pmc/AMDI0009:00/smu_fw_version", "84.79.204\n")?
+        write_mem("/amd_real/sys/bus/platform/drivers/amd_pmc/AMDI0009:00/smu_program", "0\n")?
+        write_mem(
+            "/amd_real/sys/bus/platform/drivers/amd_pmc/AMDI0009:00/s0ix_stats",
+            "=== S0ix statistics ===\nS0ix Entry Time: 48000000\nS0ix Exit Time: 96000000\nResidency Time: 950000\n",
+        )?
+        std.sys.Fs.make_dir_all("/amd_real/sys/kernel/debug/amd_pmc")?
+        write_mem(
+            "/amd_real/sys/kernel/debug/amd_pmc/smu_fw_info",
+            "=== SMU Statistics ===\nTable Version: 2\nHint Count: 14\nLast S0i3 Status: Success\nTime (in us) to S0i3: 12345\nTime (in us) in S0i3: 18500000\nTime (in us) to resume from S0i3: 23456\nSMU Firmware Version: 0.0.0\nSMU Program: 9\n",
+        )?
+
+        let r_rootless = provide { DenyAmdSmuFwInfoFs } {
+            probe_at("/amd_real")
+        }
+        assert r_rootless.amd_pmc.present
+        assert r_rootless.amd_pmc.device == Option.Some("AMDI0009:00")
+        assert r_rootless.amd_pmc.smu_fw_version == Option.Some("84.79.204")
+        assert r_rootless.amd_pmc.smu_program == Option.Some("0")
+        assert r_rootless.amd_pmc.s0ix_residency_us == Option.Some(950000u64)
+        assert r_rootless.amd_pmc.last_sleep_time_us == Option.Some(1000000u64)
+        assert r_rootless.amd_pmc.s0i3_entry_count == Option.None
+        assert r_rootless.amd_pmc.debugfs_status == "needs_root"
+
+        // 2. When debugfs smu_fw_info is also readable, sysfs smu_fw_version/smu_program and s0ix_stats
+        //    take precedence while Hint Count fills missing s0i3_entry_count.
+        let r_both = probe_at("/amd_real")
+        assert r_both.amd_pmc.present
+        assert r_both.amd_pmc.smu_fw_version == Option.Some("84.79.204")
+        assert r_both.amd_pmc.smu_program == Option.Some("0")
+        assert r_both.amd_pmc.s0ix_residency_us == Option.Some(950000u64)
+        assert r_both.amd_pmc.last_sleep_time_us == Option.Some(1000000u64)
+        assert r_both.amd_pmc.s0i3_entry_count == Option.Some(14u64)
+        assert r_both.amd_pmc.debugfs_status == "ok"
+
+        // 3. When s0ix_stats is absent, real smu_fw_info populates residency, last sleep, and entry count
+        //    from `Time (in us) in S0i3:` and `Hint Count:` without misreading `to S0i3` / `resume`.
+        std.sys.Fs.make_dir_all("/amd_dbg_only/sys/devices/platform/AMDI000A:00")?
+        write_mem("/amd_dbg_only/sys/devices/platform/AMDI000A:00/smu_fw_version", "93.12.0\n")?
+        write_mem("/amd_dbg_only/sys/devices/platform/AMDI000A:00/smu_program", "4\n")?
+        std.sys.Fs.make_dir_all("/amd_dbg_only/sys/kernel/debug/amd_pmc")?
+        write_mem(
+            "/amd_dbg_only/sys/kernel/debug/amd_pmc/smu_fw_info",
+            "=== SMU Statistics ===\nTable Version: 2\nHint Count: 9\nLast S0i3 Status: Success\nTime (in us) to S0i3: 11111\nTime (in us) in S0i3: 18500000\nTime (in us) to resume from S0i3: 22222\n",
+        )?
+
+        let r_dbg = probe_at("/amd_dbg_only")
+        assert r_dbg.amd_pmc.present
+        assert r_dbg.amd_pmc.device == Option.Some("AMDI000A:00")
+        assert r_dbg.amd_pmc.smu_fw_version == Option.Some("93.12.0")
+        assert r_dbg.amd_pmc.smu_program == Option.Some("4")
+        assert r_dbg.amd_pmc.s0ix_residency_us == Option.Some(18500000u64)
+        assert r_dbg.amd_pmc.last_sleep_time_us == Option.Some(18500000u64)
+        assert r_dbg.amd_pmc.s0i3_entry_count == Option.Some(9u64)
+        assert r_dbg.amd_pmc.debugfs_status == "ok"
+    }
+}
+
+test "probe_at ranks /sys/class/wakeup sources, caps at 10, and tracks top_prevent_suspend_source" {
+    provide { std.sys.MemFs } {
+        // Zero-activity entry must be filtered out.
+        write_wakeup_source("/wk", "wakeup0", "idle_src", 0u64, 0u64, 0u64, 9999u64)?
+        // Non-zero prevent_suspend_time_ms entries rank first.
+        write_wakeup_source("/wk", "wakeup1", "alarmtimer", 10u64, 2u64, 1200u64, 2000u64)?
+        write_wakeup_source("/wk", "wakeup2", "xhci_hcd", 50u64, 5u64, 4500u64, 8000u64)?
+        write_wakeup_source("/wk", "wakeup3", "iwlwifi", 100u64, 1u64, 1200u64, 5000u64)?
+        // Zero prevent_suspend_time_ms entries rank by event_count then total_time_ms then id.
+        let k: u64 = 4u64
+        while k < 14u64 {
+            write_wakeup_source("/wk", "wakeup$k", "dev_$k", k * 10u64, 1u64, 0u64, k * 100u64)?
+            k = k + 1u64
+        }
+
+        let r = probe_at("/wk")
+        assert r.top_wakeup_sources.len() == 10u64
+        assert r.top_wakeup_sources[0u64].id == "wakeup2"
+        assert r.top_wakeup_sources[0u64].name == "xhci_hcd"
+        assert r.top_wakeup_sources[0u64].prevent_suspend_time_ms == 4500u64
+        // wakeup3 ties prevent_suspend_time_ms=1200 with wakeup1, wins on higher event_count (100 > 10).
+        assert r.top_wakeup_sources[1u64].id == "wakeup3"
+        assert r.top_wakeup_sources[2u64].id == "wakeup1"
+        // Next highest event_count among 0-prevent entries is wakeup13 (event_count=130).
+        assert r.top_wakeup_sources[3u64].id == "wakeup13"
+        assert r.top_wakeup_sources[9u64].id == "wakeup7"
+
+        match r.top_prevent_suspend_source {
+            Option.Some(src) => {
+                assert src.id == "wakeup2"
+                assert src.name == "xhci_hcd"
+                assert src.prevent_suspend_time_ms == 4500u64
+            }
+            Option.None => assert false,
+        }
+
+        // When no source has prevent_suspend_time_ms > 0, top_prevent_suspend_source is Option.None.
+        write_wakeup_source("/wk_zero_prev", "wakeup1", "power_button", 5u64, 1u64, 0u64, 100u64)?
+        let r_no_prev = probe_at("/wk_zero_prev")
+        assert r_no_prev.top_wakeup_sources.len() == 1u64
+        assert r_no_prev.top_prevent_suspend_source == Option.None
+    }
+}
+
+test "probe_at cross-joins /proc/acpi/wakeup PCI BDFs with inventory, driver fallback, and power/wakeup_count" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/acpi/proc/acpi")?
+        write_mem(
+            "/acpi/proc/acpi/wakeup",
+            "Device\tS-state\t  Status   Sysfs node\nAWAC\t  S4\t*enabled   platform:ACPI000E:00\nXHCI\t  S3\t*enabled   pci:0000:00:14.0\n\t\t*enabled   platform:ignored_unnamed.0\nRP08\t  S4\t*enabled   pci:0000:00:1c.0\nPXSX\t  S4\t*disabled  pci:0000:5b:00.0\n",
+        )?
+
+        std.sys.Fs.make_dir_all("/acpi/sys/bus/pci/devices/0000:00:14.0/power")?
+        std.sys.Fs.symlink("../../../bus/pci/drivers/xhci_hcd", "/acpi/sys/bus/pci/devices/0000:00:14.0/driver")?
+        write_mem("/acpi/sys/bus/pci/devices/0000:00:14.0/power/wakeup_count", "17\n")?
+
+        std.sys.Fs.make_dir_all("/acpi/sys/bus/pci/devices/0000:00:1c.0/power")?
+        std.sys.Fs.symlink("../../../bus/pci/drivers/pcieport", "/acpi/sys/bus/pci/devices/0000:00:1c.0/driver")?
+        write_mem("/acpi/sys/bus/pci/devices/0000:00:1c.0/power/wakeup_count", "4\n")?
+
+        let r = probe_at("/acpi")
+        assert r.enabled_wakeup_devices == ["AWAC", "XHCI", "RP08"]
+        assert r.resolved_wakeup_devices.len() == 3u64
+
+        assert r.resolved_wakeup_devices[0u64] == ResolvedAcpiWakeup {
+            device: "AWAC",
+            s_state: Option.Some("S4"),
+            sysfs_node: Option.Some("platform:ACPI000E:00"),
+            pci_bdf: Option.None,
+            pci_driver: Option.None,
+            wakeup_count: Option.None,
+        }
+        assert r.resolved_wakeup_devices[1u64] == ResolvedAcpiWakeup {
+            device: "XHCI",
+            s_state: Option.Some("S3"),
+            sysfs_node: Option.Some("pci:0000:00:14.0"),
+            pci_bdf: Option.Some("0000:00:14.0"),
+            pci_driver: Option.Some("xhci_hcd"),
+            wakeup_count: Option.Some(17u64),
+        }
+        assert r.resolved_wakeup_devices[2u64] == ResolvedAcpiWakeup {
+            device: "RP08",
+            s_state: Option.Some("S4"),
+            sysfs_node: Option.Some("pci:0000:00:1c.0"),
+            pci_bdf: Option.Some("0000:00:1c.0"),
+            pci_driver: Option.Some("pcieport"),
+            wakeup_count: Option.Some(4u64),
+        }
+
+        // Verify fallback to sysfs driver symlink when inv.pci_devices omits the BDF.
+        let r_fallback = provide { prana.sysfs.Read.FromFs } {
+            let empty_inv = prana.hw.discovery.probe_inventory_ro("/empty_inv")
+            probe_with_inventory_ro("/acpi", empty_inv, Option.None)
+        }
+        assert r_fallback.resolved_wakeup_devices[1u64].pci_driver == Option.Some("xhci_hcd")
+        assert r_fallback.resolved_wakeup_devices[2u64].pci_driver == Option.Some("pcieport")
+    }
+}
+
+test "probe_with_inventory_ro derives authoritative expects_s2idle across FADT, mem_sleep, amd_pmc, and LPI" {
+    provide { std.sys.MemFs } {
+        provide { prana.sysfs.Read.FromFs } {
+            let empty_inv = prana.hw.discovery.probe_inventory_ro("/s0ix_empty_inv")
+
+            // 1. FADT bit 21 = false overrides BIOS-S3 [deep] and even [s2idle]-only.
+            std.sys.Fs.make_dir_all("/s0ix_fadt_false/sys/power")?
+            write_mem("/s0ix_fadt_false/sys/power/mem_sleep", "s2idle [deep]\n")?
+            let r_fadt_false = probe_with_inventory_ro(
+                "/s0ix_fadt_false",
+                empty_inv,
+                Option.Some(make_test_fadt(false)),
+            )
+            assert r_fadt_false.expects_s2idle == Option.Some(false)
+            assert r_fadt_false.expects_s2idle_reason == Option.Some("acpi_fadt_no_s0ix")
+
+            std.sys.Fs.make_dir_all("/s0ix_only/sys/power")?
+            write_mem("/s0ix_only/sys/power/mem_sleep", "[s2idle]\n")?
+            let r_fadt_false_s2idle = probe_with_inventory_ro(
+                "/s0ix_only",
+                empty_inv,
+                Option.Some(make_test_fadt(false)),
+            )
+            assert r_fadt_false_s2idle.expects_s2idle == Option.Some(false)
+            assert r_fadt_false_s2idle.expects_s2idle_reason == Option.Some("acpi_fadt_no_s0ix")
+
+            // 2. FADT bit 21 = true overrides s2idle [deep].
+            let r_fadt_true = probe_with_inventory_ro(
+                "/s0ix_fadt_false",
+                empty_inv,
+                Option.Some(make_test_fadt(true)),
+            )
+            assert r_fadt_true.expects_s2idle == Option.Some(true)
+            assert r_fadt_true.expects_s2idle_reason == Option.Some("acpi_fadt_low_power_s0_idle")
+
+            // 3. No FADT + s2idle-only mem_sleep.
+            let r_only = probe_with_inventory_ro("/s0ix_only", empty_inv, Option.None)
+            assert r_only.expects_s2idle == Option.Some(true)
+            assert r_only.expects_s2idle_reason == Option.Some("mem_sleep_s2idle_only")
+
+            // 4. No FADT + multi-mode mem_sleep + AMD amd_pmc present.
+            std.sys.Fs.make_dir_all("/s0ix_amd/sys/power")?
+            write_mem("/s0ix_amd/sys/power/mem_sleep", "s2idle [deep]\n")?
+            std.sys.Fs.make_dir_all("/s0ix_amd/sys/devices/platform/AMDI0005:00")?
+            let r_amd = probe_with_inventory_ro("/s0ix_amd", empty_inv, Option.None)
+            assert r_amd.expects_s2idle == Option.Some(true)
+            assert r_amd.expects_s2idle_reason == Option.Some("amd_pmc_present")
+
+            // 5. No FADT + multi-mode mem_sleep + LPI residency present.
+            std.sys.Fs.make_dir_all("/s0ix_lpi/sys/power")?
+            write_mem("/s0ix_lpi/sys/power/mem_sleep", "s2idle [deep]\n")?
+            std.sys.Fs.make_dir_all("/s0ix_lpi/sys/devices/system/cpu/cpuidle")?
+            write_mem(
+                "/s0ix_lpi/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us",
+                "42000\n",
+            )?
+            let r_lpi = probe_with_inventory_ro("/s0ix_lpi", empty_inv, Option.None)
+            assert r_lpi.expects_s2idle == Option.Some(true)
+            assert r_lpi.expects_s2idle_reason == Option.Some("lpi_residency_present")
+
+            // 6. No FADT + active deep with no amd_pmc and no LPI residency.
+            let r_deep = probe_with_inventory_ro("/s0ix_fadt_false", empty_inv, Option.None)
+            assert r_deep.expects_s2idle == Option.Some(false)
+            assert r_deep.expects_s2idle_reason == Option.Some("mem_sleep_deep_active")
+
+            // 7. Missing everything -> None.
+            let r_none = probe_with_inventory_ro("/s0ix_missing", empty_inv, Option.None)
+            assert r_none.expects_s2idle == Option.None
+            assert r_none.expects_s2idle_reason == Option.None
+        }
+    }
+}
+
+test "Report JSON round-trip and backward-compatible decode with omitted new fields" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rt/sys/power/suspend_stats")?
+        write_mem("/rt/sys/power/mem_sleep", "[s2idle]\n")?
+        write_mem("/rt/sys/power/suspend_stats/success", "5\n")?
+        std.sys.Fs.make_dir_all("/rt/sys/kernel/debug/pmc_core")?
+        write_mem("/rt/sys/kernel/debug/pmc_core/slp_s0_residency_usec", "123456\n")?
+        write_mem("/rt/sys/kernel/debug/pmc_core/package_cstate_show", "Package C10 : 0x200\n")?
+        write_wakeup_source("/rt", "wakeup1", "xhci_hcd", 12u64, 3u64, 250u64, 900u64)?
+        std.sys.Fs.make_dir_all("/rt/proc/acpi")?
+        write_mem("/rt/proc/acpi/wakeup", "Device\tS-state\tStatus\tSysfs node\nXHCI\tS3\t*enabled\tpci:0000:00:14.0\n")?
+        std.sys.Fs.make_dir_all("/rt/sys/bus/pci/devices/0000:00:14.0/power")?
+        std.sys.Fs.symlink("../../../bus/pci/drivers/xhci_hcd", "/rt/sys/bus/pci/devices/0000:00:14.0/driver")?
+        write_mem("/rt/sys/bus/pci/devices/0000:00:14.0/power/wakeup_count", "9\n")?
+
+        let full = probe_at("/rt")
+        let encoded = std.json.encode<Report>(full)
+        let decoded = std.json.decode<Report>(encoded)?
+        assert decoded == full
+
+        let legacy_json = "{\"mem_sleep\":{\"available\":[\"s2idle\"],\"active\":\"s2idle\",\"raw\":\"[s2idle]\"},\"suspend_stats\":{\"present\":false,\"success\":null,\"fail\":null,\"failed_freeze\":null,\"failed_prepare\":null,\"failed_suspend\":null,\"failed_suspend_late\":null,\"failed_suspend_noirq\":null,\"failed_resume\":null,\"failed_resume_early\":null,\"failed_resume_noirq\":null,\"last_hw_sleep\":null,\"total_hw_sleep\":null,\"max_hw_sleep\":null,\"last_failed_errno\":null,\"last_failed_dev\":null,\"last_failed_step\":null},\"sleep_history\":null,\"low_power_idle_system_residency_us\":null,\"low_power_idle_cpu_residency_us\":null,\"pmc_core_status\":\"missing\",\"enabled_wakeup_devices\":[\"AWAC\"]}"
+        let legacy = std.json.decode<Report>(legacy_json)?
+        assert legacy.enabled_wakeup_devices == ["AWAC"]
+        assert legacy.pmc_core == PmcCoreDetails {}
+        assert legacy.amd_pmc == AmdPmcInfo {}
+        assert legacy.top_wakeup_sources.is_empty()
+        assert legacy.top_prevent_suspend_source == Option.None
+        assert legacy.resolved_wakeup_devices.is_empty()
+        assert legacy.expects_s2idle == Option.None
+        assert legacy.expects_s2idle_reason == Option.None
+    }
+}
