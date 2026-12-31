@@ -25,7 +25,7 @@ blood check \
   && BLOOD_CPU=generic blood build --opt z -o prana
 ```
 
-`blood-lint.json` enables strict lexicon checking (`{"lexicon": true}`) with **zero `allow` suppressions** — both `blood lint` (`0 warnings, 0 advice`) and `blood lint --dead` (`0 dead`) are hard-gating in CI. The automated verification suite runs **362 tests** across `--dev`, `--release`, `--guard`, `--asan`, and `--ubsan`, plus seeded `--fuzz 100` property targets and **4 `blood bench` microbenchmarks** in `src/bench.blood`.
+`blood-lint.json` enables strict lexicon checking (`{"lexicon": true}`) with **zero `allow` suppressions** — both `blood lint` (`0 warnings, 0 advice`) and `blood lint --dead` (`0 dead`) are hard-gating in CI. The automated verification suite runs **363 tests** across `--dev`, `--release`, `--guard`, `--asan`, and `--ubsan`, plus seeded `--fuzz 100` property targets and **4 `blood bench` microbenchmarks** in `src/bench.blood`.
 
 ## Testing Guidelines
 

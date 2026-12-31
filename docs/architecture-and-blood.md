@@ -12,7 +12,7 @@ Measured on the portable release binary built with `BLOOD_CPU=generic blood buil
 
 | Metric | Measured Value | Notes |
 | --- | --- | --- |
-| **Binary size** | **~2.88 MB** | Portable `BLOOD_CPU=generic` single native executable (CLI + multi-device discovery + parsers + causal engine + zstd FlightRecorder + MCP server + multiplexed Unix daemon) |
+| **Binary size** | **~3.22 MB** | Portable `BLOOD_CPU=generic` single native executable (CLI + multi-device discovery + parsers + causal engine + zstd FlightRecorder + MCP server + multiplexed Unix daemon) |
 | **Shared library dependencies** | **`libc.so.6` only** | Verified with `ldd` — no Python, Node, JVM, `libssl`, `libzstd`, or `libcurl` runtime dependencies |
 | **Compile-time sandbox** | **Zero FFI** | `package.blood` pins `version: "0.2.0"`, `toolchain: "0.0.28"`, and `caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]` |
 | **Resident memory (`VmRSS`)** | **~4.3 MB** | Measured via `/proc/<pid>/status` during live `prana watch` |
@@ -22,7 +22,7 @@ Measured on the portable release binary built with `BLOOD_CPU=generic blood buil
 | **Control probe (`prana ctl status --json`)** | **~4.4 ms** median | Reads all knobs and write-access bits across CPUs and platform devices |
 | **Full atomic snapshot (`prana status --json`)** | **~38 ms** median | Reads power, thermals, fans, dGPU, audio, profile drift, controls, and issues in one call |
 | **`unsafe` blocks & lint** | **0 `unsafe` / 0 lint / 0 dead** | Strict `blood-lint.json` (`{"lexicon": true}`, zero `allow` suppressions); `blood lint` = `0 warnings, 0 advice`, `blood lint --dead` = `0 dead` |
-| **Automated verification** | **362 tests + 4 `blood bench` microbenchmarks** | CI runs `blood check`, `blood lint`, `blood lint --dead`, `blood test` (`--dev`, `--release`, `--guard`, `--asan`, `--ubsan`), `blood test --fuzz 100`, `blood bench`, and `BLOOD_CPU=generic blood build --opt z` |
+| **Automated verification** | **363 tests + 4 `blood bench` microbenchmarks** | CI runs `blood check`, `blood lint`, `blood lint --dead`, `blood test` (`--dev`, `--release`, `--guard`, `--asan`, `--ubsan`), `blood test --fuzz 100`, `blood bench`, and `BLOOD_CPU=generic blood build --opt z` |
 
 ---
 
