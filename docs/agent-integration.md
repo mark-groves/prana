@@ -6,7 +6,7 @@ architecture.
 
 ## Hard Invariants
 
-1. **Pure safe Blood (`v0.0.27`, `prana v0.2.0`):** zero `unsafe` blocks across the codebase, compile-time zero-FFI capability sandbox in `package.blood` (`caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]`), and strict `blood-lint.json` (`{"lexicon": true}`, zero `allow` suppressions, `blood lint` = `0 warnings, 0 advice`, `blood lint --dead` = `0 dead`).
+1. **Pure safe Blood (`v0.0.28`, `prana v0.2.0`):** zero `unsafe` blocks across the codebase, compile-time zero-FFI capability sandbox in `package.blood` (`caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]`), and strict `blood-lint.json` (`{"lexicon": true}`, zero `allow` suppressions, `blood lint` = `0 warnings, 0 advice`, `blood lint --dead` = `0 dead`).
 2. **Zero Arch package dependencies:** never installs or invokes `pacman`,
    `yay`, `paru`, `fwupd`, `innoextract`, `cabextract`, or `7z`. Firmware
    transport and extraction reuse only pre-installed `curl`, `sha256sum`,
@@ -201,7 +201,7 @@ ln -sfn "$PWD/skill" ~/.agents/skills/prana
 ## Blood Safety & Performance Architecture
 
 - **Compile-time sandbox & strict lint:** `package.blood` pins `version: "0.2.0"`,
-  `toolchain: "0.0.27"`, and `caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]`
+  `toolchain: "0.0.28"`, and `caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]`
   (zero FFI). `blood-lint.json` enforces `{"lexicon": true}` with zero `allow`
   suppressions (`blood lint` = `0 warnings, 0 advice`, `blood lint --dead` = `0 dead`).
 - **Capability services & parallel probing (`src/sysfs.blood`, `src/doctor.blood`):**

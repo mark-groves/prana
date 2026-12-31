@@ -6,7 +6,7 @@
 
 **One tiny, ultra-fast tool that makes modern Linux laptops actually feel great to own — and gives AI agents safe eyes and hands on your hardware.**
 
-Built in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.27`) for modern Linux laptops and desktops — across AMD, Intel, NVIDIA, ThinkPad, Lenovo Yoga, ASUS, Dell, and Framework/ChromeOS EC hardware — with first-class [Omarchy](https://omarchy.org) integration and full end-to-end verification on the **Lenovo Yoga Pro 9 16IMH9 (`83DN`)**.
+Built in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.28`) for modern Linux laptops and desktops — across AMD, Intel, NVIDIA, ThinkPad, Lenovo Yoga, ASUS, Dell, and Framework/ChromeOS EC hardware — with first-class [Omarchy](https://omarchy.org) integration and full end-to-end verification on the **Lenovo Yoga Pro 9 16IMH9 (`83DN`)**.
 
 ---
 
@@ -88,7 +88,7 @@ prana fw check
 | --- | --- |
 | **Single native binary** | **~2.88 MB** portable release build (`BLOOD_CPU=generic blood build --opt z`; includes CLI, binary parsers, causal engine, zstd FlightRecorder, MCP server, and multiplexed Unix daemon) |
 | **Runtime dependencies** | **`libc.so.6` only** — no Python, Node, JVM, `libssl`, `libzstd`, or extra Arch packages |
-| **Compile-time sandbox** | **Zero FFI** — `package.blood` (`v0.2.0`, `toolchain: "0.0.27"`) locks capabilities to `[.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]` |
+| **Compile-time sandbox** | **Zero FFI** — `package.blood` (`v0.2.0`, `toolchain: "0.0.28"`) locks capabilities to `[.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]` |
 | **Memory footprint** | **~4.3 MB total RSS** while actively monitoring — only **~276 KB** private heap/stack |
 | **Speed** | **< 1 ms** for fast probes (`tables`, `audio status`), **~4 ms** for hardware controls, **~38 ms** for a full-system `status` snapshot (with parallel `doctor` probing via `std.tasks.PoolTasks`) |
 | **`unsafe` code & lint** | **Zero `unsafe`** across ~47,000+ lines of Blood; strict `blood-lint.json` (`{"lexicon": true}`, zero `allow` suppressions, `blood lint` = `0 warnings, 0 advice`, `blood lint --dead` = `0 dead`) |
@@ -109,7 +109,7 @@ Want the full technical breakdown and benchmarks? Read **[Why Blood? Performance
 
 ### Prerequisites
 
-- **[Blood](https://github.com/anomalyco/blood) `v0.0.27`** (the compiler used to build `prana`)
+- **[Blood](https://github.com/anomalyco/blood) `v0.0.28`** (the compiler used to build `prana`)
 - Standard pre-installed Linux utilities (`clang`, `curl`, `sha256sum`, `bsdtar`, `findmnt`, `lsblk`, `df`, `lsattr`, `chattr`)
 - **Zero extra Arch packages required** — `prana` never installs `fwupd`, `innoextract`, `cabextract`, or `7z`, and never touches `/usr/share/omarchy/`.
 
