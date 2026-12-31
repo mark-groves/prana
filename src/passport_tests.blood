@@ -1,0 +1,991 @@
+namespace prana.passport
+
+fn write_text_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/",
+    }
+    if !parent.is_empty() && parent != "/" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn write_bytes_mem(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/",
+    }
+    if !parent.is_empty() && parent != "/" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+fn set_edid_checksum(mut buf: Vec<u8>, base: u64) {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 127u64 {
+        sum = sum + buf[base + i].to_u32()
+        i = i + 1u64
+    }
+    let chk = (256u32 - (sum & 0xffu32)) & 0xffu32
+    buf[base + 127u64] = chk.to_u8()
+}
+
+fn put_edid_ascii(mut buf: Vec<u8>, start: u64, text: str) {
+    let i: u64 = 0u64
+    while i < 13u64 && i < text.len() {
+        buf[start + i] = text.byte(i)
+        i = i + 1u64
+    }
+}
+
+/// Builds a valid 256-byte EDID 1.4 + CEA-861 HDR blob with an embedded decoy serial
+/// number in both the 4-byte header serial field and a `0xff` Serial Number descriptor.
+fn build_edid_with_decoy_serial() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 256u64 {
+        buf.push(0u8)
+        i = i + 1u64
+    }
+    // Header
+    buf[0] = 0x00u8
+    buf[1] = 0xffu8
+    buf[2] = 0xffu8
+    buf[3] = 0xffu8
+    buf[4] = 0xffu8
+    buf[5] = 0xffu8
+    buf[6] = 0xffu8
+    buf[7] = 0x00u8
+    // Manufacturer "LEN" = (12<<10)|(5<<5)|14 = 0x30ae
+    buf[8] = 0x30u8
+    buf[9] = 0xaeu8
+    // Product code
+    buf[10] = 0xa1u8
+    buf[11] = 0x8bu8
+    // Decoy numeric serial number (bytes 12..15)
+    buf[12] = 0x78u8
+    buf[13] = 0x56u8
+    buf[14] = 0x34u8
+    buf[15] = 0x12u8
+    // EDID 1.4, 1 extension
+    buf[18] = 1u8
+    buf[19] = 4u8
+    buf[126] = 1u8
+
+    // DTD 0 at 54: 3840x2160 @ 60.00 Hz (594 MHz, 4400x2250 total)
+    buf[54] = 0x08u8
+    buf[55] = 0xe8u8
+    buf[56] = 0x00u8
+    buf[57] = 0x30u8
+    buf[58] = 0xf2u8
+    buf[59] = 0x70u8
+    buf[60] = 0x5au8
+    buf[61] = 0x80u8
+
+    // Descriptor 1 at 72: Monitor Name (0xfc) "Yoga Pro OLED"
+    buf[75] = 0xfcu8
+    put_edid_ascii(mut buf, 77u64, "Yoga Pro OLED")
+
+    // Descriptor 2 at 90: Display Range Limits (0xfd) 48-165 Hz
+    buf[93] = 0xfdu8
+    buf[94] = 0x00u8
+    buf[95] = 48u8
+    buf[96] = 165u8
+    buf[97] = 100u8
+    buf[98] = 200u8
+    buf[99] = 120u8
+
+    // Descriptor 3 at 108: Display Product Serial Number (0xff) decoy "EDIDSER987654"
+    buf[111] = 0xffu8
+    put_edid_ascii(mut buf, 113u64, "EDIDSER987654")
+
+    set_edid_checksum(mut buf, 0u64)
+
+    // CEA-861 extension at 128 with HDR Static Metadata data block
+    buf[128] = 0x02u8
+    buf[129] = 0x03u8
+    buf[130] = 0x08u8
+    buf[132] = 0xe3u8
+    buf[133] = 0x06u8
+    buf[134] = 0x0du8
+    buf[135] = 0x01u8
+
+    set_edid_checksum(mut buf, 128u64)
+    buf
+}
+
+fn make_u8_efivar(val: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(5u64)
+    out.push_u32_le(0x06u32)
+    out.push(val)
+    out
+}
+
+fn make_u64_efivar(val: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12u64)
+    out.push_u32_le(0x06u32)
+    out.push_u64_le(val)
+    out
+}
+
+fn make_pk_efivar_with_decoy_cert(marker: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(0x27u32)
+    // 16-byte SignatureType GUID
+    let g: u64 = 0u64
+    while g < 16u64 {
+        out.push((0xa0u64 + g).to_u8())
+        g = g + 1u64
+    }
+    let sig_size: u32 = 64u32
+    let list_size: u32 = 28u32 + sig_size
+    out.push_u32_le(list_size)
+    out.push_u32_le(0u32)
+    out.push_u32_le(sig_size)
+    let j: u64 = 0u64
+    while j < sig_size.to_u64() {
+        let b = if j < marker.len() { marker.byte(j) } else { 0x42u8 }
+        out.push(b)
+        j = j + 1u64
+    }
+    out
+}
+
+fn seed_full_yoga_with_decoys(root: str, home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Kernel release
+    write_text_mem("$root/proc/sys/kernel/osrelease", "6.14.2-arch1-1\n")?
+
+    // DMI + decoy serials/UUIDs that must NEVER be read or emitted
+    write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+    write_text_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+    write_text_mem("$root/sys/class/dmi/id/product_family", "Yoga Pro 9 16IMH9\n")?
+    write_text_mem("$root/sys/class/dmi/id/board_name", "LNVNB161216\n")?
+    write_text_mem("$root/sys/class/dmi/id/bios_version", "NKCN32WW\n")?
+    write_text_mem("$root/sys/class/dmi/id/bios_date", "06/13/2025\n")?
+    write_text_mem("$root/sys/class/dmi/id/ec_firmware_release", "1.29\n")?
+    write_text_mem("$root/sys/class/dmi/id/chassis_type", "10\n")?
+    write_text_mem("$root/sys/class/dmi/id/product_serial", "PF4DECOYSERIAL999\n")?
+    write_text_mem("$root/sys/class/dmi/id/product_uuid", "11112222-3333-4444-5555-666677778888\n")?
+    write_text_mem("$root/sys/class/dmi/id/board_serial", "LNVBOARDSERIAL777\n")?
+    write_text_mem("$root/sys/class/dmi/id/chassis_serial", "CHASSISSERIAL888\n")?
+
+    // Power & battery + decoy battery serial
+    write_text_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+    write_text_mem("$root/sys/class/power_supply/ADP0/online", "0\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/capacity", "62\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/power_now", "9500000\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/voltage_now", "15778000\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/energy_now", "49370000\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/energy_full", "79140000\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/energy_full_design", "84000000\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/cycle_count", "108\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/serial_number", "BATSERIALSECRET12345\n")?
+
+    // IdeaPad ACPI + platform profile + CPU EPP
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power", "1\n")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "0\n")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fan_mode", "133\n")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock", "0\n")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging", "1\n")?
+    write_text_mem("$root/sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_text_mem("$root/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "intel_pstate\n")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences", "default performance balance_performance balance_power power\n")?
+
+    // Thermal (coretemp, dual RAPL, pstate, yogafan)
+    write_text_mem("$root/sys/class/hwmon/hwmon0/name", "coretemp\n")?
+    write_text_mem("$root/sys/class/hwmon/hwmon0/temp1_label", "Package id 0\n")?
+    write_text_mem("$root/sys/class/hwmon/hwmon0/temp1_input", "52000\n")?
+    write_text_mem("$root/sys/class/hwmon/hwmon1/name", "yogafan\n")?
+    write_text_mem("$root/sys/class/hwmon/hwmon1/fan1_input", "2100\n")?
+    write_text_mem("$root/sys/class/hwmon/hwmon1/fan2_input", "2200\n")?
+    write_text_mem("$root/sys/class/powercap/intel-rapl:0/name", "package-0\n")?
+    write_text_mem("$root/sys/class/powercap/intel-rapl:0/enabled", "1\n")?
+    write_text_mem("$root/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw", "80000000\n")?
+    write_text_mem("$root/sys/class/powercap/intel-rapl:0/energy_uj", "123456789\n")?
+    write_text_mem("$root/sys/class/powercap/intel-rapl-mmio:0/name", "package-0\n")?
+    write_text_mem("$root/sys/class/powercap/intel-rapl-mmio:0/enabled", "1\n")?
+    write_text_mem("$root/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw", "80000000\n")?
+    write_text_mem("$root/sys/devices/system/cpu/intel_pstate/max_perf_pct", "100\n")?
+    write_text_mem("$root/sys/devices/system/cpu/intel_pstate/no_turbo", "0\n")?
+
+    // GPUs (Intel iGPU + NVIDIA dGPU in D3cold 95.0%) + decoy NVIDIA GPU UUID
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/device", "0x7d55\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/boot_vga", "1\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/i915", "$root/sys/bus/pci/devices/0000:00:02.0/driver")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/power/runtime_status", "active\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/power/control", "auto\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/power/runtime_suspended_time", "0\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/power/runtime_active_time", "1000000\n")?
+
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/device", "0x28e1\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/boot_vga", "0\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "950000\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "50000\n")?
+    write_text_mem(
+        "$root/proc/driver/nvidia/gpus/0000:01:00.0/information",
+        "Model:           NVIDIA GeForce RTX 4060 Laptop GPU\nGPU UUID:        GPU-deadbeef-1234-5678-9abc-def012345678\nVideo BIOS:      95.07.42.00.99\nGPU Firmware:    620.85.02\n",
+    )?
+    write_text_mem(
+        "$root/proc/driver/nvidia/gpus/0000:01:00.0/power",
+        "Runtime D3 status:          Enabled (fine-grained)\nVideo Memory:               Off\n\nS0ix Power Management:\n Platform Support:          Supported\n Status:                    Enabled\n",
+    )?
+    write_text_mem(
+        "$root/proc/driver/nvidia/params",
+        "DynamicPowerManagement: 3\nPreserveVideoMemoryAllocations: 1\nEnableS0ixPowerManagement: 1\n",
+    )?
+
+    // Audio (clean Yoga TAS2781 setup so doctor summary has 0 warnings)
+    write_text_mem(
+        "$root/proc/asound/cards",
+        " 0 [sofhdadsp      ]: sof-hda-dsp - sof-hda-dsp\n                      LENOVO-83DN-YogaPro916IMH9-LNVNB161216\n",
+    )?
+    write_text_mem("$root/sys/bus/acpi/devices/TIAS2781:00/status", "15\n")?
+    write_text_mem("$root/sys/bus/acpi/devices/TIAS2781:00/hid", "TIAS2781\n")?
+    write_text_mem("$root/sys/bus/i2c/devices/i2c-TIAS2781:00/name", "TIAS2781:00\n")?
+    std.sys.Fs.symlink("../../../../bus/i2c/drivers/tas2781-hda", "$root/sys/bus/i2c/devices/i2c-TIAS2781:00/driver")?
+    write_text_mem("$root/usr/lib/firmware/TIAS2781RCA2.bin.zst", "fw")?
+    write_text_mem("$root/usr/lib/firmware/TIAS2781RCA4.bin.zst", "fw")?
+    write_text_mem("$root/usr/lib/firmware/TAS2XXX38D6.bin.zst", "fw")?
+    write_text_mem("$root/sys/module/snd_hda_scodec_tas2781/holders/snd_hda_codec_realtek", "h")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:15.2/power/control", "on\n")?
+
+    // Sleep + Omarchy sleep history TSV
+    write_text_mem("$root/sys/power/mem_sleep", "[s2idle]\n")?
+    write_text_mem("$root/sys/power/suspend_stats/success", "3\n")?
+    write_text_mem("$root/sys/power/suspend_stats/fail", "0\n")?
+    write_text_mem("$root/sys/power/suspend_stats/last_failed_errno", "0\n")?
+    write_text_mem("$root/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "4500000\n")?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/debug/pmc_core")?
+    write_text_mem(
+        "$root/var/lib/omarchy/sleep-history.tsv",
+        "1700000000\ts2idle\t3600\t80\t78\t2.0\t2.0\t0.50\t90\n1700086400\ts2idle\t7200\t78\t75\t3.0\t1.5\t0.45\t94\n",
+    )?
+
+    // ESRT + efivars
+    write_text_mem("$root/sys/firmware/efi/esrt/fw_resource_count", "2\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/fw_resource_count_max", "16\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/fw_resource_version", "1\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/fw_class", "12345678-1234-5678-9abc-def012345678\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/fw_type", "1\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/fw_version", "32\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/lowest_supported_fw_version", "30\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/capsule_flags", "0x0\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/last_attempt_version", "32\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/last_attempt_status", "0\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry1/fw_class", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry1/fw_type", "2\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry1/fw_version", "10\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry1/lowest_supported_fw_version", "8\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry1/capsule_flags", "0x0\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry1/last_attempt_version", "10\n")?
+    write_text_mem("$root/sys/firmware/efi/esrt/entries/entry1/last_attempt_status", "0\n")?
+
+    let efi_global = prana.hw.efivars.EFI_GLOBAL_GUID
+    write_bytes_mem("$root/sys/firmware/efi/efivars/OsIndicationsSupported-$efi_global", make_u64_efivar(0x7fu64))?
+    write_bytes_mem("$root/sys/firmware/efi/efivars/OsIndications-$efi_global", make_u64_efivar(0x00u64))?
+
+    // Security + decoy X.509 cert blob, raw TPM PCR hex digest, and Thunderbolt unique_id
+    write_bytes_mem("$root/sys/firmware/efi/efivars/SecureBoot-$efi_global", make_u8_efivar(0u8))?
+    write_bytes_mem("$root/sys/firmware/efi/efivars/SetupMode-$efi_global", make_u8_efivar(0u8))?
+    write_bytes_mem("$root/sys/firmware/efi/efivars/VendorKeys-$efi_global", make_u8_efivar(1u8))?
+    write_bytes_mem("$root/sys/firmware/efi/efivars/PK-$efi_global", make_pk_efivar_with_decoy_cert("CERT_SECRET_X509_BLOB"))?
+    write_text_mem("$root/sys/class/tpm/tpm0/tpm_version_major", "2\n")?
+    write_text_mem(
+        "$root/sys/class/tpm/tpm0/pcr-sha256/0",
+        "DEADBEEFCAFEBABE00112233445566778899AABBCCDDEEFF0011223344556677\n",
+    )?
+    write_text_mem(
+        "$root/sys/class/tpm/tpm0/pcr-sha256/7",
+        "11223344556677889900AABBCCDDEEFF11223344556677889900AABBCCDDEEFF\n",
+    )?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/0")?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/1")?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/2")?
+    write_text_mem("$root/sys/bus/thunderbolt/devices/domain0/security", "user\n")?
+    write_text_mem("$root/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+    write_text_mem("$root/sys/bus/thunderbolt/devices/domain0/unique_id", "99998888-7777-6666-5555-444433332222\n")?
+    write_text_mem("$root/sys/kernel/security/lockdown", "[none] integrity confidentiality\n")?
+    write_text_mem("$root/sys/devices/system/cpu/vulnerabilities/spectre_v2", "Mitigation: Enhanced / Automatic IBRS\n")?
+
+    // Connected internal panel EDID with decoy serial bytes
+    std.sys.Fs.make_dir_all("$root/sys/class/drm/card1")?
+    std.sys.Fs.symlink("../../../devices/pci0000:00/0000:00:02.0", "$root/sys/class/drm/card1/device")?
+    write_text_mem("$root/sys/class/drm/card1-eDP-1/status", "connected\n")?
+    write_text_mem("$root/sys/class/drm/card1-eDP-1/enabled", "enabled\n")?
+    write_text_mem("$root/sys/class/drm/card1-eDP-1/dpms", "On\n")?
+    write_text_mem("$root/sys/class/drm/card1-eDP-1/modes", "3840x2160\n")?
+    write_bytes_mem("$root/sys/class/drm/card1-eDP-1/edid", build_edid_with_decoy_serial())?
+
+    // Power stack (PPD active, Omarchy saved profiles matching, PCIe ASPM powersupersave)
+    write_text_mem("$root/run/systemd/units/invocation:power-profiles-daemon.service", "running\n")?
+    write_text_mem(
+        "$root/var/lib/power-profiles-daemon/state.ini",
+        "[State]\nProfile=balanced\nCpuDriver=intel_pstate\nPlatformDriver=platform_profile\n",
+    )?
+    write_text_mem("$root/sys/module/pcie_aspm/parameters/policy", "default performance powersave [powersupersave]\n")?
+    write_text_mem("$home/.local/state/omarchy/powerprofiles/ac", "performance\n")?
+    write_text_mem("$home/.local/state/omarchy/powerprofiles/battery", "balanced\n")?
+
+    // Decoy network MAC address that must never appear
+    write_text_mem("$root/sys/class/net/wlan0/address", "aa:bb:cc:dd:ee:ff\n")?
+}
+
+fn assert_zero_decoy_leaks(payload: str) {
+    assert !payload.contains("PF4DECOYSERIAL999")
+    assert !payload.contains("11112222-3333-4444-5555-666677778888")
+    assert !payload.contains("LNVBOARDSERIAL777")
+    assert !payload.contains("CHASSISSERIAL888")
+    assert !payload.contains("BATSERIALSECRET12345")
+    assert !payload.contains("GPU-deadbeef")
+    assert !payload.contains("deadbeef-1234-5678")
+    assert !payload.contains("EDIDSER987654")
+    assert !payload.contains("CERT_SECRET_X509_BLOB")
+    assert !payload.contains("DEADBEEFCAFEBABE")
+    assert !payload.contains("11223344556677889900AABBCCDDEEFF")
+    assert !payload.contains("99998888-7777-6666-5555-444433332222")
+    assert !payload.contains("aa:bb:cc:dd:ee:ff")
+    assert !payload.contains("secretuser")
+    assert !payload.contains("/home/secretuser")
+}
+
+test "full Yoga 83DN laptop passport covers all 9 sections and leaks zero decoy secrets in JSON, text, and Markdown" {
+    provide { std.sys.MemFs } {
+        let root = "/home/secretuser/yoga-snap"
+        let home = "/home/secretuser"
+        seed_full_yoga_with_decoys(root, home)?
+
+        let r = provide { prana.sysfs.Read.FromFs } {
+            probe_passport_ro(root, Option.Some(home), Option.None)
+        }
+
+        assert r.schema_version == prana.envelope.SCHEMA_VERSION
+        assert r.ok
+        assert r.root == "/home/<redacted>/yoga-snap"
+        assert r.redaction_verified
+        assert r.redaction.omitted_fields.contains("gpu_uuid")
+        assert r.redaction.omitted_fields.contains("bat0_serial_number")
+        assert r.redaction.omitted_fields.contains("edid_serial_number")
+        assert r.redaction.omitted_fields.contains("mac_addresses")
+        assert r.redaction.omitted_fields.contains("host_usernames")
+        assert r.redaction.omitted_fields.contains("efi_x509_certificates")
+        assert r.redaction.omitted_fields.contains("tpm_pcr_digests")
+
+        // 1. Identity
+        assert r.identity.model == "LENOVO 83DN (Yoga Pro 9 16IMH9)"
+        assert r.identity.vendor == "LENOVO"
+        assert r.identity.product_name == "83DN"
+        assert r.identity.product_family == "Yoga Pro 9 16IMH9"
+        assert r.identity.board_name == "LNVNB161216"
+        assert r.identity.bios_version == "NKCN32WW"
+        assert r.identity.bios_date == "06/13/2025"
+        assert r.identity.ec_firmware_release == "1.29"
+        assert r.identity.kernel_release == "6.14.2-arch1-1"
+        assert r.identity.quirk_profile == "lenovo-yoga-pro-9-16imh9"
+        assert r.identity.chassis_type == Option.Some(10u64)
+
+        // 2. Battery
+        assert r.battery.present
+        assert r.battery.count == 1u64
+        assert r.battery.health_pct_x10 == Option.Some(942u64)
+        assert r.battery.cycle_count == Option.Some(108u64)
+        assert r.battery.energy_full_uwh == Option.Some(79140000u64)
+        assert r.battery.energy_full_design_uwh == Option.Some(84000000u64)
+        assert r.battery.charge_control == "conservation_mode=off, charge_types=Long_Life"
+        assert r.battery.status == Option.Some("Discharging")
+        assert r.battery.wear_trend.is_none()
+
+        // 3. Thermal
+        assert r.thermal.cpu_sensor == Option.Some("coretemp")
+        assert r.thermal.package_temp_mc == Option.Some(52000i64)
+        assert r.thermal.effective_pl1_uw == Option.Some(80000000u64)
+        assert r.thermal.mmio_pl1_uw == Option.Some(80000000u64)
+        assert !r.thermal.thermald_clamp
+        assert r.thermal.fan_rpms == [2100u64, 2200u64]
+        assert r.thermal.headroom_status == "nominal"
+
+        // 4. dGPU
+        assert r.dgpu.present
+        assert r.dgpu.driver == Option.Some("nvidia")
+        assert r.dgpu.pci_slot == Option.Some("0000:01:00.0")
+        assert r.dgpu.runtime_status == Option.Some("suspended")
+        assert r.dgpu.power_control == Option.Some("auto")
+        assert r.dgpu.d3cold_pct_x10 == Option.Some(950u64)
+        assert r.dgpu.efficiency_grade == "excellent"
+
+        // 5. Sleep
+        assert r.sleep.mem_sleep_active == Option.Some("s2idle")
+        assert r.sleep.s0ix_supported == Option.Some(true)
+        assert r.sleep.s0ix_residency_us == Option.Some(4500000u64)
+        assert r.sleep.latest_s0ix_pct == Option.Some(94u64)
+        assert r.sleep.avg_s0ix_pct_x10 == Option.Some(920u64)
+        assert r.sleep.latest_drain_mw == Option.Some(450u64)
+        assert r.sleep.sleep_score == "good"
+
+        // 6. Firmware
+        assert r.firmware.esrt_status == "ok"
+        assert r.firmware.esrt_entry_count == 2u64
+        assert r.firmware.nonzero_attempt_count == 0u64
+        assert r.firmware.bios_version == "NKCN32WW"
+        assert r.firmware.capsule_updates_supported == Option.Some(true)
+
+        // 7. Security
+        assert r.security.posture_level == "standard"
+        assert r.security.secure_boot == Option.Some(false)
+        assert r.security.tpm_present
+        assert r.security.tpm_version_major == Option.Some(2u64)
+        assert r.security.iommu_group_count == 3u64
+        assert r.security.lockdown == Option.Some("none")
+        assert r.security.vulnerable_mitigations == 0u64
+
+        // 8. Panels (EDID)
+        assert r.panels.len() == 1u64
+        let p = r.panels[0u64]
+        assert p.connector == "card1-eDP-1"
+        assert p.display_name == Option.Some("Yoga Pro OLED")
+        assert p.manufacturer == Option.Some("LEN")
+        assert p.resolution == Option.Some("3840x2160")
+        assert p.refresh_hz_x100 == Option.Some(6000u32)
+        assert p.vrr_min_hz == Option.Some(48u16)
+        assert p.vrr_max_hz == Option.Some(165u16)
+        assert p.hdr_supported
+        assert p.is_internal
+
+        // 9. Power Stack
+        assert r.power_stack.active_manager == "power-profiles-daemon"
+        assert r.power_stack.platform_profile == Option.Some("balanced")
+        assert r.power_stack.cpu_epp == Option.Some("balance_performance")
+        assert r.power_stack.scaling_driver == Option.Some("intel_pstate")
+        assert r.power_stack.pcie_aspm == Option.Some("powersupersave")
+        assert !r.power_stack.ppd_drift
+
+        // JSON round-trip + leak verification
+        let encoded = std.json.encode<Report>(r)
+        assert_zero_decoy_leaks(encoded)
+        let decoded = std.json.decode<Report>(encoded)?
+        assert decoded == r
+
+        // Text formatter verification + leak verification
+        let txt = format_passport_text(r)
+        assert txt.starts_with("prana passport\n")
+        assert txt.contains("LENOVO 83DN (Yoga Pro 9 16IMH9)")
+        assert txt.contains("94.2%")
+        assert txt.contains("headroom=nominal")
+        assert txt.contains("grade=excellent")
+        assert txt.contains("score=good")
+        assert txt.contains("esrt=ok")
+        assert txt.contains("posture=standard")
+        assert txt.contains("3840x2160")
+        assert txt.contains("48-165 Hz")
+        assert txt.contains("HDR=yes")
+        assert txt.contains("manager=power-profiles-daemon")
+        assert txt.contains("Redaction: verified=true | 0 serials, 0 UUIDs, 0 MACs, 0 usernames, 0 raw certs/PCR digests")
+        assert_zero_decoy_leaks(txt)
+
+        // Markdown formatter verification + leak verification
+        let md = format_passport_markdown(r)
+        assert md.starts_with("# Prana Hardware Passport\n")
+        assert md.contains("## Subsystem Summary")
+        assert md.contains("## Display Panels (EDID)")
+        assert !md.contains("## Battery Wear Trend")
+        assert md.contains("| `card1-eDP-1` | Internal | Yoga Pro OLED | LEN | 3840x2160 | 60.00 Hz | 48-165 Hz | yes |")
+        assert md.contains("Privacy & Redaction Attestation: 0 serials, 0 UUIDs, 0 MACs, 0 usernames, 0 raw certs/PCR digests")
+        assert_zero_decoy_leaks(md)
+
+        // JsonSchema verification
+        let schema_json = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<Report>())
+        assert schema_json.contains("identity")
+        assert schema_json.contains("battery")
+        assert schema_json.contains("thermal")
+        assert schema_json.contains("dgpu")
+        assert schema_json.contains("sleep")
+        assert schema_json.contains("firmware")
+        assert schema_json.contains("security")
+        assert schema_json.contains("panels")
+        assert schema_json.contains("power_stack")
+        assert schema_json.contains("redaction_verified")
+    }
+}
+
+test "desktop workstation passport has no battery and no dGPU D3cold expectations" {
+    provide { std.sys.MemFs } {
+        let root = "/root/workstation"
+        write_text_mem("$root/proc/sys/kernel/osrelease", "6.14.2-zen1-1-zen\n")?
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "ASUS\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "ProArt X670E\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_family", "Workstation\n")?
+        write_text_mem("$root/sys/class/dmi/id/board_name", "PROART-X670E\n")?
+        write_text_mem("$root/sys/class/dmi/id/bios_version", "2401\n")?
+        write_text_mem("$root/sys/class/dmi/id/bios_date", "02/01/2025\n")?
+        write_text_mem("$root/sys/class/dmi/id/ec_firmware_release", "0.0\n")?
+        write_text_mem("$root/sys/class/dmi/id/chassis_type", "3\n")?
+
+        // AMD desktop CPU + k10temp + nct6775 fan
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "amd-pstate-epp\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "performance\n")?
+        write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon0/name", "k10temp\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon0/temp1_label", "Tctl\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon0/temp1_input", "61000\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon1/name", "nct6775\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon1/fan1_input", "1100\n")?
+
+        // Desktop discrete PCIe GPU stays active (power/control=on, suspended=0); must be not_applicable.
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/device", "0x2684\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "on\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "0\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "5000000\n")?
+
+        // S3 deep sleep mode on desktop
+        write_text_mem("$root/sys/power/mem_sleep", "s2idle [deep]\n")?
+
+        let r = provide { prana.sysfs.Read.FromFs } {
+            probe_passport_ro(root, Option.None, Option.None)
+        }
+
+        // `/root/workstation` must be sanitized so `/root` is never leaked!
+        assert r.root == "/<redacted>/workstation"
+        assert r.redaction_verified
+        assert r.identity.chassis_type == Option.Some(3u64)
+        assert r.identity.kernel_release == "6.14.2-zen1-1-zen"
+        assert !r.battery.present
+        assert r.battery.count == 0u64
+        assert r.battery.health_pct_x10.is_none()
+        assert r.battery.charge_control == "none"
+        assert r.thermal.cpu_sensor == Option.Some("k10temp")
+        assert r.thermal.headroom_status == "nominal"
+        assert r.thermal.fan_rpms == [1100u64]
+        assert r.dgpu.efficiency_grade == "not_applicable"
+        assert r.sleep.mem_sleep_active == Option.Some("deep")
+        assert r.sleep.sleep_score == "unknown"
+        assert r.power_stack.active_manager == "none"
+        assert r.power_stack.scaling_driver == Option.Some("amd-pstate-epp")
+
+        let txt = format_passport_text(r)
+        assert txt.contains("Battery  : absent (desktop/AC-only)")
+        assert txt.contains("grade=not_applicable")
+        assert !txt.contains("/root")
+
+        let md = format_passport_markdown(r)
+        assert md.contains("| Battery | `absent` |")
+        assert md.contains("`not_applicable`")
+        assert !md.contains("/root")
+    }
+}
+
+test "grading thresholds, wide D3cold arithmetic, path sanitization, and redaction self-check catch leaks" {
+    // Wide u64 arithmetic safety (would overflow naive suspended * 1000).
+    let huge_susp: u64 = 18000000000000000u64 // 1.8e16 -> *1000 > u64::MAX
+    let huge_act: u64 = 2000000000000000u64
+    assert compute_d3cold_pct_x10(Option.Some(huge_susp), Option.Some(huge_act)) == Option.Some(900u64)
+    assert compute_d3cold_pct_x10(Option.Some(0u64), Option.Some(0u64)).is_none()
+    assert compute_d3cold_pct_x10(Option.None, Option.None).is_none()
+
+    // Path sanitization cases.
+    assert sanitize_path("") == "/"
+    assert sanitize_path("/") == "/"
+    assert sanitize_path("/home/alice") == "/home/<redacted>"
+    assert sanitize_path("/home/alice/work/snap") == "/home/<redacted>/work/snap"
+    assert sanitize_path("/var/home/bob/sysroot") == "/var/home/<redacted>/sysroot"
+    assert sanitize_path("/Users/carol/snap") == "/Users/<redacted>/snap"
+    assert sanitize_path("/root") == "/<redacted>"
+    assert sanitize_path("/root/snap") == "/<redacted>/snap"
+    assert sanitize_path("/tmp/my-root/snap") == "/tmp/my-root/snap"
+    assert sanitize_path("/home/<redacted>/snap") == "/home/<redacted>/snap"
+
+    // Redaction self-check predicate catches all sensitive classes and allows normal telemetry.
+    assert string_passes_redaction("/home/<redacted>/snap")
+    assert string_passes_redaction("0000:01:00.0")
+    assert string_passes_redaction("6.14.2-arch1-1")
+    assert !string_passes_redaction("/home/alice/snap")
+    assert !string_passes_redaction("/root")
+    assert !string_passes_redaction("/root/dir")
+    assert !string_passes_redaction("GPU-deadbeef-1234-5678-9abc-def012345678")
+    assert !string_passes_redaction("11112222-3333-4444-5555-666677778888")
+    assert !string_passes_redaction("aa:bb:cc:dd:ee:ff")
+    assert !string_passes_redaction("DEADBEEFCAFEBABE00112233445566778899AABBCCDDEEFF0011223344556677")
+    assert !string_passes_redaction("-----BEGIN CERTIFICATE-----")
+
+    // Exercise from_doctor_report directly across warm/clamped thermal, fair/poor sleep,
+    // good/degraded dGPU, conflicting power daemons, nonzero ESRT attempt, and redaction failure.
+    provide { std.sys.MemFs } {
+        let root = "/edge"
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_family", "Yoga | Test\n")?
+        write_text_mem("$root/sys/class/dmi/id/bios_version", "NKCN32WW\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon0/name", "coretemp\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon0/temp1_label", "Package id 0\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon0/temp1_input", "88000\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "700000\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "300000\n")?
+        write_text_mem(
+            "$root/var/lib/omarchy/sleep-history.tsv",
+            "1700000000\ts2idle\t3600\t80\t78\t2.0\t2.0\t1.20\t65\n",
+        )?
+        write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/fw_class", "12345678-1234-5678-9abc-def012345678\n")?
+        write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/fw_type", "1\n")?
+        write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/fw_version", "32\n")?
+        write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/lowest_supported_fw_version", "30\n")?
+        write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/capsule_flags", "0x0\n")?
+        write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/last_attempt_version", "33\n")?
+        write_text_mem("$root/sys/firmware/efi/esrt/entries/entry0/last_attempt_status", "5\n")?
+        write_text_mem("$root/run/systemd/units/invocation:power-profiles-daemon.service", "running\n")?
+        write_text_mem("$root/run/tlp/enabled", "1\n")?
+
+        let doc = provide { prana.sysfs.Read.FromFs } {
+            prana.doctor.probe_at_with_home_ro(root, Option.None)
+        }
+        let r = from_doctor_report(root, doc, "6.14.2-arch1-1", Option.None)
+        assert r.thermal.headroom_status == "warm"
+        assert r.dgpu.d3cold_pct_x10 == Option.Some(700u64)
+        assert r.dgpu.efficiency_grade == "good"
+        assert r.sleep.sleep_score == "fair"
+        assert r.firmware.nonzero_attempt_count == 1u64
+        assert r.firmware.capsule_updates_supported.is_none()
+        assert r.power_stack.active_manager == "conflict"
+        assert r.redaction_verified
+
+        // Markdown table escaping for pipe character in DMI family.
+        let md = format_passport_markdown(r)
+        assert md.contains("Yoga \\| Test")
+
+        // Clamped thermal, degraded dGPU, poor sleep, and redaction_verified=false on leaked GPU- UUID.
+        let bad_doc = doc.clone()
+        bad_doc.thermal.thermald_clamp.active_clamp = true
+        bad_doc.gpu.dgpu.runtime_suspended_ms = Option.Some(200000u64)
+        bad_doc.gpu.dgpu.runtime_active_ms = Option.Some(800000u64)
+        bad_doc.omarchy.sleep_history.latest_s0ix_pct = Option.Some(30u64)
+        bad_doc.sleep.sleep_history = Option.Some(bad_doc.omarchy.sleep_history.clone())
+        bad_doc.dmi.board_name = "GPU-deadbeef-1234-5678-9abc-def012345678"
+
+        let r2 = from_doctor_report(root, bad_doc, "6.14.2-arch1-1", Option.None)
+        assert r2.thermal.headroom_status == "clamped"
+        assert r2.dgpu.d3cold_pct_x10 == Option.Some(200u64)
+        assert r2.dgpu.efficiency_grade == "degraded"
+        assert r2.sleep.sleep_score == "poor"
+        assert !r2.redaction_verified
+    }
+}
+
+fn make_boot_ledger_record(
+    timestamp_s: i64,
+    health_pct_x10: Option<u64>,
+    cycle_count: Option<u64>,
+) -> prana.history.LedgerRecord {
+    prana.history.LedgerRecord {
+        schema_version: prana.history.LEDGER_SCHEMA_VERSION,
+        kind: "boot_fingerprint",
+        timestamp_s,
+        boot: Option.Some(prana.history.BootFingerprint {
+            boot_tag: "boot-0123456789abcdef",
+            kernel_release: "6.14.2-arch1-1",
+            bios_version: "NKCN32WW",
+            ec_firmware_release: "1.29",
+            model: "LENOVO 83DN (Yoga Pro 9 16IMH9)",
+            esrt_versions: [],
+            battery_health_pct_x10: health_pct_x10,
+            cycle_count,
+            energy_full_uwh: Option.Some(79140000u64),
+            energy_full_design_uwh: Option.Some(84000000u64),
+            security_posture: "standard",
+            issue_ids: [],
+        }),
+    }
+}
+
+test "Yoga 83DN passport with longitudinal --trend ledger records populates wear_trend across JSON, text, and Markdown" {
+    provide { std.sys.MemFs } {
+        let root = "/home/secretuser/yoga-trend"
+        let home = "/home/secretuser"
+        seed_full_yoga_with_decoys(root, home)?
+
+        let records: Vec<prana.history.LedgerRecord> = [
+            make_boot_ledger_record(1700000000i64, Option.Some(950u64), Option.Some(90u64)),
+            make_boot_ledger_record(1701296000i64, Option.Some(946u64), Option.Some(99u64)),
+            make_boot_ledger_record(1702592000i64, Option.Some(942u64), Option.Some(108u64)),
+        ]
+
+        let r = provide { prana.sysfs.Read.FromFs } {
+            probe_passport_ro(root, Option.Some(home.clone()), Option.Some(records))
+        }
+
+        assert r.redaction_verified
+        assert r.root == "/home/<redacted>/yoga-trend"
+        assert r.battery.wear_trend == Option.Some(prana.history.BatteryWearTrend {
+            sample_count: 3u64,
+            first_health_pct_x10: Option.Some(950u64),
+            latest_health_pct_x10: Option.Some(942u64),
+            health_delta_x10: Option.Some(-8i64),
+            first_cycles: Option.Some(90u64),
+            latest_cycles: Option.Some(108u64),
+            cycle_delta: Option.Some(18i64),
+            span_days: 30u64,
+        })
+
+        // JSON round-trip with wear_trend populated.
+        let encoded = std.json.encode<Report>(r)
+        assert encoded.contains("wear_trend")
+        assert_zero_decoy_leaks(encoded)
+        let decoded = std.json.decode<Report>(encoded)?
+        assert decoded == r
+
+        // Text card includes trend line.
+        let txt = format_passport_text(r)
+        assert txt.contains("trend: 3 samples / 30d | health 95.0% -> 94.2% (-0.8%) | cycles 90 -> 108 (+18)")
+        assert_zero_decoy_leaks(txt)
+
+        // Markdown card includes Battery Wear Trend section and Privacy Attestation.
+        let md = format_passport_markdown(r)
+        assert md.contains("## Battery Wear Trend")
+        assert md.contains("- **Samples:** 3 over 30 day(s)")
+        assert md.contains("- **Health:** 95.0% -> 94.2% (-0.8%)")
+        assert md.contains("- **Cycles:** 90 -> 108 (+18)")
+        assert md.contains("Privacy & Redaction Attestation: 0 serials, 0 UUIDs, 0 MACs, 0 usernames, 0 raw certs/PCR digests")
+        assert_zero_decoy_leaks(md)
+
+        // Ledger records without battery samples keep wear_trend = None.
+        let no_bat_records: Vec<prana.history.LedgerRecord> = [
+            make_boot_ledger_record(1700000000i64, Option.None, Option.None),
+        ]
+        let r_empty_trend = provide { prana.sysfs.Read.FromFs } {
+            probe_passport_ro(root, Option.Some(home), Option.Some(no_bat_records))
+        }
+        assert r_empty_trend.battery.wear_trend.is_none()
+        assert !format_passport_markdown(r_empty_trend).contains("## Battery Wear Trend")
+    }
+}
+
+test "redaction sanitizes and rejects double-slash, dot-segment, and mid-string /root bypasses" {
+    // Sanitize repeated `/` and `./` segments after `/home/` and `/Users/`, plus `//root` and mid-string `/root`.
+    assert sanitize_path("/home//alice") == "/home/<redacted>"
+    assert sanitize_path("/home/./alice") == "/home/<redacted>"
+    assert sanitize_path("/home/././alice/snap") == "/home/<redacted>/snap"
+    assert sanitize_path("/Users//bob") == "/Users/<redacted>"
+    assert sanitize_path("/Users/./bob/work") == "/Users/<redacted>/work"
+    assert sanitize_path("//root/workstation") == "/<redacted>/workstation"
+    assert sanitize_path("//root/foo") == "/<redacted>/foo"
+    assert sanitize_path("/./root/foo") == "/<redacted>/foo"
+    assert sanitize_path("path=/root/bar") == "path=/<redacted>/bar"
+    assert sanitize_path("foo /root") == "foo /<redacted>"
+    assert sanitize_path("foo /root/bar") == "foo /<redacted>/bar"
+    assert sanitize_path("foo //root/bar") == "foo /<redacted>/bar"
+    assert sanitize_path("/tmp/root/snap") == "/tmp/root/snap"
+    assert sanitize_path("foo /root_dir/bar") == "foo /root_dir/bar"
+
+    // Direct detector checks.
+    assert has_unredacted_prefix_dir("/home//alice", "/home/")
+    assert has_unredacted_prefix_dir("/home/./alice", "/home/")
+    assert has_unredacted_prefix_dir("/Users//bob", "/Users/")
+    assert has_unredacted_prefix_dir("/Users/./bob/work", "/Users/")
+    assert !has_unredacted_prefix_dir("/home//<redacted>/snap", "/home/")
+    assert !has_unredacted_prefix_dir("/home/./<redacted>/snap", "/home/")
+    assert !string_passes_redaction("/home//alice")
+    assert !string_passes_redaction("/home/./alice")
+    assert !string_passes_redaction("/Users//bob")
+    assert !string_passes_redaction("//root/workstation")
+    assert !string_passes_redaction("path=/root/bar")
+    assert !string_passes_redaction("foo /root")
+    assert !string_passes_redaction("foo /root/bar")
+    assert string_passes_redaction("path=/<redacted>/bar")
+    assert string_passes_redaction("foo /<redacted>/bar")
+    assert string_passes_redaction("/tmp/root/snap")
+
+    // End-to-end from_doctor_report: sanitized when passed as root, rejected if injected unredacted.
+    provide { std.sys.MemFs } {
+        let root = "/clean"
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "ThinkPad\n")?
+        write_text_mem("$root/sys/class/dmi/id/board_name", "LNVBOARD\n")?
+        write_text_mem("$root/sys/class/dmi/id/bios_version", "N40ET10W\n")?
+
+        let doc = provide { prana.sysfs.Read.FromFs } {
+            prana.doctor.probe_at_with_home_ro(root, Option.None)
+        }
+
+        let bypass_inputs: Vec<str> = [
+            "/home//alice",
+            "/home/./alice",
+            "/Users//bob",
+            "//root/workstation",
+            "path=/root/bar",
+            "foo /root",
+            "foo /root/bar",
+        ]
+        let leaked_doc = doc.clone()
+        for raw_path in bypass_inputs {
+            let clean_rep = from_doctor_report(raw_path, doc, "6.14.2-arch1-1", Option.None)
+            assert clean_rep.redaction_verified
+            assert clean_rep.ok
+            assert !clean_rep.root.contains("alice")
+            assert !clean_rep.root.contains("bob")
+            assert !clean_rep.root.contains("/root")
+
+            leaked_doc.dmi.board_name = raw_path.clone()
+            let leaked_rep = from_doctor_report(root, leaked_doc, "6.14.2-arch1-1", Option.None)
+            assert !leaked_rep.redaction_verified
+            assert !leaked_rep.ok
+        }
+    }
+}
+
+test "GPU- redaction allows legitimate hardware names and rejects NVIDIA GPU UUIDs" {
+    assert !contains_nvidia_gpu_uuid("eGPU-Dock")
+    assert !contains_nvidia_gpu_uuid("AMD-GPU-Pro")
+    assert !contains_nvidia_gpu_uuid("GPU-RTX4090")
+    assert contains_nvidia_gpu_uuid("GPU-12345678-9abc-def0-1234-56789abcdef0")
+    assert contains_nvidia_gpu_uuid("gpu-deadbeef-1234")
+    assert contains_nvidia_gpu_uuid("GPU-0123456789ab")
+
+    assert string_passes_redaction("eGPU-Dock")
+    assert string_passes_redaction("AMD-GPU-Pro")
+    assert !string_passes_redaction("GPU-12345678-9abc-def0-1234-56789abcdef0")
+    assert !string_passes_redaction("gpu-deadbeef-1234")
+
+    provide { std.sys.MemFs } {
+        let root = "/gpu-check"
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "AMD\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "eGPU-Dock\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_family", "AMD-GPU-Pro\n")?
+        write_text_mem("$root/sys/class/dmi/id/board_name", "AMD-GPU-Pro\n")?
+        write_text_mem("$root/sys/class/dmi/id/bios_version", "1.0\n")?
+
+        let doc = provide { prana.sysfs.Read.FromFs } {
+            prana.doctor.probe_at_with_home_ro(root, Option.None)
+        }
+        let ok_rep = from_doctor_report(root, doc, "6.14.2-arch1-1", Option.None)
+        assert ok_rep.redaction_verified
+        assert ok_rep.ok
+
+        let uuid_doc = doc.clone()
+        uuid_doc.dmi.board_name = "GPU-12345678-9abc-def0-1234-56789abcdef0"
+        let uuid_rep = from_doctor_report(root, uuid_doc, "6.14.2-arch1-1", Option.None)
+        assert !uuid_rep.redaction_verified
+        assert !uuid_rep.ok
+
+        let short_uuid_doc = doc.clone()
+        short_uuid_doc.dmi.board_name = "gpu-deadbeef-1234"
+        let short_uuid_rep = from_doctor_report(root, short_uuid_doc, "6.14.2-arch1-1", Option.None)
+        assert !short_uuid_rep.redaction_verified
+        assert !short_uuid_rep.ok
+    }
+}
+
+test "escape_md_cell and format_passport_markdown escape metacharacters and strip ANSI escapes" {
+    assert escape_md_cell("a\\b|c`d<e>f") == "a\\\\b\\|c\\`d\\<e\\>f"
+    assert escape_md_cell("ok\x1b[31mRED\x1b[0m\n\r\t\x7f!") == "ok [31mRED [0m    !"
+    assert !escape_md_cell("\x1b[31malert\x1b[0m").contains("\x1b")
+
+    provide { std.sys.MemFs } {
+        let root = "/md-esc"
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_text_mem("$root/sys/class/dmi/id/bios_version", "NKCN32WW\n")?
+        std.sys.Fs.make_dir_all("$root/sys/class/drm/card1")?
+        write_text_mem("$root/sys/class/drm/card1-DP-1/status", "connected\n")?
+        write_text_mem("$root/sys/class/drm/card1-DP-1/modes", "3840x2160|<b>\x1b[31m`m`\n")?
+
+        let doc = provide { prana.sysfs.Read.FromFs } {
+            prana.doctor.probe_at_with_home_ro(root, Option.None)
+        }
+        doc.dmi.product_family = "Yoga\\`code`<script>\x1b[31mRED\x1b[0m|end"
+
+        let rep = from_doctor_report(root, doc, "6.14.2-arch1-1", Option.None)
+        let md = format_passport_markdown(rep)
+        assert !md.contains("\x1b")
+        assert !md.contains("<script>")
+        assert !md.contains("<b>")
+        assert md.contains("Yoga\\\\\\`code\\`\\<script\\> [31mRED [0m\\|end")
+        assert md.contains("| Panels | 1 connected | card1-DP-1 (3840x2160\\|\\<b\\> [31m\\`m\\`) |")
+    }
+}
+
+test "dual-battery aggregation uses paired energy ratio and saturating addition" {
+    provide { std.sys.MemFs } {
+        // Case 1: BAT0 reports full+design (80.0%), BAT1 reports only energy_full -> must NOT produce >100% health!
+        let root_unpaired = "/dual-unpaired"
+        write_text_mem("$root_unpaired/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_text_mem("$root_unpaired/sys/class/dmi/id/product_name", "ThinkPad T480\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT0/present", "1\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT0/energy_full", "40000000\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT0/energy_full_design", "50000000\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT1/present", "1\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT1/status", "Not charging\n")?
+        write_text_mem("$root_unpaired/sys/class/power_supply/BAT1/energy_full", "30000000\n")?
+
+        let doc_unpaired = provide { prana.sysfs.Read.FromFs } {
+            prana.doctor.probe_at_with_home_ro(root_unpaired, Option.None)
+        }
+        let rep_unpaired = from_doctor_report(root_unpaired, doc_unpaired, "6.14.2-arch1-1", Option.None)
+        assert rep_unpaired.battery.present
+        assert rep_unpaired.battery.count == 2u64
+        assert rep_unpaired.battery.energy_full_uwh == Option.Some(70000000u64)
+        assert rep_unpaired.battery.energy_full_design_uwh == Option.Some(50000000u64)
+        assert rep_unpaired.battery.health_pct_x10 == Option.Some(800u64)
+
+        // Case 2: Both batteries report full+design -> paired sum (40M+45M)/(50M+50M) = 85.0%.
+        let doc_paired = doc_unpaired.clone()
+        doc_paired.power.batteries[0u64].energy_full_uwh = Option.Some(40000000u64)
+        doc_paired.power.batteries[0u64].energy_full_design_uwh = Option.Some(50000000u64)
+        doc_paired.power.batteries[1u64].energy_full_uwh = Option.Some(45000000u64)
+        doc_paired.power.batteries[1u64].energy_full_design_uwh = Option.Some(50000000u64)
+        let rep_paired = from_doctor_report(root_unpaired, doc_paired, "6.14.2-arch1-1", Option.None)
+        assert rep_paired.battery.health_pct_x10 == Option.Some(850u64)
+
+        // Case 3: Cross-battery unpaired (BAT0 only design, BAT1 only full) must NOT divide mismatched batteries.
+        let doc_cross = doc_unpaired.clone()
+        doc_cross.power.batteries[0u64].energy_full_uwh = Option.None
+        doc_cross.power.batteries[0u64].energy_full_design_uwh = Option.Some(50000000u64)
+        doc_cross.power.batteries[0u64].health_pct_x10 = Option.None
+        doc_cross.power.batteries[1u64].energy_full_uwh = Option.Some(30000000u64)
+        doc_cross.power.batteries[1u64].energy_full_design_uwh = Option.None
+        doc_cross.power.batteries[1u64].health_pct_x10 = Option.None
+        let rep_cross = from_doctor_report(root_unpaired, doc_cross, "6.14.2-arch1-1", Option.None)
+        assert rep_cross.battery.health_pct_x10.is_none()
+
+        // Case 4: Saturating addition prevents u64 overflow on extreme multi-battery values.
+        let doc_sat = doc_unpaired.clone()
+        doc_sat.power.batteries[0u64].energy_full_uwh = Option.Some(18446744073709551600u64)
+        doc_sat.power.batteries[0u64].energy_full_design_uwh = Option.Some(18446744073709551600u64)
+        doc_sat.power.batteries[1u64].energy_full_uwh = Option.Some(100u64)
+        doc_sat.power.batteries[1u64].energy_full_design_uwh = Option.Some(100u64)
+        let rep_sat = from_doctor_report(root_unpaired, doc_sat, "6.14.2-arch1-1", Option.None)
+        assert rep_sat.battery.energy_full_uwh == Option.Some(18446744073709551615u64)
+        assert rep_sat.battery.energy_full_design_uwh == Option.Some(18446744073709551615u64)
+        assert rep_sat.battery.health_pct_x10 == Option.Some(1000u64)
+    }
+}

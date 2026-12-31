@@ -30,7 +30,16 @@ pub struct KnobDrift {
     recovery_command: Option<str>,
 }
 
-/// Structured diff report comparing two sysroots or snapshots (`prana diff <BASE> <CUR>`).
+/// PCIe device whose runtime PM status regressed from `suspended` to `active` across two states.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PciePmRegression {
+    bdf: str,
+    driver: Option<str>,
+    before_status: str,
+    after_status: str,
+}
+
+/// Structured diff report comparing two sysroots, snapshots, or `.prana-trace` files (`prana diff <BASE> <CUR>`).
 @derive(std.Eq, std.Show, std.Json)
 pub struct DiffReport {
     schema_version: u64,
@@ -55,6 +64,13 @@ pub struct DiffReport {
     capsule_results_added: Vec<prana.hw.efivars.CapsuleResultEntry> = [],
     security_regressions: Vec<str> = [],
     recovery_suggestions: Vec<str> = [],
+    kernel_changed: bool = false,
+    base_kernel: Option<str> = Option.None,
+    cur_kernel: Option<str> = Option.None,
+    battery_health_delta_x10: Option<i64> = Option.None,
+    charge_thresholds_changed: bool = false,
+    ppd_drift_changed: bool = false,
+    pcie_pm_regressions: Vec<PciePmRegression> = [],
 }
 
 priv fn make_change(before: Option<str>, after: Option<str>) -> ValueChange {
@@ -246,24 +262,123 @@ fn push_bool_knob_drift(
     }
 }
 
-fn push_u64_knob_drift(
+priv fn push_u64_knob_drift_opt(
     mut out: Vec<KnobDrift>,
     knob: str,
-    cli_subcmd: str,
+    cli_subcmd: Option<str>,
     before: Option<u64>,
     after: Option<u64>,
 ) {
     match (before, after) {
         (.Some(bv), .Some(cv)) if bv != cv => {
+            let recovery_command: Option<str> = match cli_subcmd {
+                .Some(sub) => Option.Some("prana ctl $sub $bv --dry-run"),
+                .None => Option.None,
+            }
             out.push(KnobDrift {
                 knob: knob.clone(),
                 before: Option.Some("$bv"),
                 after: Option.Some("$cv"),
-                recovery_command: Option.Some("prana ctl $cli_subcmd $bv --dry-run"),
+                recovery_command,
             })
         }
         _ => {}
     }
+}
+
+priv fn diff_u64_to_i64(before: u64, after: u64) -> Option<i64> {
+    let max_pos = std.i64.MAX.to_u64()
+    if after >= before {
+        let d = after - before
+        if d > max_pos {
+            return Option.None
+        }
+        Option.Some(d.to_i64())
+    } else {
+        let d = before - after
+        if d <= max_pos {
+            Option.Some(0i64 - d.to_i64())
+        } else if d == max_pos + 1u64 {
+            Option.Some(std.i64.MIN)
+        } else {
+            Option.None
+        }
+    }
+}
+
+priv fn mul_div_u64_opt(a: u64, b: u64, denom: u64) -> Option<u64> {
+    if denom == 0u64 {
+        return Option.None
+    }
+    try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.mul_wide(a, b), denom)?
+        Option.Some(q)
+    } catch {
+        std.DivByZero {} | std.Overflow {} => Option.None,
+    }
+}
+
+priv fn is_diff_battery_present(b: prana.hw.power.BatteryInfo) -> bool {
+    b.present != Option.Some(false)
+}
+
+priv fn active_diff_batteries(power: prana.hw.power.Report) -> Vec<prana.hw.power.BatteryInfo> {
+    let out: Vec<prana.hw.power.BatteryInfo> = []
+    for b in power.batteries {
+        if is_diff_battery_present(b) {
+            out.push(b.clone())
+        }
+    }
+    if out.is_empty() && power.batteries.is_empty() && is_diff_battery_present(power.bat0) {
+        out.push(power.bat0.clone())
+    }
+    out
+}
+
+priv fn find_diff_battery(
+    bats: Vec<prana.hw.power.BatteryInfo>,
+    name: str,
+) -> Option<prana.hw.power.BatteryInfo> {
+    for b in bats {
+        if b.name == name {
+            return Option.Some(b.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn aggregate_battery_health_x10(power: prana.hw.power.Report) -> Option<u64> {
+    let bats = active_diff_batteries(power)
+    if bats.is_empty() {
+        return Option.None
+    }
+    if bats.len() == 1u64 {
+        let b = bats[0u64]
+        if b.health_pct_x10 is .Some(h) {
+            return Option.Some(h)
+        }
+        return match (b.energy_full_uwh, b.energy_full_design_uwh) {
+            (.Some(ef), .Some(ed)) if ed > 0u64 => mul_div_u64_opt(ef, 1000u64, ed),
+            _ => power.bat0.health_pct_x10,
+        }
+    }
+    let full_sum: u64 = 0u64
+    let design_sum: u64 = 0u64
+    let paired_count: u64 = 0u64
+    for b in bats {
+        match (b.energy_full_uwh, b.energy_full_design_uwh) {
+            (.Some(ef), .Some(ed)) if ed > 0u64 => {
+                full_sum = std.u64.saturating_add(full_sum, ef)
+                design_sum = std.u64.saturating_add(design_sum, ed)
+                paired_count = paired_count + 1u64
+            }
+            _ => {}
+        }
+    }
+    if paired_count > 0u64 && design_sum > 0u64 {
+        return mul_div_u64_opt(full_sum, 1000u64, design_sum)
+    }
+    power.bat0.health_pct_x10
 }
 
 fn is_safe_charge_type_token(s: str) -> bool {
@@ -342,20 +457,58 @@ fn compute_ctl_drift(
         }
         _ => {}
     }
-    push_u64_knob_drift(
-        mut out,
-        "charge_control_start_threshold",
-        "charge-start-threshold",
-        b_doc.power.bat0.charge_start_threshold,
-        c_doc.power.bat0.charge_start_threshold,
-    )
-    push_u64_knob_drift(
-        mut out,
-        "charge_control_end_threshold",
-        "charge-end-threshold",
-        b_doc.power.bat0.charge_end_threshold,
-        c_doc.power.bat0.charge_end_threshold,
-    )
+    let b_bats = active_diff_batteries(b_doc.power)
+    let c_bats = active_diff_batteries(c_doc.power)
+    let primary_bat_name = if find_diff_battery(b_bats, "BAT0").is_some()
+        && find_diff_battery(c_bats, "BAT0").is_some()
+    {
+        "BAT0"
+    } else if !b_doc.power.bat0.name.is_empty() {
+        b_doc.power.bat0.name.clone()
+    } else if !b_bats.is_empty() {
+        b_bats[0u64].name.clone()
+    } else {
+        "BAT0"
+    }
+    for b in b_bats {
+        if find_diff_battery(c_bats, b.name) is .Some(c) {
+            let is_primary = b.name == primary_bat_name
+            let start_knob = if is_primary {
+                "charge_control_start_threshold"
+            } else {
+                "${b.name}:charge_control_start_threshold"
+            }
+            let end_knob = if is_primary {
+                "charge_control_end_threshold"
+            } else {
+                "${b.name}:charge_control_end_threshold"
+            }
+            let start_cmd: Option<str> = if is_primary {
+                Option.Some("charge-start-threshold")
+            } else {
+                Option.None
+            }
+            let end_cmd: Option<str> = if is_primary {
+                Option.Some("charge-end-threshold")
+            } else {
+                Option.None
+            }
+            push_u64_knob_drift_opt(
+                mut out,
+                start_knob,
+                start_cmd,
+                b.charge_start_threshold,
+                c.charge_start_threshold,
+            )
+            push_u64_knob_drift_opt(
+                mut out,
+                end_knob,
+                end_cmd,
+                b.charge_end_threshold,
+                c.charge_end_threshold,
+            )
+        }
+    }
     out
 }
 
@@ -576,12 +729,75 @@ fn is_priv_observability_diff(f: prana.doctor.Finding, other_issues: Vec<prana.d
     false
 }
 
-fn diff_doctor_reports(
+priv struct PcieRuntimeEntry {
+    bdf: str,
+    driver: Option<str>,
+    runtime_status: str,
+}
+
+priv struct ProbedDiffSide {
+    doc: prana.doctor.Report,
+    kernel: Option<str>,
+    pcie: Vec<PcieRuntimeEntry>,
+}
+
+priv fn probe_pcie_runtime_from_inv_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Vec<PcieRuntimeEntry> needs { prana.sysfs.Read } {
+    let pci_dir = prana.util.join_root(root, "sys/bus/pci/devices")
+    let out: Vec<PcieRuntimeEntry> = []
+    for p in inv.pci_devices {
+        let st_path = join_p(join_p(pci_dir, p.bdf), "power/runtime_status")
+        if prana.sysfs.opt_nonempty_ro(st_path) is .Some(st) {
+            out.push(PcieRuntimeEntry {
+                bdf: p.bdf.clone(),
+                driver: p.driver.clone(),
+                runtime_status: st,
+            })
+        }
+    }
+    out
+}
+
+priv fn compute_pcie_pm_regressions(
+    base_pcie: Vec<PcieRuntimeEntry>,
+    cur_pcie: Vec<PcieRuntimeEntry>,
+) -> Vec<PciePmRegression> {
+    let cur_map: std.Map<str, PcieRuntimeEntry> = std.Map.new()
+    for c in cur_pcie {
+        cur_map.insert(c.bdf.clone(), c.clone())
+    }
+    let out: Vec<PciePmRegression> = []
+    for b in base_pcie {
+        if b.runtime_status != "suspended" {
+            continue
+        }
+        if cur_map.lookup(b.bdf) is .Some(c) && c.runtime_status == "active" {
+            let drv = match c.driver {
+                .Some(d) => Option.Some(d.clone()),
+                .None => b.driver.clone(),
+            }
+            out.push(PciePmRegression {
+                bdf: b.bdf.clone(),
+                driver: drv,
+                before_status: b.runtime_status.clone(),
+                after_status: c.runtime_status.clone(),
+            })
+        }
+    }
+    out.sort_by(|a: PciePmRegression, b: PciePmRegression| std.text.cmp(a.bdf, b.bdf))
+    out
+}
+
+priv fn diff_probed_sides(
     base_clean: str,
     cur_clean: str,
-    b_doc: prana.doctor.Report,
-    c_doc: prana.doctor.Report,
+    b_side: ProbedDiffSide,
+    c_side: ProbedDiffSide,
 ) -> DiffReport {
+    let b_doc = b_side.doc
+    let c_doc = c_side.doc
     let b_issues = prana.doctor.extract_issues(b_doc)
     let c_issues = prana.doctor.extract_issues(c_doc)
 
@@ -612,15 +828,17 @@ fn diff_doctor_reports(
     }
 
     let sleep_s0ix_pct_delta: Option<i64> = match (b_doc.sleep.sleep_history, c_doc.sleep.sleep_history) {
-        (.Some(bh), .Some(ch)) if bh.latest_s0ix_pct.is_some() && ch.latest_s0ix_pct.is_some() => {
-            let bp = bh.latest_s0ix_pct ?? 0u64
-            let cp = ch.latest_s0ix_pct ?? 0u64
-            Option.Some(cp.to_i64() - bp.to_i64())
-        }
+        (.Some(bh), .Some(ch)) => match (bh.latest_s0ix_pct, ch.latest_s0ix_pct) {
+            (.Some(bp), .Some(cp)) => diff_u64_to_i64(bp, cp),
+            _ => Option.None,
+        },
         _ => Option.None,
     }
-    let sleep_residency_us_delta: Option<i64> = match (b_doc.sleep.low_power_idle_system_residency_us, c_doc.sleep.low_power_idle_system_residency_us) {
-        (.Some(bu), .Some(cu)) => Option.Some(cu.to_i64() - bu.to_i64()),
+    let sleep_residency_us_delta: Option<i64> = match (
+        b_doc.sleep.low_power_idle_system_residency_us,
+        c_doc.sleep.low_power_idle_system_residency_us,
+    ) {
+        (.Some(bu), .Some(cu)) => diff_u64_to_i64(bu, cu),
         _ => Option.None,
     }
 
@@ -633,6 +851,31 @@ fn diff_doctor_reports(
         capsule_results_added,
         security_regressions,
     )
+
+    let kernel_changed = match (b_side.kernel, c_side.kernel) {
+        (.Some(b), .Some(c)) => b != c,
+        _ => false,
+    }
+    let battery_health_delta_x10: Option<i64> = match (
+        aggregate_battery_health_x10(b_doc.power),
+        aggregate_battery_health_x10(c_doc.power),
+    ) {
+        (.Some(bh), .Some(ch)) => diff_u64_to_i64(bh, ch),
+        _ => Option.None,
+    }
+    let charge_thresholds_changed = for kd in ctl_drift {
+        if kd.knob == "charge_control_start_threshold"
+            || kd.knob == "charge_control_end_threshold"
+            || std.text.ends_with(kd.knob, ":charge_control_start_threshold")
+            || std.text.ends_with(kd.knob, ":charge_control_end_threshold")
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    let ppd_drift_changed = b_doc.omarchy.power_profiles.drift_detected != c_doc.omarchy.power_profiles.drift_detected
+    let pcie_pm_regressions = compute_pcie_pm_regressions(b_side.pcie, c_side.pcie)
 
     DiffReport {
         schema_version: prana.envelope.SCHEMA_VERSION,
@@ -657,10 +900,225 @@ fn diff_doctor_reports(
         capsule_results_added,
         security_regressions,
         recovery_suggestions,
+        kernel_changed,
+        base_kernel: b_side.kernel.clone(),
+        cur_kernel: c_side.kernel.clone(),
+        battery_health_delta_x10,
+        charge_thresholds_changed,
+        ppd_drift_changed,
+        pcie_pm_regressions,
     }
 }
 
-/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`) via strictly read-only `SysfsRead`.
+priv fn diff_doctor_reports(
+    base_clean: str,
+    cur_clean: str,
+    b_doc: prana.doctor.Report,
+    c_doc: prana.doctor.Report,
+) -> DiffReport {
+    diff_probed_sides(
+        base_clean,
+        cur_clean,
+        ProbedDiffSide { doc: b_doc.clone(), kernel: Option.None, pcie: [] },
+        ProbedDiffSide { doc: c_doc.clone(), kernel: Option.None, pcie: [] },
+    )
+}
+
+priv fn probe_trace_bundle_replay(bundle: prana.flight.TraceBundle) -> ProbedDiffSide {
+    let replay_root = if bundle.sysroot.trim().is_empty() { "/" } else { bundle.sysroot.trim() }
+    let has_home_events = for ev in bundle.events {
+        if ev.path.starts_with(prana.flight.TRACE_HOME_PLACEHOLDER) {
+            break true
+        }
+    } else {
+        false
+    }
+    let replay_home: Option<str> = if replay_root == "/" || has_home_events {
+        Option.Some(prana.flight.TRACE_HOME_PLACEHOLDER)
+    } else {
+        Option.None
+    }
+    let bundle_kernel = bundle.kernel_release.trim()
+    provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+        prana.sysfs.Read.Replay.set_home(replay_home)
+        prana.sysfs.Read.Replay.load(bundle)
+        let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(replay_root, replay_home)
+        let kernel: Option<str> = if !bundle_kernel.is_empty() {
+            Option.Some(bundle_kernel)
+        } else {
+            prana.sysfs.opt_nonempty_ro(prana.util.join_root(replay_root, "proc/sys/kernel/osrelease"))
+        }
+        let pcie = probe_pcie_runtime_from_inv_ro(replay_root, inv)
+        ProbedDiffSide { doc, kernel, pcie }
+    }
+}
+
+priv fn decode_and_probe_trace_bytes(
+    path: str,
+    raw: [u8],
+) -> ProbedDiffSide fails { Error } {
+    if raw.len() > prana.flight.MAX_COMPRESSED_TRACE_BYTES {
+        fail Error.Parse {
+            path: path.clone(),
+            detail: "trace file exceeds max size (${raw.len()} > ${prana.flight.MAX_COMPRESSED_TRACE_BYTES} bytes)",
+        }
+    }
+    if !prana.flight.is_prnt_magic(raw) {
+        fail Error.Parse {
+            path: path.clone(),
+            detail: "file is not a valid PRNT trace archive",
+        }
+    }
+    let bundle = try {
+        prana.flight.decode_trace_zstd(raw)?
+    } catch {
+        e => fail Error.Parse { path: path.clone(), detail: e.describe() },
+    }
+    probe_trace_bundle_replay(bundle)
+}
+
+priv fn probe_diff_dir_ro(
+    path: str,
+    home: Option<str>,
+) -> ProbedDiffSide needs { prana.sysfs.Read } {
+    let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(path, home)
+    let kernel = prana.sysfs.opt_nonempty_ro(prana.util.join_root(path, "proc/sys/kernel/osrelease"))
+    let pcie = probe_pcie_runtime_from_inv_ro(path, inv)
+    ProbedDiffSide { doc, kernel, pcie }
+}
+
+priv fn probe_diff_operand_ro(
+    path: str,
+    home: Option<str>,
+) -> ProbedDiffSide needs { prana.sysfs.Read } fails { Error } {
+    if !is_root_equivalent(path) {
+        let read_res: Result<Vec<u8>, prana.sysfs.Error> = try {
+            prana.sysfs.Read.read_bytes(path)?
+        }
+        match read_res {
+            .Ok(raw) => return decode_and_probe_trace_bytes(path, raw.view_of())?,
+            .Err(prana.sysfs.Error.NeedsRoot { path: ep }) => {
+                fail Error.Io {
+                    path: ep,
+                    detail: "permission denied reading diff operand",
+                }
+            }
+            .Err(prana.sysfs.Error.Malformed { path: ep, detail }) => {
+                fail Error.Parse {
+                    path: ep,
+                    detail,
+                }
+            }
+            .Err(_) => {
+                if !prana.sysfs.exists_quiet_ro(path) {
+                    fail Error.Missing { path: path.clone() }
+                }
+            }
+        }
+    }
+    probe_diff_dir_ro(path, home)
+}
+
+priv fn stat_diff_operand_fs(
+    field: str,
+    clean: str,
+) -> std.sys.FileKind needs { std.sys.Fs } fails { Error } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(clean))?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail Error.Missing { path: clean.clone() },
+            other => fail Error.Io {
+                path: if path.is_empty() { clean.clone() } else { path },
+                detail: std.sys.IoKind.message(other),
+            },
+        },
+    }
+    match st.kind {
+        .Dir => std.sys.FileKind.Dir,
+        .File => {
+            if st.len > prana.flight.MAX_COMPRESSED_TRACE_BYTES {
+                fail Error.Parse {
+                    path: clean.clone(),
+                    detail: "trace file exceeds max size (${st.len} > ${prana.flight.MAX_COMPRESSED_TRACE_BYTES} bytes)",
+                }
+            }
+            std.sys.FileKind.File
+        }
+        .Symlink | .Other => fail Error.InvalidArg {
+            field: field.clone(),
+            detail: "diff operand must be a directory or regular .prana-trace file",
+        },
+    }
+}
+
+priv fn probe_diff_operand_fs(
+    field: str,
+    clean: str,
+    kind: std.sys.FileKind,
+    home: Option<str>,
+) -> ProbedDiffSide needs { std.sys.Fs } fails { Error } {
+    match kind {
+        .Dir => provide { prana.sysfs.Read.FromFs } {
+            probe_diff_dir_ro(clean, home)
+        },
+        .File => {
+            let raw = try {
+                std.sys.Fs.read_regular_bounded(clean, prana.flight.MAX_COMPRESSED_TRACE_BYTES)?
+            } catch {
+                std.sys.IoError { kind: io_kind, path } => match io_kind {
+                    .NotFound => fail Error.Missing { path: clean.clone() },
+                    .Invalid => {
+                        let st_opt: Option<std.sys.Stat> = (try {
+                            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(clean))?
+                        }).ok()
+                        match st_opt {
+                            .Some(st) if st.kind == std.sys.FileKind.File => {
+                                fail Error.Parse {
+                                    path: clean.clone(),
+                                    detail: "trace file exceeds max size (max ${prana.flight.MAX_COMPRESSED_TRACE_BYTES} bytes)",
+                                }
+                            }
+                            .Some(_) => fail Error.InvalidArg {
+                                field: field.clone(),
+                                detail: "diff operand must be a directory or regular .prana-trace file",
+                            },
+                            .None => fail Error.Io {
+                                path: if path.is_empty() { clean.clone() } else { path },
+                                detail: "failed to read trace file",
+                            },
+                        }
+                    }
+                    other => fail Error.Io {
+                        path: if path.is_empty() { clean.clone() } else { path },
+                        detail: std.sys.IoKind.message(other),
+                    },
+                },
+            }
+            decode_and_probe_trace_bytes(clean, raw.view_of())?
+        }
+        .Symlink | .Other => fail Error.InvalidArg {
+            field: field.clone(),
+            detail: "diff operand must be a directory or regular .prana-trace file",
+        },
+    }
+}
+
+/// Compares two in-memory `TraceBundle` flight recordings directly via deterministic offline replay
+/// on `std.sys.Fs.Empty` + `prana.sysfs.Read.Replay` with zero filesystem access or temp extraction.
+pub fn diff_trace_bundles(
+    base_label: str,
+    cur_label: str,
+    base_bundle: prana.flight.TraceBundle,
+    cur_bundle: prana.flight.TraceBundle,
+) -> DiffReport {
+    let b_side = probe_trace_bundle_replay(base_bundle)
+    let c_side = probe_trace_bundle_replay(cur_bundle)
+    diff_probed_sides(base_label, cur_label, b_side, c_side)
+}
+
+/// Compares two sysroots, captured snapshots, or `.prana-trace` files (`base_dir` vs `cur_dir`)
+/// via strictly read-only `SysfsRead` (auto-detecting `PRNT` magic for zero-temp replay).
 pub fn diff_sysroots_ro(
     base_dir: str,
     cur_dir: str,
@@ -677,21 +1135,27 @@ pub fn diff_sysroots_ro(
         fail Error.Missing { path: cur_clean }
     }
 
-    let b_doc = prana.doctor.probe_at_with_home_ro(base_clean, base_home)
-    let c_doc = prana.doctor.probe_at_with_home_ro(cur_clean, cur_home)
-    diff_doctor_reports(base_clean, cur_clean, b_doc, c_doc)
+    let b_side = probe_diff_operand_ro(base_clean, base_home)?
+    let c_side = probe_diff_operand_ro(cur_clean, cur_home)?
+    diff_probed_sides(base_clean, cur_clean, b_side, c_side)
 }
 
-/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`).
+/// Compares two sysroots, captured snapshots, or `.prana-trace` files (`base_dir` vs `cur_dir`).
 pub fn diff_sysroots(
     base_dir: str,
     cur_dir: str,
     base_home: Option<str>,
     cur_home: Option<str>,
 ) -> DiffReport needs { std.sys.Fs } fails { Error } {
-    provide { prana.sysfs.Read.FromFs } {
-        diff_sysroots_ro(base_dir, cur_dir, base_home, cur_home)?
-    }
+    let base_clean = validate_dir_arg("BASE_DIR", base_dir, false)?
+    let cur_clean = validate_dir_arg("CUR_DIR", cur_dir, false)?
+
+    let base_kind = stat_diff_operand_fs("BASE_DIR", base_clean)?
+    let cur_kind = stat_diff_operand_fs("CUR_DIR", cur_clean)?
+
+    let b_side = probe_diff_operand_fs("BASE_DIR", base_clean, base_kind, base_home)?
+    let c_side = probe_diff_operand_fs("CUR_DIR", cur_clean, cur_kind, cur_home)?
+    diff_probed_sides(base_clean, cur_clean, b_side, c_side)
 }
 
 fn format_change_line(label: str, vc: ValueChange) -> str {
@@ -699,6 +1163,18 @@ fn format_change_line(label: str, vc: ValueChange) -> str {
     let b = prana.util.opt_str_or(vc.before, "none")
     let a = prana.util.opt_str_or(vc.after, "none")
     "  $label : [$tag] $b -> $a\n"
+}
+
+priv fn format_signed_tenths_pct(d: i64) -> str {
+    if d < 0i64 {
+        let mag = prana.sysfs.abs_i64_to_u64(d)
+        "-${mag / 10u64}.${mag % 10u64}%"
+    } else if d > 0i64 {
+        let mag = d.to_u64()
+        "+${mag / 10u64}.${mag % 10u64}%"
+    } else {
+        "0.0%"
+    }
 }
 
 /// Formats `DiffReport` as human-readable terminal text.
@@ -709,6 +1185,14 @@ pub fn format_diff_text(r: DiffReport) -> str {
     out.push_str("Cur  : ${r.cur_root}\n\n")
     out.push_str(format_change_line("BIOS  ", r.bios_changed))
     out.push_str(format_change_line("EC FW ", r.ec_firmware_changed))
+    out.push_str(format_change_line(
+        "Kernel",
+        ValueChange {
+            changed: r.kernel_changed,
+            before: r.base_kernel.clone(),
+            after: r.cur_kernel.clone(),
+        },
+    ))
     out.push_str(format_change_line("ESRT  ", r.esrt_changed))
     out.push_str(format_change_line("Charge", r.charge_type_changed))
     out.push_str(format_change_line("Prof  ", r.profile_changed))
@@ -718,6 +1202,14 @@ pub fn format_diff_text(r: DiffReport) -> str {
     let pct_txt = match r.sleep_s0ix_pct_delta { .Some(d) => "${d}%", .None => "n/a" }
     let res_txt = match r.sleep_residency_us_delta { .Some(d) => "${d}us", .None => "n/a" }
     out.push_str("  S0ix  : pct_delta=$pct_txt, residency_us_delta=$res_txt\n")
+    let bat_h_txt = match r.battery_health_delta_x10 {
+        .Some(d) => format_signed_tenths_pct(d),
+        .None => "n/a",
+    }
+    let thresh_txt = if r.charge_thresholds_changed { "CHANGED" } else { "same" }
+    let ppd_txt = if r.ppd_drift_changed { "CHANGED" } else { "same" }
+    out.push_str("  Bat   : health_delta=$bat_h_txt, charge_thresholds=$thresh_txt\n")
+    out.push_str("  PPD   : drift=$ppd_txt\n")
     out.push_str("\nIssues: +${r.added_issues.len()} added, -${r.resolved_issues.len()} resolved\n")
     for f in r.added_issues {
         out.push_str("  [+] [${f.id}] ${f.title}\n")
@@ -766,6 +1258,13 @@ pub fn format_diff_text(r: DiffReport) -> str {
         out.push_str("\nSecurity Regressions (${r.security_regressions.len()}):\n")
         for reg in r.security_regressions {
             out.push_str("  [!] $reg\n")
+        }
+    }
+    if !r.pcie_pm_regressions.is_empty() {
+        out.push_str("\nPCIe PM Regressions (${r.pcie_pm_regressions.len()}):\n")
+        for reg in r.pcie_pm_regressions {
+            let drv = prana.util.opt_str_or(reg.driver, "unknown")
+            out.push_str("  [!] ${reg.bdf} ($drv): ${reg.before_status} -> ${reg.after_status}\n")
         }
     }
     if !r.recovery_suggestions.is_empty() {

@@ -1,0 +1,1685 @@
+namespace prana.hw.corpus
+
+// -----------------------------------------------------------------------------
+// Multi-Vendor Hardware Twin Corpus & Privacy/Replay/Diff/Passport Verification
+// -----------------------------------------------------------------------------
+
+const EFI_GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+const EFI_IMAGE_SECURITY_DB_GUID: str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+const EFI_MOR_CONTROL_GUID: str = "e20939be-32d4-41be-a150-897f85d49829"
+const EFI_MOR_LOCK_GUID: str = "bb983ccf-151d-40e1-a07b-4a17be168292"
+
+struct DecoySecrets {
+    tag: str,
+    dmi_product_serial: str,
+    dmi_product_uuid: str,
+    dmi_board_serial: str,
+    dmi_chassis_serial: str,
+    dmi_product_sku: str,
+    bat_serial: str,
+    luks_crypt_uuid: str,
+    luks_rd_uuid: str,
+    cpu_serial: str,
+    edid_serial: str,
+    wlan_mac: str,
+    tb_unique_id: str,
+    pk_cert_marker: str,
+    kek_cert_marker: str,
+    db_cert_marker: str,
+    dbx_hash_marker: str,
+    tpm_pcr0_digest: str,
+    tpm_pcr7_digest: str,
+    tpm_evlog_marker: str,
+    nvidia_gpu_uuid: str,
+    home_user: str,
+}
+
+struct ProfileExpect {
+    trace_file: str,
+    sys_vendor: str,
+    product_name: str,
+    model_token: str,
+    kernel_release: str,
+    existing_profile_id: str,
+    cpu_vendor: str,
+    platform_backend: str,
+    fan_hwmon: str,
+    gpu_count: u64,
+    batteries: Vec<str>,
+    charge_control: str,
+    expect_broken_thermal: bool,
+    expect_has_dgpu: bool,
+}
+
+fn make_decoys(tag: str, idx: u8) -> DecoySecrets {
+    DecoySecrets {
+        tag: tag.clone(),
+        dmi_product_serial: "PF4DECOY${tag}99",
+        dmi_product_uuid: "1000000${idx}-2222-4333-8444-55556666777${idx}",
+        dmi_board_serial: "BRDSER-${tag}-7788",
+        dmi_chassis_serial: "CHSSER-${tag}-5566",
+        dmi_product_sku: "SKU-${tag}-SECRET-01",
+        bat_serial: "BATSER-${tag}-4433",
+        luks_crypt_uuid: "a000000${idx}-bbbb-4ccc-8ddd-eeeeeeeeeee${idx}",
+        luks_rd_uuid: "b000000${idx}-cccc-4ddd-8eee-fffffffffff${idx}",
+        cpu_serial: "CPUSER-${tag}-9012",
+        edid_serial: "EDSER-${tag}",
+        wlan_mac: "de:ad:be:ef:1${idx}:2${idx}",
+        tb_unique_id: "c000000${idx}-dddd-4eee-8fff-11112222333${idx}",
+        pk_cert_marker: "DECOY-PK-X509-${tag}",
+        kek_cert_marker: "DECOY-KEK-X509-${tag}",
+        db_cert_marker: "DECOY-DB-X509-${tag}",
+        dbx_hash_marker: "DECOY-DBX-HASH-${tag}",
+        tpm_pcr0_digest: "DEAD00BEEFCAFEBABE0123456789ABCDEF0123456789ABCDEF0123456789AB0${idx}",
+        tpm_pcr7_digest: "FACE00CAFEBABEDEAD9876543210FEDCBA9876543210FEDCBA9876543210FE0${idx}",
+        tpm_evlog_marker: "DECOY-TCG-BIOS-MEASUREMENT-${tag}",
+        nvidia_gpu_uuid: "GPU-d000000${idx}-1111-4222-8333-44445555666${idx}",
+        home_user: "corpustester${idx}",
+    }
+}
+
+fn decoy_needles(d: DecoySecrets) -> Vec<str> {
+    [
+        d.dmi_product_serial.clone(),
+        d.dmi_product_uuid.clone(),
+        d.dmi_board_serial.clone(),
+        d.dmi_chassis_serial.clone(),
+        d.dmi_product_sku.clone(),
+        d.bat_serial.clone(),
+        d.luks_crypt_uuid.clone(),
+        d.luks_rd_uuid.clone(),
+        d.cpu_serial.clone(),
+        d.edid_serial.clone(),
+        d.wlan_mac.clone(),
+        d.tb_unique_id.clone(),
+        d.pk_cert_marker.clone(),
+        d.kek_cert_marker.clone(),
+        d.db_cert_marker.clone(),
+        d.dbx_hash_marker.clone(),
+        d.tpm_pcr0_digest.clone(),
+        d.tpm_pcr7_digest.clone(),
+        "DEAD00BEEFCAFE",
+        "FACE00CAFEBABE",
+        d.tpm_evlog_marker.clone(),
+        d.nvidia_gpu_uuid.clone(),
+        d.home_user.clone(),
+    ]
+}
+
+fn assert_no_decoy_leaks(haystack: str, decoys: DecoySecrets) {
+    let lower = std.text.ascii_lower_str(haystack)
+    for needle in decoy_needles(decoys) {
+        assert !haystack.contains(needle)
+        assert !lower.contains(std.text.ascii_lower_str(needle))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// MemFs & Binary Fixture Builders
+// -----------------------------------------------------------------------------
+
+fn write_bytes(root: str, rel: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = prana.util.join_root(root, rel)
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/"
+    }
+    if !parent.is_empty() && parent != "/" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+fn write_text(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_bytes(root, rel, std.bytes.of_str(text))?
+}
+
+fn write_abs_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/"
+    }
+    if !parent.is_empty() && parent != "/" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn make_dir(root: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(prana.util.join_root(root, rel))?
+}
+
+fn make_symlink(root: str, target: str, rel_link: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let link_path = prana.util.join_root(root, rel_link)
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, link_path)?
+    } catch {
+        std.NotFound {} => "/"
+    }
+    if !parent.is_empty() && parent != "/" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.symlink(target, link_path)?
+}
+
+fn make_u8_efivar(val: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(5u64)
+    out.push_u32_le(0x06u32)
+    out.push(val)
+    out
+}
+
+fn make_efi_sig_list(hdr_marker: str, sig_size: u32, count: u32, cert_marker: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x27u32)
+    let hdr_size = hdr_marker.len().to_u32()
+    let list_size = 28u32 + hdr_size + sig_size * count
+    let g: u64 = 0u64
+    while g < 16u64 {
+        out.push((0xa0u64 + g).to_u8())
+        g = g + 1u64
+    }
+    out.push_u32_le(list_size)
+    out.push_u32_le(hdr_size)
+    out.push_u32_le(sig_size)
+    let h: u64 = 0u64
+    while h < hdr_marker.len() {
+        out.push(hdr_marker.byte(h))
+        h = h + 1u64
+    }
+    let e: u32 = 0u32
+    while e < count {
+        let j: u32 = 0u32
+        while j < sig_size {
+            let b = if j.to_u64() < cert_marker.len() {
+                cert_marker.byte(j.to_u64())
+            } else {
+                0x42u8
+            }
+            out.push(b)
+            j = j + 1u32
+        }
+        e = e + 1u32
+    }
+    out
+}
+
+fn put_edid_text_descriptor(mut buf: Vec<u8>, off: u64, tag: u8, text: str) {
+    buf[off] = 0u8
+    buf[off + 1u64] = 0u8
+    buf[off + 2u64] = 0u8
+    buf[off + 3u64] = tag
+    buf[off + 4u64] = 0u8
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let b = if i < text.len() {
+            text.byte(i)
+        } else if i == text.len() {
+            0x0au8
+        } else {
+            0x20u8
+        }
+        buf[off + 5u64 + i] = b
+        i = i + 1u64
+    }
+}
+
+fn build_edid_with_decoy_serial(
+    mfg_b0: u8,
+    mfg_b1: u8,
+    prod_lo: u8,
+    prod_hi: u8,
+    serial_ascii: str,
+    model_ascii: str,
+) -> Vec<u8> {
+    let buf = std.Vec.zeroed_u8(128u64)
+    buf[0] = 0x00u8
+    buf[1] = 0xffu8
+    buf[2] = 0xffu8
+    buf[3] = 0xffu8
+    buf[4] = 0xffu8
+    buf[5] = 0xffu8
+    buf[6] = 0xffu8
+    buf[7] = 0x00u8
+    buf[8] = mfg_b0
+    buf[9] = mfg_b1
+    buf[10] = prod_lo
+    buf[11] = prod_hi
+    // Non-zero 32-bit EDID serial number (bytes 12..16).
+    buf[12] = 0xdeu8
+    buf[13] = 0xadu8
+    buf[14] = 0xbeu8
+    buf[15] = 0xefu8
+    buf[18] = 1u8
+    buf[19] = 4u8
+
+    // DTD 0 at 54: 2560x1600 @ 60.00 Hz (268.5 MHz = 26850 * 10kHz = 0x68e2; 2720x1646 total)
+    buf[54] = 0xe2u8
+    buf[55] = 0x68u8
+    buf[56] = 0x00u8
+    buf[57] = 0xa0u8
+    buf[58] = 0xa0u8
+    buf[59] = 0x40u8
+    buf[60] = 0x2eu8
+    buf[61] = 0x60u8
+
+    // Descriptor 1 at 72: Monitor Serial Number (0xff) with decoy serial.
+    put_edid_text_descriptor(mut buf, 72u64, 0xffu8, serial_ascii)
+    // Descriptor 2 at 90: Monitor Name (0xfc) with clean display name.
+    put_edid_text_descriptor(mut buf, 90u64, 0xfcu8, model_ascii)
+    // Descriptor 3 at 108: Display Range Limits (0xfd) 48-165 Hz.
+    buf[111] = 0xfdu8
+    buf[113] = 48u8
+    buf[114] = 165u8
+    buf[115] = 100u8
+    buf[116] = 200u8
+    buf[117] = 120u8
+
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 127u64 {
+        sum = (sum + buf[i].to_u32()) & 0xffu32
+        i = i + 1u64
+    }
+    buf[127] = ((256u32 - sum) & 0xffu32).to_u8()
+    buf
+}
+
+// -----------------------------------------------------------------------------
+// Shared Subsystem Seeders
+// -----------------------------------------------------------------------------
+
+fn seed_dmi(
+    root: str,
+    vendor: str,
+    product: str,
+    family: str,
+    board: str,
+    bios_ver: str,
+    bios_date: str,
+    ec_ver: str,
+    chassis: str,
+    d: DecoySecrets,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(root, "sys/class/dmi/id/sys_vendor", "$vendor\n")?
+    write_text(root, "sys/class/dmi/id/product_name", "$product\n")?
+    write_text(root, "sys/class/dmi/id/product_family", "$family\n")?
+    write_text(root, "sys/class/dmi/id/board_name", "$board\n")?
+    write_text(root, "sys/class/dmi/id/bios_version", "$bios_ver\n")?
+    write_text(root, "sys/class/dmi/id/bios_date", "$bios_date\n")?
+    write_text(root, "sys/class/dmi/id/ec_firmware_release", "$ec_ver\n")?
+    write_text(root, "sys/class/dmi/id/chassis_type", "$chassis\n")?
+    // Sensitive DMI decoy secrets (must never leak into trace or passport).
+    write_text(root, "sys/class/dmi/id/product_serial", "${d.dmi_product_serial}\n")?
+    write_text(root, "sys/class/dmi/id/product_uuid", "${d.dmi_product_uuid}\n")?
+    write_text(root, "sys/class/dmi/id/board_serial", "${d.dmi_board_serial}\n")?
+    write_text(root, "sys/class/dmi/id/chassis_serial", "${d.dmi_chassis_serial}\n")?
+    write_text(root, "sys/class/dmi/id/product_sku", "${d.dmi_product_sku}\n")?
+}
+
+fn seed_kernel_and_network_decoys(
+    root: str,
+    kernel_rel: str,
+    d: DecoySecrets,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(root, "proc/sys/kernel/osrelease", "$kernel_rel\n")?
+    write_text(
+        root,
+        "proc/version",
+        "Linux version $kernel_rel (linux@archlinux) #1 SMP PREEMPT_DYNAMIC\n",
+    )?
+    write_text(
+        root,
+        "proc/cmdline",
+        "BOOT_IMAGE=/vmlinuz-linux cryptdevice=UUID=${d.luks_crypt_uuid}:cryptroot rd.luks.uuid=${d.luks_rd_uuid} root=/dev/mapper/cryptroot rw quiet\n",
+    )?
+    write_text(root, "sys/class/net/wlan0/address", "${d.wlan_mac}\n")?
+    write_text(root, "sys/bus/thunderbolt/devices/domain0/security", "user\n")?
+    write_text(root, "sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+    write_text(root, "sys/bus/thunderbolt/devices/domain0/unique_id", "${d.tb_unique_id}\n")?
+    write_abs_text("/home/${d.home_user}/.local/state/omarchy/powerprofiles/ac", "balanced\n")?
+    write_abs_text("/home/${d.home_user}/.local/state/omarchy/powerprofiles/battery", "balanced\n")?
+    write_text(root, "var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\n")?
+}
+
+fn seed_security_hardened(root: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_bytes(root, "sys/firmware/efi/efivars/SecureBoot-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+    write_bytes(root, "sys/firmware/efi/efivars/SetupMode-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+    write_bytes(root, "sys/firmware/efi/efivars/DeployedMode-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+    write_bytes(root, "sys/firmware/efi/efivars/AuditMode-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+    write_bytes(root, "sys/firmware/efi/efivars/VendorKeys-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+    write_bytes(root, "sys/firmware/efi/efivars/MemoryOverwriteRequestControl-$EFI_MOR_CONTROL_GUID", make_u8_efivar(1u8))?
+    write_bytes(root, "sys/firmware/efi/efivars/MemoryOverwriteRequestControlLock-$EFI_MOR_LOCK_GUID", make_u8_efivar(1u8))?
+    write_bytes(
+        root,
+        "sys/firmware/efi/efivars/PK-$EFI_GLOBAL_GUID",
+        make_efi_sig_list("HDR-${d.tag}", 128u32, 1u32, d.pk_cert_marker),
+    )?
+    write_bytes(
+        root,
+        "sys/firmware/efi/efivars/KEK-$EFI_GLOBAL_GUID",
+        make_efi_sig_list("", 128u32, 2u32, d.kek_cert_marker),
+    )?
+    write_bytes(
+        root,
+        "sys/firmware/efi/efivars/db-$EFI_IMAGE_SECURITY_DB_GUID",
+        make_efi_sig_list("", 128u32, 3u32, d.db_cert_marker),
+    )?
+    write_bytes(
+        root,
+        "sys/firmware/efi/efivars/dbx-$EFI_IMAGE_SECURITY_DB_GUID",
+        make_efi_sig_list("", 48u32, 6u32, d.dbx_hash_marker),
+    )?
+    let os_ind_sup: Vec<u8> = [
+        0x06u8, 0x00u8, 0x00u8, 0x00u8,
+        0x1fu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    write_bytes(root, "sys/firmware/efi/efivars/OsIndicationsSupported-$EFI_GLOBAL_GUID", os_ind_sup)?
+
+    write_text(root, "sys/class/tpm/tpm0/tpm_version_major", "2\n")?
+    write_text(root, "sys/class/tpm/tpm0/pcr-sha256/0", "${d.tpm_pcr0_digest}\n")?
+    write_text(root, "sys/class/tpm/tpm0/pcr-sha256/7", "${d.tpm_pcr7_digest}\n")?
+    write_bytes(
+        root,
+        "sys/kernel/security/tpm0/binary_bios_measurements",
+        std.bytes.of_str(d.tpm_evlog_marker),
+    )?
+
+    make_dir(root, "sys/kernel/iommu_groups/0")?
+    make_dir(root, "sys/kernel/iommu_groups/1")?
+    make_dir(root, "sys/kernel/iommu_groups/2")?
+
+    write_text(root, "sys/kernel/security/lockdown", "none [integrity] confidentiality\n")?
+    write_text(root, "sys/kernel/security/lsm", "landlock,lockdown,yama,integrity,apparmor,bpf\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/microcode/version", "0x24000024\n")?
+    write_text(root, "sys/devices/system/cpu/vulnerabilities/spectre_v2", "Mitigation: Enhanced / Automatic IBRS\n")?
+    write_text(root, "sys/devices/system/cpu/vulnerabilities/meltdown", "Not affected\n")?
+
+    write_text(root, "sys/class/rfkill/rfkill0/name", "phy0\n")?
+    write_text(root, "sys/class/rfkill/rfkill0/type", "wlan\n")?
+    write_text(root, "sys/class/rfkill/rfkill0/soft", "0\n")?
+    write_text(root, "sys/class/rfkill/rfkill0/hard", "0\n")?
+}
+
+fn seed_esrt(root: str, fw_ver: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(root, "sys/firmware/efi/esrt/fw_resource_count", "1\n")?
+    write_text(root, "sys/firmware/efi/esrt/fw_resource_count_max", "16\n")?
+    write_text(root, "sys/firmware/efi/esrt/fw_resource_version", "1\n")?
+    write_text(root, "sys/firmware/efi/esrt/entries/entry0/fw_class", "12345678-1234-5678-9abc-def012345678\n")?
+    write_text(root, "sys/firmware/efi/esrt/entries/entry0/fw_type", "1\n")?
+    write_text(root, "sys/firmware/efi/esrt/entries/entry0/fw_version", "$fw_ver\n")?
+    write_text(root, "sys/firmware/efi/esrt/entries/entry0/lowest_supported_fw_version", "1\n")?
+    write_text(root, "sys/firmware/efi/esrt/entries/entry0/capsule_flags", "0\n")?
+    write_text(root, "sys/firmware/efi/esrt/entries/entry0/last_attempt_version", "$fw_ver\n")?
+    write_text(root, "sys/firmware/efi/esrt/entries/entry0/last_attempt_status", "0\n")?
+}
+
+fn seed_rapl(root: str, pl1_uw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(root, "sys/class/powercap/intel-rapl:0/name", "package-0\n")?
+    write_text(root, "sys/class/powercap/intel-rapl:0/enabled", "1\n")?
+    write_text(root, "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw", "$pl1_uw\n")?
+    write_text(root, "sys/class/powercap/intel-rapl:0/max_energy_range_uj", "262143328850\n")?
+    write_text(root, "sys/class/powercap/intel-rapl:0/energy_uj", "123456789\n")?
+    write_text(root, "sys/class/powercap/intel-rapl-mmio:0/name", "package-0\n")?
+    write_text(root, "sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw", "$pl1_uw\n")?
+}
+
+fn seed_intel_cpu(root: str, model_name: str, hybrid: bool, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(
+        root,
+        "proc/cpuinfo",
+        "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: $model_name\nSerial\t\t: ${d.cpu_serial}\n",
+    )?
+    if hybrid {
+        write_text(root, "sys/devices/cpu_core/cpus", "0-11\n")?
+        write_text(root, "sys/devices/cpu_atom/cpus", "12-21\n")?
+    }
+    write_text(root, "sys/devices/system/cpu/intel_pstate/max_perf_pct", "100\n")?
+    write_text(root, "sys/devices/system/cpu/intel_pstate/min_perf_pct", "8\n")?
+    write_text(root, "sys/devices/system/cpu/intel_pstate/no_turbo", "0\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "intel_pstate\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+    write_text(
+        root,
+        "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences",
+        "default performance balance_performance balance_power power\n",
+    )?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "5100000\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "5100000\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/name", "coretemp\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp1_label", "Package id 0\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp1_input", "54000\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp2_label", "Core 0\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp2_input", "51000\n")?
+}
+
+fn seed_amd_cpu(root: str, model_name: str, with_amd_pmc: bool, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(
+        root,
+        "proc/cpuinfo",
+        "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: $model_name\nSerial\t\t: ${d.cpu_serial}\n",
+    )?
+    write_text(root, "sys/devices/system/cpu/amd_pstate/status", "active\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "amd-pstate-epp\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+    write_text(
+        root,
+        "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences",
+        "default performance balance_performance balance_power power\n",
+    )?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "5100000\n")?
+    write_text(root, "sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "5100000\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/name", "k10temp\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp1_label", "Tdie\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp1_input", "52000\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp2_label", "Tccd1\n")?
+    write_text(root, "sys/class/hwmon/hwmon1/temp2_input", "49000\n")?
+    if with_amd_pmc {
+        let pmc = "sys/bus/platform/drivers/amd_pmc/AMDI0009:00"
+        write_text(root, "$pmc/smu_fw_version", "76.78.0\n")?
+        write_text(root, "$pmc/smu_program", "0\n")?
+        write_text(
+            root,
+            "$pmc/s0ix_stats",
+            "=== S0ix statistics ===\nS0ix Entry Time: 1000000\nS0ix Exit Time: 49000000\nResidency Time: 1000000\n",
+        )?
+    }
+}
+
+fn seed_gpu(
+    root: str,
+    bdf: str,
+    class_code: str,
+    vendor: str,
+    device: str,
+    driver: str,
+    card_idx: u64,
+    is_boot_vga: bool,
+    runtime_status: str,
+    power_control: str,
+    nvidia_uuid: Option<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dev = "sys/bus/pci/devices/$bdf"
+    write_text(root, "$dev/class", "$class_code\n")?
+    write_text(root, "$dev/vendor", "$vendor\n")?
+    write_text(root, "$dev/device", "$device\n")?
+    write_text(root, "$dev/boot_vga", if is_boot_vga { "1\n" } else { "0\n" })?
+    make_symlink(root, "../../../../bus/pci/drivers/$driver", "$dev/driver")?
+    write_text(root, "$dev/power/runtime_status", "$runtime_status\n")?
+    write_text(root, "$dev/power/control", "$power_control\n")?
+    write_text(root, "$dev/power/runtime_suspended_time", "180000\n")?
+    write_text(root, "$dev/power/runtime_active_time", "20000\n")?
+
+    let render_num = 128u64 + card_idx
+    make_symlink(root, "../../../$bdf", "sys/class/drm/card$card_idx/device")?
+    make_symlink(root, "../../../$bdf", "sys/class/drm/renderD$render_num/device")?
+
+    if driver == "nvidia" {
+        let uuid_val = nvidia_uuid ?? "GPU-00000000-0000-0000-0000-000000000000"
+        let nv = "proc/driver/nvidia/gpus/$bdf"
+        write_text(
+            root,
+            "$nv/information",
+            "Model: NVIDIA GeForce RTX 4060 Laptop GPU\nDevice Minor: $card_idx\nVideo BIOS: 95.07.42.00.99\nGPU Firmware: 620.85.02\nGPU UUID: $uuid_val\n",
+        )?
+        write_text(
+            root,
+            "$nv/power",
+            "Runtime D3 status:          Enabled (fine-grained)\nVideo Memory:               Active\n\nS0ix Power Management:\n Platform Support:          Supported\n Status:                    Enabled\n",
+        )?
+        write_text(
+            root,
+            "proc/driver/nvidia/params",
+            "DynamicPowerManagement: 3\nPreserveVideoMemoryAllocations: 1\nEnableS0ixPowerManagement: 1\n",
+        )?
+    }
+}
+
+fn seed_display_edid(
+    root: str,
+    connector: str,
+    mfg_b0: u8,
+    mfg_b1: u8,
+    prod_lo: u8,
+    prod_hi: u8,
+    model_ascii: str,
+    d: DecoySecrets,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(root, "sys/class/drm/$connector/status", "connected\n")?
+    write_text(root, "sys/class/drm/$connector/enabled", "enabled\n")?
+    write_text(root, "sys/class/drm/$connector/dpms", "On\n")?
+    let edid = build_edid_with_decoy_serial(mfg_b0, mfg_b1, prod_lo, prod_hi, d.edid_serial, model_ascii)
+    write_bytes(root, "sys/class/drm/$connector/edid", edid)?
+}
+
+fn seed_pcie_wifi_endpoint(
+    root: str,
+    bdf: str,
+    power_control: str,
+    runtime_status: str,
+    aspm_on: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dev = "sys/bus/pci/devices/$bdf"
+    write_text(root, "$dev/class", "0x028000\n")?
+    write_text(root, "$dev/vendor", "0x8086\n")?
+    write_text(root, "$dev/device", "0x272b\n")?
+    make_symlink(root, "../../../../bus/pci/drivers/iwlwifi", "$dev/driver")?
+    write_text(root, "$dev/power/control", "$power_control\n")?
+    write_text(root, "$dev/power/runtime_status", "$runtime_status\n")?
+    let aspm_val = if aspm_on { "1\n" } else { "0\n" }
+    write_text(root, "$dev/link/l1_aspm", aspm_val)?
+    write_text(root, "$dev/link/l1_2_aspm", aspm_val)?
+    write_text(root, "$dev/link/clkpm", aspm_val)?
+}
+
+// -----------------------------------------------------------------------------
+// 6 Multi-Vendor Hardware Twin Profiles
+// -----------------------------------------------------------------------------
+
+/// Profile 1: Lenovo Yoga Pro 9 `83DN`
+fn seed_yoga_pro_9_83dn(root: str, kernel_rel: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_dmi(root, "LENOVO", "83DN", "Yoga Pro 9 16IMH9", "LNVNB161216", "NKCN34WW", "01/15/2026", "1.34", "10", d)?
+    seed_kernel_and_network_decoys(root, kernel_rel, d)?
+    seed_intel_cpu(root, "Intel(R) Core(TM) Ultra 9 185H", true, d)?
+    seed_rapl(root, "65000000")?
+
+    // Hybrid i915 iGPU + suspended NVIDIA RTX 4060 dGPU
+    seed_gpu(root, "0000:00:02.0", "0x030000", "0x8086", "0x7d55", "i915", 0u64, true, "active", "auto", Option.None)?
+    seed_gpu(root, "0000:01:00.0", "0x030200", "0x10de", "0x28e1", "nvidia", 1u64, false, "suspended", "auto", Option.Some(d.nvidia_gpu_uuid.clone()))?
+    seed_pcie_wifi_endpoint(root, "0000:02:00.0", "auto", "suspended", true)?
+
+    // TAS2781 quad-amp + SOF HDA DSP audio
+    write_text(
+        root,
+        "proc/asound/cards",
+        " 0 [sofhdadsp      ]: sof-hda-dsp - sof-hda-dsp\n                      LENOVO-83DN-YogaPro916IMH9-LNVNB161216\n",
+    )?
+    write_text(root, "sys/bus/pci/devices/0000:00:1f.3/class", "0x040100\n")?
+    write_text(root, "sys/bus/pci/devices/0000:00:1f.3/vendor", "0x8086\n")?
+    make_symlink(root, "../../../bus/pci/drivers/sof-audio-pci-intel-mtl", "sys/bus/pci/devices/0000:00:1f.3/driver")?
+    write_text(root, "sys/bus/acpi/devices/TIAS2781:00/status", "15\n")?
+    write_text(root, "sys/bus/acpi/devices/TIAS2781:00/hid", "TIAS2781\n")?
+    make_symlink(
+        root,
+        "../../../devices/pci0000:00/0000:00:15.2/i2c_designware.1/i2c-1/i2c-TIAS2781:00",
+        "sys/bus/i2c/devices/i2c-TIAS2781:00",
+    )?
+    write_text(root, "sys/bus/pci/devices/0000:00:15.2/power/control", "on\n")?
+    write_text(root, "usr/lib/firmware/TIAS2781RCA2.bin.zst", "fw")?
+    write_text(root, "usr/lib/firmware/TIAS2781RCA4.bin.zst", "fw")?
+    write_text(root, "usr/lib/firmware/TAS2XXX38D6.bin.zst", "fw")?
+    write_text(root, "usr/local/bin/2pa-byps.sh", "addrs=(0x3f 0x38 0x3e 0x3d)\n")?
+    write_text(root, "sys/module/snd_hda_scodec_tas2781/holders/snd_hda_codec_realtek", "h")?
+
+    // IdeaPad ACPI (VPC2004:00) + platform_profile + yogafan + kbd/backlight
+    let ip = "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"
+    write_text(root, "$ip/conservation_mode", "1\n")?
+    write_text(root, "$ip/camera_power", "1\n")?
+    write_text(root, "$ip/fn_lock", "0\n")?
+    write_text(root, "$ip/usb_charging", "1\n")?
+    write_text(root, "$ip/fan_mode", "133\n")?
+    write_text(root, "sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_text(root, "sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+    write_text(root, "sys/class/platform-profile/platform-profile-0/name", "ideapad-laptop\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/name", "yogafan\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan1_input", "2200\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan2_input", "2150\n")?
+    write_text(root, "sys/class/leds/platform::kbd_backlight/brightness", "1\n")?
+    write_text(root, "sys/class/leds/platform::kbd_backlight/max_brightness", "2\n")?
+    write_text(root, "sys/class/backlight/intel_backlight/type", "raw\n")?
+    write_text(root, "sys/class/backlight/intel_backlight/brightness", "400\n")?
+    write_text(root, "sys/class/backlight/intel_backlight/max_brightness", "1000\n")?
+
+    // BAT0 with charge_types + ADP0
+    write_text(root, "sys/class/power_supply/ADP0/type", "Mains\n")?
+    write_text(root, "sys/class/power_supply/ADP0/online", "0\n")?
+    write_text(root, "sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_text(root, "sys/class/power_supply/BAT0/present", "1\n")?
+    write_text(root, "sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_text(root, "sys/class/power_supply/BAT0/capacity", "76\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_now", "60800000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_full", "79800000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_full_design", "84000000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/power_now", "11200000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/voltage_now", "15400000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/cycle_count", "84\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
+    write_text(root, "sys/class/power_supply/BAT0/manufacturer", "Celxpert\n")?
+    write_text(root, "sys/class/power_supply/BAT0/model_name", "L23C4PE0\n")?
+    write_text(root, "sys/class/power_supply/BAT0/serial_number", "${d.bat_serial}\n")?
+
+    // Broken/sentinel acpitz + SEN4 thermal zones (filtered by Yoga 83DN quirks)
+    write_text(root, "sys/class/hwmon/hwmon0/name", "acpitz\n")?
+    write_text(root, "sys/class/hwmon/hwmon0/temp1_input", "-273200\n")?
+    write_text(root, "sys/class/thermal/thermal_zone0/type", "acpitz\n")?
+    write_text(root, "sys/class/thermal/thermal_zone0/temp", "-273200\n")?
+    write_text(root, "sys/class/thermal/thermal_zone1/type", "SEN4\n")?
+    write_text(root, "sys/class/thermal/thermal_zone1/temp", "50\n")?
+
+    // Sleep + EDID + ESRT + Security
+    write_text(root, "sys/power/mem_sleep", "[s2idle] deep\n")?
+    write_text(root, "sys/power/suspend_stats/success", "4\n")?
+    write_text(root, "sys/power/suspend_stats/fail", "0\n")?
+    write_text(root, "sys/power/suspend_stats/last_failed_errno", "0\n")?
+    write_text(root, "sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "500000\n")?
+    seed_display_edid(root, "card0-eDP-1", 0x30u8, 0xaeu8, 0xa1u8, 0x8bu8, "Yoga-3.2K", d)?
+    seed_esrt(root, "34")?
+    seed_security_hardened(root, d)?
+}
+
+/// Profile 2: ThinkPad AMD Ryzen
+fn seed_thinkpad_amd_ryzen(root: str, kernel_rel: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_dmi(root, "LENOVO", "21K3CTO1WW", "ThinkPad T14 Gen 4 AMD", "21K3CTO1WW", "R2FET58W", "02/10/2026", "1.18", "10", d)?
+    seed_kernel_and_network_decoys(root, kernel_rel, d)?
+    seed_amd_cpu(root, "AMD Ryzen 7 PRO 7840U w/ Radeon 780M Graphics", true, d)?
+
+    // AMD Radeon iGPU + SoC sibling
+    seed_gpu(root, "0000:c4:00.0", "0x030000", "0x1002", "0x15bf", "amdgpu", 0u64, true, "active", "auto", Option.None)?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.2/class", "0x108000\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.2/vendor", "0x1022\n")?
+
+    // thinkpad_acpi + thinkpad hwmon fan + tpacpi::kbd_backlight
+    make_dir(root, "sys/bus/platform/drivers/thinkpad_acpi/thinkpad_acpi")?
+    write_text(root, "sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_text(root, "sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+    write_text(root, "sys/class/platform-profile/platform-profile-0/name", "thinkpad-acpi-profile\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/name", "thinkpad\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan1_input", "2400\n")?
+    write_text(root, "sys/class/leds/tpacpi::kbd_backlight/brightness", "1\n")?
+    write_text(root, "sys/class/leds/tpacpi::kbd_backlight/max_brightness", "2\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/type", "raw\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/brightness", "120\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/max_brightness", "255\n")?
+
+    // Dual battery (BAT0 + BAT1) with start/end charge thresholds
+    write_text(root, "sys/class/power_supply/AC/type", "Mains\n")?
+    write_text(root, "sys/class/power_supply/AC/online", "0\n")?
+    write_text(root, "sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_text(root, "sys/class/power_supply/BAT0/present", "1\n")?
+    write_text(root, "sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_text(root, "sys/class/power_supply/BAT0/capacity", "82\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_now", "41000000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_full", "50000000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_full_design", "52500000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/power_now", "8500000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/voltage_now", "15400000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/cycle_count", "64\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_control_start_threshold", "75\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+    write_text(root, "sys/class/power_supply/BAT0/serial_number", "${d.bat_serial}\n")?
+
+    write_text(root, "sys/class/power_supply/BAT1/type", "Battery\n")?
+    write_text(root, "sys/class/power_supply/BAT1/present", "1\n")?
+    write_text(root, "sys/class/power_supply/BAT1/status", "Full\n")?
+    write_text(root, "sys/class/power_supply/BAT1/capacity", "100\n")?
+    write_text(root, "sys/class/power_supply/BAT1/energy_now", "23000000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/energy_full", "23000000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/energy_full_design", "24000000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/power_now", "0\n")?
+    write_text(root, "sys/class/power_supply/BAT1/voltage_now", "11400000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/cycle_count", "31\n")?
+    write_text(root, "sys/class/power_supply/BAT1/charge_control_start_threshold", "75\n")?
+    write_text(root, "sys/class/power_supply/BAT1/charge_control_end_threshold", "80\n")?
+    write_text(root, "sys/class/power_supply/BAT1/serial_number", "${d.bat_serial}-B1\n")?
+
+    // HDA Audio + Sleep + EDID + ESRT + Security
+    write_text(root, "proc/asound/cards", " 0 [Generic        ]: HDA-Intel - HD-Audio Generic\n                      HD-Audio Generic at 0xdc4c8000\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.6/class", "0x040300\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.6/vendor", "0x1022\n")?
+    make_symlink(root, "../../../../bus/pci/drivers/snd_hda_intel", "sys/bus/pci/devices/0000:c4:00.6/driver")?
+    write_text(root, "sys/power/mem_sleep", "[s2idle]\n")?
+    write_text(root, "sys/power/suspend_stats/success", "6\n")?
+    write_text(root, "sys/power/suspend_stats/fail", "0\n")?
+    write_text(root, "sys/power/suspend_stats/last_failed_errno", "0\n")?
+    seed_display_edid(root, "card0-eDP-1", 0x30u8, 0xaeu8, 0x40u8, 0x14u8, "ThinkPad-WUXGA", d)?
+    seed_esrt(root, "58")?
+    seed_security_hardened(root, d)?
+}
+
+/// Profile 3: Framework 13/16
+fn seed_framework_13(root: str, kernel_rel: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_dmi(root, "Framework", "Laptop 13 (AMD Ryzen 7040Series)", "Laptop", "FRANMDCP07", "03.05", "03/29/2025", "0.10", "10", d)?
+    seed_kernel_and_network_decoys(root, kernel_rel, d)?
+    seed_amd_cpu(root, "AMD Ryzen 7 7840U w/ Radeon 780M Graphics", true, d)?
+
+    // AMD Radeon iGPU + SoC sibling
+    seed_gpu(root, "0000:c1:00.0", "0x030000", "0x1002", "0x15bf", "amdgpu", 0u64, true, "active", "auto", Option.None)?
+    write_text(root, "sys/bus/pci/devices/0000:c1:00.2/class", "0x108000\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c1:00.2/vendor", "0x1022\n")?
+
+    // framework_laptop + cros_ec + fan hwmon + chromeos kbd backlight
+    make_dir(root, "sys/bus/platform/drivers/framework_laptop/framework_laptop")?
+    make_dir(root, "sys/class/chromeos/cros_ec")?
+    write_text(root, "sys/class/hwmon/hwmon2/name", "cros_ec\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan1_input", "2600\n")?
+    write_text(root, "sys/class/leds/chromeos::kbd_backlight/brightness", "50\n")?
+    write_text(root, "sys/class/leds/chromeos::kbd_backlight/max_brightness", "100\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/type", "raw\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/brightness", "150\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/max_brightness", "255\n")?
+
+    // USB-C PD chargers + BAT1 with charge_control_end_threshold
+    let pd1 = "sys/class/power_supply/ucsi-source-psy-USBC000:001"
+    write_text(root, "$pd1/type", "USB\n")?
+    write_text(root, "$pd1/scope", "Device\n")?
+    write_text(root, "$pd1/online", "1\n")?
+    write_text(root, "$pd1/status", "Charging\n")?
+    write_text(root, "$pd1/usb_type", "C [PD] PD_PPS\n")?
+    write_text(root, "$pd1/voltage_now", "20000000\n")?
+    write_text(root, "$pd1/current_now", "3250000\n")?
+    write_text(root, "$pd1/voltage_max", "20000000\n")?
+    write_text(root, "$pd1/current_max", "3250000\n")?
+
+    let pd2 = "sys/class/power_supply/ucsi-source-psy-USBC000:002"
+    write_text(root, "$pd2/type", "USB\n")?
+    write_text(root, "$pd2/scope", "Device\n")?
+    write_text(root, "$pd2/online", "0\n")?
+
+    write_text(root, "sys/class/power_supply/BAT1/type", "Battery\n")?
+    write_text(root, "sys/class/power_supply/BAT1/present", "1\n")?
+    write_text(root, "sys/class/power_supply/BAT1/status", "Charging\n")?
+    write_text(root, "sys/class/power_supply/BAT1/capacity", "68\n")?
+    write_text(root, "sys/class/power_supply/BAT1/charge_now", "2650000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/charge_full", "3850000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/charge_full_design", "3915000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/current_now", "1200000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/voltage_now", "15400000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/voltage_min_design", "15400000\n")?
+    write_text(root, "sys/class/power_supply/BAT1/cycle_count", "45\n")?
+    write_text(root, "sys/class/power_supply/BAT1/charge_control_end_threshold", "80\n")?
+    write_text(root, "sys/class/power_supply/BAT1/serial_number", "${d.bat_serial}\n")?
+
+    // Audio + Sleep + Panel EDID + ESRT + Security
+    write_text(root, "proc/asound/cards", " 0 [Generic        ]: HDA-Intel - HD-Audio Generic\n                      Framework 13 HDA\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c1:00.6/class", "0x040300\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c1:00.6/vendor", "0x1022\n")?
+    make_symlink(root, "../../../../bus/pci/drivers/snd_hda_intel", "sys/bus/pci/devices/0000:c1:00.6/driver")?
+    write_text(root, "sys/power/mem_sleep", "[s2idle]\n")?
+    write_text(root, "sys/power/suspend_stats/success", "3\n")?
+    write_text(root, "sys/power/suspend_stats/fail", "0\n")?
+    write_text(root, "sys/power/suspend_stats/last_failed_errno", "0\n")?
+    seed_display_edid(root, "card0-eDP-1", 0x09u8, 0xe5u8, 0xcau8, 0x09u8, "FW13-2.8K", d)?
+    seed_esrt(root, "305")?
+    seed_security_hardened(root, d)?
+}
+
+/// Profile 4: ASUS ROG/Zenbook
+fn seed_asus_rog_zephyrus(root: str, kernel_rel: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_dmi(root, "ASUSTeK COMPUTER INC.", "ROG Zephyrus G14 GA403UI", "ROG Zephyrus G14", "GA403UI", "GA403UI.308", "09/12/2025", "1.10", "10", d)?
+    seed_kernel_and_network_decoys(root, kernel_rel, d)?
+    seed_amd_cpu(root, "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics", true, d)?
+
+    // Hybrid AMD iGPU + NVIDIA dGPU
+    seed_gpu(root, "0000:c4:00.0", "0x030000", "0x1002", "0x15bf", "amdgpu", 0u64, true, "active", "auto", Option.None)?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.2/class", "0x108000\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.2/vendor", "0x1022\n")?
+    seed_gpu(root, "0000:01:00.0", "0x030200", "0x10de", "0x28e0", "nvidia", 1u64, false, "suspended", "auto", Option.Some(d.nvidia_gpu_uuid.clone()))?
+
+    // asus-nb-wmi + asus-ec-sensors fan hwmon + asus::kbd_backlight
+    make_dir(root, "sys/devices/platform/asus-nb-wmi")?
+    write_text(root, "sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_text(root, "sys/firmware/acpi/platform_profile_choices", "quiet balanced performance\n")?
+    write_text(root, "sys/class/platform-profile/platform-profile-0/name", "asus-nb-wmi\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/name", "asus-ec-sensors\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan1_input", "2800\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan2_input", "2750\n")?
+    write_text(root, "sys/class/leds/asus::kbd_backlight/brightness", "2\n")?
+    write_text(root, "sys/class/leds/asus::kbd_backlight/max_brightness", "3\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/type", "raw\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/brightness", "160\n")?
+    write_text(root, "sys/class/backlight/amdgpu_bl0/max_brightness", "255\n")?
+
+    // Cirrus/HDA audio
+    write_text(
+        root,
+        "proc/asound/cards",
+        " 0 [Generic        ]: HDA-Intel - HD-Audio Generic\n                      HD-Audio Generic (Cirrus CS35L41 HDA)\n",
+    )?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.6/class", "0x040300\n")?
+    write_text(root, "sys/bus/pci/devices/0000:c4:00.6/vendor", "0x1022\n")?
+    make_symlink(root, "../../../../bus/pci/drivers/snd_hda_intel", "sys/bus/pci/devices/0000:c4:00.6/driver")?
+
+    // BAT0 with charge_control_end_threshold + ACAD
+    write_text(root, "sys/class/power_supply/ACAD/type", "Mains\n")?
+    write_text(root, "sys/class/power_supply/ACAD/online", "0\n")?
+    write_text(root, "sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_text(root, "sys/class/power_supply/BAT0/present", "1\n")?
+    write_text(root, "sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_text(root, "sys/class/power_supply/BAT0/capacity", "61\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_now", "44500000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_full", "71000000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/energy_full_design", "73000000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/power_now", "13000000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/voltage_now", "15600000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/cycle_count", "52\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+    write_text(root, "sys/class/power_supply/BAT0/serial_number", "${d.bat_serial}\n")?
+
+    // Sleep + EDID + ESRT + Security
+    write_text(root, "sys/power/mem_sleep", "[s2idle]\n")?
+    write_text(root, "sys/power/suspend_stats/success", "5\n")?
+    write_text(root, "sys/power/suspend_stats/fail", "0\n")?
+    write_text(root, "sys/power/suspend_stats/last_failed_errno", "0\n")?
+    seed_display_edid(root, "card0-eDP-1", 0x06u8, 0xafu8, 0x33u8, 0x40u8, "ROG-OLED", d)?
+    seed_esrt(root, "308")?
+    seed_security_hardened(root, d)?
+}
+
+/// Profile 5: Dell XPS/Precision
+fn seed_dell_xps_15(root: str, kernel_rel: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_dmi(root, "Dell Inc.", "XPS 15 9530", "XPS", "01HY77", "1.14.0", "11/20/2025", "1.05", "10", d)?
+    seed_kernel_and_network_decoys(root, kernel_rel, d)?
+    seed_intel_cpu(root, "13th Gen Intel(R) Core(TM) i7-13700H", true, d)?
+    seed_rapl(root, "55000000")?
+
+    // i915 iGPU + NVIDIA dGPU
+    seed_gpu(root, "0000:00:02.0", "0x030000", "0x8086", "0xa7a0", "i915", 0u64, true, "active", "auto", Option.None)?
+    seed_gpu(root, "0000:01:00.0", "0x030200", "0x10de", "0x28a0", "nvidia", 1u64, false, "suspended", "auto", Option.Some(d.nvidia_gpu_uuid.clone()))?
+
+    // dell-laptop + dell_smm fan hwmon + dell::kbd_backlight
+    make_dir(root, "sys/bus/platform/drivers/dell-laptop/dell-laptop")?
+    write_text(root, "sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_text(root, "sys/firmware/acpi/platform_profile_choices", "quiet balanced performance\n")?
+    write_text(root, "sys/class/platform-profile/platform-profile-0/name", "dell-laptop\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/name", "dell_smm\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan1_input", "2500\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan2_input", "2480\n")?
+    write_text(root, "sys/class/leds/dell::kbd_backlight/brightness", "1\n")?
+    write_text(root, "sys/class/leds/dell::kbd_backlight/max_brightness", "2\n")?
+    write_text(root, "sys/class/backlight/intel_backlight/type", "raw\n")?
+    write_text(root, "sys/class/backlight/intel_backlight/brightness", "500\n")?
+    write_text(root, "sys/class/backlight/intel_backlight/max_brightness", "1000\n")?
+
+    // BAT0 with charge_control_{start,end}_threshold + AC
+    write_text(root, "sys/class/power_supply/AC/type", "Mains\n")?
+    write_text(root, "sys/class/power_supply/AC/online", "1\n")?
+    write_text(root, "sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_text(root, "sys/class/power_supply/BAT0/present", "1\n")?
+    write_text(root, "sys/class/power_supply/BAT0/status", "Charging\n")?
+    write_text(root, "sys/class/power_supply/BAT0/capacity", "78\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_now", "5700000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_full", "7300000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_full_design", "7540000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/current_now", "1500000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/voltage_now", "11400000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/voltage_min_design", "11400000\n")?
+    write_text(root, "sys/class/power_supply/BAT0/cycle_count", "73\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_control_start_threshold", "70\n")?
+    write_text(root, "sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+    write_text(root, "sys/class/power_supply/BAT0/serial_number", "${d.bat_serial}\n")?
+
+    // Audio + Sleep + EDID + ESRT + Security (Thunderbolt domain0 already seeded with security/iommu/unique_id)
+    write_text(root, "proc/asound/cards", " 0 [sofhdadsp      ]: sof-hda-dsp - sof-hda-dsp\n                      Dell-XPS15-9530\n")?
+    write_text(root, "sys/bus/pci/devices/0000:00:1f.3/class", "0x040100\n")?
+    write_text(root, "sys/bus/pci/devices/0000:00:1f.3/vendor", "0x8086\n")?
+    make_symlink(root, "../../../bus/pci/drivers/sof-audio-pci-intel-tgl", "sys/bus/pci/devices/0000:00:1f.3/driver")?
+    write_text(root, "sys/power/mem_sleep", "[s2idle] deep\n")?
+    write_text(root, "sys/power/suspend_stats/success", "2\n")?
+    write_text(root, "sys/power/suspend_stats/fail", "0\n")?
+    write_text(root, "sys/power/suspend_stats/last_failed_errno", "0\n")?
+    write_text(root, "sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "400000\n")?
+    seed_display_edid(root, "card0-eDP-1", 0x10u8, 0xacu8, 0x30u8, 0x95u8, "XPS15-OLED", d)?
+    seed_esrt(root, "114")?
+    seed_security_hardened(root, d)?
+}
+
+/// Profile 6: Battery-less Desktop Workstation (`System76` chassis type `3`)
+fn seed_desktop_workstation(root: str, kernel_rel: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_dmi(root, "System76", "thelio-major-r4", "Thelio", "thelio-major-r4", "2025.02", "02/15/2026", "1.00", "3", d)?
+    seed_kernel_and_network_decoys(root, kernel_rel, d)?
+    seed_amd_cpu(root, "AMD Ryzen 9 7950X 16-Core Processor", false, d)?
+    seed_rapl(root, "170000000")?
+
+    // Discrete amdgpu GPU (zero batteries, zero backlights)
+    seed_gpu(root, "0000:03:00.0", "0x030000", "0x1002", "0x744c", "amdgpu", 0u64, true, "active", "on", Option.None)?
+
+    // Multi-fan Super-I/O (nct6775 with fan1_input, fan2_input, fan3_input)
+    write_text(root, "sys/class/hwmon/hwmon2/name", "nct6775\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan1_label", "CPU Fan\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan1_input", "1100\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan2_label", "Case Rear\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan2_input", "1250\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan3_label", "Case Front\n")?
+    write_text(root, "sys/class/hwmon/hwmon2/fan3_input", "980\n")?
+
+    // Audio + Sleep + Display EDID + ESRT + Security
+    write_text(root, "proc/asound/cards", " 0 [Generic        ]: HDA-Intel - HD-Audio Generic\n                      Thelio Workstation Audio\n")?
+    write_text(root, "sys/bus/pci/devices/0000:03:00.1/class", "0x040300\n")?
+    write_text(root, "sys/bus/pci/devices/0000:03:00.1/vendor", "0x1002\n")?
+    make_symlink(root, "../../../../bus/pci/drivers/snd_hda_intel", "sys/bus/pci/devices/0000:03:00.1/driver")?
+    write_text(root, "sys/power/mem_sleep", "s2idle [deep]\n")?
+    write_text(root, "sys/power/suspend_stats/success", "1\n")?
+    write_text(root, "sys/power/suspend_stats/fail", "0\n")?
+    write_text(root, "sys/power/suspend_stats/last_failed_errno", "0\n")?
+    seed_display_edid(root, "card0-DP-1", 0x10u8, 0xacu8, 0x12u8, 0x34u8, "Studio-4K", d)?
+    seed_esrt(root, "202502")?
+    seed_security_hardened(root, d)?
+}
+
+// -----------------------------------------------------------------------------
+// Udev Rules Safety Verification & Full-Pipeline Profile Harness
+// -----------------------------------------------------------------------------
+
+fn assert_udev_preview_valid(rules: str) {
+    assert !rules.is_empty()
+    assert rules.contains("/etc/udev/rules.d/90-prana.rules")
+    let rule_lines: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let b = rules.byte(i)
+        assert b != 0u8
+        assert b != 13u8
+        i = i + 1u64
+    }
+    for line in rules.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        rule_lines = rule_lines + 1u64
+        assert trimmed.contains("ACTION==")
+        assert trimmed.contains("RUN+=\"/usr/bin/chgrp wheel -- /sys/")
+        assert trimmed.contains("RUN+=\"/usr/bin/chmod 0664 -- /sys/")
+    }
+    assert rule_lines >= 1u64
+}
+
+fn seed_profile_by_index(idx: u64, root: str, kernel_rel: str, d: DecoySecrets) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match idx {
+        0u64 => seed_yoga_pro_9_83dn(root, kernel_rel, d)?,
+        1u64 => seed_thinkpad_amd_ryzen(root, kernel_rel, d)?,
+        2u64 => seed_framework_13(root, kernel_rel, d)?,
+        3u64 => seed_asus_rog_zephyrus(root, kernel_rel, d)?,
+        4u64 => seed_dell_xps_15(root, kernel_rel, d)?,
+        _ => seed_desktop_workstation(root, kernel_rel, d)?,
+    }
+}
+
+struct CorpusLiveRo {
+    doc: prana.doctor.Report,
+    status_ro: prana.status.Report,
+    explain_ro: prana.explain.Report,
+    sec: prana.hw.security.Report,
+    passport: prana.passport.Report,
+    passport_md: str,
+}
+
+struct CorpusLiveRw {
+    status_rw: prana.status.Report,
+    explain_rw: prana.explain.Report,
+    recorded_count: u64,
+    encoded: Vec<u8>,
+    status_encoded: Vec<u8>,
+    explain_encoded: Vec<u8>,
+}
+
+fn probe_corpus_live_ro(
+    profile_idx: u64,
+    decoys: DecoySecrets,
+    expect: ProfileExpect,
+) -> CorpusLiveRo needs { std.sys.Fs, std.tasks.Tasks, prana.sysfs.Read, prana.sysfs.AccessProbe } fails { std.sys.IoError } {
+    seed_profile_by_index(profile_idx, "/", expect.kernel_release, decoys)?
+    let live_home = Option.Some("/home/${decoys.home_user}")
+    let doc = prana.doctor.probe_at_with_home_ro("/", live_home)
+    let status_ro = prana.status.probe_with_options_parallel_ro(prana.status.ProbeOptions {
+        root: "/",
+        home_dir: live_home.clone(),
+    })
+    let explain_ro = prana.explain.explain_at_with_home_ro("/", live_home)
+    let sec = prana.hw.security.probe_at_ro("/")
+    let passport = prana.passport.probe_passport_ro("/", live_home, Option.None)
+    let passport_md = prana.passport.format_passport_markdown(passport)
+    CorpusLiveRo {
+        doc,
+        status_ro,
+        explain_ro,
+        sec,
+        passport,
+        passport_md,
+    }
+}
+
+fn record_corpus_live_rw(
+    decoys: DecoySecrets,
+    expect: ProfileExpect,
+) -> CorpusLiveRw needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, prana.sysfs.Read, prana.sysfs.AccessProbe } fails { std.sys.IoError, prana.flight.Error } {
+    let live_home = Option.Some("/home/${decoys.home_user}")
+    let status_rw = prana.status.probe_with_options_parallel_ro(prana.status.ProbeOptions {
+        root: "/",
+        home_dir: live_home.clone(),
+    })
+    let explain_rw = prana.explain.explain_at_with_home_ro("/", live_home)
+    let tr_doc = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+        root: "/",
+        mode: "doctor",
+        home_dir: live_home.clone(),
+    })?
+    let tr_status = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+        root: "/",
+        mode: "status",
+        home_dir: live_home.clone(),
+    })?
+    let tr_explain = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+        root: "/",
+        mode: "explain",
+        home_dir: live_home,
+    })?
+
+    assert tr_doc.event_count > 0
+    assert tr_doc.summary.is_some()
+    let encoded = prana.flight.encode_trace_zstd(tr_doc.bundle)?
+    assert encoded.len() > prana.flight.TRACE_HEADER_LEN
+    let status_encoded = prana.flight.encode_trace_zstd(tr_status.bundle)?
+    let explain_encoded = prana.flight.encode_trace_zstd(tr_explain.bundle)?
+
+    std.sys.Fs.make_dir_all("/corpus")?
+    let saved_bytes = prana.flight.save_trace_file(expect.trace_file, tr_doc.bundle)?
+    assert saved_bytes == encoded.len()
+
+    CorpusLiveRw {
+        status_rw,
+        explain_rw,
+        recorded_count: tr_doc.event_count,
+        encoded,
+        status_encoded,
+        explain_encoded,
+    }
+}
+
+fn decode_inspect_and_audit(
+    decoys: DecoySecrets,
+    expect: ProfileExpect,
+    rw: CorpusLiveRw,
+) -> (prana.flight.TraceBundle, prana.flight.TraceBundle, prana.flight.TraceBundle) fails { prana.flight.Error } {
+    // 1. Decode PRNT v2 archives and verify zero decoy secret leakage in packed & compressed bytes.
+    let decoded = prana.flight.decode_trace_zstd(rw.encoded.view_of())?
+    let decoded_status = prana.flight.decode_trace_zstd(rw.status_encoded.view_of())?
+    let decoded_explain = prana.flight.decode_trace_zstd(rw.explain_encoded.view_of())?
+    let packed = std.Vec.with_capacity<u8>(4096u64)
+    bind.Pack.pack(decoded, mut packed.items)
+    assert_no_decoy_leaks(std.bytes.Bytes.from_vec(packed).into_str_lossy(), decoys)
+    assert_no_decoy_leaks(std.bytes.Bytes.from_vec(rw.encoded.clone()).into_str_lossy(), decoys)
+
+    // 2. Inspect PRNT v2 metadata.
+    let insp = prana.flight.inspect_bundle(expect.trace_file, decoded, rw.encoded.len())
+    assert insp.ok
+    assert insp.format_version == 2
+    assert insp.mode == "doctor"
+    assert insp.event_count == rw.recorded_count
+    assert !insp.kernel_release.is_empty()
+    assert insp.kernel_release.contains(expect.kernel_release)
+    assert insp.model.contains(expect.model_token)
+
+    // 3. Audit privacy: ZERO serial/UUID/MAC/username/secret leaks across all recorded traces!
+    let aud = prana.flight.audit_bundle(expect.trace_file, decoded)
+    assert aud.ok
+    assert aud.serial_hits == 0
+    assert aud.uuid_hits == 0
+    assert aud.mac_hits == 0
+    assert aud.username_hits == 0
+    assert aud.secret_hits == 0
+    assert aud.findings.is_empty()
+    assert prana.flight.audit_bundle(expect.trace_file, decoded_status).ok
+    assert prana.flight.audit_bundle(expect.trace_file, decoded_explain).ok
+
+    (decoded, decoded_status, decoded_explain)
+}
+
+fn assert_offline_replay_matches(
+    decoys: DecoySecrets,
+    expect: ProfileExpect,
+    live_ro: CorpusLiveRo,
+    live_rw: CorpusLiveRw,
+    decoded: prana.flight.TraceBundle,
+    decoded_status: prana.flight.TraceBundle,
+    decoded_explain: prana.flight.TraceBundle,
+) needs {
+    std.tasks.Tasks,
+    prana.sysfs.Read,
+    prana.sysfs.Read.ReplayControl,
+    prana.sysfs.AccessProbe,
+    prana.sysfs.AccessProbe.ReplayControl,
+} {
+    let replay_home = Option.Some("/home/offline-reviewer")
+
+    prana.sysfs.Read.Replay.set_home(replay_home)
+    prana.sysfs.Read.Replay.load(decoded)
+    prana.sysfs.AccessProbe.Replay.set_home(replay_home)
+    prana.sysfs.AccessProbe.Replay.load_bundle(decoded)
+    let rep_doc = prana.doctor.probe_at_with_home_ro("/", replay_home)
+    assert rep_doc == live_ro.doc
+
+    // Replay status and explain from the doctor trace (AccessProbe.Replay returns false for unrecorded probes -> matches ReadOnly).
+    prana.sysfs.Read.Replay.load(decoded)
+    prana.sysfs.AccessProbe.Replay.load_bundle(decoded)
+    let rep_status_ro = prana.status.probe_with_options_parallel_ro(prana.status.ProbeOptions {
+        root: "/",
+        home_dir: replay_home.clone(),
+    })
+    assert rep_status_ro == live_ro.status_ro
+
+    prana.sysfs.Read.Replay.load(decoded)
+    prana.sysfs.AccessProbe.Replay.load_bundle(decoded)
+    let rep_explain_ro = prana.explain.explain_at_with_home_ro("/", replay_home)
+    assert rep_explain_ro == live_ro.explain_ro
+
+    // Replay status and explain with full recorded AccessProbe events -> exact parity with live AccessProbe.FromFs.
+    prana.sysfs.Read.Replay.load(decoded_status)
+    prana.sysfs.AccessProbe.Replay.load_bundle(decoded_status)
+    let rep_status_rw = prana.status.probe_with_options_parallel_ro(prana.status.ProbeOptions {
+        root: "/",
+        home_dir: replay_home.clone(),
+    })
+    assert rep_status_rw == live_rw.status_rw
+
+    prana.sysfs.Read.Replay.load(decoded_explain)
+    prana.sysfs.AccessProbe.Replay.load_bundle(decoded_explain)
+    let rep_explain_rw = prana.explain.explain_at_with_home_ro("/", replay_home)
+    assert rep_explain_rw == live_rw.explain_rw
+
+    prana.sysfs.Read.Replay.load(decoded)
+    let rep_sec = prana.hw.security.probe_at_ro("/")
+    assert rep_sec == live_ro.sec
+
+    prana.sysfs.Read.Replay.load(decoded)
+    let rep_passport = prana.passport.probe_passport_ro("/", replay_home, Option.None)
+    assert rep_passport == live_ro.passport
+    assert rep_passport.identity.vendor == expect.sys_vendor
+    assert rep_passport.identity.product_name == expect.product_name
+    assert rep_passport.identity.kernel_release == expect.kernel_release
+    assert rep_passport.battery.present == !expect.batteries.is_empty()
+    assert rep_passport.battery.count == expect.batteries.len()
+    assert rep_passport.dgpu.present == expect.expect_has_dgpu
+    assert rep_passport.security.posture_level == "hardened"
+
+    let rep_md = prana.passport.format_passport_markdown(rep_passport)
+    assert rep_md == live_ro.passport_md
+    assert !rep_md.is_empty()
+    assert rep_md.contains(expect.product_name)
+    assert_no_decoy_leaks(rep_md, decoys)
+    assert_no_decoy_leaks(std.json.encode<prana.passport.Report>(rep_passport), decoys)
+}
+
+fn assert_profile_draft_matches(
+    decoys: DecoySecrets,
+    expect: ProfileExpect,
+    decoded: prana.flight.TraceBundle,
+) {
+    let draft = prana.flight.profile_draft_from_bundle(expect.trace_file, decoded, Option.None)
+    assert draft.ok
+    assert draft.sys_vendor == expect.sys_vendor
+    assert draft.product_name == expect.product_name
+    assert !draft.suggested_profile_id.is_empty()
+    assert draft.existing_profile_id == expect.existing_profile_id
+    assert draft.cpu_vendor == expect.cpu_vendor
+    assert draft.platform_backend == expect.platform_backend
+    assert draft.fan_hwmons.contains(expect.fan_hwmon)
+    assert draft.gpus.len() == expect.gpu_count
+    assert draft.batteries.len() == expect.batteries.len()
+    for bat in expect.batteries {
+        assert draft.batteries.contains(bat)
+    }
+    assert draft.charge_control == expect.charge_control
+    if expect.expect_broken_thermal {
+        assert !draft.broken_thermal_zones.is_empty()
+    }
+    assert !draft.quirks_skeleton_blood.is_empty()
+    assert draft.quirks_skeleton_blood.contains("QuirkProfileRule")
+    assert_udev_preview_valid(draft.udev_rules_preview)
+    assert_no_decoy_leaks(draft.quirks_skeleton_blood, decoys)
+    assert_no_decoy_leaks(draft.udev_rules_preview, decoys)
+}
+
+// -----------------------------------------------------------------------------
+// 6 Deterministic Multi-Vendor Hardware Twin Corpus Tests
+// -----------------------------------------------------------------------------
+
+fn expect_yoga_pro_9() -> ProfileExpect {
+    ProfileExpect {
+        trace_file: "/corpus/lenovo-yoga-pro-9-83dn.prana-trace",
+        sys_vendor: "LENOVO",
+        product_name: "83DN",
+        model_token: "83DN",
+        kernel_release: "6.13.7-arch1-1",
+        existing_profile_id: "lenovo-yoga-pro-9-16imh9",
+        cpu_vendor: "intel",
+        platform_backend: "ideapad_acpi",
+        fan_hwmon: "yogafan",
+        gpu_count: 2u64,
+        batteries: ["BAT0"],
+        charge_control: "charge_types",
+        expect_broken_thermal: true,
+        expect_has_dgpu: true,
+    }
+}
+
+fn expect_thinkpad_amd() -> ProfileExpect {
+    ProfileExpect {
+        trace_file: "/corpus/thinkpad-amd-ryzen.prana-trace",
+        sys_vendor: "LENOVO",
+        product_name: "21K3CTO1WW",
+        model_token: "21K3CTO1WW",
+        kernel_release: "6.13.7-arch1-1",
+        existing_profile_id: "lenovo-thinkpad",
+        cpu_vendor: "amd",
+        platform_backend: "thinkpad_acpi",
+        fan_hwmon: "thinkpad",
+        gpu_count: 1u64,
+        batteries: ["BAT0", "BAT1"],
+        charge_control: "charge_control_thresholds",
+        expect_broken_thermal: false,
+        expect_has_dgpu: false,
+    }
+}
+
+fn expect_framework_13() -> ProfileExpect {
+    ProfileExpect {
+        trace_file: "/corpus/framework-13-amd.prana-trace",
+        sys_vendor: "Framework",
+        product_name: "Laptop 13 (AMD Ryzen 7040Series)",
+        model_token: "Laptop 13",
+        kernel_release: "6.13.7-arch1-1",
+        existing_profile_id: "framework-laptop",
+        cpu_vendor: "amd",
+        platform_backend: "framework_laptop",
+        fan_hwmon: "cros_ec",
+        gpu_count: 1u64,
+        batteries: ["BAT1"],
+        charge_control: "charge_control_thresholds",
+        expect_broken_thermal: false,
+        expect_has_dgpu: false,
+    }
+}
+
+fn expect_asus_rog() -> ProfileExpect {
+    ProfileExpect {
+        trace_file: "/corpus/asus-rog-zephyrus.prana-trace",
+        sys_vendor: "ASUSTeK COMPUTER INC.",
+        product_name: "ROG Zephyrus G14 GA403UI",
+        model_token: "GA403UI",
+        kernel_release: "6.13.7-arch1-1",
+        existing_profile_id: "asus-laptop",
+        cpu_vendor: "amd",
+        platform_backend: "asus_wmi",
+        fan_hwmon: "asus-ec-sensors",
+        gpu_count: 2u64,
+        batteries: ["BAT0"],
+        charge_control: "charge_control_thresholds",
+        expect_broken_thermal: false,
+        expect_has_dgpu: true,
+    }
+}
+
+fn expect_dell_xps() -> ProfileExpect {
+    ProfileExpect {
+        trace_file: "/corpus/dell-xps-15-9530.prana-trace",
+        sys_vendor: "Dell Inc.",
+        product_name: "XPS 15 9530",
+        model_token: "XPS 15 9530",
+        kernel_release: "6.13.7-arch1-1",
+        existing_profile_id: "dell-laptop",
+        cpu_vendor: "intel",
+        platform_backend: "dell_laptop",
+        fan_hwmon: "dell_smm",
+        gpu_count: 2u64,
+        batteries: ["BAT0"],
+        charge_control: "charge_control_thresholds",
+        expect_broken_thermal: false,
+        expect_has_dgpu: true,
+    }
+}
+
+fn expect_desktop_workstation() -> ProfileExpect {
+    ProfileExpect {
+        trace_file: "/corpus/system76-thelio-workstation.prana-trace",
+        sys_vendor: "System76",
+        product_name: "thelio-major-r4",
+        model_token: "thelio-major-r4",
+        kernel_release: "6.13.7-arch1-1",
+        existing_profile_id: "generic-linux",
+        cpu_vendor: "amd",
+        platform_backend: "none",
+        fan_hwmon: "nct6775",
+        gpu_count: 1u64,
+        batteries: [],
+        charge_control: "none",
+        expect_broken_thermal: false,
+        expect_has_dgpu: true,
+    }
+}
+
+test "corpus twin 1: Lenovo Yoga Pro 9 83DN full record, audit, replay, draft, and passport pipeline" {
+    let decoys = make_decoys("YOGA9", 1u8)
+    let expect = expect_yoga_pro_9()
+    let (live_ro, live_rw) = provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let ro = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.ReadOnly } {
+            probe_corpus_live_ro(0u64, decoys, expect)?
+        }
+        let rw = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            record_corpus_live_rw(decoys, expect)?
+        }
+        (ro, rw)
+    }
+    let (decoded, decoded_status, decoded_explain) = decode_inspect_and_audit(decoys, expect, live_rw)?
+    provide { std.sys.Fs.Empty, std.tasks.PoolTasks, prana.sysfs.Read.Replay, prana.sysfs.AccessProbe.Replay } {
+        assert_offline_replay_matches(decoys, expect, live_ro, live_rw, decoded, decoded_status, decoded_explain)
+    }
+    provide { std.sys.Fs.Empty } {
+        assert_profile_draft_matches(decoys, expect, decoded)
+    }
+}
+
+test "corpus twin 2: ThinkPad AMD Ryzen dual-battery full record, audit, replay, draft, and passport pipeline" {
+    let decoys = make_decoys("THKPAD", 2u8)
+    let expect = expect_thinkpad_amd()
+    let (live_ro, live_rw) = provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let ro = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.ReadOnly } {
+            probe_corpus_live_ro(1u64, decoys, expect)?
+        }
+        let rw = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            record_corpus_live_rw(decoys, expect)?
+        }
+        (ro, rw)
+    }
+    let (decoded, decoded_status, decoded_explain) = decode_inspect_and_audit(decoys, expect, live_rw)?
+    provide { std.sys.Fs.Empty, std.tasks.PoolTasks, prana.sysfs.Read.Replay, prana.sysfs.AccessProbe.Replay } {
+        assert_offline_replay_matches(decoys, expect, live_ro, live_rw, decoded, decoded_status, decoded_explain)
+    }
+    provide { std.sys.Fs.Empty } {
+        assert_profile_draft_matches(decoys, expect, decoded)
+    }
+}
+
+test "corpus twin 3: Framework 13 USB-C PD + BAT1 full record, audit, replay, draft, and passport pipeline" {
+    let decoys = make_decoys("FRMWK", 3u8)
+    let expect = expect_framework_13()
+    let (live_ro, live_rw) = provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let ro = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.ReadOnly } {
+            probe_corpus_live_ro(2u64, decoys, expect)?
+        }
+        let rw = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            record_corpus_live_rw(decoys, expect)?
+        }
+        (ro, rw)
+    }
+    let (decoded, decoded_status, decoded_explain) = decode_inspect_and_audit(decoys, expect, live_rw)?
+    provide { std.sys.Fs.Empty, std.tasks.PoolTasks, prana.sysfs.Read.Replay, prana.sysfs.AccessProbe.Replay } {
+        assert_offline_replay_matches(decoys, expect, live_ro, live_rw, decoded, decoded_status, decoded_explain)
+    }
+    provide { std.sys.Fs.Empty } {
+        assert_profile_draft_matches(decoys, expect, decoded)
+    }
+}
+
+test "corpus twin 4: ASUS ROG Zephyrus hybrid dGPU full record, audit, replay, draft, and passport pipeline" {
+    let decoys = make_decoys("ASUSG", 4u8)
+    let expect = expect_asus_rog()
+    let (live_ro, live_rw) = provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let ro = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.ReadOnly } {
+            probe_corpus_live_ro(3u64, decoys, expect)?
+        }
+        let rw = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            record_corpus_live_rw(decoys, expect)?
+        }
+        (ro, rw)
+    }
+    let (decoded, decoded_status, decoded_explain) = decode_inspect_and_audit(decoys, expect, live_rw)?
+    provide { std.sys.Fs.Empty, std.tasks.PoolTasks, prana.sysfs.Read.Replay, prana.sysfs.AccessProbe.Replay } {
+        assert_offline_replay_matches(decoys, expect, live_ro, live_rw, decoded, decoded_status, decoded_explain)
+    }
+    provide { std.sys.Fs.Empty } {
+        assert_profile_draft_matches(decoys, expect, decoded)
+    }
+}
+
+test "corpus twin 5: Dell XPS 15 Thunderbolt + dell_smm full record, audit, replay, draft, and passport pipeline" {
+    let decoys = make_decoys("DELLX", 5u8)
+    let expect = expect_dell_xps()
+    let (live_ro, live_rw) = provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let ro = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.ReadOnly } {
+            probe_corpus_live_ro(4u64, decoys, expect)?
+        }
+        let rw = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            record_corpus_live_rw(decoys, expect)?
+        }
+        (ro, rw)
+    }
+    let (decoded, decoded_status, decoded_explain) = decode_inspect_and_audit(decoys, expect, live_rw)?
+    provide { std.sys.Fs.Empty, std.tasks.PoolTasks, prana.sysfs.Read.Replay, prana.sysfs.AccessProbe.Replay } {
+        assert_offline_replay_matches(decoys, expect, live_ro, live_rw, decoded, decoded_status, decoded_explain)
+    }
+    provide { std.sys.Fs.Empty } {
+        assert_profile_draft_matches(decoys, expect, decoded)
+    }
+}
+
+test "corpus twin 6: Battery-less System76 Desktop Workstation full record, audit, replay, draft, and passport pipeline" {
+    let decoys = make_decoys("DESK6", 6u8)
+    let expect = expect_desktop_workstation()
+    let (live_ro, live_rw) = provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let ro = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.ReadOnly } {
+            probe_corpus_live_ro(5u64, decoys, expect)?
+        }
+        let rw = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            record_corpus_live_rw(decoys, expect)?
+        }
+        (ro, rw)
+    }
+    let (decoded, decoded_status, decoded_explain) = decode_inspect_and_audit(decoys, expect, live_rw)?
+    provide { std.sys.Fs.Empty, std.tasks.PoolTasks, prana.sysfs.Read.Replay, prana.sysfs.AccessProbe.Replay } {
+        assert_offline_replay_matches(decoys, expect, live_ro, live_rw, decoded, decoded_status, decoded_explain)
+    }
+    provide { std.sys.Fs.Empty } {
+        assert_profile_draft_matches(decoys, expect, decoded)
+    }
+}
+
+test "corpus defense-in-depth: direct Read.Record across all seeded decoy files leaves zero audit hits or secret leaks" {
+    let decoys = make_decoys("DEFD9", 9u8)
+    let home = "/home/${decoys.home_user}"
+    let bundle = provide { std.sys.MemFs } {
+        seed_yoga_pro_9_83dn("/", "6.13.7-arch1-1", decoys)?
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Record } {
+            prana.sysfs.Read.Record.set_home(Option.Some(home.clone()))
+            let _ = prana.sysfs.Read.read_text("/sys/class/dmi/id/product_serial")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/dmi/id/product_uuid")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/dmi/id/board_serial")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/dmi/id/chassis_serial")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/dmi/id/product_sku")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/power_supply/BAT0/serial_number")?
+            let _ = prana.sysfs.Read.read_text("/proc/cmdline")?
+            let _ = prana.sysfs.Read.read_text("/proc/cpuinfo")?
+            let _ = prana.sysfs.Read.read_bytes("/sys/class/drm/card0-eDP-1/edid")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/net/wlan0/address")?
+            let _ = prana.sysfs.Read.read_text("/sys/bus/thunderbolt/devices/domain0/unique_id")?
+            let _ = prana.sysfs.Read.read_bytes("/sys/firmware/efi/efivars/PK-$EFI_GLOBAL_GUID")?
+            let _ = prana.sysfs.Read.read_bytes("/sys/firmware/efi/efivars/db-$EFI_IMAGE_SECURITY_DB_GUID")?
+            let _ = prana.sysfs.Read.read_bytes("/sys/firmware/efi/efivars/dbx-$EFI_IMAGE_SECURITY_DB_GUID")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/tpm/tpm0/pcr-sha256/0")?
+            let _ = prana.sysfs.Read.read_text("/sys/class/tpm/tpm0/pcr-sha256/7")?
+            let _ = prana.sysfs.Read.read_bytes("/sys/kernel/security/tpm0/binary_bios_measurements")?
+            let _ = prana.sysfs.Read.read_text("/proc/driver/nvidia/gpus/0000:01:00.0/information")?
+            let _ = prana.sysfs.Read.read_text("$home/.local/state/omarchy/powerprofiles/ac")?
+            prana.sysfs.Read.Record.bundle("83DN")
+        }
+    }
+    let aud = prana.flight.audit_bundle("/corpus/direct-decoys.prana-trace", bundle)
+    assert aud.ok
+    assert aud.serial_hits == 0
+    assert aud.uuid_hits == 0
+    assert aud.mac_hits == 0
+    assert aud.username_hits == 0
+    assert aud.secret_hits == 0
+    assert aud.findings.is_empty()
+
+    let packed = std.Vec.with_capacity<u8>(4096u64)
+    bind.Pack.pack(bundle, mut packed.items)
+    assert_no_decoy_leaks(std.bytes.Bytes.from_vec(packed).into_str_lossy(), decoys)
+}
+
+// -----------------------------------------------------------------------------
+// Cross-Trace `prana diff` Corpus Tests (Baseline vs Post-Upgrade .prana-trace)
+// -----------------------------------------------------------------------------
+
+test "corpus cross-trace diff: Yoga Pro 9 baseline vs post-upgrade .prana-trace detects kernel, battery, PCIe, PPD, and security regressions" {
+    let decoys = make_decoys("DIFF1", 7u8)
+    let home = Option.Some("/home/${decoys.home_user}")
+
+    // 1. Record healthy baseline trace (kernel 6.12.10, 95.0% battery health, dGPU suspended, Wi-Fi ASPM/auto, hardened security).
+    let base_encoded = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_yoga_pro_9_83dn("/", "6.12.10-arch1-1", decoys)?
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            let rec = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+                root: "/",
+                mode: "doctor",
+                home_dir: home.clone(),
+            })?
+            prana.flight.encode_trace_zstd(rec.bundle)?
+        }
+    }
+
+    // 2. Record mutated post-upgrade trace:
+    //    - Kernel bump: 6.12.10-arch1-1 -> 6.13.7-arch1-1
+    //    - Battery health drop: 79.8Wh / 84.0Wh (95.0%) -> 71.4Wh / 84.0Wh (85.0%, delta = -100 x10)
+    //    - PCIe PM regression: dGPU 0000:01:00.0 suspended/auto -> active/on, Wi-Fi 0000:02:00.0 auto/ASPM=1 -> on/ASPM=0
+    //    - PPD drift introduced: state.ini balanced -> performance while live profile stays balanced
+    //    - Security regressions: SecureBoot 1 -> 0, SetupMode 0 -> 1, spectre_v2 Vulnerable, Thunderbolt unprotected
+    let cur_encoded = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_yoga_pro_9_83dn("/", "6.13.7-arch1-1", decoys)?
+        write_text("/", "sys/class/power_supply/BAT0/energy_full", "71400000\n")?
+        write_text("/", "sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_text("/", "sys/bus/pci/devices/0000:01:00.0/power/control", "on\n")?
+        write_text("/", "sys/bus/pci/devices/0000:02:00.0/power/control", "on\n")?
+        write_text("/", "sys/bus/pci/devices/0000:02:00.0/power/runtime_status", "active\n")?
+        write_text("/", "sys/bus/pci/devices/0000:02:00.0/link/l1_aspm", "0\n")?
+        write_text("/", "sys/bus/pci/devices/0000:02:00.0/link/l1_2_aspm", "0\n")?
+        write_text("/", "sys/bus/pci/devices/0000:02:00.0/link/clkpm", "0\n")?
+        write_text("/", "var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=performance\n")?
+        write_bytes("/", "sys/firmware/efi/efivars/SecureBoot-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+        write_bytes("/", "sys/firmware/efi/efivars/SetupMode-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+        write_text("/", "sys/devices/system/cpu/vulnerabilities/spectre_v2", "Vulnerable: eIBRS disabled\n")?
+        write_text("/", "sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+        write_text("/", "sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "0\n")?
+
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            let rec = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+                root: "/",
+                mode: "doctor",
+                home_dir: home.clone(),
+            })?
+            prana.flight.encode_trace_zstd(rec.bundle)?
+        }
+    }
+
+    let base_bundle = prana.flight.decode_trace_zstd(base_encoded.view_of())?
+    let cur_bundle = prana.flight.decode_trace_zstd(cur_encoded.view_of())?
+
+    // Both traces must pass privacy audit with 0 leaks.
+    let aud_base = prana.flight.audit_bundle("/traces/yoga-base.prana-trace", base_bundle)
+    let aud_cur = prana.flight.audit_bundle("/traces/yoga-cur.prana-trace", cur_bundle)
+    assert aud_base.ok && aud_cur.ok
+
+    // 3. Save both .prana-trace files into MemFs and run diff_sysroots_ro directly on the two .prana-trace files.
+    let file_diff = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/traces")?
+        let _ = prana.flight.save_trace_file("/traces/yoga-base.prana-trace", base_bundle)?
+        let _ = prana.flight.save_trace_file("/traces/yoga-cur.prana-trace", cur_bundle)?
+        provide { prana.sysfs.Read.FromFs } {
+            prana.snapshot.diff_sysroots_ro(
+                "/traces/yoga-base.prana-trace",
+                "/traces/yoga-cur.prana-trace",
+                Option.None,
+                Option.None,
+            )?
+        }
+    }
+
+    // 4. Also verify direct offline diff_trace_bundles produces the exact same DiffReport on Fs.Empty.
+    let bundle_diff = provide { std.sys.Fs.Empty } {
+        prana.snapshot.diff_trace_bundles(
+            "/traces/yoga-base.prana-trace",
+            "/traces/yoga-cur.prana-trace",
+            base_bundle,
+            cur_bundle,
+        )
+    }
+    assert file_diff == bundle_diff
+
+    // 5. Assert every expected regression and delta.
+    assert file_diff.ok
+    assert file_diff.kernel_changed
+    assert file_diff.base_kernel == Option.Some("6.12.10-arch1-1")
+    assert file_diff.cur_kernel == Option.Some("6.13.7-arch1-1")
+    assert file_diff.battery_health_delta_x10 == Option.Some(-100i64)
+    assert file_diff.dgpu_changed.changed
+    assert !file_diff.pcie_pm_regressions.is_empty()
+    assert file_diff.ppd_drift_changed
+    assert !file_diff.added_issues.is_empty()
+    assert !file_diff.security_regressions.is_empty()
+}
+
+test "corpus cross-trace diff: ThinkPad baseline vs post-upgrade .prana-trace detects kernel, threshold, and health deltas" {
+    let decoys = make_decoys("DIFF2", 8u8)
+    let home = Option.Some("/home/${decoys.home_user}")
+
+    let base_encoded = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_thinkpad_amd_ryzen("/", "6.12.10-arch1-1", decoys)?
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            let rec = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+                root: "/",
+                mode: "doctor",
+                home_dir: home.clone(),
+            })?
+            prana.flight.encode_trace_zstd(rec.bundle)?
+        }
+    }
+
+    let cur_encoded = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_thinkpad_amd_ryzen("/", "6.13.7-arch1-1", decoys)?
+        // Battery health drop: 50000000/52500000 (95.2%) -> 47250000/52500000 (90.0%)
+        write_text("/", "sys/class/power_supply/BAT0/energy_full", "47250000\n")?
+        // Charge thresholds drifted after firmware update: 75/80 -> 40/100
+        write_text("/", "sys/class/power_supply/BAT0/charge_control_start_threshold", "40\n")?
+        write_text("/", "sys/class/power_supply/BAT0/charge_control_end_threshold", "100\n")?
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            let rec = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+                root: "/",
+                mode: "doctor",
+                home_dir: home.clone(),
+            })?
+            prana.flight.encode_trace_zstd(rec.bundle)?
+        }
+    }
+
+    let base_bundle = prana.flight.decode_trace_zstd(base_encoded.view_of())?
+    let cur_bundle = prana.flight.decode_trace_zstd(cur_encoded.view_of())?
+
+    let diff = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/traces")?
+        let _ = prana.flight.save_trace_file("/traces/tp-base.prana-trace", base_bundle)?
+        let _ = prana.flight.save_trace_file("/traces/tp-cur.prana-trace", cur_bundle)?
+        provide { prana.sysfs.Read.FromFs } {
+            prana.snapshot.diff_sysroots_ro(
+                "/traces/tp-base.prana-trace",
+                "/traces/tp-cur.prana-trace",
+                Option.None,
+                Option.None,
+            )?
+        }
+    }
+
+    assert diff.ok
+    assert diff.kernel_changed
+    assert diff.base_kernel == Option.Some("6.12.10-arch1-1")
+    assert diff.cur_kernel == Option.Some("6.13.7-arch1-1")
+    assert diff.charge_thresholds_changed
+    match diff.battery_health_delta_x10 {
+        .Some(delta) => assert delta < 0i64,
+        .None => assert false,
+    }
+}

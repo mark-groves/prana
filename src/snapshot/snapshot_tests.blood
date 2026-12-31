@@ -159,23 +159,53 @@ test "diff_sysroots detects added/resolved issues, BIOS, EC, charge_type, profil
     }
 }
 
-test "create_bundle writes all 6 redacted incident artifacts and run_notify emits strict-argv omarchy-notification-send" {
+test "create_bundle writes all 7 redacted incident artifacts including trace.prana-trace and run_notify emits strict-argv omarchy-notification-send" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         seed_snapshot_source("/bsrc", "NKCN32WW", "performance", "15000000", "active", "45")?
         write_mem("/bsrc/sys/class/power_supply/BAT0/power_now", "25000000\n")?
+        write_mem("/bsrc/proc/sys/kernel/osrelease", "6.12.10-arch1-1\n")?
+        write_mem("/bsrc/proc/cmdline", "BOOT_IMAGE=/vmlinuz root=UUID=aaaa-bbbb quiet\n")?
 
         let b = create_bundle(BundleReq {
             root: "/bsrc",
             out_dir: "/incident",
         })?
         assert b.schema_version == 2u64
-        assert b.files.len() == 6u64
+        assert b.files.len() == 7u64
+        assert b.files.contains("trace.prana-trace")
         assert std.sys.Fs.exists("/incident/status.json")?
         assert std.sys.Fs.exists("/incident/doctor_issues.json")?
         assert std.sys.Fs.exists("/incident/explain.json")?
         assert std.sys.Fs.exists("/incident/snapshot/meta.json")?
         assert std.sys.Fs.exists("/incident/remediation_plan.json")?
+        assert std.sys.Fs.exists("/incident/trace.prana-trace")?
         assert std.sys.Fs.exists("/incident/redaction.json")?
+
+        // Verify trace.prana-trace has PRNT v2 framing, decodes cleanly, contains zero secrets,
+        // and replays deterministically on std.sys.Fs.Empty.
+        let raw_trace = std.sys.Fs.read("/incident/trace.prana-trace")?
+        assert prana.flight.is_prnt_magic(raw_trace.view_of())
+        let dec_trace = prana.flight.decode_trace_zstd(raw_trace.view_of())?
+        assert dec_trace.version == prana.flight.TRACE_VERSION_V2
+        assert dec_trace.mode == "bundle"
+        assert dec_trace.kernel_release == "6.12.10-arch1-1"
+        assert dec_trace.sysroot == "/bsrc"
+        assert !dec_trace.cmdline_redacted.contains("aaaa-bbbb")
+        assert !dec_trace.events.is_empty()
+        for ev in dec_trace.events {
+            let ev_json = std.json.encode<prana.flight.TraceEvent>(ev)
+            assert !ev_json.contains("SECRET-DMI-SERIAL-999")
+            assert !ev_json.contains("11111111-2222-3333-4444-555555555555")
+            assert !ev_json.contains("SECRET-BAT-SERIAL-777")
+            assert !ev_json.contains("GPU-SECRET-UUID-1234")
+            assert !ev_json.contains("aaaa-bbbb")
+        }
+        let replayed_doc = provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+            prana.sysfs.Read.Replay.load(dec_trace)
+            prana.doctor.probe_at_with_home_ro("/bsrc", Option.None)
+        }
+        assert replayed_doc.dmi.bios_version == "NKCN32WW"
+        assert replayed_doc.power.platform_profile.current == Option.Some("performance")
 
         let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
         defer std.sync.Shared.release_mutex(move log)
@@ -1237,7 +1267,7 @@ test "probe_daemon_context_opt returns None without connecting when socket is ab
         }
         assert res_ring_only is .Some(rc) && rc.wake_bursts.len() == 1u64 && rc.leases.is_empty()
 
-        // Baseline bundle with daemon_context: Option.None writes exact 6 files and omits daemon_context.json.
+        // Baseline bundle with daemon_context: Option.None writes exact 7 files and omits daemon_context.json.
         seed_snapshot_source("/dabs_src", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
         let rep = provide {
             prana.sysfs.Read.FromFs,
@@ -1256,8 +1286,10 @@ test "probe_daemon_context_opt returns None without connecting when socket is ab
             "explain.json",
             "snapshot/meta.json",
             "remediation_plan.json",
+            "trace.prana-trace",
             "redaction.json",
         ]
+        assert std.sys.Fs.exists("/dabs_out/trace.prana-trace")?
         assert !std.sys.Fs.exists("/dabs_out/daemon_context.json")?
         let red_raw = std.sys.Fs.read_text("/dabs_out/redaction.json")?
         let red = std.json.decode<BundleRedactionFile>(red_raw)?
@@ -1494,8 +1526,10 @@ test "probe_daemon_context_opt queries live 0600 Unix daemon and enriches incide
                 }
             }
         }
-        assert rep.files.len() == 7u64
+        assert rep.files.len() == 8u64
+        assert rep.files.contains("trace.prana-trace")
         assert rep.files.contains("daemon_context.json")
+        assert std.sys.Fs.exists("$out_dir/trace.prana-trace")?
         assert std.sys.Fs.exists("$out_dir/daemon_context.json")?
 
         let red_raw = std.sys.Fs.read_text("$out_dir/redaction.json")?
@@ -1807,6 +1841,13 @@ test "diff detects platform security regressions (Secure Boot, SetupMode, dbx, p
         assert dec.capsule_results_added.is_empty()
         assert dec.security_regressions.is_empty()
         assert dec.recovery_suggestions.is_empty()
+        assert !dec.kernel_changed
+        assert dec.base_kernel.is_none()
+        assert dec.cur_kernel.is_none()
+        assert dec.battery_health_delta_x10.is_none()
+        assert !dec.charge_thresholds_changed
+        assert !dec.ppd_drift_changed
+        assert dec.pcie_pm_regressions.is_empty()
     }
 }
 
@@ -2190,5 +2231,639 @@ test "create_snapshot preserves zero-payload dbx count so reboot-verify diff det
         )?
         let diff_grown = diff_sysroots("/dbx_pre_snap", "/dbx_post_grown", Option.None, Option.None)?
         assert diff_grown.security_regressions.is_empty()
+    }
+}
+
+priv fn make_snap_edid_with_serials() -> Vec<u8> {
+    let buf = std.Vec.zeroed_u8(128u64)
+    // Header
+    buf[0u64] = 0x00u8
+    buf[1u64] = 0xffu8
+    buf[2u64] = 0xffu8
+    buf[3u64] = 0xffu8
+    buf[4u64] = 0xffu8
+    buf[5u64] = 0xffu8
+    buf[6u64] = 0xffu8
+    buf[7u64] = 0x00u8
+    // Manufacturer "LEN" = (12<<10)|(5<<5)|14 = 0x30ae
+    buf[8u64] = 0x30u8
+    buf[9u64] = 0xaeu8
+    // Product code 0x1234 LE
+    buf[10u64] = 0x34u8
+    buf[11u64] = 0x12u8
+    // 32-bit EDID serial number (MUST be zeroed by snapshot redaction)
+    buf[12u64] = 0xefu8
+    buf[13u64] = 0xbeu8
+    buf[14u64] = 0xadu8
+    buf[15u64] = 0xdeu8
+    // EDID 1.4, 0 extensions
+    buf[18u64] = 1u8
+    buf[19u64] = 4u8
+    buf[126u64] = 0u8
+
+    // DTD 0 at 54: 3840x2160 @ 60.00 Hz
+    buf[54u64] = 0x08u8
+    buf[55u64] = 0xe8u8
+    buf[56u64] = 0x00u8
+    buf[57u64] = 0x30u8
+    buf[58u64] = 0xf2u8
+    buf[59u64] = 0x70u8
+    buf[60u64] = 0x5au8
+    buf[61u64] = 0x80u8
+
+    // Descriptor 1 at 72: Monitor name (0xfc) "Yoga OLED\n   "
+    buf[75u64] = 0xfcu8
+    let mon = std.bytes.of_str("Yoga OLED\n   ")
+    let mi: u64 = 0u64
+    while mi < mon.len() {
+        buf[77u64 + mi] = mon[mi]
+        mi = mi + 1u64
+    }
+
+    // Descriptor 2 at 90: Monitor serial number (0xff) "SN-SECRET-99\n" (MUST be scrubbed!)
+    buf[93u64] = 0xffu8
+    let ser = std.bytes.of_str("SN-SECRET-99\n")
+    let si: u64 = 0u64
+    while si < ser.len() {
+        buf[95u64 + si] = ser[si]
+        si = si + 1u64
+    }
+
+    // Compute valid block 0 checksum.
+    let sum: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < 127u64 {
+        sum = (sum + buf[ci].to_u32()) & 0xffu32
+        ci = ci + 1u64
+    }
+    buf[127u64] = ((256u32 - sum) & 0xffu32).to_u8()
+    buf
+}
+
+test "create_snapshot preserves redacted connected EDID metadata, kernel osrelease/cmdline, and bus-wide PCIe PM without waking disconnected ports" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let src = "/edid_src"
+        seed_snapshot_source(src, "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("$src/proc/sys/kernel/osrelease", "6.13.1-arch1-1\n")?
+        write_mem("$src/proc/cmdline", "BOOT_IMAGE=/vmlinuz root=UUID=dead-beef-1234 quiet\n")?
+
+        // Non-GPU PCIe device to verify bus-wide runtime PM capture.
+        write_mem("$src/sys/bus/pci/devices/0000:00:14.0/class", "0x0c0330\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:00:14.0/power/runtime_status", "suspended\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:00:14.0/power/control", "auto\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xhci_hcd", "$src/sys/bus/pci/devices/0000:00:14.0/driver")?
+
+        // Connected internal eDP panel with serial bytes 12..15 + 0xff serial descriptor.
+        let raw_edid = make_snap_edid_with_serials()
+        write_mem("$src/sys/class/drm/card1-eDP-1/status", "connected\n")?
+        write_mem("$src/sys/class/drm/card1-eDP-1/enabled", "enabled\n")?
+        write_mem("$src/sys/class/drm/card1-eDP-1/dpms", "On\n")?
+        write_mem("$src/sys/class/drm/card1-eDP-1/modes", "3840x2160\n1920x1080\n")?
+        write_mem_bytes_snap("$src/sys/class/drm/card1-eDP-1/edid", raw_edid)?
+
+        // Disconnected HDMI port: snapshot MUST NOT read its edid/enabled/dpms/modes.
+        write_mem("$src/sys/class/drm/card0-HDMI-A-1/status", "disconnected\n")?
+        write_mem("$src/sys/class/drm/card0-HDMI-A-1/enabled", "disabled\n")?
+        write_mem_bytes_snap("$src/sys/class/drm/card0-HDMI-A-1/edid", raw_edid)?
+
+        let read_disconn_edid = false
+        let meta = provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Audit } {
+            let m = create_snapshot_ro(src, "/edid_snap")?
+            for rec in prana.sysfs.Read.Audit.records() {
+                if rec.path.contains("card0-HDMI-A-1/edid")
+                    || rec.path.contains("card0-HDMI-A-1/enabled")
+                {
+                    read_disconn_edid = true
+                }
+            }
+            m
+        }
+        assert meta.ok
+        assert !read_disconn_edid
+
+        // Kernel release, sanitized cmdline, and bus-wide PCIe PM were captured.
+        assert std.sys.Fs.read_text("/edid_snap/proc/sys/kernel/osrelease")?.trim() == "6.13.1-arch1-1"
+        let snap_cmdline = std.sys.Fs.read_text("/edid_snap/proc/cmdline")?
+        assert !snap_cmdline.contains("dead-beef-1234")
+        assert std.sys.Fs.read_text("/edid_snap/sys/bus/pci/devices/0000:00:14.0/power/runtime_status")?.trim() == "suspended"
+        assert std.sys.Fs.read_text("/edid_snap/sys/bus/pci/devices/0000:00:14.0/power/control")?.trim() == "auto"
+        assert std.sys.Fs.read_text("/edid_snap/sys/bus/pci/devices/0000:00:14.0/class")?.trim() == "0x0c0330"
+        assert std.sys.Fs.read_link("/edid_snap/sys/bus/pci/devices/0000:00:14.0/driver")? == "../../../../bus/pci/drivers/xhci_hcd"
+
+        // Connected connector metadata + redacted EDID preserved; disconnected connector omitted edid.
+        assert std.sys.Fs.exists("/edid_snap/sys/class/drm/card1-eDP-1/status")?
+        assert std.sys.Fs.exists("/edid_snap/sys/class/drm/card1-eDP-1/enabled")?
+        assert std.sys.Fs.exists("/edid_snap/sys/class/drm/card1-eDP-1/dpms")?
+        assert std.sys.Fs.exists("/edid_snap/sys/class/drm/card1-eDP-1/modes")?
+        assert std.sys.Fs.exists("/edid_snap/sys/class/drm/card1-eDP-1/edid")?
+        assert std.sys.Fs.exists("/edid_snap/sys/class/drm/card0-HDMI-A-1/status")?
+        assert !std.sys.Fs.exists("/edid_snap/sys/class/drm/card0-HDMI-A-1/edid")?
+        assert !std.sys.Fs.exists("/edid_snap/sys/class/drm/card0-HDMI-A-1/enabled")?
+
+        let snap_edid = std.sys.Fs.read("/edid_snap/sys/class/drm/card1-eDP-1/edid")?
+        assert snap_edid.len() == 128u64
+        // 32-bit serial bytes 12..15 zeroed.
+        assert snap_edid[12u64] == 0u8
+        assert snap_edid[13u64] == 0u8
+        assert snap_edid[14u64] == 0u8
+        assert snap_edid[15u64] == 0u8
+        // 0xff serial descriptor bytes 95..107 scrubbed to ASCII space (32u8).
+        let k: u64 = 95u64
+        while k < 108u64 {
+            assert snap_edid[k] == 32u8
+            k = k + 1u64
+        }
+        // Parsed resolution and panel metadata remain 100% intact with valid recomputed checksum.
+        let parsed = prana.hw.edid.parse_edid(snap_edid.view_of())?
+        assert parsed.manufacturer == "LEN"
+        assert parsed.monitor_name == Option.Some("Yoga OLED")
+        assert parsed.preferred_timing is .Some(t) && t.width == 3840u16 && t.height == 2160u16
+
+        let replayed = prana.doctor.probe_at("/edid_snap")
+        assert replayed.edid.len() == 1u64
+        assert replayed.edid[0u64].edid is .Some(ei) && ei.monitor_name == Option.Some("Yoga OLED")
+    }
+}
+
+priv fn seed_time_machine_sysroot(
+    root: str,
+    kernel: str,
+    energy_full: str,
+    charge_start: str,
+    charge_end: str,
+    ppd_profile: str,
+    live_profile: str,
+    xhci_status: str,
+    wifi_status: str,
+    nvme_status: str,
+    nic_status: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_snapshot_source(root, "NKCN34WW", live_profile, "80000000", "suspended", "85")?
+    write_mem("$root/proc/sys/kernel/osrelease", "$kernel\n")?
+    write_mem("$root/proc/cmdline", "BOOT_IMAGE=/vmlinuz root=UUID=0011-2233 quiet\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/energy_full", "$energy_full\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/energy_full_design", "100000000\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/charge_control_start_threshold", "$charge_start\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/charge_control_end_threshold", "$charge_end\n")?
+    write_mem("$root/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=$ppd_profile\n")?
+
+    // Bus-wide PCIe devices for runtime PM regression tracking.
+    write_mem("$root/sys/bus/pci/devices/0000:00:14.0/class", "0x0c0330\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:00:14.0/power/runtime_status", "$xhci_status\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:00:14.0/power/control", "auto\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/xhci_hcd", "$root/sys/bus/pci/devices/0000:00:14.0/driver")?
+
+    write_mem("$root/sys/bus/pci/devices/0000:02:00.0/class", "0x028000\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:02:00.0/power/runtime_status", "$wifi_status\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:02:00.0/power/control", "auto\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/iwlwifi", "$root/sys/bus/pci/devices/0000:02:00.0/driver")?
+
+    write_mem("$root/sys/bus/pci/devices/0000:03:00.0/class", "0x010802\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "$nvme_status\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:03:00.0/power/control", "auto\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/nvme", "$root/sys/bus/pci/devices/0000:03:00.0/driver")?
+
+    write_mem("$root/sys/bus/pci/devices/0000:04:00.0/class", "0x020000\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:04:00.0/power/runtime_status", "$nic_status\n")?
+    write_mem("$root/sys/bus/pci/devices/0000:04:00.0/power/control", "auto\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/r8169", "$root/sys/bus/pci/devices/0000:04:00.0/driver")?
+}
+
+priv fn assert_time_machine_diff_fields(d: DiffReport) {
+    assert d.schema_version == 2u64
+    assert d.ok
+    assert d.kernel_changed
+    assert d.base_kernel == Option.Some("6.12.10-arch1-1")
+    assert d.cur_kernel == Option.Some("6.13.2-arch1-1")
+    assert d.battery_health_delta_x10 == Option.Some(-50i64)
+    assert d.charge_thresholds_changed
+    assert d.ppd_drift_changed
+    assert d.pcie_pm_regressions == [
+        PciePmRegression {
+            bdf: "0000:00:14.0",
+            driver: Option.Some("xhci_hcd"),
+            before_status: "suspended",
+            after_status: "active",
+        },
+        PciePmRegression {
+            bdf: "0000:02:00.0",
+            driver: Option.Some("iwlwifi"),
+            before_status: "suspended",
+            after_status: "active",
+        },
+    ]
+}
+
+test "diff_sysroots_ro and diff_trace_bundles support .prana-trace vs .prana-trace, trace vs snapshot dir, snapshot dir vs trace, and enhanced DiffReport fields" {
+    let base_bundle_bytes: Vec<u8> = []
+    let cur_bundle_bytes: Vec<u8> = []
+
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_time_machine_sysroot(
+            "/tm_base",
+            "6.12.10-arch1-1",
+            "95000000",
+            "60",
+            "80",
+            "balanced",
+            "balanced",
+            "suspended",
+            "suspended",
+            "suspended",
+            "active",
+        )?
+        seed_time_machine_sysroot(
+            "/tm_cur",
+            "6.13.2-arch1-1",
+            "90000000",
+            "0",
+            "100",
+            "power-saver",
+            "performance",
+            "active",
+            "active",
+            "suspended",
+            "suspended",
+        )?
+
+        let _ = create_bundle(BundleReq {
+            root: "/tm_base",
+            out_dir: "/tm_base_bundle",
+        })?
+        let _ = create_bundle(BundleReq {
+            root: "/tm_cur",
+            out_dir: "/tm_cur_bundle",
+        })?
+
+        let base_trace = "/tm_base_bundle/trace.prana-trace"
+        let cur_trace = "/tm_cur_bundle/trace.prana-trace"
+        let base_snap = "/tm_base_bundle/snapshot"
+        let cur_snap = "/tm_cur_bundle/snapshot"
+
+        base_bundle_bytes = std.sys.Fs.read(base_trace)?
+        cur_bundle_bytes = std.sys.Fs.read(cur_trace)?
+
+        provide { prana.sysfs.Read.FromFs } {
+            // (a) .prana-trace vs .prana-trace
+            let d_tt = diff_sysroots_ro(base_trace, cur_trace, Option.None, Option.None)?
+            assert_time_machine_diff_fields(d_tt)
+
+            // (b) .prana-trace vs snapshot directory
+            let d_ts = diff_sysroots_ro(base_trace, cur_snap, Option.None, Option.None)?
+            assert_time_machine_diff_fields(d_ts)
+
+            // (c) snapshot directory vs .prana-trace
+            let d_st = diff_sysroots_ro(base_snap, cur_trace, Option.None, Option.None)?
+            assert_time_machine_diff_fields(d_st)
+
+            // Text formatting renders all new DiffReport sections cleanly.
+            let txt = format_diff_text(d_tt)
+            assert txt.contains("Kernel : [CHANGED] 6.12.10-arch1-1 -> 6.13.2-arch1-1")
+            assert txt.contains("health_delta=-5.0%")
+            assert txt.contains("charge_thresholds=CHANGED")
+            assert txt.contains("drift=CHANGED")
+            assert txt.contains("PCIe PM Regressions (2):")
+            assert txt.contains("0000:00:14.0 (xhci_hcd): suspended -> active")
+            assert txt.contains("0000:02:00.0 (iwlwifi): suspended -> active")
+
+            // Corrupt PRNT-magic file maps prana.flight.Error cleanly to Error.Parse.
+            let corrupt: Vec<u8> = [0x50u8, 0x52u8, 0x4eu8, 0x54u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8, 0xffu8]
+            write_mem_bytes_snap("/corrupt.prana-trace", corrupt)?
+            let bad_err = try {
+                let _ = diff_sysroots_ro("/corrupt.prana-trace", cur_trace, Option.None, Option.None)?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+            assert bad_err is .Parse { .. }
+        }
+    }
+
+    // (d) diff_trace_bundles runs completely offline with zero live filesystem access (Fs.Empty)!
+    let b_dec = prana.flight.decode_trace_zstd(base_bundle_bytes.view_of())?
+    let c_dec = prana.flight.decode_trace_zstd(cur_bundle_bytes.view_of())?
+    let d_mem = diff_trace_bundles("base.prana-trace", "cur.prana-trace", b_dec, c_dec)
+    assert d_mem.base_root == "base.prana-trace"
+    assert d_mem.cur_root == "cur.prana-trace"
+    assert_time_machine_diff_fields(d_mem)
+
+    // JSON round-trip preserves all additive DiffReport fields.
+    let encoded = std.json.encode<DiffReport>(d_mem)
+    let decoded = std.json.decode<DiffReport>(encoded)?
+    assert decoded == d_mem
+}
+
+layer SpecialStatDiffFs(
+    fifo_path: str,
+    huge_path: str,
+    huge_len: u64,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let s = path.display_safe()
+        if s == fifo_path {
+            return std.sys.Stat {
+                kind: std.sys.FileKind.Other,
+                len: 0u64,
+                modified: std.time.Timestamp { ns: 0i64 },
+                inode: 1u64,
+                mode: 0o010644u16,
+            }
+        }
+        if s == huge_path {
+            return std.sys.Stat {
+                kind: std.sys.FileKind.File,
+                len: huge_len,
+                modified: std.time.Timestamp { ns: 0i64 },
+                inode: 2u64,
+                mode: 0o100644u16,
+            }
+        }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        assert path != fifo_path
+        assert path != huge_path
+        std.sys.Fs.read(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert path != fifo_path
+        assert path != huge_path
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "diff_sysroots and diff_sysroots_ro fail closed on non-PRNT regular files, non-regular operands, and oversized files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_snapshot_source("/valid_dir", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("/etc_passwd", "root:x:0:0:root:/root:/bin/bash\n")?
+        write_mem("/etc_hosts", "127.0.0.1 localhost\n")?
+
+        // 1. CLI diff_sysroots rejects non-PRNT regular files with Error.Parse (never ok: true!).
+        let err_both = try {
+            let _ = diff_sysroots("/etc_passwd", "/etc_hosts", Option.None, Option.None)?
+            Error.Missing { path: "" }
+        } catch {
+            e => e,
+        }
+        assert err_both is .Parse { path, detail }
+            && path == "/etc_passwd"
+            && detail.contains("PRNT")
+
+        let err_second = try {
+            let _ = diff_sysroots("/valid_dir", "/etc_hosts", Option.None, Option.None)?
+            Error.Missing { path: "" }
+        } catch {
+            e => e,
+        }
+        assert err_second is .Parse { path, detail }
+            && path == "/etc_hosts"
+            && detail.contains("PRNT")
+
+        // 2. diff_sysroots_ro (used by MCP ConfinedDiffRead) ALSO fails closed with Error.Parse!
+        provide { prana.sysfs.Read.FromFs } {
+            let ro_both = try {
+                let _ = diff_sysroots_ro("/etc_passwd", "/etc_hosts", Option.None, Option.None)?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+            assert ro_both is .Parse { path, detail }
+                && path == "/etc_passwd"
+                && detail.contains("PRNT")
+
+            let ro_second = try {
+                let _ = diff_sysroots_ro("/valid_dir", "/etc_hosts", Option.None, Option.None)?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+            assert ro_second is .Parse { path, detail }
+                && path == "/etc_hosts"
+                && detail.contains("PRNT")
+        }
+
+        // 3. Non-regular FIFO/device (FileKind.Other) fails immediately with Error.InvalidArg,
+        //    and oversized regular files fail with Error.Parse before reading unbounded bytes.
+        let over_cap = prana.flight.MAX_COMPRESSED_TRACE_BYTES + 1u64
+        provide { SpecialStatDiffFs("/fake_fifo", "/huge_trace", over_cap) } {
+            let fifo_err_base = try {
+                let _ = diff_sysroots("/fake_fifo", "/valid_dir", Option.None, Option.None)?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+            assert fifo_err_base is .InvalidArg { field, .. } && field == "BASE_DIR"
+
+            let fifo_err_cur = try {
+                let _ = diff_sysroots("/valid_dir", "/fake_fifo", Option.None, Option.None)?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+            assert fifo_err_cur is .InvalidArg { field, .. } && field == "CUR_DIR"
+
+            let huge_err = try {
+                let _ = diff_sysroots("/huge_trace", "/valid_dir", Option.None, Option.None)?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+            assert huge_err is .Parse { path, detail }
+                && path == "/huge_trace"
+                && detail.contains("max size")
+        }
+
+        // 4. Valid .prana-trace files continue to work end-to-end via diff_sysroots.
+        let _ = create_bundle(BundleReq {
+            root: "/valid_dir",
+            out_dir: "/valid_bundle",
+        })?
+        let ok_diff = diff_sysroots(
+            "/valid_bundle/trace.prana-trace",
+            "/valid_dir",
+            Option.None,
+            Option.None,
+        )?
+        assert ok_diff.ok
+        assert !ok_diff.bios_changed.changed
+    }
+}
+
+test "create_bundle normalizes /home/alice/snap sysroot so trace.prana-trace passes audit_bundle with 0 username_hits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let alice_root = "/home/alice/snap"
+        seed_snapshot_source(alice_root, "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("$alice_root/proc/sys/kernel/osrelease", "6.13.2-arch1-1\n")?
+        write_mem("$alice_root/proc/cmdline", "BOOT_IMAGE=/vmlinuz root=UUID=aaaa-bbbb quiet\n")?
+
+        // Sequential create_bundle with explicit home_dir.
+        let _ = create_bundle(BundleReq {
+            root: alice_root.clone(),
+            out_dir: "/alice_bundle_seq",
+            home_dir: Option.Some("/home/alice"),
+        })?
+        let raw_seq = std.sys.Fs.read("/alice_bundle_seq/trace.prana-trace")?
+        let dec_seq = prana.flight.decode_trace_zstd(raw_seq.view_of())?
+        assert dec_seq.sysroot == "/home/<redacted>/snap"
+        assert !dec_seq.sysroot.contains("alice")
+        let audit_seq = prana.flight.audit_bundle("/alice_bundle_seq/trace.prana-trace", dec_seq)
+        assert audit_seq.ok
+        assert audit_seq.username_hits == 0u64
+        assert audit_seq.serial_hits == 0u64
+        assert audit_seq.uuid_hits == 0u64
+        assert audit_seq.mac_hits == 0u64
+        assert audit_seq.secret_hits == 0u64
+
+        // Parallel create_bundle_parallel_ro with home_dir: Option.None also redacts /home/alice/snap!
+        let _ = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.PoolTasks,
+        } {
+            create_bundle_parallel_ro(BundleReq {
+                root: alice_root.clone(),
+                out_dir: "/alice_bundle_par",
+                home_dir: Option.None,
+            })?
+        }
+        let raw_par = std.sys.Fs.read("/alice_bundle_par/trace.prana-trace")?
+        let dec_par = prana.flight.decode_trace_zstd(raw_par.view_of())?
+        assert dec_par.sysroot == "/home/<redacted>/snap"
+        assert !dec_par.sysroot.contains("alice")
+        let audit_par = prana.flight.audit_bundle("/alice_bundle_par/trace.prana-trace", dec_par)
+        assert audit_par.ok
+        assert audit_par.username_hits == 0u64
+
+        // Normalized trace still replays cleanly with zero live FS access.
+        let self_diff = diff_trace_bundles("seq", "par", dec_seq, dec_par)
+        assert self_diff.ok
+        assert !self_diff.bios_changed.changed
+        assert self_diff.base_kernel == Option.Some("6.13.2-arch1-1")
+    }
+}
+
+test "diff_sysroots_ro aggregates dual-battery health, detects BAT1 threshold drift, and handles large u64 deltas without wraparound" {
+    // Direct unit checks for diff_u64_to_i64 across i64::MAX / i64::MIN / u64::MAX boundaries.
+    let huge_base: u64 = 10000000000000000000u64
+    let huge_after: u64 = 10000000000000005000u64
+    assert diff_u64_to_i64(huge_base, huge_after) == Option.Some(5000i64)
+    assert diff_u64_to_i64(huge_after, huge_base) == Option.Some(-5000i64)
+    assert diff_u64_to_i64(std.i64.MAX.to_u64(), std.i64.MAX.to_u64() + 6u64) == Option.Some(6i64)
+    assert diff_u64_to_i64(0u64, std.i64.MAX.to_u64()) == Option.Some(std.i64.MAX)
+    assert diff_u64_to_i64(std.i64.MAX.to_u64() + 1u64, 0u64) == Option.Some(std.i64.MIN)
+    assert diff_u64_to_i64(0u64, std.u64.MAX).is_none()
+    assert diff_u64_to_i64(std.u64.MAX, 0u64).is_none()
+
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let base = "/dual_bat_base"
+        let cur = "/dual_bat_cur"
+        seed_snapshot_source(base, "N3NET55W", "balanced", "80000000", "suspended", "85")?
+        seed_snapshot_source(cur, "N3NET55W", "balanced", "80000000", "suspended", "85")?
+
+        // BAT0 unchanged across both states (20 Wh / 24 Wh, thresholds 60/80),
+        // while active discharging swaps between BAT0 (base) and BAT1 (cur).
+        write_mem("$base/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/present", "1\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/energy_full", "20000000\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/energy_full_design", "24000000\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/charge_control_start_threshold", "60\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+        write_mem("$cur/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/present", "1\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/status", "Not charging\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/energy_full", "20000000\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/energy_full_design", "24000000\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/charge_control_start_threshold", "60\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+        // BAT1 degrades from 48 Wh / 48 Wh -> 36 Wh / 48 Wh, and its thresholds drift 75/80 -> 40/100!
+        write_mem("$base/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_mem("$base/sys/class/power_supply/BAT1/present", "1\n")?
+        write_mem("$base/sys/class/power_supply/BAT1/status", "Not charging\n")?
+        write_mem("$base/sys/class/power_supply/BAT1/energy_full", "48000000\n")?
+        write_mem("$base/sys/class/power_supply/BAT1/energy_full_design", "48000000\n")?
+        write_mem("$base/sys/class/power_supply/BAT1/charge_control_start_threshold", "75\n")?
+        write_mem("$base/sys/class/power_supply/BAT1/charge_control_end_threshold", "80\n")?
+
+        write_mem("$cur/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_mem("$cur/sys/class/power_supply/BAT1/present", "1\n")?
+        write_mem("$cur/sys/class/power_supply/BAT1/status", "Discharging\n")?
+        write_mem("$cur/sys/class/power_supply/BAT1/energy_full", "36000000\n")?
+        write_mem("$cur/sys/class/power_supply/BAT1/energy_full_design", "48000000\n")?
+        write_mem("$cur/sys/class/power_supply/BAT1/charge_control_start_threshold", "40\n")?
+        write_mem("$cur/sys/class/power_supply/BAT1/charge_control_end_threshold", "100\n")?
+
+        // Large u64 residency values (> i64::MAX) whose delta (+5000us) must not wrap or trap.
+        write_mem("$base/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "10000000000000000000\n")?
+        write_mem("$cur/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "10000000000000005000\n")?
+
+        provide { prana.sysfs.Read.FromFs } {
+            let diff = diff_sysroots_ro(base, cur, Option.None, Option.None)?
+            assert diff.ok
+            // Aggregate health: (20+48)/72 = 944 -> (20+36)/72 = 777 => delta = -167 (-16.7%).
+            assert diff.battery_health_delta_x10 == Option.Some(-167i64)
+            assert diff.charge_thresholds_changed
+            // BAT0 did NOT drift (even though discharging battery swapped to BAT1!).
+            assert find_knob_drift(diff.ctl_drift, "charge_control_start_threshold").is_none()
+            assert find_knob_drift(diff.ctl_drift, "charge_control_end_threshold").is_none()
+            // BAT1 threshold drift captured cleanly.
+            assert find_knob_drift(diff.ctl_drift, "BAT1:charge_control_start_threshold") is .Some(b1s)
+                && b1s.before == Option.Some("75")
+                && b1s.after == Option.Some("40")
+                && b1s.recovery_command.is_none()
+            assert find_knob_drift(diff.ctl_drift, "BAT1:charge_control_end_threshold") is .Some(b1e)
+                && b1e.before == Option.Some("80")
+                && b1e.after == Option.Some("100")
+                && b1e.recovery_command.is_none()
+            // Large u64 residency delta exact without wraparound.
+            assert diff.sleep_residency_us_delta == Option.Some(5000i64)
+
+            // Unrepresentable residency delta (0 -> u64::MAX) produces None rather than wrapping to -1.
+            write_mem("$base/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "0\n")?
+            write_mem("$cur/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "18446744073709551615\n")?
+            let diff_max = diff_sysroots_ro(base, cur, Option.None, Option.None)?
+            assert diff_max.sleep_residency_us_delta.is_none()
+        }
+    }
+}
+
+test "create_snapshot drops sub-128-byte EDID and truncates unredacted trailing partial EDID blocks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let src = "/edid_partial_src"
+        seed_snapshot_source(src, "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+
+        // Connector 1: connected with truncated 64-byte EDID -> must NOT be copied!
+        let short_edid = std.bytes.of_str("SHORT-UNREDACTED-EDID-SERIAL-PAYLOAD-UNDER-128-BYTES-01234567890")
+        write_mem("$src/sys/class/drm/card0-DP-1/status", "connected\n")?
+        write_mem_bytes_snap("$src/sys/class/drm/card0-DP-1/edid", short_edid)?
+
+        // Connector 2: connected with 128-byte valid block 0 + 30-byte trailing partial containing secret.
+        let partial_edid = make_snap_edid_with_serials()
+        let tail = std.bytes.of_str("PARTIAL-SECRET-TAIL-9999999999")
+        partial_edid.push_bytes(tail.view_of())
+        assert partial_edid.len() == 158u64
+        write_mem("$src/sys/class/drm/card1-eDP-1/status", "connected\n")?
+        write_mem_bytes_snap("$src/sys/class/drm/card1-eDP-1/edid", partial_edid)?
+
+        let meta = create_snapshot(src, "/edid_partial_snap")?
+        assert meta.ok
+        assert !std.sys.Fs.exists("/edid_partial_snap/sys/class/drm/card0-DP-1/edid")?
+        assert std.sys.Fs.exists("/edid_partial_snap/sys/class/drm/card1-eDP-1/edid")?
+
+        let snap_edid = std.sys.Fs.read("/edid_partial_snap/sys/class/drm/card1-eDP-1/edid")?
+        assert snap_edid.len() == 128u64
+        assert snap_edid[12u64] == 0u8
+        assert snap_edid[13u64] == 0u8
+        assert snap_edid[14u64] == 0u8
+        assert snap_edid[15u64] == 0u8
+        let as_txt = std.bytes.Bytes.from_vec(snap_edid.clone()).into_str_lossy()
+        assert !as_txt.contains("PARTIAL-SECRET-TAIL")
+        assert !as_txt.contains("SN-SECRET-99")
+        let parsed = prana.hw.edid.parse_edid(snap_edid.view_of())?
+        assert parsed.manufacturer == "LEN"
+        assert parsed.monitor_name == Option.Some("Yoga OLED")
     }
 }

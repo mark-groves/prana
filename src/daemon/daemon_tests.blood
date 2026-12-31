@@ -5301,3 +5301,396 @@ test "review regression: WAL startup reconciliation retains failed same-boot and
         }
     }
 }
+
+layer SleepJumpClock(
+    wall_extra_ns: std.sync.Shared<std.sync.Mutex<i64>>,
+): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        std.sys.Clock.now()
+    }
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+    }
+    fn wall() -> std.time.Timestamp {
+        let base = std.sys.Clock.wall().ns
+        let extra = std.sync.Shared.with_mutex<i64, i64>(wall_extra_ns, |mut v: i64| v)
+        std.time.Timestamp { ns: base + extra }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        std.sys.Clock.zone_offset(t)?
+    }
+}
+
+test "Core.tick_cap detects zero-D-Bus sleep cycles via wall-vs-mono jump and suspend_stats, emitting event and LedgerRecord" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        populate_daemon_sysfs("/d_sleep")?
+        std.sys.Fs.make_dir_all("/d_sleep/proc/sys/kernel/random")?
+        write_text_mem("/d_sleep/proc/sys/kernel/random/boot_id", "11111111-2222-3333-4444-555555555555\n")?
+        write_text_mem("/d_sleep/proc/sys/kernel/osrelease", "6.14.0-test\n")?
+        write_text_mem("/d_sleep/sys/class/dmi/id/bios_version", "NKCN34WW\n")?
+        write_text_mem("/d_sleep/sys/class/power_supply/BAT0/energy_now", "60000000\n")?
+        std.sys.Fs.make_dir_all("/d_sleep/sys/power/suspend_stats")?
+        write_text_mem("/d_sleep/sys/power/suspend_stats/success", "1\n")?
+        std.sys.Fs.make_dir_all("/d_sleep/sys/devices/system/cpu/cpuidle")?
+        write_text_mem("/d_sleep/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "10000000\n")?
+
+        let wall_extra: std.sync.Shared<std.sync.Mutex<i64>> =
+            std.sync.Shared.new_mutex<i64>(1740000000000000000i64)
+        defer std.sync.Shared.release_mutex(move wall_extra)
+
+        provide {
+            SleepJumpClock(wall_extra),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/tmp/sleep-cycle.sock",
+                sysroot: "/d_sleep",
+                interval_ms: 2000u64,
+                ring_size: 8u64,
+            })
+
+            // Tick 1 (pre-suspend baseline): no sleep cycle emitted.
+            std.sys.Clock.Test.advance(std.time.seconds(1i64))
+            let _ = Core.tick_cap(mut core)
+            let _ = Core.drain_events(mut core)
+            assert Core.drain_ledger_records(mut core).is_empty()
+
+            // Simulate 3600s S0ix suspend: mono advances 2s, wall jumps +3602s (gap = 3600s),
+            // suspend_stats/success 1 -> 2, battery drops 1.8 Wh (1800 mW), S0ix residency +3240s (90%).
+            std.sys.Clock.Test.advance(std.time.seconds(2i64))
+            std.sync.Shared.with_mutex<i64, ()>(wall_extra, |mut v: i64| {
+                v = v + 3600000000000i64
+            })
+            write_text_mem("/d_sleep/sys/power/suspend_stats/success", "2\n")?
+            write_text_mem("/d_sleep/sys/class/power_supply/BAT0/energy_now", "58200000\n")?
+            write_text_mem("/d_sleep/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "3250000000\n")?
+
+            let _ = Core.tick_cap(mut core)
+            let evs = Core.drain_events(mut core)
+            let sleep_ev_opt: Option<prana.history.SleepCycleRecord> = Option.None
+            for ev in evs {
+                if ev.event_type == "sleep_cycle_completed" {
+                    sleep_ev_opt = ev.sleep_cycle.clone()
+                }
+            }
+            let sc = match sleep_ev_opt {
+                .Some(rec) => rec,
+                .None => { assert false; return }
+            }
+            assert sc.duration_s == 3600u64
+            assert sc.energy_delta_uwh == Option.Some(1800000u64)
+            assert sc.drain_mw == Option.Some(1800u64)
+            assert sc.s0ix_residency_delta_us == Option.Some(3240000000u64)
+            assert sc.s0ix_pct == Option.Some(90u64)
+            assert sc.suspend_count_after == 2u64
+            assert sc.boot_tag == prana.history.anonymize_boot_id("11111111-2222-3333-4444-555555555555")
+            assert sc.kernel_release == "6.14.0-test"
+            assert sc.bios_version == "NKCN34WW"
+
+            let recs = Core.drain_ledger_records(mut core)
+            assert recs.len() == 1u64
+            assert recs[0].kind == "sleep_cycle"
+            assert recs[0].sleep == Option.Some(sc)
+
+            // Normal awake tick afterwards must NOT emit a duplicate sleep cycle.
+            std.sys.Clock.Test.advance(std.time.seconds(2i64))
+            let _ = Core.tick_cap(mut core)
+            assert Core.drain_ledger_records(mut core).is_empty()
+        }
+    }
+}
+
+test "Core.tick_cap emits hourly telemetry rollup after HOURLY_ROLLUP_WINDOW_NS with p50/p95 watts, dGPU bursts, clamp duration, and peak temp" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        populate_daemon_sysfs("/d_rollup")?
+        std.sys.Fs.make_dir_all("/d_rollup/proc/sys/kernel/random")?
+        write_text_mem("/d_rollup/proc/sys/kernel/random/boot_id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")?
+        write_text_mem("/d_rollup/proc/sys/kernel/osrelease", "6.14.1-arch1-1\n")?
+        write_text_mem("/d_rollup/sys/class/dmi/id/bios_version", "NKCN35WW\n")?
+        std.sys.Fs.make_dir_all("/d_rollup/sys/class/hwmon/hwmon2")?
+        write_text_mem("/d_rollup/sys/class/hwmon/hwmon2/name", "coretemp\n")?
+        write_text_mem("/d_rollup/sys/class/hwmon/hwmon2/temp1_label", "Package id 0\n")?
+        write_text_mem("/d_rollup/sys/class/hwmon/hwmon2/temp1_input", "65000\n")?
+        std.sys.Fs.make_dir_all("/d_rollup/sys/devices/system/cpu/intel_pstate")?
+        write_text_mem("/d_rollup/sys/devices/system/cpu/intel_pstate/max_perf_pct", "100\n")?
+        std.sys.Fs.make_dir_all("/d_rollup/proc/888/fd")?
+        write_text_mem("/d_rollup/proc/888/comm", "vkcube\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "/d_rollup/proc/888/fd/3")?
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/tmp/rollup.sock",
+                sysroot: "/d_rollup",
+                interval_ms: 2000u64,
+                ring_size: 8u64,
+            })
+
+            // Tick 1 at t=1s: 8W, dGPU suspended, no clamp, 65C
+            std.sys.Clock.Test.advance(std.time.seconds(1i64))
+            write_text_mem("/d_rollup/sys/class/power_supply/BAT0/power_now", "8000000\n")?
+            let _ = Core.tick_cap(mut core)
+            assert Core.drain_ledger_records(mut core).is_empty()
+
+            // Tick 2 at t=1201s: 12W, dGPU wake burst #1 (blender + vkcube), thermal clamp ON, 84C peak
+            std.sys.Clock.Test.advance(std.time.seconds(1200i64))
+            write_text_mem("/d_rollup/sys/class/power_supply/BAT0/power_now", "12000000\n")?
+            write_text_mem("/d_rollup/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+            write_text_mem("/d_rollup/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "1500\n")?
+            write_text_mem("/d_rollup/sys/devices/system/cpu/intel_pstate/max_perf_pct", "75\n")?
+            write_text_mem("/d_rollup/sys/class/hwmon/hwmon2/temp1_input", "84000\n")?
+            let _ = Core.tick_cap(mut core)
+            assert Core.drain_ledger_records(mut core).is_empty()
+
+            // Tick 3 at t=2401s: 16W, dGPU wake burst #2 (delta_active_ms > 0), thermal clamp OFF, 72C
+            std.sys.Clock.Test.advance(std.time.seconds(1200i64))
+            write_text_mem("/d_rollup/sys/class/power_supply/BAT0/power_now", "16000000\n")?
+            write_text_mem("/d_rollup/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "1900\n")?
+            write_text_mem("/d_rollup/sys/devices/system/cpu/intel_pstate/max_perf_pct", "100\n")?
+            write_text_mem("/d_rollup/sys/class/hwmon/hwmon2/temp1_input", "72000\n")?
+            let _ = Core.tick_cap(mut core)
+            assert Core.drain_ledger_records(mut core).is_empty()
+
+            // Tick 4 at t=3601s (elapsed == HOURLY_ROLLUP_WINDOW_NS): 24W -> emits hourly_rollup!
+            std.sys.Clock.Test.advance(std.time.seconds(1200i64))
+            write_text_mem("/d_rollup/sys/class/power_supply/BAT0/power_now", "24000000\n")?
+            write_text_mem("/d_rollup/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+            write_text_mem("/d_rollup/sys/class/hwmon/hwmon2/temp1_input", "60000\n")?
+            let _ = Core.tick_cap(mut core)
+
+            let recs = Core.drain_ledger_records(mut core)
+            assert recs.len() == 1u64
+            assert recs[0].kind == "hourly_rollup"
+            let roll = match recs[0].rollup {
+                .Some(r) => r,
+                .None => { assert false; return }
+            }
+            assert roll.sample_count == 4u64
+            // Sorted discharge powers: [8M, 12M, 16M, 24M] -> p50 = 12M, p95 = 24M
+            assert roll.p50_discharge_uw == Option.Some(12000000u64)
+            assert roll.p95_discharge_uw == Option.Some(24000000u64)
+            assert roll.dgpu_wake_burst_count == 2u64
+            assert roll.top_dgpu_comms.contains("blender")
+            assert roll.top_dgpu_comms.contains("vkcube")
+            assert roll.thermal_clamp_s == 1200u64
+            assert roll.peak_pkg_temp_mc == Option.Some(84000i64)
+            assert roll.kernel_release == "6.14.1-arch1-1"
+            assert roll.bios_version == "NKCN35WW"
+            assert roll.boot_tag == prana.history.anonymize_boot_id("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+            // Accumulators must reset after emission.
+            assert core.rollup_sample_count == 0u64
+            assert core.rollup_dgpu_wake_bursts == 0u64
+            assert core.rollup_discharge_samples.is_empty()
+        }
+    }
+}
+
+test "Core.tick_cap sleep-cycle fallback supports charge_now*voltage_now battery and absent suspend_stats (>=30s gap)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        populate_daemon_sysfs("/d_sleep_fb")?
+        // Replace BAT0 with charge_now (uAh) + voltage_now (uV) and omit /sys/power/suspend_stats entirely.
+        write_text_mem("/d_sleep_fb/sys/class/power_supply/BAT0/charge_now", "4000000\n")? // 4.0 Ah
+        write_text_mem("/d_sleep_fb/sys/class/power_supply/BAT0/voltage_now", "15000000\n")? // 15 V -> 60 Wh = 60_000_000 uWh
+        std.sys.Fs.make_dir_all("/d_sleep_fb/proc/sys/kernel")?
+        write_text_mem("/d_sleep_fb/proc/sys/kernel/osrelease", "6.14.2\n")?
+
+        let wall_extra: std.sync.Shared<std.sync.Mutex<i64>> =
+            std.sync.Shared.new_mutex<i64>(1740000000000000000i64)
+        defer std.sync.Shared.release_mutex(move wall_extra)
+
+        provide {
+            SleepJumpClock(wall_extra),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/tmp/sleep-fb.sock",
+                sysroot: "/d_sleep_fb",
+                interval_ms: 2000u64,
+                ring_size: 4u64,
+            })
+
+            // Tick 1 baseline
+            std.sys.Clock.Test.advance(std.time.seconds(1i64))
+            let _ = Core.tick_cap(mut core)
+
+            // Small wall jump (10s < 30s) without suspend_stats must NOT false-trigger!
+            std.sys.Clock.Test.advance(std.time.seconds(2i64))
+            std.sync.Shared.with_mutex<i64, ()>(wall_extra, |mut v: i64| {
+                v = v + 10000000000i64
+            })
+            let _ = Core.tick_cap(mut core)
+            assert Core.drain_ledger_records(mut core).is_empty()
+
+            // Large wall jump (1800s >= 30s) without suspend_stats triggers and uses charge_now*voltage_now!
+            // Charge drops from 4.0 Ah to 3.94 Ah @ 15V -> 60_000_000 - 59_100_000 = 900_000 uWh over 1800s = 1800 mW.
+            std.sys.Clock.Test.advance(std.time.seconds(2i64))
+            std.sync.Shared.with_mutex<i64, ()>(wall_extra, |mut v: i64| {
+                v = v + 1800000000000i64
+            })
+            write_text_mem("/d_sleep_fb/sys/class/power_supply/BAT0/charge_now", "3940000\n")?
+            let _ = Core.tick_cap(mut core)
+            let recs = Core.drain_ledger_records(mut core)
+            assert recs.len() == 1u64
+            assert recs[0].kind == "sleep_cycle"
+            let sc = match recs[0].sleep {
+                .Some(r) => r,
+                .None => { assert false; return }
+            }
+            assert sc.duration_s == 1800u64
+            assert sc.energy_delta_uwh == Option.Some(900000u64)
+            assert sc.drain_mw == Option.Some(1800u64)
+            assert sc.suspend_count_after == 0u64
+        }
+    }
+}
+
+test "run_daemon_checked_with writes deduplicated boot_fingerprint on startup when ledger_path is configured" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null, NullNotifyHost } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-daemon-ledger")
+        let dir = "/tmp/prana-daemon-ledger-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let root = "$dir/root"
+        let sock = "$dir/daemon.sock"
+        let ledger = "$dir/state/ledger.jsonl"
+        populate_daemon_sysfs(root)?
+        std.sys.Fs.make_dir_all("$root/proc/sys/kernel/random")?
+        std.sys.Fs.write("$root/proc/sys/kernel/random/boot_id", std.bytes.of_str("77777777-8888-9999-aaaa-bbbbbbbbbbbb\n"))?
+        std.sys.Fs.write("$root/proc/sys/kernel/osrelease", std.bytes.of_str("6.14.3-test\n"))?
+        std.sys.Fs.write("$root/sys/class/dmi/id/bios_version", std.bytes.of_str("NKCN35WW\n"))?
+
+        let cfg = Config {
+            socket_path: sock.clone(),
+            sysroot: root.clone(),
+            interval_ms: 15u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+            ledger_path: Option.Some(ledger.clone()),
+        }
+        assert run_daemon_checked_with(cfg)? == 0u8
+        let first_recs = prana.history.read_ledger(ledger)?
+        assert first_recs.len() == 1u64
+        assert first_recs[0].kind == "boot_fingerprint"
+        assert first_recs[0].boot is .Some(b) && b.kernel_release == "6.14.3-test" && b.bios_version == "NKCN35WW"
+
+        // Second startup on the same boot_id deduplicates cleanly (still 1 boot_fingerprint).
+        assert run_daemon_checked_with(cfg)? == 0u8
+        let second_recs = prana.history.read_ledger(ledger)?
+        assert second_recs.len() == 1u64
+
+        // Startup with Config.home_dir propagates home_dir into boot_fingerprint (catching Omarchy PPD conflict).
+        let home_dir = "$dir/home_user"
+        std.sys.Fs.make_dir_all("$root/var/lib/power-profiles-daemon")?
+        std.sys.Fs.write(
+            "$root/var/lib/power-profiles-daemon/state.ini",
+            std.bytes.of_str("[State]\nProfile=balanced\n"),
+        )?
+        std.sys.Fs.make_dir_all("$home_dir/.local/state/omarchy/powerprofiles")?
+        std.sys.Fs.write(
+            "$home_dir/.local/state/omarchy/powerprofiles/battery",
+            std.bytes.of_str("power-saver\n"),
+        )?
+        let ledger_home = "$dir/state/ledger_home.jsonl"
+        let cfg_home = Config {
+            socket_path: "$dir/daemon_home.sock",
+            sysroot: root.clone(),
+            interval_ms: 15u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+            ledger_path: Option.Some(ledger_home.clone()),
+            home_dir: Option.Some(home_dir),
+        }
+        assert run_daemon_checked_with(cfg_home)? == 0u8
+        let home_recs = prana.history.read_ledger(ledger_home)?
+        assert home_recs.len() == 1u64
+        assert home_recs[0].boot is .Some(bf) && bf.issue_ids.contains("PWR_POWERPROFILESD_CONFLICT")
+    }
+}
+
+test "hourly rollup caps tracked dGPU comms at 256 and stride-compacts >4096 discharge samples without first-4096 bias" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        populate_daemon_sysfs("/d_bound")?
+        std.sys.Fs.make_dir_all("/d_bound/proc/sys/kernel/random")?
+        write_text_mem("/d_bound/proc/sys/kernel/random/boot_id", "12345678-1234-5678-9abc-def012345678\n")?
+        write_text_mem("/d_bound/proc/sys/kernel/osrelease", "6.14.4-test\n")?
+        write_text_mem("/d_bound/sys/class/dmi/id/bios_version", "NKCN35WW\n")?
+
+        let core = Core.new(Config {
+            socket_path: "/tmp/rollup-bound.sock",
+            sysroot: "/d_bound",
+            interval_ms: 100u64,
+            ring_size: 8u64,
+        })
+
+        // 1. Feed 300 distinct dGPU client comms -> map MUST stay capped at 256 keys,
+        // while existing keys continue incrementing accurately!
+        let ci: u64 = 0u64
+        while ci < 300u64 {
+            record_rollup_dgpu_comm(mut core, "proc_$ci")
+            ci = ci + 1u64
+        }
+        assert core.rollup_dgpu_comm_counts.len() == MAX_ROLLUP_TRACKED_COMMS
+        assert core.rollup_dgpu_comm_counts.lookup("proc_255") == Option.Some(1u64)
+        assert core.rollup_dgpu_comm_counts.lookup("proc_256") is .None
+        assert core.rollup_dgpu_comm_counts.lookup("proc_299") is .None
+
+        // Incrementing an already-tracked key still works even at the 256 cap.
+        record_rollup_dgpu_comm(mut core, "proc_7")
+        record_rollup_dgpu_comm(mut core, "proc_7")
+        assert core.rollup_dgpu_comm_counts.len() == MAX_ROLLUP_TRACKED_COMMS
+        assert core.rollup_dgpu_comm_counts.lookup("proc_7") == Option.Some(3u64)
+        let top = top_dgpu_comms_from_counts(core.rollup_dgpu_comm_counts, MAX_ROLLUP_DGPU_COMMS)
+        assert !top.is_empty() && top[0] == "proc_7"
+
+        // 2. Feed 10,000 discharge samples: first 4,096 at 8W, next 5,904 at 22W.
+        // Without stride compaction, all samples after 4,096 would be dropped (p95 = 8W!).
+        // With stride compaction, len stays <= 4096, stride doubles to 4, and both halves are evenly sampled (p50 & p95 = 22W)!
+        let si: u64 = 0u64
+        while si < 10000u64 {
+            let pw = if si < 4096u64 { 8000000u64 } else { 22000000u64 }
+            record_rollup_discharge_sample(mut core, pw)
+            assert core.rollup_discharge_samples.len() <= MAX_ROLLUP_DISCHARGE_SAMPLES
+            si = si + 1u64
+        }
+        assert core.rollup_sample_seen == 10000u64
+        assert core.rollup_sample_stride == 4u64
+        // Exactly 10000 / 4 = 2500 evenly strided samples retained (indices 0, 4, 8, ..., 9996):
+        // 1024 samples of 8W (0..4092) and 1476 samples of 22W (4096..9996).
+        assert core.rollup_discharge_samples.len() == 2500u64
+        assert compute_percentile_u64(core.rollup_discharge_samples, 50u64) == Option.Some(22000000u64)
+        assert compute_percentile_u64(core.rollup_discharge_samples, 95u64) == Option.Some(22000000u64)
+
+        // 3. Flushing the hourly rollup window resets stride -> 1, seen -> 0, samples & comms empty!
+        core.rollup_window_start_ns = Option.Some(1000000000u64)
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(3602i64))
+            let _ = Core.tick_cap(mut core)
+        }
+        let recs = Core.drain_ledger_records(mut core)
+        assert recs.len() == 1u64
+        assert recs[0].kind == "hourly_rollup"
+        assert recs[0].rollup is .Some(r) && r.p95_discharge_uw == Option.Some(22000000u64)
+        assert core.rollup_sample_stride == 1u64
+        assert core.rollup_sample_seen == 0u64
+        assert core.rollup_discharge_samples.is_empty()
+        assert core.rollup_dgpu_comm_counts.is_empty()
+    }
+}

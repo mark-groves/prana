@@ -276,7 +276,7 @@ test "dispatch_fw check uses check_firmware_for_host cleanly on non-83DN hosts w
 
 test "dispatch_trace record and replay capture Omarchy PPD drift when live HOME is set" {
     let home_env = std.sys.EnvMap.from([("HOME", "/home/dev")])?
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Fixed(move home_env) } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Fixed(move home_env), std.sys.Clock.Test } {
         write_main_test_mem("/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
         write_main_test_mem("/sys/class/dmi/id/product_name", "83DN\n")?
         write_main_test_mem("/sys/firmware/acpi/platform_profile", "low-power\n")?
@@ -287,6 +287,9 @@ test "dispatch_trace record and replay capture Omarchy PPD drift when live HOME 
 
         let rc_rec = dispatch_trace(prana.cli.TraceCommand.Record {
             path: "/tmp/home-drift.prana-trace",
+            mode: "doctor",
+            seconds: 3u64,
+            count: 3u64,
             json: true,
             sysroot: "/",
         }, false)
@@ -297,6 +300,7 @@ test "dispatch_trace record and replay capture Omarchy PPD drift when live HOME 
         provide { std.sys.Env.Fixed(move ci_root_env) } {
             let rc_rep = dispatch_trace(prana.cli.TraceCommand.Replay {
                 path: "/tmp/home-drift.prana-trace",
+                view: "doctor",
                 json: true,
                 sysroot: "/",
             }, false)
@@ -1103,4 +1107,637 @@ test "fw_transport_policy_for_host scopes firmware transport policies strictly b
         other => fail other,
     }
     assert any_on_qemu_blocked
+}
+
+test "dispatch_trace supports multi-mode record, all 7 offline replay views, inspect, audit, and profile-draft" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let root = "/tr_m"
+        write_main_test_mem("$root/proc/sys/kernel/osrelease", "6.14.2-arch1-1\n")?
+        write_main_test_mem("$root/proc/cmdline", "quiet mem_sleep_default=s2idle\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/bios_version", "NKCN35WW\n")?
+        write_main_test_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_main_test_mem("$root/sys/class/power_supply/ADP0/online", "0\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/capacity", "80\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/power_now", "10500000\n")?
+        write_main_test_mem("$root/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_main_test_mem("$root/sys/class/tpm/tpm0/tpm_version_major", "2\n")?
+        std.sys.Fs.make_dir_all("/out")?
+
+        // Validation errors return EXIT_INVALID.
+        let rc_bad_mode = dispatch_trace(prana.cli.TraceCommand.Record {
+            path: "/out/bad.prana-trace",
+            mode: "bogus",
+            json: true,
+            sysroot: root.clone(),
+        }, false)
+        assert rc_bad_mode == prana.envelope.EXIT_INVALID
+        let bad_mode_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert bad_mode_env.error.code == "INVALID_VALUE"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_bad_secs = dispatch_trace(prana.cli.TraceCommand.Record {
+            path: "/out/bad.prana-trace",
+            mode: "probe-burst",
+            seconds: 99u64,
+            json: true,
+            sysroot: root.clone(),
+        }, false)
+        assert rc_bad_secs == prana.envelope.EXIT_INVALID
+        let bad_secs_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert bad_secs_env.error.code == "OUT_OF_RANGE"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_bad_view = dispatch_trace(prana.cli.TraceCommand.Replay {
+            path: "/out/nonexistent.prana-trace",
+            view: "bogus",
+            json: true,
+        }, false)
+        assert rc_bad_view == prana.envelope.EXIT_INVALID
+
+        // Record doctor trace -> PRNT v2 bundle with kernel_release and summary.
+        std.sys.Stdio.Capture.clear_stdout()
+        let doc_path = "/out/doc.prana-trace"
+        let rc_rec = dispatch_trace(prana.cli.TraceCommand.Record {
+            path: doc_path.clone(),
+            mode: "doctor",
+            json: true,
+            sysroot: root.clone(),
+        }, false)
+        assert rc_rec == prana.envelope.EXIT_OK
+        let rec_rep = std.json.decode<TraceRecordReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rec_rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert rec_rep.ok
+        assert rec_rep.mode == "doctor"
+        assert rec_rep.model == "83DN"
+        assert rec_rep.kernel_release == "6.14.2-arch1-1"
+        assert rec_rep.event_count > 0u64
+        assert rec_rep.bytes_written > 0u64
+        assert rec_rep.summary.is_some()
+
+        // Replay WITHOUT --sysroot (falls back to recorded bundle.sysroot) across doctor/status/explain/tables/edid/security.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay { path: doc_path.clone(), view: "doctor", json: true }, false) == prana.envelope.EXIT_OK
+        let rep_doc = std.json.decode<prana.doctor.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_doc.dmi.product_name == "83DN"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay { path: doc_path.clone(), view: "status", json: true }, false) == prana.envelope.EXIT_OK
+        let rep_st = std.json.decode<prana.status.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_st.model.contains("83DN")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay { path: doc_path.clone(), view: "explain", json: true }, false) == prana.envelope.EXIT_OK
+        let rep_exp = std.json.decode<prana.explain.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_exp.root == root
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay { path: doc_path.clone(), view: "tables", json: true }, false) == prana.envelope.EXIT_OK
+        let rep_tbl = std.json.decode<prana.hw.tables.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_tbl.smbios_status == "missing"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay { path: doc_path.clone(), view: "edid", json: false }, false) == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("prana edid")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay { path: doc_path.clone(), view: "security", json: true }, false) == prana.envelope.EXIT_OK
+        let rep_sec = std.json.decode<prana.hw.security.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_sec.tpm.present
+
+        // Probe-burst record + offline replay (with clock ticks).
+        std.sys.Stdio.Capture.clear_stdout()
+        let pb_path = "/out/pb.prana-trace"
+        assert dispatch_trace(prana.cli.TraceCommand.Record {
+            path: pb_path.clone(),
+            mode: "probe-burst",
+            seconds: 1u64,
+            json: true,
+            sysroot: root.clone(),
+        }, false) == prana.envelope.EXIT_OK
+        let pb_rec = std.json.decode<TraceRecordReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pb_rec.mode == "probe-burst"
+        assert pb_rec.summary.is_none()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay { path: pb_path.clone(), view: "probe-burst", json: true }, false) == prana.envelope.EXIT_OK
+        let pb_rep = std.json.decode<prana.explain.ProbeBurstReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pb_rep.seconds == 1u64
+
+        // Watch mode record.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Record {
+            path: "/out/watch.prana-trace",
+            mode: "watch",
+            count: 2u64,
+            json: true,
+            sysroot: root.clone(),
+        }, false) == prana.envelope.EXIT_OK
+        let w_rec = std.json.decode<TraceRecordReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert w_rec.mode == "watch"
+        assert w_rec.event_count > 0u64
+
+        // Inspect, audit (pass + fail), and profile-draft.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Inspect { path: doc_path.clone(), json: true }, false) == prana.envelope.EXIT_OK
+        let insp = std.json.decode<prana.flight.TraceInspectReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert insp.format_version == 2u32
+        assert insp.bytes_compressed > 0u64
+        assert insp.event_count > 0u64
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Audit { path: doc_path.clone(), json: true }, false) == prana.envelope.EXIT_OK
+        let aud_ok = std.json.decode<prana.flight.TraceAuditReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert aud_ok.ok
+        assert aud_ok.serial_hits == 0u64 && aud_ok.uuid_hits == 0u64 && aud_ok.mac_hits == 0u64 && aud_ok.username_hits == 0u64 && aud_ok.secret_hits == 0u64
+
+        // Synthesize a trace with an unredacted /home/alice path -> audit exits EXIT_FAIL.
+        let leaky_path = "/out/leaky.prana-trace"
+        let _ = prana.flight.save_trace_file(leaky_path, prana.flight.TraceBundle {
+            version: prana.flight.TRACE_VERSION,
+            model: "83DN",
+            events: [
+                prana.flight.TraceEvent {
+                    op: "read_text",
+                    path: "/home/alice/.local/state/omarchy/powerprofiles/ac",
+                    outcome: prana.flight.TraceOutcome.Text { value: "balanced\n" },
+                },
+            ],
+        })?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.Audit { path: leaky_path, json: true }, false) == prana.envelope.EXIT_FAIL
+        let aud_bad = std.json.decode<prana.flight.TraceAuditReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !aud_bad.ok
+        assert aud_bad.username_hits > 0u64
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_trace(prana.cli.TraceCommand.ProfileDraft { path: doc_path, json: true }, false) == prana.envelope.EXIT_OK
+        let draft = std.json.decode<prana.flight.ProfileDraftReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert draft.ok
+        assert draft.sys_vendor == "LENOVO"
+        assert draft.product_name == "83DN"
+    }
+}
+
+test "dispatch History, Timeline, Passport, and Explain ledger enrichment work under MemFs" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Env.Empty,
+        std.sys.Clock.Test,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let root = "/hist_m"
+        write_main_test_mem("$root/proc/sys/kernel/osrelease", "6.14.2-arch1-1\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/bios_version", "NKCN35WW\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/capacity", "75\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/energy_full", "79000000\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/energy_full_design", "84000000\n")?
+        write_main_test_mem("$root/sys/class/power_supply/BAT0/cycle_count", "90\n")?
+
+        // 1. Missing env with empty --ledger fails with MISSING_ENV.
+        let rc_no_env = dispatch(prana.cli.Command.History { days: 30u64, ledger: "", json: true }, false)
+        assert rc_no_env == prana.envelope.EXIT_FAIL
+        let env_err = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env_err.error.code == "MISSING_ENV"
+
+        // 2. Empty ledger path summarizes cleanly with 0 records.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_empty_hist = dispatch(prana.cli.Command.History {
+            days: 30u64,
+            ledger: "/state/empty.jsonl",
+            json: true,
+        }, false)
+        assert rc_empty_hist == prana.envelope.EXIT_OK
+        let h_empty = std.json.decode<prana.history.Summary>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert h_empty.ok
+        assert h_empty.record_count == 0u64
+
+        // 3. Seed ledger with a kernel transition regression and battery wear trend.
+        let ledger_path = "/xdg_st/prana/ledger.jsonl"
+        let r1 = prana.history.LedgerRecord {
+            schema_version: prana.history.LEDGER_SCHEMA_VERSION,
+            kind: "boot_fingerprint",
+            timestamp_s: 1700000000i64,
+            boot: Option.Some(prana.history.BootFingerprint {
+                boot_tag: "boot-1111111111111111",
+                kernel_release: "6.13.8-arch1-1",
+                bios_version: "NKCN35WW",
+                ec_firmware_release: "1.29",
+                model: "LENOVO 83DN",
+                esrt_versions: [],
+                battery_health_pct_x10: Option.Some(960u64),
+                cycle_count: Option.Some(80u64),
+                energy_full_uwh: Option.Some(80640000u64),
+                energy_full_design_uwh: Option.Some(84000000u64),
+                security_posture: "standard",
+                issue_ids: [],
+            }),
+        }
+        let r2 = prana.history.LedgerRecord {
+            schema_version: prana.history.LEDGER_SCHEMA_VERSION,
+            kind: "boot_fingerprint",
+            timestamp_s: 1700864000i64,
+            boot: Option.Some(prana.history.BootFingerprint {
+                boot_tag: "boot-2222222222222222",
+                kernel_release: "6.14.2-arch1-1",
+                bios_version: "NKCN35WW",
+                ec_firmware_release: "1.29",
+                model: "LENOVO 83DN",
+                esrt_versions: [],
+                battery_health_pct_x10: Option.Some(940u64),
+                cycle_count: Option.Some(90u64),
+                energy_full_uwh: Option.Some(78960000u64),
+                energy_full_design_uwh: Option.Some(84000000u64),
+                security_posture: "standard",
+                issue_ids: ["DGPU_STUCK_ACTIVE"],
+            }),
+        }
+        let _ = prana.history.append_ledger_record(ledger_path, r1)?
+        let _ = prana.history.append_ledger_record(ledger_path, r2)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_hist = dispatch(prana.cli.Command.History {
+            days: 0u64,
+            ledger: ledger_path.clone(),
+            json: true,
+        }, false)
+        assert rc_hist == prana.envelope.EXIT_OK
+        let h_sum = std.json.decode<prana.history.Summary>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert h_sum.boot_count == 2u64
+        assert h_sum.regressions.len() == 1u64
+        assert h_sum.battery_trend.sample_count == 2u64
+
+        // 4. Timeline record -> list -> regress -> diff-last-good.
+        let tl_dir = "/tl_ring"
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tl_rec = dispatch(prana.cli.Command.Timeline(prana.cli.TimelineCommand.Record {
+            dir: tl_dir.clone(),
+            json: true,
+            sysroot: root.clone(),
+        }), false)
+        assert rc_tl_rec == prana.envelope.EXIT_OK
+        let tl_rec_rep = std.json.decode<prana.history.TimelineRecordReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert tl_rec_rep.ok
+        assert tl_rec_rep.bytes_written > 0u64
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tl_list = dispatch(prana.cli.Command.Timeline(prana.cli.TimelineCommand.List {
+            dir: tl_dir.clone(),
+            json: true,
+        }), false)
+        assert rc_tl_list == prana.envelope.EXIT_OK
+        let tl_list_rep = std.json.decode<prana.history.TimelineListReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert tl_list_rep.entry_count == 1u64
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tl_reg = dispatch(prana.cli.Command.Timeline(prana.cli.TimelineCommand.Regress {
+            dir: tl_dir.clone(),
+            json: true,
+        }), false)
+        assert rc_tl_reg == prana.envelope.EXIT_OK
+        let tl_reg_rep = std.json.decode<prana.history.TimelineBisectReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !tl_reg_rep.regression_found
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tl_dlg = dispatch(prana.cli.Command.Timeline(prana.cli.TimelineCommand.DiffLastGood {
+            dir: tl_dir.clone(),
+            json: true,
+            sysroot: root.clone(),
+        }), false)
+        assert rc_tl_dlg == prana.envelope.EXIT_OK
+        let tl_dlg_rep = std.json.decode<prana.history.TimelineBisectReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert tl_dlg_rep.diff.is_some()
+
+        // 5. Passport JSON (--trend), Markdown (no ANSI even with color_enabled=true), and human text.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_pass_json = dispatch(prana.cli.Command.Passport {
+            markdown: false,
+            json: true,
+            trend: true,
+            sysroot: root.clone(),
+            ledger: ledger_path.clone(),
+        }, false)
+        assert rc_pass_json == prana.envelope.EXIT_OK
+        let pass_rep = std.json.decode<prana.passport.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pass_rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert pass_rep.ok
+        assert pass_rep.redaction_verified
+        assert pass_rep.battery.wear_trend.is_some()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_pass_md = dispatch(prana.cli.Command.Passport {
+            markdown: true,
+            json: false,
+            trend: true,
+            sysroot: root.clone(),
+            ledger: ledger_path.clone(),
+        }, true)
+        assert rc_pass_md == prana.envelope.EXIT_OK
+        let md_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !md_out.contains("\x1b[")
+        assert md_out.contains("Hardware Passport")
+        assert md_out.contains("## Battery Wear Trend")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_pass_txt = dispatch(prana.cli.Command.Passport {
+            markdown: false,
+            json: false,
+            trend: false,
+            sysroot: root.clone(),
+            ledger: "",
+        }, false)
+        assert rc_pass_txt == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("prana passport\n")
+
+        // 6. Explain on live root enriches chains with KERNEL_OR_BIOS_REGRESSION from XDG_STATE_HOME ledger.
+        let xdg_env = std.sys.EnvMap.from([("XDG_STATE_HOME", "/xdg_st")])?
+        provide { std.sys.Env.Fixed(move xdg_env) } {
+            std.sys.Stdio.Capture.clear_stdout()
+            let _ = dispatch(prana.cli.Command.Explain {
+                json: true,
+                sysroot: "/",
+            }, false)
+            let exp_json = std.sys.Stdio.Capture.stdout_text()?
+            assert exp_json.contains("KERNEL_OR_BIOS_REGRESSION")
+        }
+
+        // 7. Human-readable history, timeline, and emit_history_error mappings.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(prana.cli.Command.History { days: 0u64, ledger: ledger_path, json: false }, false) == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("prana history")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_timeline(prana.cli.TimelineCommand.List { dir: tl_dir.clone(), json: false }, false) == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("prana timeline list")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_timeline(prana.cli.TimelineCommand.List { dir: "", json: true }, false) == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("MISSING_ENV")
+
+        assert emit_history_error("prana history", prana.history.Error.InvalidArg { detail: "bad" }, true) == prana.envelope.EXIT_INVALID
+        assert emit_history_error("prana history", prana.history.Error.Io { path: "/x", detail: "eacces" }, true) == prana.envelope.EXIT_FAIL
+        assert emit_history_error("prana history", prana.history.Error.Parse { path: "/x", detail: "bad json" }, true) == prana.envelope.EXIT_FAIL
+        assert emit_history_error("prana timeline diff-last-good", prana.history.Error.NotFound { detail: "none" }, true) == prana.envelope.EXIT_FAIL
+        assert emit_history_error("prana timeline record", prana.history.Error.Trace { detail: "corrupt" }, true) == prana.envelope.EXIT_FAIL
+    }
+}
+
+test "dispatch_trace record validates watch --count 1..=60 and rejects invalid output paths fail-fast" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let root = "/tr_val"
+        write_main_test_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        std.sys.Fs.make_dir_all("/out/existing_dir")?
+        write_main_test_mem("/out/target.prana-trace", "placeholder")?
+        std.sys.Fs.symlink("/out/target.prana-trace", "/out/link.prana-trace")?
+
+        // 1. watch --count 0 -> EXIT_INVALID + OUT_OF_RANGE without advancing clock
+        let rc_c0 = dispatch_trace(prana.cli.TraceCommand.Record {
+            path: "/out/w0.prana-trace",
+            mode: "watch",
+            count: 0u64,
+            json: true,
+            sysroot: root.clone(),
+        }, false)
+        assert rc_c0 == prana.envelope.EXIT_INVALID
+        assert std.sys.Clock.Test.reading() == 0u64
+        let env_c0 = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env_c0.error.code == "OUT_OF_RANGE"
+
+        // 2. watch --count 61 -> EXIT_INVALID + OUT_OF_RANGE without advancing clock
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_c61 = dispatch_trace(prana.cli.TraceCommand.Record {
+            path: "/out/w61.prana-trace",
+            mode: "watch",
+            count: 61u64,
+            json: true,
+            sysroot: root.clone(),
+        }, false)
+        assert rc_c61 == prana.envelope.EXIT_INVALID
+        assert std.sys.Clock.Test.reading() == 0u64
+        let env_c61 = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env_c61.error.code == "OUT_OF_RANGE"
+
+        // 3. Invalid output paths fail-fast BEFORE multi-second probe-burst recording (clock stays 0!)
+        let bad_paths: Vec<str> = [
+            "",
+            "   ",
+            "/out/bad\npath.prana-trace",
+            "/",
+            "/out/trailing/",
+            "/out/../escape.prana-trace",
+            "/out/link.prana-trace",
+            "/out/existing_dir",
+        ]
+        for bp in bad_paths {
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_bp = dispatch_trace(prana.cli.TraceCommand.Record {
+                path: bp.clone(),
+                mode: "probe-burst",
+                seconds: 3u64,
+                json: true,
+                sysroot: root.clone(),
+            }, false)
+            assert rc_bp == prana.envelope.EXIT_INVALID
+            assert std.sys.Clock.Test.reading() == 0u64
+            let env_bp = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert env_bp.error.code == "INVALID_ARG"
+        }
+    }
+}
+
+test "dispatch_trace replay silences unconsumed-event note for PRNT v2 doctor traces while preserving it for PRNT v1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let root = "/tr_note"
+        write_main_test_mem("$root/proc/sys/kernel/osrelease", "6.14.2-arch1-1\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("$root/sys/bus/pci/devices/0000:00:02.0/power/runtime_status", "active\n")?
+        std.sys.Fs.make_dir_all("/out")?
+
+        let v2_path = "/out/v2.prana-trace"
+        assert dispatch_trace(prana.cli.TraceCommand.Record {
+            path: v2_path.clone(),
+            mode: "doctor",
+            json: true,
+            sysroot: root.clone(),
+        }, false) == prana.envelope.EXIT_OK
+
+        // PRNT v2 doctor human replay emits zero stderr note despite header/PCIe metadata events.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay {
+            path: v2_path,
+            view: "doctor",
+            json: false,
+        }, false) == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // PRNT v1 doctor human replay still emits the unconsumed-event note when events remain.
+        let v1_path = "/out/v1.prana-trace"
+        let _ = prana.flight.save_trace_file(v1_path, prana.flight.TraceBundle {
+            version: prana.flight.TRACE_VERSION_V1,
+            model: "83DN",
+            events: [
+                prana.flight.TraceEvent {
+                    op: "read_text",
+                    path: "/unused/extra/event",
+                    outcome: prana.flight.TraceOutcome.Text { value: "unused\n" },
+                },
+            ],
+        })?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_trace(prana.cli.TraceCommand.Replay {
+            path: v1_path,
+            view: "doctor",
+            json: false,
+            sysroot: root,
+        }, false) == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("note: 1 recorded trace event(s) were not consumed during replay")
+    }
+}
+
+test "emit_passport_report blocks stdout leak on !redaction_verified and passport --trend surfaces explicit --ledger errors" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Env.Empty,
+        std.sys.Clock.Test,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let root = "/pass_sec"
+        write_main_test_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("$root/sys/class/dmi/id/bios_version", "NKCN35WW\n")?
+
+        // 1. !redaction_verified NEVER leaks unredacted report to stdout (JSON, Markdown, or text).
+        let base_rep = provide { prana.sysfs.Read.FromFs } {
+            prana.passport.probe_passport_ro(root, Option.None, Option.None)
+        }
+        let tainted_rep = prana.passport.Report {
+            redaction_verified: false,
+            ok: false,
+            identity: prana.passport.IdentitySection {
+                model: "UNREDACTED_SECRET_SENTINEL_12345",
+                ..base_rep.identity.clone()
+            },
+            ..base_rep
+        }
+
+        // JSON mode: structured REDACTION_FAILED ErrorEnvelope, zero leaked sentinel.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_json = emit_passport_report(tainted_rep.clone(), false, true, false)
+        assert rc_json == prana.envelope.EXIT_FAIL
+        let out_json = std.sys.Stdio.Capture.stdout_text()?
+        assert !out_json.contains("UNREDACTED_SECRET_SENTINEL_12345")
+        let red_env = std.json.decode<prana.envelope.ErrorEnvelope>(out_json)?
+        assert red_env.command == "prana passport"
+        assert red_env.error.code == "REDACTION_FAILED"
+        assert red_env.error.message == "refusing to emit passport: privacy redaction self-check failed"
+
+        // Markdown mode: stdout completely empty, error on stderr.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_md = emit_passport_report(tainted_rep.clone(), true, false, false)
+        assert rc_md == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to emit passport: privacy redaction self-check failed")
+
+        // Human text mode: stdout completely empty, error on stderr.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_txt = emit_passport_report(tainted_rep, false, false, false)
+        assert rc_txt == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to emit passport: privacy redaction self-check failed")
+
+        // 2. Explicit --ledger symlink / directory / invalid UTF-8 / traversal on `prana passport --trend` surfaces error!
+        std.sys.Fs.make_dir_all("/ledger_dir")?
+        std.sys.Fs.write("/bad_utf8_ledger.jsonl", [255u8, 254u8])?
+        std.sys.Fs.symlink("/bad_utf8_ledger.jsonl", "/sym_ledger.jsonl")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_sym = dispatch(prana.cli.Command.Passport {
+            markdown: false,
+            json: true,
+            trend: true,
+            sysroot: root.clone(),
+            ledger: "/sym_ledger.jsonl",
+        }, false)
+        assert rc_sym == prana.envelope.EXIT_FAIL
+        let sym_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sym_env.command == "prana passport"
+        assert sym_env.error.code == "IO_ERROR"
+        assert sym_env.error.message.contains("symlink")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dir = dispatch(prana.cli.Command.Passport {
+            markdown: false,
+            json: true,
+            trend: true,
+            sysroot: root.clone(),
+            ledger: "/ledger_dir",
+        }, false)
+        assert rc_dir == prana.envelope.EXIT_FAIL
+        let dir_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert dir_env.command == "prana passport"
+        assert dir_env.error.code == "IO_ERROR"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_corrupt = dispatch(prana.cli.Command.Passport {
+            markdown: false,
+            json: true,
+            trend: true,
+            sysroot: root.clone(),
+            ledger: "/bad_utf8_ledger.jsonl",
+        }, false)
+        assert rc_corrupt == prana.envelope.EXIT_FAIL
+        let cor_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cor_env.command == "prana passport"
+        assert cor_env.error.code == "PARSE_ERROR"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_trav = dispatch(prana.cli.Command.Passport {
+            markdown: false,
+            json: true,
+            trend: true,
+            sysroot: root.clone(),
+            ledger: "/ledger_dir/../escape.jsonl",
+        }, false)
+        assert rc_trav == prana.envelope.EXIT_INVALID
+        let trav_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert trav_env.command == "prana passport"
+        assert trav_env.error.code == "INVALID_ARG"
+
+        // Missing explicit ledger still returns Ok([]) and succeeds cleanly.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_missing = dispatch(prana.cli.Command.Passport {
+            markdown: false,
+            json: true,
+            trend: true,
+            sysroot: root,
+            ledger: "/does-not-exist.jsonl",
+        }, false)
+        assert rc_missing == prana.envelope.EXIT_OK
+    }
 }

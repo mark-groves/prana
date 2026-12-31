@@ -13,6 +13,7 @@ pub const RESOURCE_URI_STATUS: str = "prana://status"
 pub const RESOURCE_URI_EXPLAIN: str = "prana://explain"
 pub const RESOURCE_URI_DAEMON_RING: str = "prana://daemon/ring"
 pub const RESOURCE_URI_DAEMON_LEASES: str = "prana://daemon/leases"
+pub const RESOURCE_URI_HISTORY_SUMMARY: str = "prana://history/summary"
 
 const DEFAULT_VERIFY_MAX_POWER_INC_UW: u64 = 5000000u64
 const SUB_RELAY_POLL_TIMEOUT_NS: u64 = 25000000u64 // 25 ms
@@ -101,14 +102,22 @@ pub struct DaemonRingArgs {
     limit: Option<u64> = Option.None,
 }
 
-/// Arguments for `prana_diff` (read-only comparison between two absolute sysroot or snapshot directories).
+/// Arguments for `prana_diff` (read-only comparison between two absolute sysroot directories, snapshot directories, or `.prana-trace` files).
 @derive(std.Eq, std.Show, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields: true)
 pub struct DiffArgs {
-    /// Absolute normalized path to the baseline sysroot or snapshot directory.
+    /// Absolute normalized path to the baseline sysroot directory, snapshot directory, or `.prana-trace` file.
     base: str,
-    /// Absolute normalized path to the current sysroot or snapshot directory.
+    /// Absolute normalized path to the current sysroot directory, snapshot directory, or `.prana-trace` file.
     cur: str,
+}
+
+/// Arguments for `prana_history` (read-only longitudinal hardware ledger summary and regression detection).
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct HistoryArgs {
+    /// Number of trailing days to include in the longitudinal summary (default 30; 0 = all retained history).
+    days: u64 = 30u64,
 }
 
 /// Supported Tier-1 hardware control knobs for `prana_ctl_set`.
@@ -514,7 +523,7 @@ pub fn dispatch_ro_tool(
     }
 }
 
-/// Returns `true` when `tool_name` is one of the 19 strictly read-only pure-local MCP tools.
+/// Returns `true` when `tool_name` is one of the 20 strictly read-only pure-local MCP tools.
 pub fn is_ro_tool(tool_name: str) -> bool {
     match tool_name {
         "prana_status"
@@ -535,7 +544,8 @@ pub fn is_ro_tool(tool_name: str) -> bool {
         | "prana_daemon_ring"
         | "prana_daemon_leases"
         | "prana_policy_explain"
-        | "prana_diff" => true,
+        | "prana_diff"
+        | "prana_history" => true,
         _ => false,
     }
 }
@@ -673,16 +683,69 @@ priv fn path_within_dir(clean_path: str, clean_dir: str) -> bool {
     clean_path.starts_with("$clean_dir/")
 }
 
-priv fn validate_no_symlink_components(field: str, clean: str) -> Result<(), str> needs { std.sys.Fs } {
-    if clean == "/" {
-        return Result.Ok(())
+priv fn verify_prnt_magic_file(field: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return Result.Err("parameter '$field' failed to open trace file '$path': ${std.sys.IoKind.message(kind)}")
+        }
     }
-    let cur = "/"
+    defer std.sys.Fs.close_quiet(move fd)
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    while hdr.len() < 4u64 {
+        let want = 4u64 - hdr.len()
+        let n = try {
+            std.sys.Fs.read_some_max(fd, mut hdr, want)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                return Result.Err("parameter '$field' failed to read trace header '$path': ${std.sys.IoKind.message(kind)}")
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    if !prana.flight.is_prnt_magic(hdr.view_of()) {
+        return Result.Err("parameter '$field' regular file '$path' is not a valid PRNT .prana-trace file")
+    }
+    Result.Ok(())
+}
+
+priv fn validate_no_symlink_components(
+    field: str,
+    clean: str,
+    allow_dir: bool,
+    allow_prnt_file: bool,
+    had_trailing_slash: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if clean == "/" {
+        return if allow_dir {
+            Result.Ok(())
+        } else {
+            Result.Err("parameter '$field' path '/' is not allowed")
+        }
+    }
+    let segs: Vec<str> = []
     for seg in clean.split("/") {
         if seg.is_empty() || seg == "." {
             continue
         }
-        cur = join_posix(cur, seg)
+        segs.push(seg.clone())
+    }
+    if segs.is_empty() {
+        return if allow_dir {
+            Result.Ok(())
+        } else {
+            Result.Err("parameter '$field' path '$clean' is not allowed")
+        }
+    }
+    let cur = "/"
+    let last_idx = segs.len() - 1u64
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let is_final = i == last_idx
+        cur = join_posix(cur, segs[i])
         let st_opt: Option<std.sys.Stat> = try {
             Option.Some(std.sys.Fs.lstat(cur)?)
         } catch {
@@ -693,14 +756,51 @@ priv fn validate_no_symlink_components(field: str, clean: str) -> Result<(), str
                 }
             },
         }
-        if st_opt is .Some(st) {
-            if st.kind == std.sys.FileKind.Symlink {
-                return Result.Err("parameter '$field' refuses symlink component '$cur'")
+        match st_opt {
+            .None => {
+                if !allow_dir {
+                    return Result.Err("parameter '$field' path '$clean' is not an existing PRNT .prana-trace file under allowed diff roots")
+                }
+                return Result.Ok(())
             }
-            if st.kind != std.sys.FileKind.Dir {
-                return Result.Err("parameter '$field' component '$cur' is not a directory")
+            .Some(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return Result.Err("parameter '$field' refuses symlink component '$cur'")
+                }
+                if !is_final {
+                    if st.kind != std.sys.FileKind.Dir {
+                        return Result.Err("parameter '$field' component '$cur' is not a directory")
+                    }
+                } else {
+                    match st.kind {
+                        .Dir => {
+                            if !allow_dir {
+                                return Result.Err("parameter '$field' directory '$clean' is outside allowed diff roots (only .prana-trace files are permitted inside configured sysroot)")
+                            }
+                        }
+                        .File => {
+                            if !allow_prnt_file {
+                                return Result.Err("parameter '$field' regular file '$clean' is not allowed under this diff root")
+                            }
+                            if had_trailing_slash {
+                                return Result.Err("parameter '$field' regular file '$clean' must not have a trailing '/'")
+                            }
+                            if st.len > prana.flight.MAX_COMPRESSED_TRACE_BYTES {
+                                return Result.Err("parameter '$field' trace file '$clean' size ${st.len} exceeds maximum ${prana.flight.MAX_COMPRESSED_TRACE_BYTES} bytes")
+                            }
+                            match verify_prnt_magic_file(field, cur) {
+                                .Ok(()) => {}
+                                .Err(msg) => return Result.Err(msg),
+                            }
+                        }
+                        .Symlink | .Other => {
+                            return Result.Err("parameter '$field' component '$cur' is not a directory or regular .prana-trace file")
+                        }
+                    }
+                }
             }
         }
+        i = i + 1u64
     }
     Result.Ok(())
 }
@@ -725,28 +825,30 @@ priv fn validate_diff_path(
     if has_parent_traversal(raw) {
         return Result.Err("parameter '$field' must not contain '..' path traversal segments")
     }
+    let had_trailing_slash = raw.len() > 1u64 && raw.byte(raw.len() - 1u64) == 47u8
     let clean = trim_trailing_slashes(raw)
     // Enforce server-root confinement: prana_diff may only inspect live "/", the configured
-    // server `--sysroot`, or snapshots confined under `$XDG_STATE_HOME/prana/bundles`.
-    let allowed = clean == "/"
-    if !allowed {
-        let cfg_root = trim_trailing_slashes(if cfg.sysroot.trim().is_empty() { "/" } else { cfg.sysroot.trim() })
-        if cfg_root != "/" && clean == cfg_root {
-            allowed = true
-        }
+    // server `--sysroot` (and `.prana-trace` files inside non-root `--sysroot`), or snapshots /
+    // `.prana-trace` files confined under `$XDG_STATE_HOME/prana/bundles` or
+    // `$XDG_STATE_HOME/prana/timeline`.
+    let cfg_root = trim_trailing_slashes(if cfg.sysroot.trim().is_empty() { "/" } else { cfg.sysroot.trim() })
+    let is_live_root = clean == "/"
+    let is_cfg_root = cfg_root != "/" && clean == cfg_root
+    let in_cfg_root_sub = cfg_root != "/" && clean != cfg_root && path_within_dir(clean, cfg_root)
+    let in_bundles = match resolve_bundle_base_dir(cfg) {
+        .Some(bundle_base) => path_within_dir(clean, trim_trailing_slashes(bundle_base)),
+        .None => false,
     }
-    if !allowed {
-        if resolve_bundle_base_dir(cfg) is .Some(bundle_base) {
-            let clean_base = trim_trailing_slashes(bundle_base)
-            if path_within_dir(clean, clean_base) {
-                allowed = true
-            }
-        }
+    let in_timeline = match resolve_timeline_base_dir(cfg) {
+        .Some(tl_base) => path_within_dir(clean, trim_trailing_slashes(tl_base)),
+        .None => false,
     }
-    if !allowed {
-        return Result.Err("parameter '$field' path '$clean' is outside allowed diff roots ('/', configured sysroot, or $$XDG_STATE_HOME/prana/bundles)")
+    let allow_dir = is_live_root || is_cfg_root || in_bundles || in_timeline
+    let allow_prnt_file = !is_live_root && (is_cfg_root || in_cfg_root_sub || in_bundles || in_timeline)
+    if !allow_dir && !allow_prnt_file {
+        return Result.Err("parameter '$field' path '$clean' is outside allowed diff roots ('/', configured sysroot, $$XDG_STATE_HOME/prana/bundles, or $$XDG_STATE_HOME/prana/timeline)")
     }
-    match validate_no_symlink_components(field, clean) {
+    match validate_no_symlink_components(field, clean, allow_dir, allow_prnt_file, had_trailing_slash) {
         .Ok(()) => Result.Ok(clean),
         .Err(msg) => Result.Err(msg),
     }
@@ -758,6 +860,17 @@ priv fn check_snapshot_path_no_symlinks(
 ) -> () needs { std.sys.Fs } fails { prana.sysfs.Error } {
     if root == "/" || !path_within_dir(full_path, root) {
         return
+    }
+    let root_st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(root)?)
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => return,
+            other => fail prana.sysfs.map_io_error(std.sys.IoError { kind: other, path }),
+        },
+    }
+    if root_st_opt is .Some(st) && st.kind == std.sys.FileKind.Symlink {
+        fail prana.sysfs.Error.NeedsRoot { path: root.clone() }
     }
     let rel = if full_path.len() <= root.len() {
         ""
@@ -798,6 +911,44 @@ layer ConfinedDiffRead(snap_a: str, snap_b: str): prana.sysfs.Read needs { std.s
     fn read_bytes(path: str) -> Vec<u8> fails { prana.sysfs.Error } {
         check_snapshot_path_no_symlinks(snap_a, path)?
         check_snapshot_path_no_symlinks(snap_b, path)?
+        if path == snap_a || path == snap_b {
+            let st = try {
+                std.sys.Fs.lstat(path)?
+            } catch {
+                e => fail prana.sysfs.map_io_error(e),
+            }
+            match st.kind {
+                .File => {
+                    let raw = try {
+                        std.sys.Fs.read_regular_bounded(path, prana.flight.MAX_COMPRESSED_TRACE_BYTES)?
+                    } catch {
+                        std.sys.IoError { kind, path: ep } => match kind {
+                            .Invalid => fail prana.sysfs.Error.Malformed {
+                                path: if ep.is_empty() { path.clone() } else { ep },
+                                detail: "regular trace file is invalid or exceeds maximum ${prana.flight.MAX_COMPRESSED_TRACE_BYTES} bytes",
+                            },
+                            other => fail prana.sysfs.map_io_error(std.sys.IoError { kind: other, path: ep }),
+                        },
+                    }
+                    if !prana.flight.is_prnt_magic(raw.view_of()) {
+                        fail prana.sysfs.Error.Malformed {
+                            path: path.clone(),
+                            detail: "regular file is not a valid PRNT .prana-trace file",
+                        }
+                    }
+                    return raw.into_vec()
+                }
+                .Symlink => fail prana.sysfs.Error.NeedsRoot { path: path.clone() },
+                .Dir => fail prana.sysfs.Error.Io {
+                    path: path.clone(),
+                    detail: std.sys.IoKind.message(std.sys.IoKind.IsDir),
+                },
+                .Other => fail prana.sysfs.Error.Malformed {
+                    path: path.clone(),
+                    detail: "operand is neither a directory nor a regular PRNT trace file",
+                },
+            }
+        }
         prana.sysfs.Read.read_bytes(path)?
     }
 
@@ -959,6 +1110,11 @@ priv fn build_tool_list(allow_write: bool, include_output_schema: bool) -> ToolL
     } else {
         Option.None
     }
+    let history_out: Option<std.json.Value> = if include_output_schema {
+        Option.Some(std.JsonSchema.json_schema<prana.history.Summary>())
+    } else {
+        Option.None
+    }
     let tools: Vec<ToolDef> = [
         ToolDef {
             name: "prana_status",
@@ -1068,7 +1224,7 @@ priv fn build_tool_list(allow_write: bool, include_output_schema: bool) -> ToolL
         },
         ToolDef {
             name: "prana_diff",
-            description: "Compare two absolute read-only sysroot or captured snapshot directories for firmware, power, thermal, dGPU, audio, sleep, and diagnostic issue changes",
+            description: "Compare two absolute read-only sysroot directories, captured snapshot directories, or .prana-trace files for firmware, power, thermal, dGPU, audio, sleep, PCIe PM, and diagnostic issue changes",
             inputSchema: std.JsonSchema.json_schema<DiffArgs>(),
             annotations: ro_ann,
         },
@@ -1077,6 +1233,13 @@ priv fn build_tool_list(allow_write: bool, include_output_schema: bool) -> ToolL
             description: "Audit read-only hardware security and platform integrity (Secure Boot & EFI signature counts, TPM 2.0, IOMMU/Thunderbolt DMA isolation, kernel lockdown/LSM/CPU mitigations, ACPI WSMT/DMAR/IVRS/TPM2, and privacy switches)",
             inputSchema: empty_schema,
             outputSchema: security_out,
+            annotations: ro_ann,
+        },
+        ToolDef {
+            name: "prana_history",
+            description: "Inspect read-only longitudinal hardware ledger summary, battery wear trend, sleep cycle history, and kernel/BIOS version regressions from the server-confined ledger",
+            inputSchema: std.JsonSchema.json_schema<HistoryArgs>(),
+            outputSchema: history_out,
             annotations: ro_ann,
         },
     ]
@@ -1146,7 +1309,8 @@ fn is_known_resource_uri(uri: str) -> bool {
         "prana://status"
         | "prana://explain"
         | "prana://daemon/ring"
-        | "prana://daemon/leases" => true,
+        | "prana://daemon/leases"
+        | "prana://history/summary" => true,
         _ => false,
     }
 }
@@ -1178,6 +1342,12 @@ fn build_resource_list() -> ResourceListResult {
                 description: "Active Tier-1 hardware control leases and rollback audit history from the running prana daemon",
                 mimeType: "application/json",
             },
+            ResourceDef {
+                uri: RESOURCE_URI_HISTORY_SUMMARY,
+                name: "Longitudinal Hardware History Summary",
+                description: "Longitudinal hardware ledger summary with battery wear trend, sleep cycle history, and kernel/BIOS version regressions",
+                mimeType: "application/json",
+            },
         ],
     }
 }
@@ -1203,6 +1373,12 @@ pub fn subscribed_uris_for_daemon_event(event_type: str, subscribed: Vec<str>) -
         | "lease_committed" => [
             RESOURCE_URI_DAEMON_LEASES,
             RESOURCE_URI_STATUS,
+        ],
+        "sleep_cycle_completed"
+        | "boot_fingerprint"
+        | "hourly_rollup" => [
+            RESOURCE_URI_HISTORY_SUMMARY,
+            RESOURCE_URI_EXPLAIN,
         ],
         _ => [],
     }
@@ -1295,6 +1471,11 @@ fn build_prompt_list() -> PromptListResult {
 // Environment & socket resolution helpers
 // -----------------------------------------------------------------------------
 
+priv fn is_live_root(sysroot: str) -> bool {
+    let t = sysroot.trim()
+    t.is_empty() || t == "/"
+}
+
 /// Resolves the `prana daemon` Unix domain socket path for MCP queries and leased mutations.
 /// Explicit `cfg.socket_path` always wins. When `cfg.sysroot` points to a non-root isolated
 /// sysroot without an explicit `socket_path`, returns `Option.None` so tests never touch the host daemon.
@@ -1303,8 +1484,7 @@ pub fn resolve_daemon_socket(config: Config) -> Option<str> needs { std.sys.Env 
     if !explicit.is_empty() {
         return Option.Some(explicit)
     }
-    let root_t = config.sysroot.trim()
-    if !root_t.is_empty() && root_t != "/" {
+    if !is_live_root(config.sysroot) {
         return Option.None
     }
     if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg_rt) {
@@ -1384,6 +1564,9 @@ priv fn resolve_home_dir(cfg: Config) -> Option<str> needs { std.sys.Env } {
             return Option.Some(ht)
         }
     }
+    if !is_live_root(cfg.sysroot) {
+        return Option.None
+    }
     if std.sys.Env.var("HOME") is .Some(home) {
         let ht = home.trim()
         if !ht.is_empty() {
@@ -1400,10 +1583,125 @@ priv fn resolve_bundle_base_dir(cfg: Config) -> Option<str> needs { std.sys.Env 
             return Option.Some(join_posix(xt, "prana/bundles"))
         }
     }
-    if resolve_home_dir(cfg) is .Some(home) {
-        return Option.Some(join_posix(home, ".local/state/prana/bundles"))
+    if cfg.home_dir is .Some(h) {
+        let ht = h.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/state/prana/bundles"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/state/prana/bundles"))
+        }
     }
     Option.None
+}
+
+fn resolve_timeline_base_dir(config: Config) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return Option.Some(join_posix(xt, "prana/timeline"))
+        }
+    }
+    if config.home_dir is .Some(h) {
+        let ht = h.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/state/prana/timeline"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/state/prana/timeline"))
+        }
+    }
+    Option.None
+}
+
+fn resolve_ledger_path(config: Config) -> Option<str> needs { std.sys.Env } {
+    if config.home_dir is .Some(h) {
+        let ht = h.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/state/prana/ledger.jsonl"))
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return Option.Some(join_posix(xt, "prana/ledger.jsonl"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/state/prana/ledger.jsonl"))
+        }
+    }
+    Option.None
+}
+
+priv fn build_history_summary_payload(
+    cfg: Config,
+    days: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now_s = std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000i64)
+    let (ledger_path, records): (str, Vec<prana.history.LedgerRecord>) = match resolve_ledger_path(cfg) {
+        .None => ("", []),
+        .Some(lp) => {
+            let recs = try {
+                prana.history.read_ledger(lp)?
+            } catch {
+                e => {
+                    return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                        command: "prana_history",
+                        code: "HISTORY_ERROR",
+                        message: e.describe(),
+                        detail: "ledger_path=$lp",
+                    }))
+                }
+            }
+            (lp, recs)
+        }
+    }
+    let summary = prana.history.summarize_ledger(ledger_path, records, days, now_s)
+    Result.Ok(std.json.encode<prana.history.Summary>(summary))
+}
+
+priv fn should_read_host_ledger_for_explain(config: Config) -> bool {
+    if is_live_root(config.sysroot) {
+        return true
+    }
+    match config.home_dir {
+        .Some(h) => !h.trim().is_empty(),
+        .None => false,
+    }
+}
+
+priv fn probe_explain_payload_for_mcp(
+    config: Config,
+) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
+    let home_dir = resolve_home_dir(config)
+    let report = provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        prana.explain.explain_at_with_home_parallel_ro(base, home_dir)
+    }
+    let final_report = if should_read_host_ledger_for_explain(config) {
+        match resolve_ledger_path(config) {
+            .Some(lp) => match (try { prana.history.read_ledger(lp)? }) {
+                .Ok(recs) if !recs.is_empty() => prana.explain.with_ledger_regressions(report, recs),
+                _ => report,
+            },
+            .None => report,
+        }
+    } else {
+        report
+    }
+    std.json.encode<prana.explain.Report>(final_report)
 }
 
 priv fn opt_non_empty_str(s: str) -> Option<str> {
@@ -2966,19 +3264,17 @@ pub fn handle_jsonrpc_line_session(
                     .Err(msg) => Option.Some(build_jsonrpc_err(id_raw, ERR_RESOURCE_UNAVAILABLE, msg)),
                 },
                 "prana://explain" => {
-                    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
-                    let home_dir = resolve_home_dir(config)
-                    let report = provide {
-                        prana.sysfs.Read.FromFs,
-                        prana.sysfs.AccessProbe.FromFs,
-                    } {
-                        prana.explain.explain_at_with_home_parallel_ro(base, home_dir)
-                    }
-                    let text = std.json.encode<prana.explain.Report>(report)
+                    let text = probe_explain_payload_for_mcp(config)
                     Option.Some(build_jsonrpc_ok(id_raw, ResourceReadResult {
                         contents: [ResourceContent { uri, mimeType: "application/json", text }],
                     }))
                 }
+                "prana://history/summary" => match build_history_summary_payload(config, prana.history.DEFAULT_HISTORY_DAYS) {
+                    .Ok(text) => Option.Some(build_jsonrpc_ok(id_raw, ResourceReadResult {
+                        contents: [ResourceContent { uri, mimeType: "application/json", text }],
+                    })),
+                    .Err(msg) => Option.Some(build_jsonrpc_err(id_raw, ERR_RESOURCE_UNAVAILABLE, msg)),
+                },
                 "prana://daemon/ring" => {
                     let rpc = std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "ring" })
                     match call_daemon_rpc_raw("prana://daemon/ring", config, rpc, "DAEMON_UNREACHABLE") {
@@ -3402,6 +3698,51 @@ pub fn handle_jsonrpc_line_session(
                         .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
                         .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
                     }
+                }
+                if name == "prana_history" {
+                    match find_unknown_field(args, ["days"]) {
+                        .Ok(.Some(bad_key)) => {
+                            let msg = if bad_key == "ledger" || bad_key == "ledger_path" || bad_key == "path" {
+                                "parameter '$bad_key' is refused for security: prana_history ledger path is server-confined"
+                            } else {
+                                "unknown parameter '$bad_key' for read-only tool 'prana_history'"
+                            }
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                msg,
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let days = match cursor_opt_u64_strict(args, "days") {
+                        .Ok(.Some(d)) => d,
+                        .Ok(.None) => prana.history.DEFAULT_HISTORY_DAYS,
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                    }
+                    return match build_history_summary_payload(config, days) {
+                        .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                        .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
+                    }
+                }
+                if name == "prana_explain" {
+                    match find_unknown_field(args, []) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_explain'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let payload = probe_explain_payload_for_mcp(config)
+                    return Option.Some(build_jsonrpc_ok(
+                        id_raw,
+                        make_tool_result_for_session(payload, false, session),
+                    ))
                 }
                 if name == "prana_status" {
                     match find_unknown_field(args, []) {
