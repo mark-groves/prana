@@ -1,10 +1,50 @@
 namespace prana.fw.transport
 
 pub const LENOVO_DOWNLOAD_PREFIX: str = "https://download.lenovo.com/"
+pub const LVFS_CDN_PREFIX: str = "https://cdn.fwupd.org/"
+pub const LVFS_MIRROR_PREFIX: str = "https://fwupd.org/downloads/"
 pub const MAX_TEXT_DOWNLOAD_BYTES: u64 = 2097152u64
 pub const CURL_TIMEOUT_NS: u64 = 25000000000u64
 pub const FILE_CURL_TIMEOUT_NS: u64 = 125000000000u64
 pub const HASH_TIMEOUT_NS: u64 = 30000000000u64
+
+/// Explicit HTTPS URL prefix allowlist policy for a firmware metadata/download provider.
+@derive(std.Eq, std.Show)
+pub struct UrlPolicy {
+    provider: str,
+    allowed_prefixes: Vec<str>,
+}
+
+/// Official Lenovo HTTPS download policy (`https://download.lenovo.com/`).
+pub fn lenovo_url_policy() -> UrlPolicy {
+    UrlPolicy {
+        provider: "lenovo",
+        allowed_prefixes: [LENOVO_DOWNLOAD_PREFIX],
+    }
+}
+
+/// Official LVFS/fwupd HTTPS download policy (`https://cdn.fwupd.org/`, `https://fwupd.org/downloads/`).
+pub fn lvfs_url_policy() -> UrlPolicy {
+    UrlPolicy {
+        provider: "lvfs",
+        allowed_prefixes: [LVFS_CDN_PREFIX, LVFS_MIRROR_PREFIX],
+    }
+}
+
+/// Combined default firmware transport policy covering explicit official vendor and LVFS HTTPS hosts.
+pub fn default_url_policy() -> UrlPolicy {
+    let prefixes: Vec<str> = []
+    for p in lenovo_url_policy().allowed_prefixes {
+        prefixes.push(p.clone())
+    }
+    for p in lvfs_url_policy().allowed_prefixes {
+        prefixes.push(p.clone())
+    }
+    UrlPolicy {
+        provider: "default",
+        allowed_prefixes: prefixes,
+    }
+}
 
 /// Typed error for firmware transport and external SHA-256 verification.
 @derive(std.Eq, std.Show)
@@ -24,15 +64,31 @@ pub fn TransportError.describe(err: TransportError) -> str {
     }
 }
 
-/// Validates that `url` is an HTTPS URL under Lenovo's official download host with no traversal or control bytes.
-pub fn validate_lenovo_url(url: str) fails { TransportError } {
-    if !url.starts_with(LENOVO_DOWNLOAD_PREFIX) {
-        fail TransportError.InvalidUrl {
-            url: url.clone(),
-            detail: "must start with $LENOVO_DOWNLOAD_PREFIX",
+/// Validates that `url` is an HTTPS URL matching one of `allowed_prefixes` (each required to start with `https://`)
+/// with a non-empty resource path, no whitespace/control bytes, and no `..` path traversal segments.
+pub fn validate_url_with_prefixes(url: str, allowed_prefixes: Vec<str>) fails { TransportError } {
+    let matched_prefix: Option<str> = Option.None
+    for prefix in allowed_prefixes {
+        if prefix.starts_with("https://") && url.starts_with(prefix) {
+            matched_prefix = Option.Some(prefix.clone())
+            break
         }
     }
-    if url.len() <= LENOVO_DOWNLOAD_PREFIX.len() {
+    let prefix = match matched_prefix {
+        .Some(p) => p,
+        .None => {
+            let detail = if allowed_prefixes.is_empty() {
+                "no HTTPS prefixes allowed by policy"
+            } else {
+                "must start with an allowed HTTPS prefix (${std.text.join(allowed_prefixes, ", ")})"
+            }
+            fail TransportError.InvalidUrl {
+                url: url.clone(),
+                detail,
+            }
+        }
+    }
+    if url.len() <= prefix.len() {
         fail TransportError.InvalidUrl {
             url: url.clone(),
             detail: "missing resource path",
@@ -49,7 +105,7 @@ pub fn validate_lenovo_url(url: str) fails { TransportError } {
         }
         i += 1
     }
-    let path_part = url[LENOVO_DOWNLOAD_PREFIX.len()..url.len()].clone()
+    let path_part = url[prefix.len()..url.len()].clone()
     let segs = path_part.split("/")
     for seg in segs {
         if seg == ".." {
@@ -59,6 +115,16 @@ pub fn validate_lenovo_url(url: str) fails { TransportError } {
             }
         }
     }
+}
+
+/// Validates `url` against an explicit provider `UrlPolicy`.
+pub fn validate_url_for_policy(url: str, policy: UrlPolicy) fails { TransportError } {
+    validate_url_with_prefixes(url, policy.allowed_prefixes)?
+}
+
+/// Validates that `url` is an HTTPS URL under Lenovo's official download host with no traversal or control bytes.
+pub fn validate_lenovo_url(url: str) fails { TransportError } {
+    validate_url_for_policy(url, lenovo_url_policy())?
 }
 
 /// Normalizes a 64-character hex SHA-256 digest to lowercase.
@@ -131,24 +197,9 @@ pub service Transport {
 }
 
 fn format_exit_failure(program: str, out: std.sys.Output) -> TransportError {
-    let err_txt = out.stderr.trim()
-    if out.timed_out {
-        return TransportError.CommandFailed { program: program.clone(), detail: "timed out" }
-    }
-    match out.status {
-        .Code { code } => {
-            if err_txt.is_empty() {
-                TransportError.CommandFailed { program: program.clone(), detail: "exited with code $code" }
-            } else {
-                TransportError.CommandFailed { program: program.clone(), detail: "exit $code: $err_txt" }
-            }
-        }
-        .Signal { number } => {
-            TransportError.CommandFailed { program: program.clone(), detail: "killed by signal $number" }
-        }
-        .Unknown => {
-            TransportError.CommandFailed { program: program.clone(), detail: "unknown exit status" }
-        }
+    TransportError.CommandFailed {
+        program: program.clone(),
+        detail: prana.util.format_exit_failure(out),
     }
 }
 
@@ -207,22 +258,172 @@ fn run_sha256sum(path: str) -> str needs { std.sys.Process } fails { TransportEr
     }
 }
 
-/// Live `Transport` implementation backed by host `curl` and `sha256sum`.
-pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
-    fn fetch_text(url: str) -> str fails { TransportError } {
-        validate_lenovo_url(url)?
-        let cmd = std.sys.command("curl")
-        cmd.args = make_curl_args(url, .None)
-        cmd.timeout_ns = CURL_TIMEOUT_NS
-        let out = try {
-            std.sys.Process.run_status(cmd)?
+fn curl_fetch_text_with_policy(url: str, policy: UrlPolicy) -> str needs { std.sys.Process } fails { TransportError } {
+    validate_url_for_policy(url, policy)?
+    let cmd = std.sys.command("curl")
+    cmd.args = make_curl_args(url, .None)
+    cmd.timeout_ns = CURL_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => out.stdout,
+        _ => fail format_exit_failure("curl", out),
+    }
+}
+
+fn curl_fetch_verified_text_with_policy(req: VerifiedFetch, policy: UrlPolicy) -> str needs { std.sys.Process, std.sys.Fs } fails { TransportError } {
+    validate_url_for_policy(req.url, policy)?
+    let expected = normalize_sha256_hex(req.expected_sha256)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("prana-fw")
+    let tmp_dir = "/tmp/prana-fw-$pid-$nonce"
+    try {
+        std.sys.Fs.create_dir_mode(tmp_dir, 448u32)?
+    } catch {
+        e => fail TransportError.Io { detail: "create temp dir ${e.path}" },
+    }
+    defer {
+        let removed = try {
+            std.sys.Fs.remove_tree(tmp_dir)?
+            true
         } catch {
-            e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
+            std.sys.IoError { .. } => false,
         }
-        match out.status {
-            .Code { code } if code == 0u8 && !out.timed_out => out.stdout,
-            _ => fail format_exit_failure("curl", out),
+        let _ = removed
+    }
+    let tmp_file = "$tmp_dir/payload.xml"
+    let cmd = std.sys.command("curl")
+    cmd.args = make_curl_args(req.url, .Some(tmp_file.clone()))
+    cmd.timeout_ns = CURL_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => {}
+        _ => fail format_exit_failure("curl", out),
+    }
+    let actual = run_sha256sum(tmp_file)?
+    if actual != expected {
+        fail TransportError.ChecksumMismatch { expected, actual }
+    }
+    try {
+        std.sys.Fs.read_text(tmp_file)?
+    } catch {
+        std.sys.IoError { path, .. } => fail TransportError.Io { detail: "read $path" },
+        std.Malformed { at } => fail TransportError.Io { detail: "invalid UTF-8 at byte $at" },
+    }
+}
+
+fn curl_download_verified_file_with_policy(req: VerifiedDownload, policy: UrlPolicy) -> u64 needs { std.sys.Process, std.sys.Fs } fails { TransportError } {
+    validate_url_for_policy(req.url, policy)?
+    let expected = normalize_sha256_hex(req.expected_sha256)?
+    if req.dest_path.trim().is_empty() {
+        fail TransportError.Io { detail: "destination path must not be empty" }
+    }
+    if req.max_bytes == 0u64 {
+        fail TransportError.Io { detail: "max_bytes must be > 0" }
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent_in(std.path.PathFlavor.Posix, req.dest_path)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    match parent_opt {
+        .Some(parent) if !parent.is_empty() && parent != "." => {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail TransportError.Io { detail: "create dir ${e.path}" },
+            }
         }
+        _ => {}
+    }
+
+    let exists = try {
+        std.sys.Fs.exists(req.dest_path)?
+    } catch {
+        e => fail TransportError.Io { detail: "stat ${e.path}" },
+    }
+    if exists {
+        let st = try {
+            std.sys.Fs.stat(req.dest_path)?
+        } catch {
+            e => fail TransportError.Io { detail: "stat ${e.path}" },
+        }
+        if st.kind != std.sys.FileKind.File {
+            fail TransportError.Io { detail: "destination is not a regular file: ${req.dest_path}" }
+        }
+        if st.len <= req.max_bytes {
+            let existing_hash = run_sha256sum(req.dest_path)?
+            if existing_hash == expected {
+                return st.len
+            }
+        }
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("prana-dl")
+    let tmp_name = ".prana-tmp-$pid-$nonce"
+    let tmp_path = match parent_opt {
+        .Some(parent) if !parent.is_empty() && parent != "." => {
+            std.path.join_in(std.path.PathFlavor.Posix, parent, tmp_name)
+        }
+        _ => tmp_name,
+    }
+    let committed = false
+    defer {
+        if !committed {
+            let removed = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = removed
+        }
+    }
+
+    let cmd = std.sys.command("curl")
+    cmd.args = make_file_curl_args(req, tmp_path)
+    cmd.timeout_ns = FILE_CURL_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => {}
+        _ => fail format_exit_failure("curl", out),
+    }
+
+    let dl_stat = try {
+        std.sys.Fs.stat(tmp_path)?
+    } catch {
+        e => fail TransportError.Io { detail: "stat temp file ${e.path}" },
+    }
+    if dl_stat.len > req.max_bytes {
+        fail TransportError.Io { detail: "downloaded ${dl_stat.len} bytes exceeding max_bytes ${req.max_bytes}" }
+    }
+    let actual = run_sha256sum(tmp_path)?
+    if actual != expected {
+        fail TransportError.ChecksumMismatch { expected, actual }
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, req.dest_path)?
+    } catch {
+        e => fail TransportError.Io { detail: "rename temp file to ${req.dest_path} (${e.path})" },
+    }
+    committed = true
+    dl_stat.len
+}
+
+/// Live `Transport` implementation backed by host `curl` and `sha256sum` with an explicit provider `UrlPolicy`.
+pub layer PolicyCurlTransport(policy: UrlPolicy): Transport needs { std.sys.Process, std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { TransportError } {
+        curl_fetch_text_with_policy(url, policy)?
     }
 
     fn sha256_file(path: str) -> str fails { TransportError } {
@@ -230,148 +431,37 @@ pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
     }
 
     fn fetch_verified_text(req: VerifiedFetch) -> str fails { TransportError } {
-        validate_lenovo_url(req.url)?
-        let expected = normalize_sha256_hex(req.expected_sha256)?
-        let (pid, nonce) = std.sys.Fs.temp_seed("prana-fw")
-        let tmp_dir = "/tmp/prana-fw-$pid-$nonce"
-        try {
-            std.sys.Fs.create_dir_mode(tmp_dir, 448u32)?
-        } catch {
-            e => fail TransportError.Io { detail: "create temp dir ${e.path}" },
+        curl_fetch_verified_text_with_policy(req, policy)?
+    }
+
+    fn download_verified_file(req: VerifiedDownload) -> u64 fails { TransportError } {
+        curl_download_verified_file_with_policy(req, policy)?
+    }
+}
+
+/// Live `Transport` implementation backed by host `curl` and `sha256sum` using `default_url_policy()`.
+pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { TransportError } {
+        provide { PolicyCurlTransport(default_url_policy()) } {
+            Transport.fetch_text(url)?
         }
-        defer {
-            let removed = try {
-                std.sys.Fs.remove_tree(tmp_dir)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            let _ = removed
+    }
+
+    fn sha256_file(path: str) -> str fails { TransportError } {
+        provide { PolicyCurlTransport(default_url_policy()) } {
+            Transport.sha256_file(path)?
         }
-        let tmp_file = "$tmp_dir/payload.xml"
-        let cmd = std.sys.command("curl")
-        cmd.args = make_curl_args(req.url, .Some(tmp_file.clone()))
-        cmd.timeout_ns = CURL_TIMEOUT_NS
-        let out = try {
-            std.sys.Process.run_status(cmd)?
-        } catch {
-            e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
-        }
-        match out.status {
-            .Code { code } if code == 0u8 && !out.timed_out => {}
-            _ => fail format_exit_failure("curl", out),
-        }
-        let actual = run_sha256sum(tmp_file)?
-        if actual != expected {
-            fail TransportError.ChecksumMismatch { expected, actual }
-        }
-        try {
-            std.sys.Fs.read_text(tmp_file)?
-        } catch {
-            std.sys.IoError { path, .. } => fail TransportError.Io { detail: "read $path" },
-            std.Malformed { at } => fail TransportError.Io { detail: "invalid UTF-8 at byte $at" },
+    }
+
+    fn fetch_verified_text(req: VerifiedFetch) -> str fails { TransportError } {
+        provide { PolicyCurlTransport(default_url_policy()) } {
+            Transport.fetch_verified_text(req)?
         }
     }
 
     fn download_verified_file(req: VerifiedDownload) -> u64 fails { TransportError } {
-        validate_lenovo_url(req.url)?
-        let expected = normalize_sha256_hex(req.expected_sha256)?
-        if req.dest_path.trim().is_empty() {
-            fail TransportError.Io { detail: "destination path must not be empty" }
+        provide { PolicyCurlTransport(default_url_policy()) } {
+            Transport.download_verified_file(req)?
         }
-        if req.max_bytes == 0u64 {
-            fail TransportError.Io { detail: "max_bytes must be > 0" }
-        }
-        let parent_opt: Option<str> = try {
-            .Some(std.path.parent_in(std.path.PathFlavor.Posix, req.dest_path)?)
-        } catch {
-            std.NotFound {} => .None,
-        }
-        match parent_opt {
-            .Some(parent) if !parent.is_empty() && parent != "." => {
-                try {
-                    std.sys.Fs.make_dir_all(parent)?
-                } catch {
-                    e => fail TransportError.Io { detail: "create dir ${e.path}" },
-                }
-            }
-            _ => {}
-        }
-
-        let exists = try {
-            std.sys.Fs.exists(req.dest_path)?
-        } catch {
-            e => fail TransportError.Io { detail: "stat ${e.path}" },
-        }
-        if exists {
-            let st = try {
-                std.sys.Fs.stat(req.dest_path)?
-            } catch {
-                e => fail TransportError.Io { detail: "stat ${e.path}" },
-            }
-            if st.kind != std.sys.FileKind.File {
-                fail TransportError.Io { detail: "destination is not a regular file: ${req.dest_path}" }
-            }
-            if st.len <= req.max_bytes {
-                let existing_hash = run_sha256sum(req.dest_path)?
-                if existing_hash == expected {
-                    return st.len
-                }
-            }
-        }
-
-        let (pid, nonce) = std.sys.Fs.temp_seed("prana-dl")
-        let tmp_name = ".prana-tmp-$pid-$nonce"
-        let tmp_path = match parent_opt {
-            .Some(parent) if !parent.is_empty() && parent != "." => {
-                std.path.join_in(std.path.PathFlavor.Posix, parent, tmp_name)
-            }
-            _ => tmp_name,
-        }
-        let committed = false
-        defer {
-            if !committed {
-                let removed = try {
-                    std.sys.Fs.remove(tmp_path)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                let _ = removed
-            }
-        }
-
-        let cmd = std.sys.command("curl")
-        cmd.args = make_file_curl_args(req, tmp_path)
-        cmd.timeout_ns = FILE_CURL_TIMEOUT_NS
-        let out = try {
-            std.sys.Process.run_status(cmd)?
-        } catch {
-            e => fail TransportError.CommandFailed { program: "curl", detail: e.path.clone() },
-        }
-        match out.status {
-            .Code { code } if code == 0u8 && !out.timed_out => {}
-            _ => fail format_exit_failure("curl", out),
-        }
-
-        let dl_stat = try {
-            std.sys.Fs.stat(tmp_path)?
-        } catch {
-            e => fail TransportError.Io { detail: "stat temp file ${e.path}" },
-        }
-        if dl_stat.len > req.max_bytes {
-            fail TransportError.Io { detail: "downloaded ${dl_stat.len} bytes exceeding max_bytes ${req.max_bytes}" }
-        }
-        let actual = run_sha256sum(tmp_path)?
-        if actual != expected {
-            fail TransportError.ChecksumMismatch { expected, actual }
-        }
-        try {
-            std.sys.Fs.rename(tmp_path, req.dest_path)?
-        } catch {
-            e => fail TransportError.Io { detail: "rename temp file to ${req.dest_path} (${e.path})" },
-        }
-        committed = true
-        dl_stat.len
     }
 }

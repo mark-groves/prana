@@ -8,7 +8,8 @@ pub struct TempSensor {
     temp_mc: i64,
 }
 
-/// `coretemp` hwmon package and per-core temperatures (millidegrees Celsius).
+/// CPU hwmon package and per-core/CCD temperatures (millidegrees Celsius), populated from
+/// Intel `coretemp` or AMD `k10temp` / `zenpower`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct CoretempInfo {
     hwmon: Option<str>,
@@ -25,7 +26,7 @@ pub struct ThermalZoneInfo {
     temp_mc: i64,
 }
 
-/// Read-only Intel RAPL package constraint limits and energy reading.
+/// Read-only RAPL package constraint limits and energy reading.
 @derive(std.Json, std.Eq, std.Show)
 pub struct RaplPackageLimits {
     id: str,
@@ -53,7 +54,7 @@ pub struct DualRaplInfo {
     msr_clamped_below_mmio: bool,
 }
 
-/// Read-only detection of active thermal throttling / `thermald` clamping.
+/// Read-only detection of active thermal throttling / `thermald` or cpufreq clamping.
 @derive(std.Json, std.Eq, std.Show)
 pub struct ThermaldClampInfo {
     max_perf_pct: Option<u64>,
@@ -63,6 +64,17 @@ pub struct ThermaldClampInfo {
     msr_pl1_below_mmio: bool,
     active_clamp: bool,
     reasons: Vec<str>,
+}
+
+/// Multi-vendor CPU scaling driver state (`intel_pstate`, `amd-pstate-epp`, `acpi-cpufreq`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct CpuFreqThermalInfo {
+    scaling_driver: Option<str>,
+    amd_pstate_status: Option<str>,
+    boost_enabled: Option<bool>,
+    scaling_cur_freq_khz: Option<u64>,
+    scaling_max_freq_khz: Option<u64>,
+    cpuinfo_max_freq_khz: Option<u64>,
 }
 
 /// All 9 `i915` GT `throttle_reason_*` flags.
@@ -91,6 +103,21 @@ pub struct I915GtInfo {
     any_throttling: bool,
 }
 
+/// Multi-vendor GPU frequency, power, and throttle telemetry (`i915`, Intel `xe`, AMD `amdgpu`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct GpuThermalInfo {
+    card: str,
+    driver: str,
+    gt: Option<str>,
+    cur_freq_mhz: Option<u64>,
+    min_freq_mhz: Option<u64>,
+    max_freq_mhz: Option<u64>,
+    power_uw: Option<u64>,
+    power_cap_uw: Option<u64>,
+    power_dpm_state: Option<str>,
+    throttle_active: bool,
+}
+
 /// Intel hybrid CPU topology from `/sys/devices/cpu_core/cpus` and `cpu_atom/cpus`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct HybridCpuTopology {
@@ -101,18 +128,24 @@ pub struct HybridCpuTopology {
     atom_cpus: Vec<u64>,
 }
 
-/// Combined strictly read-only thermal, dual-RAPL, `thermald`, `i915` GT, and hybrid CPU snapshot.
+/// Combined strictly read-only thermal, dual-RAPL, `thermald`, GPU telemetry, and CPU snapshot.
 @derive(std.Json, std.Eq, std.Show)
 pub struct ThermalReport {
     coretemp: CoretempInfo,
+    cpu_sensor_name: Option<str>,
     skin_temps: Vec<TempSensor>,
     nvme_temps: Vec<TempSensor>,
     iwlwifi_temps: Vec<TempSensor>,
+    wifi_temps: Vec<TempSensor>,
+    gpu_temps: Vec<TempSensor>,
+    platform_temps: Vec<TempSensor>,
     thermal_zones: Vec<ThermalZoneInfo>,
     filtered_sentinels: Vec<str>,
     rapl: DualRaplInfo,
     thermald_clamp: ThermaldClampInfo,
+    cpu_freq: CpuFreqThermalInfo,
     i915_gts: Vec<I915GtInfo>,
+    gpu_telemetry: Vec<GpuThermalInfo>,
     cpu_topology: HybridCpuTopology,
 }
 
@@ -130,10 +163,14 @@ fn parse_u64_opt(s: str) -> Option<u64> {
 /// Returns true when a thermal reading is a known firmware sentinel
 /// (e.g. `acpitz = -273200` absolute-zero or `SEN4 = 50` m°C bogus skin value).
 pub fn is_sentinel_temp(zone_type: str, temp_mc: i64) -> bool {
+    is_sentinel_temp_with_quirks(zone_type, temp_mc, true)
+}
+
+fn is_sentinel_temp_with_quirks(zone_type: str, temp_mc: i64, dptf_sen4_sentinel: bool) -> bool {
     if temp_mc <= -270000i64 {
         return true
     }
-    if zone_type == "SEN4" && temp_mc < 1000i64 {
+    if dptf_sen4_sentinel && zone_type == "SEN4" && temp_mc < 1000i64 {
         return true
     }
     false
@@ -165,10 +202,14 @@ fn cmp_u64(a: u64, b: u64) -> Ordering {
     }
 }
 
-fn read_hwmon_temps(dir: str, source_name: str) -> Vec<TempSensor> needs { prana.sysfs.SysfsRead } {
-    let names = prana.sysfs.list_sorted_names_ro(dir)
+fn read_hwmon_temps_from_entries(
+    dir: str,
+    entries: Vec<str>,
+    source_name: str,
+    dptf_sen4_sentinel: bool,
+) -> (Vec<TempSensor>, bool) needs { prana.sysfs.SysfsRead } {
     let indexed: Vec<IndexedTemp> = Vec.new()
-    for name in names {
+    for name in entries {
         match parse_temp_input_index(name) {
             Option.Some(idx) => indexed.push(IndexedTemp { index: idx, input_name: name.clone() }),
             Option.None => {}
@@ -176,12 +217,14 @@ fn read_hwmon_temps(dir: str, source_name: str) -> Vec<TempSensor> needs { prana
     }
     indexed.sort_by(|a: IndexedTemp, b: IndexedTemp| cmp_u64(a.index, b.index))
     let out: Vec<TempSensor> = Vec.new()
+    let saw_sentinel = false
     for item in indexed {
         let temp_mc = match prana.sysfs.opt_i64_ro(std.path.join(dir, item.input_name)) {
             Option.Some(v) => v,
             Option.None => continue,
         }
-        if is_sentinel_temp(source_name, temp_mc) {
+        if is_sentinel_temp_with_quirks(source_name, temp_mc, dptf_sen4_sentinel) {
+            saw_sentinel = true
             continue
         }
         let idx = item.index
@@ -195,37 +238,83 @@ fn read_hwmon_temps(dir: str, source_name: str) -> Vec<TempSensor> needs { prana
             temp_mc,
         })
     }
-    out
+    (out, saw_sentinel)
 }
 
-fn probe_hwmons(root: str) -> (CoretempInfo, Vec<TempSensor>, Vec<TempSensor>, Vec<str>) needs { prana.sysfs.SysfsRead } {
+fn is_wifi_hwmon(name: str) -> bool {
+    name.starts_with("iwlwifi")
+        || name == "mt7921e"
+        || name == "mt7925e"
+        || name.starts_with("ath11k")
+        || name.starts_with("ath12k")
+}
+
+fn is_gpu_hwmon(name: str) -> bool {
+    name == "amdgpu" || name == "nouveau"
+}
+
+fn is_platform_hwmon(name: str) -> bool {
+    name == "thinkpad"
+        || name == "dell_smm"
+        || name == "cros_ec"
+        || name == "asus-ec-sensors"
+        || name == "asus_ec_sensors"
+}
+
+struct HwmonProbeResult {
+    coretemp: CoretempInfo,
+    cpu_sensor_name: Option<str>,
+    nvme_temps: Vec<TempSensor>,
+    iwlwifi_temps: Vec<TempSensor>,
+    wifi_temps: Vec<TempSensor>,
+    gpu_temps: Vec<TempSensor>,
+    platform_temps: Vec<TempSensor>,
+    sentinels: Vec<str>,
+}
+
+fn probe_hwmons_from_inventory(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+    quirks: prana.hw.quirks.DeviceQuirks,
+) -> HwmonProbeResult needs { prana.sysfs.SysfsRead } {
     let hwmon_dir = std.path.join(root, "sys/class/hwmon")
-    let entries = prana.sysfs.list_sorted_names_ro(hwmon_dir)
     let coretemp_hwmon: Option<str> = Option.None
+    let cpu_sensor_name: Option<str> = Option.None
     let package_mc: Option<i64> = Option.None
     let max_core_mc: Option<i64> = Option.None
     let cores: Vec<TempSensor> = Vec.new()
     let nvme_temps: Vec<TempSensor> = Vec.new()
     let iwlwifi_temps: Vec<TempSensor> = Vec.new()
+    let wifi_temps: Vec<TempSensor> = Vec.new()
+    let gpu_temps: Vec<TempSensor> = Vec.new()
+    let platform_temps: Vec<TempSensor> = Vec.new()
     let sentinels: Vec<str> = Vec.new()
 
-    for entry in entries {
-        if !entry.starts_with("hwmon") {
-            continue
-        }
-        let dir = std.path.join(hwmon_dir, entry)
-        let name = match prana.sysfs.opt_trimmed_ro(std.path.join(dir, "name")) {
+    for h in inv.hwmons {
+        let name = match h.name {
             Option.Some(n) => n,
             Option.None => continue,
         }
+        let dir = std.path.join(hwmon_dir, h.entry)
         if name == "acpitz" {
-            // Skip blocking ACPI temp*_input read unconditionally on acpitz hwmon nodes.
-            sentinels.push("$entry:acpitz")
+            if quirks.skip_acpitz_hang {
+                // Skip blocking ACPI temp*_input read on Lenovo Yoga 83DN.
+                sentinels.push("${h.entry}:acpitz")
+                continue
+            }
+            let (readings, saw_sentinel) = read_hwmon_temps_from_entries(dir, h.entries, "acpitz", quirks.dptf_sen4_sentinel)
+            if saw_sentinel {
+                sentinels.push("${h.entry}:acpitz")
+            }
+            for r in readings {
+                platform_temps.push(r.clone())
+            }
             continue
         }
         if name == "coretemp" && coretemp_hwmon.is_none() {
-            coretemp_hwmon = Option.Some(entry.clone())
-            let readings = read_hwmon_temps(dir, "coretemp")
+            coretemp_hwmon = Option.Some(h.entry.clone())
+            cpu_sensor_name = Option.Some("coretemp")
+            let (readings, _) = read_hwmon_temps_from_entries(dir, h.entries, "coretemp", quirks.dptf_sen4_sentinel)
             for r in readings {
                 if r.label.starts_with("Package id") {
                     if r.label == "Package id 0" || package_mc.is_none() {
@@ -242,44 +331,100 @@ fn probe_hwmons(root: str) -> (CoretempInfo, Vec<TempSensor>, Vec<TempSensor>, V
                             max_core_mc = Option.Some(r.temp_mc)
                         }
                     }
-                    cores.push(TempSensor {
-                        source: r.source.clone(),
-                        label: r.label.clone(),
-                        temp_mc: r.temp_mc,
-                    })
+                    cores.push(r.clone())
+                }
+            }
+        } else if (name == "k10temp" || name == "zenpower") && coretemp_hwmon.is_none() {
+            coretemp_hwmon = Option.Some(h.entry.clone())
+            cpu_sensor_name = Option.Some(name.clone())
+            let (readings, _) = read_hwmon_temps_from_entries(dir, h.entries, name, quirks.dptf_sen4_sentinel)
+            let has_tdie = false
+            for r in readings {
+                if r.label == "Tdie" {
+                    package_mc = Option.Some(r.temp_mc)
+                    has_tdie = true
+                } else if r.label == "Tctl" {
+                    if !has_tdie {
+                        package_mc = Option.Some(r.temp_mc)
+                    }
+                } else if r.label.starts_with("Tccd") {
+                    match max_core_mc {
+                        Option.Some(prev) => {
+                            if r.temp_mc > prev {
+                                max_core_mc = Option.Some(r.temp_mc)
+                            }
+                        }
+                        Option.None => {
+                            max_core_mc = Option.Some(r.temp_mc)
+                        }
+                    }
+                    cores.push(r.clone())
+                } else {
+                    if package_mc.is_none() {
+                        package_mc = Option.Some(r.temp_mc)
+                    } else {
+                        match max_core_mc {
+                            Option.Some(prev) => {
+                                if r.temp_mc > prev {
+                                    max_core_mc = Option.Some(r.temp_mc)
+                                }
+                            }
+                            Option.None => {
+                                max_core_mc = Option.Some(r.temp_mc)
+                            }
+                        }
+                        cores.push(r.clone())
+                    }
                 }
             }
         } else if name == "nvme" {
-            let readings = read_hwmon_temps(dir, "nvme")
+            let (readings, _) = read_hwmon_temps_from_entries(dir, h.entries, "nvme", quirks.dptf_sen4_sentinel)
             for r in readings {
-                nvme_temps.push(TempSensor {
-                    source: r.source.clone(),
-                    label: r.label.clone(),
-                    temp_mc: r.temp_mc,
-                })
+                nvme_temps.push(r.clone())
             }
-        } else if name.starts_with("iwlwifi") {
-            let readings = read_hwmon_temps(dir, name)
+        } else if is_wifi_hwmon(name) {
+            let (readings, _) = read_hwmon_temps_from_entries(dir, h.entries, name, quirks.dptf_sen4_sentinel)
             for r in readings {
-                iwlwifi_temps.push(TempSensor {
-                    source: r.source.clone(),
-                    label: r.label.clone(),
-                    temp_mc: r.temp_mc,
-                })
+                if name.starts_with("iwlwifi") {
+                    iwlwifi_temps.push(r.clone())
+                }
+                wifi_temps.push(r.clone())
+            }
+        } else if is_gpu_hwmon(name) {
+            let (readings, _) = read_hwmon_temps_from_entries(dir, h.entries, name, quirks.dptf_sen4_sentinel)
+            for r in readings {
+                gpu_temps.push(r.clone())
+            }
+        } else if is_platform_hwmon(name) {
+            let (readings, _) = read_hwmon_temps_from_entries(dir, h.entries, name, quirks.dptf_sen4_sentinel)
+            for r in readings {
+                platform_temps.push(r.clone())
             }
         }
     }
 
-    let coretemp = CoretempInfo {
-        hwmon: coretemp_hwmon,
-        package_mc,
-        max_core_mc,
-        cores,
+    HwmonProbeResult {
+        coretemp: CoretempInfo {
+            hwmon: coretemp_hwmon,
+            package_mc,
+            max_core_mc,
+            cores,
+        },
+        cpu_sensor_name,
+        nvme_temps,
+        iwlwifi_temps,
+        wifi_temps,
+        gpu_temps,
+        platform_temps,
+        sentinels,
     }
-    (coretemp, nvme_temps, iwlwifi_temps, sentinels)
 }
 
-fn probe_thermal_zones(root: str, mut sentinels: Vec<str>) -> (Vec<TempSensor>, Vec<ThermalZoneInfo>) needs { prana.sysfs.SysfsRead } {
+fn probe_thermal_zones(
+    root: str,
+    quirks: prana.hw.quirks.DeviceQuirks,
+    mut sentinels: Vec<str>,
+) -> (Vec<TempSensor>, Vec<ThermalZoneInfo>) needs { prana.sysfs.SysfsRead } {
     let tz_dir = std.path.join(root, "sys/class/thermal")
     let names = prana.sysfs.list_sorted_names_ro(tz_dir)
     let skin_temps: Vec<TempSensor> = Vec.new()
@@ -293,8 +438,8 @@ fn probe_thermal_zones(root: str, mut sentinels: Vec<str>) -> (Vec<TempSensor>, 
             Option.Some(t) => t,
             Option.None => continue,
         }
-        if zone_type == "acpitz" {
-            // Skip blocking ACPI thermal_zone*/temp read before touching the kernel sensor.
+        if zone_type == "acpitz" && quirks.skip_acpitz_hang {
+            // Skip blocking ACPI thermal_zone*/temp read on Lenovo Yoga 83DN.
             sentinels.push("$zone:$zone_type")
             continue
         }
@@ -302,7 +447,7 @@ fn probe_thermal_zones(root: str, mut sentinels: Vec<str>) -> (Vec<TempSensor>, 
             Option.Some(v) => v,
             Option.None => continue,
         }
-        if is_sentinel_temp(zone_type, temp_mc) {
+        if is_sentinel_temp_with_quirks(zone_type, temp_mc, quirks.dptf_sen4_sentinel) {
             sentinels.push("$zone:$zone_type")
             continue
         }
@@ -400,12 +545,41 @@ fn probe_dual_rapl(root: str) -> DualRaplInfo needs { prana.sysfs.SysfsRead } {
     }
 }
 
-fn probe_thermald_clamp(root: str, msr_pl1_below_mmio: bool) -> ThermaldClampInfo needs { prana.sysfs.SysfsRead } {
+fn probe_cpu_freq_and_clamp(
+    root: str,
+    msr_pl1_below_mmio: bool,
+) -> (ThermaldClampInfo, CpuFreqThermalInfo) needs { prana.sysfs.SysfsRead } {
     let pstate = std.path.join(root, "sys/devices/system/cpu/intel_pstate")
-    let max_perf_pct = prana.sysfs.opt_u64_ro(std.path.join(pstate, "max_perf_pct"))
+    let pstate_max_perf = prana.sysfs.opt_u64_ro(std.path.join(pstate, "max_perf_pct"))
     let min_perf_pct = prana.sysfs.opt_u64_ro(std.path.join(pstate, "min_perf_pct"))
-    let no_turbo = prana.sysfs.opt_bool_01_ro(std.path.join(pstate, "no_turbo"))
+    let pstate_no_turbo = prana.sysfs.opt_bool_01_ro(std.path.join(pstate, "no_turbo"))
     let tcc_offset_c = prana.sysfs.opt_u64_ro(std.path.join(root, "sys/bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius"))
+
+    let cpufreq_dir = std.path.join(root, "sys/devices/system/cpu/cpu0/cpufreq")
+    let scaling_driver = prana.sysfs.opt_trimmed_ro(std.path.join(cpufreq_dir, "scaling_driver"))
+    let amd_pstate_status = prana.sysfs.opt_trimmed_ro(std.path.join(root, "sys/devices/system/cpu/amd_pstate/status"))
+    let boost_enabled = prana.sysfs.opt_bool_01_ro(std.path.join(root, "sys/devices/system/cpu/cpufreq/boost"))
+    let scaling_cur_freq_khz = prana.sysfs.opt_u64_ro(std.path.join(cpufreq_dir, "scaling_cur_freq"))
+    let scaling_max_freq_khz = prana.sysfs.opt_u64_ro(std.path.join(cpufreq_dir, "scaling_max_freq"))
+    let cpuinfo_max_freq_khz = prana.sysfs.opt_u64_ro(std.path.join(cpufreq_dir, "cpuinfo_max_freq"))
+
+    let max_perf_pct: Option<u64> = match pstate_max_perf {
+        Option.Some(v) => Option.Some(v),
+        Option.None => match (scaling_max_freq_khz, cpuinfo_max_freq_khz) {
+            (Option.Some(smax), Option.Some(cmax)) if cmax > 0u64 => {
+                let pct = (smax * 100u64) / cmax
+                Option.Some(if pct > 100u64 { 100u64 } else { pct })
+            }
+            _ => Option.None,
+        },
+    }
+    let no_turbo: Option<bool> = match pstate_no_turbo {
+        Option.Some(v) => Option.Some(v),
+        Option.None => match boost_enabled {
+            Option.Some(b) => Option.Some(!b),
+            Option.None => Option.None,
+        },
+    }
 
     let reasons: Vec<str> = Vec.new()
     if msr_pl1_below_mmio {
@@ -423,7 +597,7 @@ fn probe_thermald_clamp(root: str, msr_pl1_below_mmio: bool) -> ThermaldClampInf
         reasons.push("no_turbo")
     }
     let active_clamp = !reasons.is_empty()
-    ThermaldClampInfo {
+    let clamp = ThermaldClampInfo {
         max_perf_pct,
         min_perf_pct,
         no_turbo,
@@ -432,6 +606,15 @@ fn probe_thermald_clamp(root: str, msr_pl1_below_mmio: bool) -> ThermaldClampInf
         active_clamp,
         reasons,
     }
+    let cpu_freq = CpuFreqThermalInfo {
+        scaling_driver,
+        amd_pstate_status,
+        boost_enabled,
+        scaling_cur_freq_khz,
+        scaling_max_freq_khz,
+        cpuinfo_max_freq_khz,
+    }
+    (clamp, cpu_freq)
 }
 
 fn is_any_throttle_set(t: I915GtThrottle) -> bool {
@@ -446,19 +629,208 @@ fn is_any_throttle_set(t: I915GtThrottle) -> bool {
         || t.vr_thermalert == Option.Some(true)
 }
 
-fn is_card_dir_name(name: str) -> bool {
-    name.starts_with("card") && !std.text.contains(name, "-")
+fn parse_mhz_token(line: str) -> Option<u64> {
+    let colon = try {
+        std.text.find(line, ":")?
+    } catch {
+        NotFound {} => return Option.None,
+    }
+    let rest = line[(colon + 1u64)..line.len()].trim()
+    for tok in std.text.split_whitespace(rest) {
+        let lower_mhz = std.text.ends_with(tok, "Mhz")
+            || std.text.ends_with(tok, "MHz")
+            || std.text.ends_with(tok, "mhz")
+        if lower_mhz && tok.len() > 3u64 {
+            return parse_u64_opt(tok[0u64..(tok.len() - 3u64)])
+        }
+    }
+    Option.None
 }
 
-fn probe_i915_gts(root: str) -> Vec<I915GtInfo> needs { prana.sysfs.SysfsRead } {
-    let drm_dir = std.path.join(root, "sys/class/drm")
-    let cards = prana.sysfs.list_sorted_names_ro(drm_dir)
-    let out: Vec<I915GtInfo> = Vec.new()
-    for card in cards {
-        if !is_card_dir_name(card) {
+fn parse_amdgpu_pp_dpm_sclk(text: str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let cur: Option<u64> = Option.None
+    let min_v: Option<u64> = Option.None
+    let max_v: Option<u64> = Option.None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
             continue
         }
-        let gt_root = std.path.join(std.path.join(drm_dir, card), "gt")
+        match parse_mhz_token(trimmed) {
+            Option.Some(mhz) => {
+                if min_v.is_none() {
+                    min_v = Option.Some(mhz)
+                }
+                max_v = Option.Some(mhz)
+                if std.text.ends_with(trimmed, "*") {
+                    cur = Option.Some(mhz)
+                }
+            }
+            Option.None => {}
+        }
+    }
+    (cur, min_v, max_v)
+}
+
+fn find_driver_for_card(
+    root: str,
+    card: str,
+    pci_slot: Option<str>,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Option<str> needs { prana.sysfs.SysfsRead } {
+    match pci_slot {
+        Option.Some(slot) => {
+            for p in inv.pci_devices {
+                if p.bdf == slot && p.driver.is_some() {
+                    return p.driver.clone()
+                }
+            }
+        }
+        Option.None => {}
+    }
+    prana.sysfs.opt_link_basename_ro(std.path.join(std.path.join(root, "sys/class/drm"), "$card/device/driver"))
+}
+
+fn probe_xe_card_gts(
+    card: str,
+    device_dir: str,
+) -> Vec<GpuThermalInfo> needs { prana.sysfs.SysfsRead } {
+    let out: Vec<GpuThermalInfo> = Vec.new()
+    let tiles = prana.sysfs.list_sorted_names_ro(device_dir)
+    for tile in tiles {
+        if !tile.starts_with("tile") {
+            continue
+        }
+        let tile_dir = std.path.join(device_dir, tile)
+        let gts = prana.sysfs.list_sorted_names_ro(tile_dir)
+        for gt in gts {
+            if !gt.starts_with("gt") {
+                continue
+            }
+            let gt_dir = std.path.join(tile_dir, gt)
+            let freq_dir = std.path.join(gt_dir, "freq0")
+            let throttle_dir = std.path.join(freq_dir, "throttle")
+            let cur = match prana.sysfs.opt_u64_ro(std.path.join(freq_dir, "act_freq")) {
+                Option.Some(v) => Option.Some(v),
+                Option.None => prana.sysfs.opt_u64_ro(std.path.join(freq_dir, "cur_freq")),
+            }
+            let min_f = prana.sysfs.opt_u64_ro(std.path.join(freq_dir, "min_freq"))
+            let max_f = prana.sysfs.opt_u64_ro(std.path.join(freq_dir, "max_freq"))
+            let throttled = prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "status")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl1")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl2")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl4")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_prochot")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_ratl")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_thermal")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_vr_tdc")) == Option.Some(true)
+                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_vr_thermalert")) == Option.Some(true)
+            out.push(GpuThermalInfo {
+                card: card.clone(),
+                driver: "xe",
+                gt: Option.Some("$tile/$gt"),
+                cur_freq_mhz: cur,
+                min_freq_mhz: min_f,
+                max_freq_mhz: max_f,
+                power_uw: Option.None,
+                power_cap_uw: Option.None,
+                power_dpm_state: Option.None,
+                throttle_active: throttled,
+            })
+        }
+    }
+    out
+}
+
+fn probe_amdgpu_card(
+    root: str,
+    card: str,
+    device_dir: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Option<GpuThermalInfo> needs { prana.sysfs.SysfsRead } {
+    let power_dpm_state = prana.sysfs.opt_trimmed_ro(std.path.join(device_dir, "power_dpm_force_performance_level"))
+    let (cur_f, min_f, max_f): (Option<u64>, Option<u64>, Option<u64>) = match prana.sysfs.opt_text_ro(std.path.join(device_dir, "pp_dpm_sclk")) {
+        Option.Some(text) => parse_amdgpu_pp_dpm_sclk(text),
+        Option.None => (Option.None, Option.None, Option.None),
+    }
+
+    // Check card-local device/hwmon/hwmon* first, then fallback to global amdgpu hwmon in inv.
+    let power_uw: Option<u64> = Option.None
+    let power_cap_uw: Option<u64> = Option.None
+    let hwmon_subdir = std.path.join(device_dir, "hwmon")
+    let local_hwmons = prana.sysfs.list_sorted_names_ro(hwmon_subdir)
+    for hname in local_hwmons {
+        if !hname.starts_with("hwmon") {
+            continue
+        }
+        let hdir = std.path.join(hwmon_subdir, hname)
+        power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
+            Option.Some(v) => Option.Some(v),
+            Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+        }
+        power_cap_uw = prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap"))
+        if cur_f.is_none() {
+            match prana.sysfs.opt_u64_ro(std.path.join(hdir, "freq1_input")) {
+                Option.Some(hz) => cur_f = Option.Some(hz / 1000000u64),
+                Option.None => {}
+            }
+        }
+        break
+    }
+
+    if power_uw.is_none() && power_cap_uw.is_none() {
+        let global_hwmon = std.path.join(root, "sys/class/hwmon")
+        for h in inv.hwmons {
+            if h.name == Option.Some("amdgpu") {
+                let hdir = std.path.join(global_hwmon, h.entry)
+                power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
+                    Option.Some(v) => Option.Some(v),
+                    Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+                }
+                power_cap_uw = prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap"))
+                if cur_f.is_none() {
+                    match prana.sysfs.opt_u64_ro(std.path.join(hdir, "freq1_input")) {
+                        Option.Some(hz) => cur_f = Option.Some(hz / 1000000u64),
+                        Option.None => {}
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    if cur_f.is_none() && power_uw.is_none() && power_cap_uw.is_none() && power_dpm_state.is_none() {
+        return Option.None
+    }
+    Option.Some(GpuThermalInfo {
+        card: card.clone(),
+        driver: "amdgpu",
+        gt: Option.None,
+        cur_freq_mhz: cur_f,
+        min_freq_mhz: min_f,
+        max_freq_mhz: max_f,
+        power_uw,
+        power_cap_uw,
+        power_dpm_state,
+        throttle_active: false,
+    })
+}
+
+fn probe_drm_gpu_telemetry(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (Vec<I915GtInfo>, Vec<GpuThermalInfo>) needs { prana.sysfs.SysfsRead } {
+    let drm_dir = std.path.join(root, "sys/class/drm")
+    let i915_gts: Vec<I915GtInfo> = Vec.new()
+    let gpu_telemetry: Vec<GpuThermalInfo> = Vec.new()
+
+    for entry in inv.drm_entries {
+        if !entry.is_card {
+            continue
+        }
+        let card = entry.name.clone()
+        let card_dir = std.path.join(drm_dir, card)
+        let gt_root = std.path.join(card_dir, "gt")
         let gts = prana.sysfs.list_sorted_names_ro(gt_root)
         for gt in gts {
             if !gt.starts_with("gt") {
@@ -480,18 +852,52 @@ fn probe_i915_gts(root: str) -> Vec<I915GtInfo> needs { prana.sysfs.SysfsRead } 
                 vr_tdc: prana.sysfs.opt_bool_01_ro(std.path.join(dir, "throttle_reason_vr_tdc")),
                 vr_thermalert: prana.sysfs.opt_bool_01_ro(std.path.join(dir, "throttle_reason_vr_thermalert")),
             }
-            out.push(I915GtInfo {
+            let any_throttling = is_any_throttle_set(throttle)
+            i915_gts.push(I915GtInfo {
                 card: card.clone(),
                 gt: gt.clone(),
                 slpc_power_profile,
                 slpc_power_profile_choices,
                 rc6_residency_ms: prana.sysfs.opt_u64_ro(std.path.join(dir, "rc6_residency_ms")),
                 throttle,
-                any_throttling: is_any_throttle_set(throttle),
+                any_throttling,
+            })
+            let cur_f = match prana.sysfs.opt_u64_ro(std.path.join(dir, "rps_act_freq_mhz")) {
+                Option.Some(v) => Option.Some(v),
+                Option.None => prana.sysfs.opt_u64_ro(std.path.join(dir, "rps_cur_freq_mhz")),
+            }
+            gpu_telemetry.push(GpuThermalInfo {
+                card: card.clone(),
+                driver: "i915",
+                gt: Option.Some(gt.clone()),
+                cur_freq_mhz: cur_f,
+                min_freq_mhz: prana.sysfs.opt_u64_ro(std.path.join(dir, "rps_min_freq_mhz")),
+                max_freq_mhz: prana.sysfs.opt_u64_ro(std.path.join(dir, "rps_max_freq_mhz")),
+                power_uw: Option.None,
+                power_cap_uw: Option.None,
+                power_dpm_state: Option.None,
+                throttle_active: any_throttling,
             })
         }
+
+        let device_dir = std.path.join(card_dir, "device")
+        let xe_gts = probe_xe_card_gts(card, device_dir)
+        for xg in xe_gts {
+            gpu_telemetry.push(xg.clone())
+        }
+
+        let drv = find_driver_for_card(root, card, entry.pci_slot, inv)
+        let is_amd = drv == Option.Some("amdgpu")
+            || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "pp_dpm_sclk"))
+            || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "power_dpm_force_performance_level"))
+        if is_amd {
+            match probe_amdgpu_card(root, card, device_dir, inv) {
+                Option.Some(amd_info) => gpu_telemetry.push(amd_info),
+                Option.None => {}
+            }
+        }
     }
-    out
+    (i915_gts, gpu_telemetry)
 }
 
 /// Parses a Linux cpulist string such as `"0-11"` or `"0-3,8,10-11"` into sorted CPU IDs.
@@ -562,27 +968,59 @@ fn probe_cpu_topology(root: str) -> HybridCpuTopology needs { prana.sysfs.SysfsR
     }
 }
 
-/// Probes read-only thermal sensors, dual-RAPL limits, `thermald` clamping, `i915` GT state, and hybrid CPU topology under `root` via strictly read-only `SysfsRead`.
-pub fn probe_at_ro(root: str) -> ThermalReport needs { prana.sysfs.SysfsRead } {
-    let (coretemp, nvme_temps, iwlwifi_temps, sentinels) = probe_hwmons(root)
-    let (skin_temps, thermal_zones) = probe_thermal_zones(root, mut sentinels)
+/// Probes read-only thermal sensors, dual-RAPL limits, CPU frequency/clamping, multi-vendor
+/// GPU telemetry, and CPU topology under `root` reusing `inv` and `quirks`.
+pub fn probe_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+    quirks: prana.hw.quirks.DeviceQuirks,
+) -> ThermalReport needs { prana.sysfs.SysfsRead } {
+    let hw = probe_hwmons_from_inventory(root, inv, quirks)
+    let sentinels = hw.sentinels
+    let (skin_temps, thermal_zones) = probe_thermal_zones(root, quirks, mut sentinels)
     let rapl = probe_dual_rapl(root)
-    let thermald_clamp = probe_thermald_clamp(root, rapl.msr_clamped_below_mmio)
+    let (thermald_clamp, cpu_freq) = probe_cpu_freq_and_clamp(root, rapl.msr_clamped_below_mmio)
+    let (i915_gts, gpu_telemetry) = probe_drm_gpu_telemetry(root, inv)
     ThermalReport {
-        coretemp,
+        coretemp: hw.coretemp,
+        cpu_sensor_name: hw.cpu_sensor_name,
         skin_temps,
-        nvme_temps,
-        iwlwifi_temps,
+        nvme_temps: hw.nvme_temps,
+        iwlwifi_temps: hw.iwlwifi_temps,
+        wifi_temps: hw.wifi_temps,
+        gpu_temps: hw.gpu_temps,
+        platform_temps: hw.platform_temps,
         thermal_zones,
         filtered_sentinels: sentinels,
         rapl,
         thermald_clamp,
-        i915_gts: probe_i915_gts(root),
+        cpu_freq,
+        i915_gts,
+        gpu_telemetry,
         cpu_topology: probe_cpu_topology(root),
     }
 }
 
-/// Probes read-only thermal sensors, dual-RAPL limits, `thermald` clamping, `i915` GT state, and hybrid CPU topology under `root`.
+/// Probes read-only thermal sensors, dual-RAPL limits, `thermald` clamping, GPU telemetry,
+/// and hybrid CPU topology under `root` via strictly read-only `SysfsRead`.
+pub fn probe_at_ro(root: str) -> ThermalReport needs { prana.sysfs.SysfsRead } {
+    let inv = prana.hw.discovery.probe_inventory_ro(root)
+    let dmi = prana.hw.dmi.probe_at_ro(root)
+    let resolved = prana.hw.quirks.resolve_quirks(dmi, inv)
+    let quirks = if dmi.sys_vendor.is_empty() && dmi.product_name.is_empty() {
+        prana.hw.quirks.DeviceQuirks {
+            skip_acpitz_hang: true,
+            dptf_sen4_sentinel: true,
+            ..resolved
+        }
+    } else {
+        resolved
+    }
+    probe_with_inventory_ro(root, inv, quirks)
+}
+
+/// Probes read-only thermal sensors, dual-RAPL limits, `thermald` clamping, GPU telemetry,
+/// and hybrid CPU topology under `root`.
 pub fn probe_at(root: str) -> ThermalReport needs { std.sys.Fs } {
     provide { prana.sysfs.SysfsRead.FromFs } {
         probe_at_ro(root)

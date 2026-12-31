@@ -67,12 +67,15 @@ pub struct NvmePmInfo {
 }
 
 /// Read-only TAS2781 I2C controller runtime PM audit (resolved dynamically from `i2c-TIAS2781:00`
-/// parent PCI device, falling back to `0000:00:15.2` when sysfs symlink metadata is absent).
+/// parent PCI device, falling back to `0000:00:15.2` only when a TAS2781 amp exists on the host,
+/// and reporting `status = "not_applicable"` on hosts without TAS2781 hardware).
 @derive(std.Json, std.Eq, std.Show)
 pub struct Tas2781I2cPmInfo {
     present: bool,
     control: Option<str>,
     pci_bdf: Option<str> = Option.None,
+    applicable: bool = false,
+    status: str = "not_applicable",
 }
 
 /// Read-only `zram0` compression algorithm and disksize.
@@ -91,7 +94,18 @@ pub struct UsbAutosuspendInfo {
     autosuspend_s: Option<i64>,
 }
 
-/// Combined strictly read-only Omarchy policy and sleep-history snapshot.
+/// Generic Linux power-management snapshot (desktop- and vendor-agnostic):
+/// power daemons (PPD/tuned-ppd/TLP), PCIe ASPM, NVMe APST/PM QoS, zram0, and USB autosuspend.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LinuxPmReport {
+    power_profiles: PowerProfilesInfo,
+    pcie_aspm: PcieAspmInfo,
+    nvme_pm: NvmePmInfo,
+    zram0: ZramInfo,
+    usb_autosuspend: UsbAutosuspendInfo,
+}
+
+/// Combined strictly read-only Linux PM, Omarchy desktop policy, TAS2781 I2C PM, and sleep-history snapshot.
 @derive(std.Json, std.Eq, std.Show)
 pub struct OmarchyReport {
     sleep_history: SleepHistorySummary,
@@ -101,18 +115,7 @@ pub struct OmarchyReport {
     tas2781_i2c_pm: Tas2781I2cPmInfo,
     zram0: ZramInfo,
     usb_autosuspend: UsbAutosuspendInfo,
-}
-
-fn parse_u64_opt(s: str) -> Option<u64> {
-    let t = s.trim()
-    if t.is_empty() {
-        return Option.None
-    }
-    try {
-        Option.Some(std.num.parse_u64(t)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => Option.None,
-    }
+    desktop_env: str = "generic",
 }
 
 fn parse_i64_opt(s: str) -> Option<i64> {
@@ -196,12 +199,12 @@ pub fn parse_sleep_history(text: str) -> SleepHistorySummary {
         if cols.len() < 4u64 {
             continue
         }
-        let ts = match parse_u64_opt(cols[0u64]) {
+        let ts = match prana.util.parse_u64_opt(cols[0u64]) {
             Option.Some(v) => v,
             Option.None => continue,
         }
         let mode = cols[1u64].trim()
-        let dur_s = parse_u64_opt(cols[2u64])
+        let dur_s = prana.util.parse_u64_opt(cols[2u64])
 
         total_count = total_count + 1u64
         latest_timestamp = Option.Some(ts)
@@ -222,7 +225,7 @@ pub fn parse_sleep_history(text: str) -> SleepHistorySummary {
             }
         }
         if cols.len() >= 9u64 {
-            match parse_u64_opt(cols[8u64]) {
+            match prana.util.parse_u64_opt(cols[8u64]) {
                 Option.Some(pct) => {
                     if pct <= 100u64 {
                         latest_s0ix_pct = Option.Some(pct)
@@ -320,19 +323,9 @@ fn platform_profile_matches_ppd(ppd: str, live: str) -> bool {
 }
 
 fn parse_numeric_epp(raw: str) -> Option<u64> {
-    let t = raw.trim()
-    if t.is_empty() {
-        return Option.None
-    }
-    let val = try {
-        std.num.parse_u64(t)?
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => return Option.None,
-    }
-    if val <= 255u64 {
-        Option.Some(val)
-    } else {
-        Option.None
+    match prana.util.parse_u64_opt(raw) {
+        Option.Some(val) if val <= 255u64 => Option.Some(val),
+        _ => Option.None,
     }
 }
 
@@ -359,7 +352,9 @@ fn epp_matches_ppd(ppd: str, epp: str) -> bool {
     }
 }
 
-fn probe_power_profiles(root: str, home_dir: Option<str>) -> PowerProfilesInfo needs { prana.sysfs.SysfsRead } {
+/// Probes generic Linux power-management daemon state (PPD, tuned-ppd, TLP, ACPI platform_profile, EPP)
+/// without reading Omarchy-specific user state files.
+fn probe_generic_power_profiles(root: str) -> PowerProfilesInfo needs { prana.sysfs.SysfsRead } {
     let state_path = std.path.join(root, "var/lib/power-profiles-daemon/state.ini")
     let ppd_state_present = false
     let ppd_profile: Option<str> = Option.None
@@ -399,43 +394,12 @@ fn probe_power_profiles(root: str, home_dir: Option<str>) -> PowerProfilesInfo n
         Option.None => {}
     }
 
-    let omarchy_ac_profile: Option<str> = Option.None
-    let omarchy_battery_profile: Option<str> = Option.None
-    match home_dir {
-        Option.Some(home) => {
-            let pp_dir = std.path.join(home, ".local/state/omarchy/powerprofiles")
-            omarchy_ac_profile = prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "ac"))
-            omarchy_battery_profile = prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "battery"))
-        }
-        Option.None => {}
-    }
-
-    let ac_online: Option<bool> = match prana.sysfs.opt_bool_01_ro(std.path.join(root, "sys/class/power_supply/ADP0/online")) {
-        Option.Some(v) => Option.Some(v),
-        Option.None => match prana.hw.discovery.find_mains_supply_at_ro(root) {
-            Option.Some(name) => prana.sysfs.opt_bool_01_ro(std.path.join(std.path.join(root, "sys/class/power_supply"), "$name/online")),
-            Option.None => Option.None,
-        },
-    }
-    let expected_omarchy_profile: Option<str> = match ac_online {
-        Option.Some(true) => omarchy_ac_profile,
-        Option.Some(false) => omarchy_battery_profile,
-        Option.None => Option.None,
-    }
     let live_platform_profile = prana.sysfs.opt_trimmed_ro(std.path.join(root, "sys/firmware/acpi/platform_profile"))
     let live_epp = prana.sysfs.opt_trimmed_ro(std.path.join(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
 
     let drift_reasons: Vec<str> = Vec.new()
     match ppd_profile {
         Option.Some(ppd) => {
-            match expected_omarchy_profile {
-                Option.Some(exp) => {
-                    if ppd != exp {
-                        drift_reasons.push("ppd_vs_omarchy_state")
-                    }
-                }
-                Option.None => {}
-            }
             match live_platform_profile {
                 Option.Some(live_pp) => {
                     if !platform_profile_matches_ppd(ppd, live_pp) {
@@ -501,13 +465,68 @@ fn probe_power_profiles(root: str, home_dir: Option<str>) -> PowerProfilesInfo n
         tuned_active_profile,
         tlp_detected,
         tlp_active,
-        omarchy_ac_profile,
-        omarchy_battery_profile,
-        expected_omarchy_profile,
+        omarchy_ac_profile: Option.None,
+        omarchy_battery_profile: Option.None,
+        expected_omarchy_profile: Option.None,
         live_platform_profile,
         live_epp,
         drift_detected: !drift_reasons.is_empty(),
         drift_reasons,
+    }
+}
+
+/// Overlays Omarchy's user-saved AC/battery powerprofile expectations onto a generic `PowerProfilesInfo`.
+fn overlay_omarchy_power_profiles(
+    root: str,
+    home_dir: Option<str>,
+    base: PowerProfilesInfo,
+) -> PowerProfilesInfo needs { prana.sysfs.SysfsRead } {
+    let omarchy_ac_profile: Option<str> = Option.None
+    let omarchy_battery_profile: Option<str> = Option.None
+    match home_dir {
+        Option.Some(home) => {
+            let pp_dir = std.path.join(home, ".local/state/omarchy/powerprofiles")
+            omarchy_ac_profile = prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "ac"))
+            omarchy_battery_profile = prana.sysfs.opt_trimmed_ro(std.path.join(pp_dir, "battery"))
+        }
+        Option.None => {}
+    }
+    if omarchy_ac_profile.is_none() && omarchy_battery_profile.is_none() {
+        return base.clone()
+    }
+
+    let ac_online: Option<bool> = match prana.sysfs.opt_bool_01_ro(std.path.join(root, "sys/class/power_supply/ADP0/online")) {
+        Option.Some(v) => Option.Some(v),
+        Option.None => match prana.hw.discovery.find_mains_supply_at_ro(root) {
+            Option.Some(name) => prana.sysfs.opt_bool_01_ro(std.path.join(std.path.join(root, "sys/class/power_supply"), "$name/online")),
+            Option.None => Option.None,
+        },
+    }
+    let expected_omarchy_profile: Option<str> = match ac_online {
+        Option.Some(true) => omarchy_ac_profile,
+        Option.Some(false) => omarchy_battery_profile,
+        Option.None => Option.None,
+    }
+
+    let drift_reasons: Vec<str> = Vec.new()
+    if base.ppd_profile is .Some(ppd) {
+        if expected_omarchy_profile is .Some(exp) {
+            if ppd != exp {
+                drift_reasons.push("ppd_vs_omarchy_state")
+            }
+        }
+    }
+    for r in base.drift_reasons {
+        drift_reasons.push(r.clone())
+    }
+
+    PowerProfilesInfo {
+        omarchy_ac_profile,
+        omarchy_battery_profile,
+        expected_omarchy_profile,
+        drift_detected: !drift_reasons.is_empty(),
+        drift_reasons,
+        ..base.clone()
     }
 }
 
@@ -660,18 +679,107 @@ pub fn resolve_tas2781_pci_bdf_at(root: str) -> Option<str> needs { std.sys.Fs }
     }
 }
 
-fn probe_tas2781_i2c_pm(root: str) -> Tas2781I2cPmInfo needs { prana.sysfs.SysfsRead } {
-    let bdf = match resolve_tas2781_pci_bdf(root) {
-        Option.Some(b) => b,
-        Option.None => "0000:00:15.2",
+fn has_tas2781_device(root: str) -> bool needs { prana.sysfs.SysfsRead } {
+    if prana.sysfs.exists_quiet_ro(std.path.join(root, "sys/bus/acpi/devices/TIAS2781:00"))
+        || prana.sysfs.exists_quiet_ro(std.path.join(root, "sys/bus/i2c/devices/i2c-TIAS2781:00"))
+    {
+        return true
     }
-    let dir = std.path.join(std.path.join(root, "sys/bus/pci/devices"), bdf)
-    let present = prana.sysfs.exists_quiet_ro(dir)
-    let control = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "power/control"))
-    Tas2781I2cPmInfo {
-        present,
-        control,
-        pci_bdf: if present { Option.Some(bdf) } else { Option.None },
+    let i2c_dir = std.path.join(root, "sys/bus/i2c/devices")
+    let names = prana.sysfs.list_sorted_names_ro(i2c_dir)
+    for name in names {
+        if std.text.contains(name, "TIAS2781") {
+            return true
+        }
+    }
+    false
+}
+
+fn probe_tas2781_i2c_pm(root: str) -> Tas2781I2cPmInfo needs { prana.sysfs.SysfsRead } {
+    let resolved = resolve_tas2781_pci_bdf(root)
+    let bdf_opt: Option<str> = match resolved {
+        Option.Some(b) => Option.Some(b),
+        Option.None => {
+            if !has_tas2781_device(root) {
+                return Tas2781I2cPmInfo {
+                    present: false,
+                    control: Option.None,
+                    pci_bdf: Option.None,
+                    applicable: false,
+                    status: "not_applicable",
+                }
+            }
+            let fallback_dir = std.path.join(root, "sys/bus/pci/devices/0000:00:15.2")
+            if prana.sysfs.exists_quiet_ro(fallback_dir) {
+                Option.Some("0000:00:15.2")
+            } else {
+                Option.None
+            }
+        }
+    }
+    match bdf_opt {
+        Option.Some(bdf) => {
+            let dir = std.path.join(std.path.join(root, "sys/bus/pci/devices"), bdf)
+            let present = prana.sysfs.exists_quiet_ro(dir)
+            let control = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "power/control"))
+            let status = if !present {
+                "missing"
+            } else if control == Option.Some("on") {
+                "pinned_on"
+            } else {
+                "not_pinned"
+            }
+            Tas2781I2cPmInfo {
+                present,
+                control,
+                pci_bdf: if present { Option.Some(bdf) } else { Option.None },
+                applicable: true,
+                status,
+            }
+        }
+        Option.None => Tas2781I2cPmInfo {
+            present: false,
+            control: Option.None,
+            pci_bdf: Option.None,
+            applicable: true,
+            status: "missing",
+        },
+    }
+}
+
+priv fn detect_desktop_env_ro(
+    root: str,
+    home_dir: Option<str>,
+    sleep_history_present: bool,
+    omarchy_profile_present: bool,
+) -> str needs { prana.sysfs.SysfsRead } {
+    if sleep_history_present || omarchy_profile_present {
+        return "omarchy"
+    }
+    if prana.sysfs.exists_quiet_ro(std.path.join(root, "var/lib/omarchy")) {
+        return "omarchy"
+    }
+    if home_dir is .Some(home) {
+        if prana.sysfs.exists_quiet_ro(std.path.join(home, ".local/share/omarchy"))
+            || prana.sysfs.exists_quiet_ro(std.path.join(home, ".config/omarchy"))
+            || prana.sysfs.exists_quiet_ro(std.path.join(home, ".local/state/omarchy"))
+        {
+            return "omarchy"
+        }
+    }
+    "generic"
+}
+
+/// Probes strictly generic Linux power-management state under `root` (PPD/tuned-ppd/TLP,
+/// PCIe ASPM, NVMe APST/PM QoS, zram0, USB autosuspend) without consulting Omarchy files
+/// or Lenovo Yoga TAS2781 I2C paths.
+pub fn probe_linux_pm_at_ro(root: str) -> LinuxPmReport needs { prana.sysfs.SysfsRead } {
+    LinuxPmReport {
+        power_profiles: probe_generic_power_profiles(root),
+        pcie_aspm: probe_pcie_aspm(root),
+        nvme_pm: probe_nvme_pm(root),
+        zram0: probe_zram0(root),
+        usb_autosuspend: probe_usb_autosuspend(root),
     }
 }
 
@@ -698,19 +806,31 @@ fn probe_usb_autosuspend(root: str) -> UsbAutosuspendInfo needs { prana.sysfs.Sy
     }
 }
 
-/// Probes Omarchy policy, PPD drift, sleep history, NVMe PM, TAS2781 I2C PM, zram0, and USB autosuspend
+/// Probes generic Linux PM, Omarchy policy (when present), sleep history, and TAS2781 I2C PM
 /// under `root` via strictly read-only `SysfsRead`, reading `~/.local/state/omarchy/powerprofiles/{ac,battery}`
 /// from `home_dir` when provided.
 pub fn probe_at_with_home_ro(root: str, home_dir: Option<str>) -> OmarchyReport needs { prana.sysfs.SysfsRead } {
+    let linux_pm = probe_linux_pm_at_ro(root)
+    let sleep_history = probe_sleep_history_at_ro(root)
+    let power_profiles = overlay_omarchy_power_profiles(root, home_dir, linux_pm.power_profiles)
+    let omarchy_profile_present = power_profiles.omarchy_ac_profile.is_some()
+        || power_profiles.omarchy_battery_profile.is_some()
+    let desktop_env = detect_desktop_env_ro(root, home_dir, sleep_history.present, omarchy_profile_present)
     OmarchyReport {
-        sleep_history: probe_sleep_history_at_ro(root),
-        power_profiles: probe_power_profiles(root, home_dir),
-        pcie_aspm: probe_pcie_aspm(root),
-        nvme_pm: probe_nvme_pm(root),
+        sleep_history,
+        power_profiles,
+        pcie_aspm: linux_pm.pcie_aspm,
+        nvme_pm: linux_pm.nvme_pm,
         tas2781_i2c_pm: probe_tas2781_i2c_pm(root),
-        zram0: probe_zram0(root),
-        usb_autosuspend: probe_usb_autosuspend(root),
+        zram0: linux_pm.zram0,
+        usb_autosuspend: linux_pm.usb_autosuspend,
+        desktop_env,
     }
+}
+
+/// Deterministic strictly read-only sysroot probe under `root` without consulting host `$HOME`.
+pub fn probe_at_ro(root: str) -> OmarchyReport needs { prana.sysfs.SysfsRead } {
+    probe_at_with_home_ro(root, Option.None)
 }
 
 /// Probes Omarchy policy, PPD drift, sleep history, NVMe PM, TAS2781 I2C PM, zram0, and USB autosuspend
@@ -723,5 +843,7 @@ pub fn probe_at_with_home(root: str, home_dir: Option<str>) -> OmarchyReport nee
 
 /// Deterministic sysroot probe under `root` without consulting host `$HOME`.
 pub fn probe_at(root: str) -> OmarchyReport needs { std.sys.Fs } {
-    probe_at_with_home(root, Option.None)
+    provide { prana.sysfs.SysfsRead.FromFs } {
+        probe_at_ro(root)
+    }
 }
