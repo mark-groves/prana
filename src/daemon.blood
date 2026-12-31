@@ -26,7 +26,7 @@ const CLIENT_DEADLINE_TIMER_SLOT: u64 = 2u64
 
 /// Configuration for the user hardware daemon (`prana daemon`).
 @derive(std.Eq, std.Show, std.Json)
-pub struct DaemonConfig {
+pub struct Config {
     socket_path: str,
     sysroot: str,
     interval_ms: u64 = 2000u64,
@@ -36,7 +36,7 @@ pub struct DaemonConfig {
 
 /// Typed error for daemon configuration, lease management, and socket lifecycle.
 @derive(std.Eq, std.Show)
-pub enum DaemonError {
+pub enum Error {
     InvalidConfig { detail: str },
     InvalidTtl { ttl_ms: u64, min_ms: u64, max_ms: u64 },
     LeaseNotFound { id: u64 },
@@ -45,7 +45,7 @@ pub enum DaemonError {
 }
 
 /// Formats a `DaemonError` into a human-readable diagnostic message.
-pub fn DaemonError.describe(err: DaemonError) -> str {
+pub fn Error.describe(err: Error) -> str {
     match err {
         .InvalidConfig { detail } => "invalid daemon config: $detail",
         .InvalidTtl { ttl_ms, min_ms, max_ms } => "invalid lease ttl_ms=$ttl_ms (expected $min_ms..=$max_ms)",
@@ -99,13 +99,13 @@ pub struct WakeBurst {
 /// Pure-Blood in-memory state machine backing the user hardware daemon.
 /// Holds the rolling telemetry ring (`WatchState`), dGPU wake-burst ring, time-bounded Tier-1
 /// leases, and per-lease `SysfsWrite.Journal` snapshots for exact LIFO rollback.
-pub struct DaemonCore {
+pub struct Core {
     sysroot: str,
     interval_ms: u64,
     ring_size: u64,
     tick_count: u64,
-    watch_state: prana.watch.WatchState,
-    latest_sample: Option<prana.watch.WatchSample>,
+    watch_state: prana.watch.State,
+    latest_sample: Option<prana.watch.Sample>,
     prev_dgpu_active: bool,
     wake_bursts: std.VecDeque<WakeBurst>,
     leases: Vec<LeaseRecord>,
@@ -116,16 +116,16 @@ pub struct DaemonCore {
     shutdown_requested: bool,
 }
 
-/// Constructs a fresh `DaemonCore` configured from `cfg`.
-pub fn DaemonCore.new(cfg: DaemonConfig) -> DaemonCore {
-    let base = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
-    let burst_cap = if cfg.ring_size == 0u64 { 120u64 } else { cfg.ring_size }
-    DaemonCore {
+/// Constructs a fresh `Core` configured from `config`.
+pub fn Core.new(config: Config) -> Core {
+    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
+    let burst_cap = if config.ring_size == 0u64 { 120u64 } else { config.ring_size }
+    Core {
         sysroot: base,
-        interval_ms: cfg.interval_ms,
-        ring_size: cfg.ring_size,
+        interval_ms: config.interval_ms,
+        ring_size: config.ring_size,
         tick_count: 0u64,
-        watch_state: prana.watch.WatchState.with_ring(cfg.ring_size),
+        watch_state: prana.watch.State.with_ring(config.ring_size),
         latest_sample: Option.None,
         prev_dgpu_active: false,
         wake_bursts: std.VecDeque.with_capacity<WakeBurst>(burst_cap),
@@ -139,21 +139,21 @@ pub fn DaemonCore.new(cfg: DaemonConfig) -> DaemonCore {
 }
 
 /// Returns the number of samples currently buffered in the rolling telemetry ring without cloning.
-pub fn DaemonCore.ring_len(core: DaemonCore) -> u64 {
+pub fn Core.ring_len(core: Core) -> u64 {
     core.watch_state.ring.len()
 }
 
 /// Returns up to `limit` most recent telemetry samples in chronological order via a single tail clone.
-pub fn DaemonCore.recent_samples_tail(
-    core: DaemonCore,
+pub fn Core.recent_samples_tail(
+    core: Core,
     limit: Option<u64>,
-) -> Vec<prana.watch.WatchSample> {
+) -> Vec<prana.watch.Sample> {
     let len = core.watch_state.ring.len()
     let start: u64 = match limit {
         .Some(lim) if lim < len => len - lim,
         _ => 0u64,
     }
-    let out = std.Vec.with_capacity<prana.watch.WatchSample>(len - start)
+    let out = std.Vec.with_capacity<prana.watch.Sample>(len - start)
     let i = start
     while i < len {
         if core.watch_state.ring.get(i) is .Some(s) {
@@ -164,13 +164,8 @@ pub fn DaemonCore.recent_samples_tail(
     out
 }
 
-/// Returns buffered telemetry samples in chronological order (oldest first).
-pub fn DaemonCore.recent_samples(core: DaemonCore) -> Vec<prana.watch.WatchSample> {
-    DaemonCore.recent_samples_tail(core, Option.None)
-}
-
 /// Returns the earliest expiry timestamp (ns) across active leases, if any.
-pub fn DaemonCore.next_lease_expiry_ns(core: DaemonCore) -> Option<u64> {
+pub fn Core.next_lease_expiry_ns(core: Core) -> Option<u64> {
     let earliest: Option<u64> = Option.None
     for l in core.leases {
         match earliest {
@@ -185,7 +180,7 @@ pub fn DaemonCore.next_lease_expiry_ns(core: DaemonCore) -> Option<u64> {
     earliest
 }
 
-fn push_bounded_wake_burst(mut core: DaemonCore, move burst: WakeBurst) {
+fn push_bounded_wake_burst(mut core: Core, move burst: WakeBurst) {
     let cap = if core.ring_size == 0u64 { 120u64 } else { core.ring_size }
     while core.wake_bursts.len() >= cap {
         let _ = core.wake_bursts.pop_front()
@@ -193,7 +188,7 @@ fn push_bounded_wake_burst(mut core: DaemonCore, move burst: WakeBurst) {
     core.wake_bursts.push_back(move burst)
 }
 
-fn push_rollback_history(mut core: DaemonCore, move ev: LeaseRollbackEvent) {
+fn push_rollback_history(mut core: Core, move ev: LeaseRollbackEvent) {
     while core.rollback_history.len() >= MAX_ROLLBACK_HISTORY {
         let _ = core.rollback_history.pop_front()
     }
@@ -243,12 +238,12 @@ struct Tier1ApplyReq {
 
 fn apply_tier1_ctl_in_journal_cap(
     req: Tier1ApplyReq,
-) -> prana.ctl.CtlActionReport needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+) -> prana.ctl.ActionReport needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
-    prana.sysfs.SysfsWrite.JournalControl,
-} fails { DaemonError } {
+    prana.sysfs.Write.JournalControl,
+} fails { Error } {
     let knob = normalize_knob_name(req.knob)
     let value = req.value.trim()
     try {
@@ -256,7 +251,7 @@ fn apply_tier1_ctl_in_journal_cap(
             "conservation_mode" => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                    .None => fail Error.CtlFailed { detail: "invalid boolean '$value' for $knob" },
                 }
                 prana.ctl.set_conservation_checked_cap(prana.ctl.BoolCtlReq {
                     root: req.root.clone(),
@@ -269,7 +264,7 @@ fn apply_tier1_ctl_in_journal_cap(
             "camera_power" => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                    .None => fail Error.CtlFailed { detail: "invalid boolean '$value' for $knob" },
                 }
                 prana.ctl.set_camera_checked_cap(prana.ctl.BoolCtlReq {
                     root: req.root.clone(),
@@ -282,7 +277,7 @@ fn apply_tier1_ctl_in_journal_cap(
             "fn_lock" => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                    .None => fail Error.CtlFailed { detail: "invalid boolean '$value' for $knob" },
                 }
                 prana.ctl.set_fn_lock_checked_cap(prana.ctl.BoolCtlReq {
                     root: req.root.clone(),
@@ -295,7 +290,7 @@ fn apply_tier1_ctl_in_journal_cap(
             "usb_charging" => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => fail DaemonError.CtlFailed { detail: "invalid boolean '$value' for $knob" },
+                    .None => fail Error.CtlFailed { detail: "invalid boolean '$value' for $knob" },
                 }
                 prana.ctl.set_usb_charging_checked_cap(prana.ctl.BoolCtlReq {
                     root: req.root.clone(),
@@ -337,7 +332,7 @@ fn apply_tier1_ctl_in_journal_cap(
                     std.num.parse_u64(value)?
                 } catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
-                        fail DaemonError.CtlFailed { detail: "invalid integer '$value' for charge_control_start_threshold" }
+                        fail Error.CtlFailed { detail: "invalid integer '$value' for charge_control_start_threshold" }
                     }
                 }
                 prana.ctl.set_charge_start_threshold_checked_cap(prana.ctl.U64CtlReq {
@@ -353,7 +348,7 @@ fn apply_tier1_ctl_in_journal_cap(
                     std.num.parse_u64(value)?
                 } catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
-                        fail DaemonError.CtlFailed { detail: "invalid integer '$value' for charge_control_end_threshold" }
+                        fail Error.CtlFailed { detail: "invalid integer '$value' for charge_control_end_threshold" }
                     }
                 }
                 prana.ctl.set_charge_end_threshold_checked_cap(prana.ctl.U64CtlReq {
@@ -369,7 +364,7 @@ fn apply_tier1_ctl_in_journal_cap(
                     std.num.parse_u64(value)?
                 } catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
-                        fail DaemonError.CtlFailed { detail: "invalid integer '$value' for kbd_backlight" }
+                        fail Error.CtlFailed { detail: "invalid integer '$value' for kbd_backlight" }
                     }
                 }
                 prana.ctl.set_kbd_backlight_checked_cap(prana.ctl.U64CtlReq {
@@ -380,26 +375,26 @@ fn apply_tier1_ctl_in_journal_cap(
                     expect_previous: req.expect_previous.clone(),
                 })?
             }
-            other => fail DaemonError.CtlFailed { detail: "unsupported Tier-1 lease knob '$other'" },
+            other => fail Error.CtlFailed { detail: "unsupported Tier-1 lease knob '$other'" },
         }
     } catch {
-        prana.ctl.CtlWriteError.Ctl(inner) => fail DaemonError.CtlFailed { detail: inner.describe() },
+        prana.ctl.CtlWriteError.Ctl(inner) => fail Error.CtlFailed { detail: inner.describe() },
         prana.ctl.CtlWriteError.StateConflict { knob: k, expected, actual } => {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: prana.ctl.CtlWriteError.StateConflict { knob: k, expected, actual }.describe(),
             }
         }
-        prana.daemon.DaemonError.CtlFailed { detail } => fail DaemonError.CtlFailed { detail },
-        prana.daemon.DaemonError.InvalidConfig { detail } => fail DaemonError.InvalidConfig { detail },
-        prana.daemon.DaemonError.InvalidTtl { ttl_ms, min_ms, max_ms } => fail DaemonError.InvalidTtl { ttl_ms, min_ms, max_ms },
-        prana.daemon.DaemonError.LeaseNotFound { id } => fail DaemonError.LeaseNotFound { id },
-        prana.daemon.DaemonError.Io { path, detail } => fail DaemonError.Io { path, detail },
+        prana.daemon.Error.CtlFailed { detail } => fail Error.CtlFailed { detail },
+        prana.daemon.Error.InvalidConfig { detail } => fail Error.InvalidConfig { detail },
+        prana.daemon.Error.InvalidTtl { ttl_ms, min_ms, max_ms } => fail Error.InvalidTtl { ttl_ms, min_ms, max_ms },
+        prana.daemon.Error.LeaseNotFound { id } => fail Error.LeaseNotFound { id },
+        prana.daemon.Error.Io { path, detail } => fail Error.Io { path, detail },
     }
 }
 
 fn rollback_journal_entries_cap(
     entries: Vec<prana.sysfs.JournalEntry>,
-) -> (bool, Option<str>) needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } {
+) -> (bool, Option<str>) needs { prana.sysfs.Read, prana.sysfs.Write } {
     let restored: u64 = 0u64
     let first_err: Option<str> = Option.None
     let idx = entries.len()
@@ -467,8 +462,8 @@ fn rollback_single_lease_cap(
     journal_opt: Option<Vec<prana.sysfs.JournalEntry>>,
     reason: str,
 ) -> LeaseRollbackEvent needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.Log,
 } {
@@ -501,8 +496,8 @@ fn rollback_single_lease_cap(
             }
         }
         _ => {
-            let res: Result<prana.ctl.CtlActionReport, DaemonError> = provide { prana.sysfs.SysfsWrite.Journal } {
-                let r: Result<prana.ctl.CtlActionReport, DaemonError> = try {
+            let res: Result<prana.ctl.ActionReport, Error> = provide { prana.sysfs.Write.Journal } {
+                let r: Result<prana.ctl.ActionReport, Error> = try {
                     apply_tier1_ctl_in_journal_cap(Tier1ApplyReq {
                         root: root.clone(),
                         knob: lease.knob.clone(),
@@ -511,7 +506,7 @@ fn rollback_single_lease_cap(
                         expect_previous: Option.None,
                     })?
                 }
-                prana.sysfs.SysfsWrite.Journal.clear()
+                prana.sysfs.Write.Journal.clear()
                 r
             }
             match res {
@@ -545,9 +540,9 @@ fn rollback_single_lease_cap(
     }
 }
 
-fn validate_lease_ttl(ttl_ms: u64) fails { DaemonError } {
+fn validate_lease_ttl(ttl_ms: u64) fails { Error } {
     if ttl_ms < MIN_LEASE_TTL_MS || ttl_ms > MAX_LEASE_TTL_MS {
-        fail DaemonError.InvalidTtl {
+        fail Error.InvalidTtl {
             ttl_ms,
             min_ms: MIN_LEASE_TTL_MS,
             max_ms: MAX_LEASE_TTL_MS,
@@ -568,7 +563,7 @@ fn validate_companion_threshold_lease_cap(
     leases: Vec<LeaseRecord>,
     knob: str,
     raw_value: str,
-) needs { prana.sysfs.SysfsRead } fails { DaemonError } {
+) needs { prana.sysfs.Read } fails { Error } {
     let is_start = knob == "charge_control_start_threshold"
     let is_end = knob == "charge_control_end_threshold"
     if !is_start && !is_end {
@@ -596,13 +591,13 @@ fn validate_companion_threshold_lease_cap(
     }
     let comp_prev = match parse_u64_strict_trimmed(companion.previous) {
         .Some(v) => v,
-        .None => fail DaemonError.CtlFailed {
+        .None => fail Error.CtlFailed {
             detail: "active companion lease id=${companion.id} on '$companion_knob' has non-numeric previous value '${companion.previous}'",
         },
     }
     let comp_applied = match parse_u64_strict_trimmed(companion.applied) {
         .Some(v) => v,
-        .None => fail DaemonError.CtlFailed {
+        .None => fail Error.CtlFailed {
             detail: "active companion lease id=${companion.id} on '$companion_knob' has non-numeric applied value '${companion.applied}'",
         },
     }
@@ -612,17 +607,17 @@ fn validate_companion_threshold_lease_cap(
         // requires new_val < comp_prev; independent rollback of this start lease requires
         // cur_prev < comp_applied.
         if new_val >= comp_applied {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: charge_control_start_threshold=$new_val must be < active charge_control_end_threshold=$comp_applied (lease id=${companion.id})",
             }
         }
         if new_val >= comp_prev {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: setting charge_control_start_threshold=$new_val while active lease id=${companion.id} holds charge_control_end_threshold (previous=$comp_prev, applied=$comp_applied) would violate start < end if lease id=${companion.id} rolls back first",
             }
         }
         if cur_prev_opt is .Some(s_prev) && s_prev >= comp_applied {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: restoring charge_control_start_threshold to previous=$s_prev while active lease id=${companion.id} holds charge_control_end_threshold=$comp_applied would violate start < end if the new lease rolls back first",
             }
         }
@@ -631,17 +626,17 @@ fn validate_companion_threshold_lease_cap(
         // requires comp_prev < new_val; independent rollback of this end lease requires
         // comp_applied < cur_prev.
         if comp_applied >= new_val {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: charge_control_end_threshold=$new_val must be > active charge_control_start_threshold=$comp_applied (lease id=${companion.id})",
             }
         }
         if comp_prev >= new_val {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: setting charge_control_end_threshold=$new_val while active lease id=${companion.id} holds charge_control_start_threshold (previous=$comp_prev, applied=$comp_applied) would violate start < end if lease id=${companion.id} rolls back first",
             }
         }
         if cur_prev_opt is .Some(e_prev) && comp_applied >= e_prev {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: restoring charge_control_end_threshold to previous=$e_prev while active lease id=${companion.id} holds charge_control_start_threshold=$comp_applied would violate start < end if the new lease rolls back first",
             }
         }
@@ -652,28 +647,28 @@ fn validate_companion_threshold_lease_cap(
 /// Records every touched sysfs path's prior value in the journal so multi-file knobs (including
 /// mixed per-CPU EPP) roll back cleanly on expiry, manual revert, or shutdown.
 pub fn create_lease_cap(
-    mut core: DaemonCore,
+    mut core: Core,
     req: LeaseCreateReq,
 ) -> LeaseRecord needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.Log,
-} fails { DaemonError } {
+} fails { Error } {
     validate_lease_ttl(req.ttl_ms)?
     let knob = normalize_knob_name(req.knob)
     let _ = expire_due_leases_cap(mut core)
     for existing in core.leases {
         if existing.knob == knob {
-            fail DaemonError.CtlFailed {
+            fail Error.CtlFailed {
                 detail: "active lease id=${existing.id} already holds knob '$knob'; revert or wait for expiry before creating an overlapping lease",
             }
         }
     }
     validate_companion_threshold_lease_cap(core.sysroot, core.leases, knob, req.value)?
 
-    let (action, journal_entries) = provide { prana.sysfs.SysfsWrite.Journal } {
+    let (action, journal_entries) = provide { prana.sysfs.Write.Journal } {
         let act = apply_tier1_ctl_in_journal_cap(Tier1ApplyReq {
             root: core.sysroot.clone(),
             knob: knob.clone(),
@@ -681,14 +676,14 @@ pub fn create_lease_cap(
             force: req.force,
             expect_previous: req.expect_previous.clone(),
         })?
-        let entries = prana.sysfs.SysfsWrite.Journal.entries()
-        prana.sysfs.SysfsWrite.Journal.clear()
+        let entries = prana.sysfs.Write.Journal.entries()
+        prana.sysfs.Write.Journal.clear()
         (act, entries)
     }
 
     let previous = match action.previous {
         .Some(p) => p,
-        .None => fail DaemonError.CtlFailed { detail: "no prior value captured for lease rollback on '$knob'" },
+        .None => fail Error.CtlFailed { detail: "no prior value captured for lease rollback on '$knob'" },
     }
     let applied = match action.actual {
         .Some(a) => a,
@@ -722,13 +717,13 @@ pub fn create_lease_cap(
 }
 
 /// Applies a time-bounded Tier-1 hardware control mutation and registers an auto-expiring lease.
-pub fn create_lease(
-    mut core: DaemonCore,
+priv fn create_lease(
+    mut core: Core,
     req: LeaseCreateReq,
-) -> LeaseRecord needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+) -> LeaseRecord needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
         std.Log.Null,
     } {
@@ -738,16 +733,16 @@ pub fn create_lease(
 
 /// Capability-parameterized lease extension: resets `expires_at_ns` to `now + ttl_ms` for active lease `id`.
 pub fn extend_lease_cap(
-    mut core: DaemonCore,
+    mut core: Core,
     id: u64,
     ttl_ms: u64,
 ) -> LeaseRecord needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.Log,
-} fails { DaemonError } {
+} fails { Error } {
     validate_lease_ttl(ttl_ms)?
     let _ = expire_due_leases_cap(mut core)
     let now_ns = std.sys.Clock.now()
@@ -766,18 +761,18 @@ pub fn extend_lease_cap(
         }
         i = i + 1u64
     }
-    fail DaemonError.LeaseNotFound { id }
+    fail Error.LeaseNotFound { id }
 }
 
 /// Extends an active lease's expiry to `now + ttl_ms`.
-pub fn extend_lease(
-    mut core: DaemonCore,
+priv fn extend_lease(
+    mut core: Core,
     id: u64,
     ttl_ms: u64,
-) -> LeaseRecord needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+) -> LeaseRecord needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
         std.Log.Null,
     } {
@@ -787,10 +782,10 @@ pub fn extend_lease(
 
 /// Capability-parameterized check that removes every expired lease and rolls each back in LIFO order.
 pub fn expire_due_leases_cap(
-    mut core: DaemonCore,
+    mut core: Core,
 ) -> Vec<LeaseRollbackEvent> needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.Log,
@@ -827,10 +822,10 @@ pub fn expire_due_leases_cap(
 
 /// Checks all active leases against `std.sys.Clock.now()`, removes every expired lease,
 /// and rolls each expired knob back to its recorded prior state in LIFO order.
-pub fn expire_due_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs, std.sys.Clock } {
+priv fn expire_due_leases(mut core: Core) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs, std.sys.Clock } {
     provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
         std.Log.Null,
     } {
@@ -840,14 +835,14 @@ pub fn expire_due_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs 
 
 /// Capability-parameterized immediate rollback and removal of active lease `id`.
 pub fn revert_lease_cap(
-    mut core: DaemonCore,
+    mut core: Core,
     id: u64,
 ) -> LeaseRollbackEvent needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.Log,
-} fails { DaemonError } {
+} fails { Error } {
     let found: Option<LeaseRecord> = Option.None
     let keep: Vec<LeaseRecord> = []
     for l in core.leases {
@@ -859,7 +854,7 @@ pub fn revert_lease_cap(
     }
     let lease = match found {
         .Some(l) => l,
-        .None => fail DaemonError.LeaseNotFound { id },
+        .None => fail Error.LeaseNotFound { id },
     }
     core.leases = keep
     let journal_opt = core.lease_journals.remove(lease.id)
@@ -870,13 +865,13 @@ pub fn revert_lease_cap(
 }
 
 /// Immediately reverts and removes the active lease identified by `id`.
-pub fn revert_lease(
-    mut core: DaemonCore,
+priv fn revert_lease(
+    mut core: Core,
     id: u64,
-) -> LeaseRollbackEvent needs { std.sys.Fs } fails { DaemonError } {
+) -> LeaseRollbackEvent needs { std.sys.Fs } fails { Error } {
     provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
         std.Log.Null,
     } {
@@ -886,10 +881,10 @@ pub fn revert_lease(
 
 /// Capability-parameterized LIFO rollback of all currently active leases (used on shutdown).
 pub fn revert_all_leases_cap(
-    mut core: DaemonCore,
+    mut core: Core,
 ) -> Vec<LeaseRollbackEvent> needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.Log,
 } {
@@ -908,10 +903,10 @@ pub fn revert_all_leases_cap(
 }
 
 /// Reverts all currently active leases in LIFO order (used on explicit shutdown).
-pub fn revert_all_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs } {
+priv fn revert_all_leases(mut core: Core) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs } {
     provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
         std.Log.Null,
     } {
@@ -922,12 +917,12 @@ pub fn revert_all_leases(mut core: DaemonCore) -> Vec<LeaseRollbackEvent> needs 
 /// Capability-parameterized telemetry tick: expires due leases using the caller's sysfs and
 /// `std.Log` providers, samples hardware into the rolling `WatchState` ring buffer, and logs
 /// any dGPU wake burst.
-pub fn DaemonCore.tick_cap(
-    mut core: DaemonCore,
-) -> prana.watch.WatchSample needs {
+pub fn Core.tick_cap(
+    mut core: Core,
+) -> prana.watch.Sample needs {
     std.sys.Fs,
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.Log,
@@ -959,19 +954,6 @@ pub fn DaemonCore.tick_cap(
     sample
 }
 
-/// Advances the daemon by one telemetry tick: expires due leases, samples hardware into the
-/// rolling `WatchState` ring buffer, and logs any dGPU wake burst.
-pub fn DaemonCore.tick(mut core: DaemonCore) -> prana.watch.WatchSample needs { std.sys.Fs, std.sys.Clock } {
-    provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
-        prana.sysfs.AccessProbe.FromFs,
-        std.Log.Null,
-    } {
-        DaemonCore.tick_cap(mut core)
-    }
-}
-
 // -----------------------------------------------------------------------------
 // JSON line-protocol handler (`ping`, `status`, `ring`, `leases`, `lease_create`,
 // `lease_extend`, `lease_revert`, `shutdown`) parsed via zero-alloc `std.json.Cursor`
@@ -995,14 +977,14 @@ struct StatusResp {
     expired_rollbacks: u64,
     ring_len: u64,
     wake_bursts_count: u64,
-    latest_sample: Option<prana.watch.WatchSample>,
+    latest_sample: Option<prana.watch.Sample>,
 }
 
 @derive(std.Eq, std.Show, std.Json)
 struct RingResp {
     ok: bool,
     cmd: str,
-    samples: Vec<prana.watch.WatchSample>,
+    samples: Vec<prana.watch.Sample>,
     wake_bursts: Vec<WakeBurst>,
 }
 
@@ -1097,12 +1079,12 @@ fn log_peer_audit(action: str, detail: str, peer: Option<std.os.UnixPeer>) needs
 /// Supported commands: `ping`, `status`, `ring`, `leases`, `lease_create`, `lease_extend`,
 /// `lease_revert`, `shutdown`.
 pub fn handle_request_line_cap(
-    mut core: DaemonCore,
+    mut core: Core,
     line: str,
     peer: Option<std.os.UnixPeer>,
 ) -> str needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.Log,
@@ -1164,7 +1146,7 @@ pub fn handle_request_line_cap(
                 tick_count: core.tick_count,
                 active_leases: core.leases.len(),
                 expired_rollbacks: core.expired_rollbacks,
-                ring_len: DaemonCore.ring_len(core),
+                ring_len: Core.ring_len(core),
                 wake_bursts_count: core.wake_bursts.len(),
                 latest_sample: core.latest_sample.clone(),
             })
@@ -1175,7 +1157,7 @@ pub fn handle_request_line_cap(
             } catch {
                 std.json.Bad { .. } => return encode_err("ring", "field 'limit' must be a non-negative integer"),
             }
-            let samples = DaemonCore.recent_samples_tail(core, lim)
+            let samples = Core.recent_samples_tail(core, lim)
             std.json.encode<RingResp>(RingResp {
                 ok: true,
                 cmd: "ring",
@@ -1331,13 +1313,13 @@ pub fn handle_request_line_cap(
 }
 
 /// Handles one newline-delimited JSON control request against `core`.
-pub fn handle_request_line(
-    mut core: DaemonCore,
+priv fn handle_request_line(
+    mut core: Core,
     line: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
         std.Log.Null,
     } {
@@ -1711,10 +1693,10 @@ fn transition_client_to_write(
 fn drive_client_io(
     mut poller: std.sys.Poller,
     mut conn: ClientConn,
-    mut core: DaemonCore,
+    mut core: Core,
 ) -> bool needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.sys.Net,
@@ -1773,10 +1755,10 @@ fn drive_client_at(
     mut poller: std.sys.Poller,
     mut clients: Vec<ClientConn>,
     idx: u64,
-    mut core: DaemonCore,
+    mut core: Core,
 ) needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.sys.Net,
@@ -1816,10 +1798,10 @@ fn accept_pending_clients(
     mut clients: Vec<ClientConn>,
     mut next_token: u64,
     expected_uid: Option<u32>,
-    mut core: DaemonCore,
+    mut core: Core,
 ) needs {
-    prana.sysfs.SysfsRead,
-    prana.sysfs.SysfsWrite,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
     prana.sysfs.AccessProbe,
     std.sys.Clock,
     std.sys.Unix,
@@ -2024,8 +2006,8 @@ fn sweep_client_deadlines(
     }
 }
 
-fn rearm_lease_timer(mut timers: std.sys.TimerHeap, core: DaemonCore) {
-    timers.set(LEASE_TIMER_SLOT, DaemonCore.next_lease_expiry_ns(core))
+fn rearm_lease_timer(mut timers: std.sys.TimerHeap, core: Core) {
+    timers.set(LEASE_TIMER_SLOT, Core.next_lease_expiry_ns(core))
 }
 
 fn rearm_client_timer(mut timers: std.sys.TimerHeap, clients: Vec<ClientConn>) {
@@ -2041,12 +2023,12 @@ fn rearm_client_timer(mut timers: std.sys.TimerHeap, clients: Vec<ClientConn>) {
 }
 
 /// Validates daemon configuration bounds before opening sockets or timers.
-pub fn validate_daemon_config(cfg: DaemonConfig) -> Option<str> {
-    if cfg.socket_path.trim().is_empty() {
+pub fn validate_daemon_config(config: Config) -> Option<str> {
+    if config.socket_path.trim().is_empty() {
         return Option.Some("socket_path must not be empty")
     }
-    if cfg.interval_ms < MIN_DAEMON_INTERVAL_MS || cfg.interval_ms > MAX_DAEMON_INTERVAL_MS {
-        return Option.Some("interval_ms=${cfg.interval_ms} out of bounds ($MIN_DAEMON_INTERVAL_MS..=$MAX_DAEMON_INTERVAL_MS)")
+    if config.interval_ms < MIN_DAEMON_INTERVAL_MS || config.interval_ms > MAX_DAEMON_INTERVAL_MS {
+        return Option.Some("interval_ms=${config.interval_ms} out of bounds ($MIN_DAEMON_INTERVAL_MS..=$MAX_DAEMON_INTERVAL_MS)")
     }
     Option.None
 }
@@ -2076,8 +2058,8 @@ fn deregister_listener_if_needed(
 /// failing with `DaemonError` on startup errors (missing self UID, poll/socket setup failure).
 pub fn serve_daemon_listener_checked(
     move listener: std.os.Fd,
-    cfg: DaemonConfig,
-    mut core: DaemonCore,
+    config: Config,
+    mut core: Core,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -2086,16 +2068,16 @@ pub fn serve_daemon_listener_checked(
     std.sys.Poll,
     std.sys.Net,
     std.Log,
-} fails { DaemonError } {
-    let bound_sock_id = probe_socket_file_id(cfg.socket_path)
+} fails { Error } {
+    let bound_sock_id = probe_socket_file_id(config.socket_path)
     // LIFO defer order: unlink socket (only if inode/dev still matches) BEFORE closing listener.
     defer std.sys.Net.close_quiet(move listener)
-    defer remove_socket_if_same_inode_quiet(cfg.socket_path, bound_sock_id)
+    defer remove_socket_if_same_inode_quiet(config.socket_path, bound_sock_id)
 
     let self_uid = match probe_self_uid() {
         .Some(uid) => uid,
-        .None => fail DaemonError.Io {
-            path: cfg.socket_path.clone(),
+        .None => fail Error.Io {
+            path: config.socket_path.clone(),
             detail: "failed to determine daemon UID via Unix.peer; refusing to start",
         },
     }
@@ -2104,8 +2086,8 @@ pub fn serve_daemon_listener_checked(
     try {
         std.sys.Net.set_nonblocking(listener, true)?
     } catch {
-        std.sys.IoError { kind, path } => fail DaemonError.Io {
-            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
             detail: "failed to set nonblocking on listener: ${std.sys.IoKind.message(kind)}",
         },
     }
@@ -2113,8 +2095,8 @@ pub fn serve_daemon_listener_checked(
     let poller = try {
         std.sys.Poll.open()?
     } catch {
-        std.sys.IoError { kind, path } => fail DaemonError.Io {
-            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
             detail: "poll open failed: ${std.sys.IoKind.message(kind)}",
         },
     }
@@ -2128,8 +2110,8 @@ pub fn serve_daemon_listener_checked(
             std.sys.Interest.of(std.sys.InterestFlag.Readable),
         )?
     } catch {
-        std.sys.IoError { kind, path } => fail DaemonError.Io {
-            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
             detail: "poll register listener failed: ${std.sys.IoKind.message(kind)}",
         },
     }
@@ -2171,14 +2153,14 @@ pub fn serve_daemon_listener_checked(
     defer close_all_clients(mut poller, move clients)
 
     let next_token: u64 = CLIENT_TOKEN_BASE
-    let interval_ns = cfg.interval_ms * 1000000u64
+    let interval_ns = config.interval_ms * 1000000u64
     let timers = std.sys.TimerHeap.new()
     let next_tick_ns = std.sys.Clock.now() + interval_ns
     timers.set(TICK_TIMER_SLOT, Option.Some(next_tick_ns))
 
     provide {
-        prana.sysfs.SysfsRead.FromFs,
-        prana.sysfs.SysfsWrite.FromFs,
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
     } {
         rearm_lease_timer(mut timers, core)
@@ -2312,9 +2294,9 @@ pub fn serve_daemon_listener_checked(
             }
 
             if timers.take_fired(TICK_TIMER_SLOT) {
-                let _ = DaemonCore.tick_cap(mut core)
+                let _ = Core.tick_cap(mut core)
                 rearm_lease_timer(mut timers, core)
-                if cfg.max_ticks > 0u64 && core.tick_count >= cfg.max_ticks {
+                if config.max_ticks > 0u64 && core.tick_count >= config.max_ticks {
                     // Accept and flush any already-queued clients, then revert all active leases.
                     if !core.shutdown_requested {
                         accept_pending_clients(
@@ -2344,10 +2326,10 @@ pub fn serve_daemon_listener_checked(
 /// multiplexing accepted non-blocking client sockets on the main poller alongside periodic
 /// telemetry ticks, lease expiry rollbacks, `shutdown` requests, and clean `SIGINT`/`SIGTERM`
 /// shutdown with socket file removal.
-pub fn serve_daemon_listener(
+priv fn serve_daemon_listener(
     move listener: std.os.Fd,
-    cfg: DaemonConfig,
-    mut core: DaemonCore,
+    config: Config,
+    mut core: Core,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -2359,7 +2341,7 @@ pub fn serve_daemon_listener(
     std.Log,
 } {
     try {
-        serve_daemon_listener_checked(move listener, cfg, mut core)?
+        serve_daemon_listener_checked(move listener, config, mut core)?
     } catch {
         e => {
             std.sys.Stdio.eprintln("prana daemon: ${e.describe()}")
@@ -2408,10 +2390,10 @@ fn cleanup_stale_socket_if_dead(
     }
 }
 
-/// Injectable daemon entrypoint that returns typed `DaemonError` on startup/config failures
+/// Injectable daemon entrypoint that returns typed `Error` on startup/config failures
 /// so callers (such as `prana daemon --json`) can render structured error envelopes.
 pub fn run_daemon_checked_with(
-    cfg: DaemonConfig,
+    config: Config,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -2420,41 +2402,41 @@ pub fn run_daemon_checked_with(
     std.sys.Poll,
     std.sys.Net,
     std.Log,
-} fails { DaemonError } {
-    if validate_daemon_config(cfg) is .Some(msg) {
-        fail DaemonError.InvalidConfig { detail: msg }
+} fails { Error } {
+    if validate_daemon_config(config) is .Some(msg) {
+        fail Error.InvalidConfig { detail: msg }
     }
 
     if probe_self_uid().is_none() {
-        fail DaemonError.Io {
-            path: cfg.socket_path.clone(),
+        fail Error.Io {
+            path: config.socket_path.clone(),
             detail: "failed to determine daemon UID via Unix.peer; refusing to start",
         }
     }
 
-    if !cleanup_stale_socket_if_dead(cfg.socket_path) {
-        fail DaemonError.Io {
-            path: cfg.socket_path.clone(),
+    if !cleanup_stale_socket_if_dead(config.socket_path) {
+        fail Error.Io {
+            path: config.socket_path.clone(),
             detail: "socket path already active or unsafe",
         }
     }
 
     let listener = try {
-        std.sys.Unix.listen_with_mode(cfg.socket_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        std.sys.Unix.listen_with_mode(config.socket_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
     } catch {
-        std.sys.IoError { kind, path } => fail DaemonError.Io {
-            path: if path.is_empty() { cfg.socket_path.clone() } else { path },
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
             detail: "failed to bind 0600 Unix socket: ${std.sys.IoKind.message(kind)}",
         },
     }
 
-    let core = DaemonCore.new(cfg)
-    serve_daemon_listener_checked(move listener, cfg, mut core)?
+    let core = Core.new(config)
+    serve_daemon_listener_checked(move listener, config, mut core)?
 }
 
 /// Injectable daemon entrypoint allowing tests to supply `Signals.Test` or custom layers.
-pub fn run_daemon_with(
-    cfg: DaemonConfig,
+priv fn run_daemon_with(
+    config: Config,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -2466,9 +2448,9 @@ pub fn run_daemon_with(
     std.Log,
 } {
     try {
-        run_daemon_checked_with(cfg)?
+        run_daemon_checked_with(config)?
     } catch {
-        DaemonError.InvalidConfig { detail } => {
+        Error.InvalidConfig { detail } => {
             std.sys.Stdio.eprintln("prana daemon: $detail")
             2u8
         }
@@ -2480,13 +2462,13 @@ pub fn run_daemon_with(
 }
 
 /// Runs the user hardware daemon listening on a `0600` Unix domain socket until `SIGINT`/`SIGTERM`,
-/// `shutdown`, or `cfg.max_ticks` completes, cleaning up the socket file on exit.
-/// Returns typed `DaemonError` on startup/config failures so callers can honor `--json`.
+/// `shutdown`, or `config.max_ticks` completes, cleaning up the socket file on exit.
+/// Returns typed `Error` on startup/config failures so callers can honor `--json`.
 pub fn run_daemon(
-    cfg: DaemonConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Poll, std.sys.Net } fails { DaemonError } {
+    config: Config,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Poll, std.sys.Net } fails { Error } {
     provide { std.sys.Signals.Live, StderrWarnLog } {
-        run_daemon_checked_with(cfg)?
+        run_daemon_checked_with(config)?
     }
 }
 
@@ -2499,11 +2481,11 @@ pub fn run_daemon(
 pub fn send_client_request(
     socket_path: str,
     req_json: str,
-) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DaemonError } {
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let fd = try {
         std.sys.Unix.connect(socket_path)?
     } catch {
-        std.sys.IoError { kind, path } => fail DaemonError.Io {
+        std.sys.IoError { kind, path } => fail Error.Io {
             path: if path.is_empty() { socket_path.clone() } else { path },
             detail: std.sys.IoKind.message(kind),
         },
@@ -2513,7 +2495,7 @@ pub fn send_client_request(
     try {
         std.sys.Net.set_nonblocking(fd, true)?
     } catch {
-        std.sys.IoError { kind, path } => fail DaemonError.Io {
+        std.sys.IoError { kind, path } => fail Error.Io {
             path: if path.is_empty() { socket_path.clone() } else { path },
             detail: std.sys.IoKind.message(kind),
         },
@@ -2522,7 +2504,7 @@ pub fn send_client_request(
     let poller = try {
         std.sys.Poll.open()?
     } catch {
-        std.sys.IoError { kind, .. } => fail DaemonError.Io {
+        std.sys.IoError { kind, .. } => fail Error.Io {
             path: socket_path.clone(),
             detail: std.sys.IoKind.message(kind),
         },
@@ -2539,7 +2521,7 @@ pub fn send_client_request(
             std.sys.Interest.of(std.sys.InterestFlag.Writable),
         )?
     } catch {
-        std.sys.IoError { kind, .. } => fail DaemonError.Io {
+        std.sys.IoError { kind, .. } => fail Error.Io {
             path: socket_path.clone(),
             detail: std.sys.IoKind.message(kind),
         },
@@ -2558,25 +2540,25 @@ pub fn send_client_request(
         } catch {
             std.sys.IoError { kind, path } => match kind {
                 .WouldBlock => Option.None,
-                other => fail DaemonError.Io {
+                other => fail Error.Io {
                     path: if path.is_empty() { socket_path.clone() } else { path },
                     detail: std.sys.IoKind.message(other),
                 },
             },
         }
         match n_opt {
-            .Some(0u64) => fail DaemonError.Io { path: socket_path.clone(), detail: "socket closed during write" },
+            .Some(0u64) => fail Error.Io { path: socket_path.clone(), detail: "socket closed during write" },
             .Some(n) => sent = sent + n,
             .None => {
                 let now = std.sys.Clock.now()
                 if now >= deadline {
-                    fail DaemonError.Io { path: socket_path.clone(), detail: "timed out writing request" }
+                    fail Error.Io { path: socket_path.clone(), detail: "timed out writing request" }
                 }
                 evs.clear()
                 let _ = try {
                     std.sys.Poll.wait(mut poller, mut evs, Option.Some(deadline - now))?
                 } catch {
-                    std.sys.IoError { kind, .. } => fail DaemonError.Io {
+                    std.sys.IoError { kind, .. } => fail Error.Io {
                         path: socket_path.clone(),
                         detail: std.sys.IoKind.message(kind),
                     },
@@ -2593,7 +2575,7 @@ pub fn send_client_request(
             std.sys.Interest.of(std.sys.InterestFlag.Readable),
         )?
     } catch {
-        std.sys.IoError { kind, .. } => fail DaemonError.Io {
+        std.sys.IoError { kind, .. } => fail Error.Io {
             path: socket_path.clone(),
             detail: std.sys.IoKind.message(kind),
         },
@@ -2609,7 +2591,7 @@ pub fn send_client_request(
         } catch {
             std.sys.IoError { kind, path } => match kind {
                 .WouldBlock => Option.None,
-                other => fail DaemonError.Io {
+                other => fail Error.Io {
                     path: if path.is_empty() { socket_path.clone() } else { path },
                     detail: std.sys.IoKind.message(other),
                 },
@@ -2623,7 +2605,7 @@ pub fn send_client_request(
             .Some(_) => {
                 if std.bytes.find_byte_opt(resp_buf.view_of(), 10u8) is .Some(nl) {
                     if nl > MAX_DAEMON_RESP_BYTES {
-                        fail DaemonError.Io {
+                        fail Error.Io {
                             path: socket_path.clone(),
                             detail: "daemon response exceeds 4 MiB limit",
                         }
@@ -2631,7 +2613,7 @@ pub fn send_client_request(
                     return extract_line_up_to(resp_buf, nl)
                 }
                 if resp_buf.len() > MAX_DAEMON_RESP_BYTES {
-                    fail DaemonError.Io {
+                    fail Error.Io {
                         path: socket_path.clone(),
                         detail: "daemon response exceeds 4 MiB limit",
                     }
@@ -2640,13 +2622,13 @@ pub fn send_client_request(
             .None => {
                 let now = std.sys.Clock.now()
                 if now >= deadline {
-                    fail DaemonError.Io { path: socket_path.clone(), detail: "timed out waiting for daemon response" }
+                    fail Error.Io { path: socket_path.clone(), detail: "timed out waiting for daemon response" }
                 }
                 evs.clear()
                 let _ = try {
                     std.sys.Poll.wait(mut poller, mut evs, Option.Some(deadline - now))?
                 } catch {
-                    std.sys.IoError { kind, .. } => fail DaemonError.Io {
+                    std.sys.IoError { kind, .. } => fail Error.Io {
                         path: socket_path.clone(),
                         detail: std.sys.IoKind.message(kind),
                     },
@@ -2656,13 +2638,13 @@ pub fn send_client_request(
     }
 
     if !eof || resp_buf.len() > MAX_DAEMON_RESP_BYTES {
-        fail DaemonError.Io {
+        fail Error.Io {
             path: socket_path.clone(),
             detail: "daemon response exceeds 4 MiB limit",
         }
     }
     if resp_buf.is_empty() {
-        fail DaemonError.Io { path: socket_path.clone(), detail: "daemon closed connection without response" }
+        fail Error.Io { path: socket_path.clone(), detail: "daemon closed connection without response" }
     }
     extract_line_up_to(resp_buf, resp_buf.len())
 }
