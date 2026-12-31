@@ -1160,6 +1160,226 @@ fn resolve_daemon_socket(raw: str) -> Option<str> needs { std.sys.Env, std.sys.F
     Option.None
 }
 
+@derive(std.Json)
+struct DaemonSimpleCmdReq {
+    cmd: str,
+}
+
+@derive(std.Json)
+struct DaemonRingLimitReq {
+    cmd: str,
+    limit: u64,
+}
+
+@derive(std.Json)
+struct DaemonLeaseCreateClientReq {
+    cmd: str,
+    knob: str,
+    value: str,
+    ttl_ms: u64,
+    expect_previous: Option<str>,
+}
+
+@derive(std.Json)
+struct DaemonLeaseExtendClientReq {
+    cmd: str,
+    id: u64,
+    ttl_ms: u64,
+}
+
+@derive(std.Json)
+struct DaemonLeaseRevertClientReq {
+    cmd: str,
+    id: u64,
+}
+
+fn format_daemon_client_text(sub: str, raw_json: str) -> (str, bool) {
+    let cur = std.json.Cursor.new(raw_json.trim())
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !ok {
+        let err_msg = match (try { cur.opt_str("error")? }) {
+            .Ok(.Some(m)) => m,
+            _ => raw_json.trim(),
+        }
+        return ("prana daemon $sub: error: $err_msg\n", false)
+    }
+    let text = match sub {
+        "ping" => {
+            let ticks = match (try { cur.u64_or("tick_count", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            let now_ns = match (try { cur.u64_or("now_ns", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            "pong (ticks=$ticks, now_ns=$now_ns)\n"
+        }
+        "status" => {
+            let ticks = match (try { cur.u64_or("tick_count", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            let leases = match (try { cur.u64_or("active_leases", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            let ring_len = match (try { cur.u64_or("ring_len", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            let bursts = match (try { cur.u64_or("wake_bursts_count", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            let expired = match (try { cur.u64_or("expired_rollbacks", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            "prana daemon status\nTicks  : $ticks | ring=$ring_len samples | wake_bursts=$bursts\nLeases : $leases active | expired_rollbacks=$expired\n"
+        }
+        "shutdown" => {
+            let reverted = match (try { cur.u64_or("reverted_leases", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            "prana daemon shutting down (reverted $reverted active lease(s))\n"
+        }
+        _ => {
+            let pretty = match (try { std.json.Value.parse(raw_json)? }) {
+                .Ok(val) => std.json.encode_pretty<std.json.Value>(val),
+                .Err(_) => raw_json.trim(),
+            }
+            "$pretty\n"
+        }
+    }
+    (text, true)
+}
+
+fn run_daemon_client_rpc(
+    sub: str,
+    raw_socket: str,
+    req_json: str,
+    json: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sock = match resolve_daemon_socket(raw_socket) {
+        .Some(s) => s,
+        .None => {
+            let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                command: "prana daemon $sub",
+                code: "MISSING_ENV",
+                message: "neither XDG_RUNTIME_DIR, XDG_STATE_HOME, nor HOME is set; pass --socket PATH",
+                detail: "XDG_RUNTIME_DIR, XDG_STATE_HOME, and HOME are unset",
+            })
+            return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+        }
+    }
+    let resp = try {
+        prana.daemon.send_client_request(sock, req_json)?
+    } catch {
+        e => {
+            let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                command: "prana daemon $sub",
+                code: "DAEMON_UNREACHABLE",
+                message: e.describe(),
+                detail: "socket=$sock",
+            })
+            return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+        }
+    }
+    let cur = std.json.Cursor.new(resp.trim())
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let out = if json {
+        let pretty = match (try { std.json.Value.parse(resp)? }) {
+            .Ok(val) => std.json.encode_pretty<std.json.Value>(val),
+            .Err(_) => resp.trim(),
+        }
+        "$pretty\n"
+    } else {
+        let (txt, _) = format_daemon_client_text(sub, resp)
+        txt
+    }
+    let io_rc = write_stdout(out)
+    if io_rc != 0u8 {
+        io_rc
+    } else if ok {
+        prana.envelope.EXIT_OK
+    } else {
+        prana.envelope.EXIT_FAIL
+    }
+}
+
+fn dispatch_daemon(
+    daemon_cmd: prana.cli.DaemonCommand,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Net } {
+    match daemon_cmd {
+        .Run { socket, interval_ms, ring, max_ticks, sysroot, json } => {
+            let sock = match resolve_daemon_socket(socket) {
+                .Some(s) => s,
+                .None => {
+                    let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana daemon",
+                        code: "MISSING_ENV",
+                        message: "neither XDG_RUNTIME_DIR, XDG_STATE_HOME, nor HOME is set; pass --socket PATH",
+                        detail: "XDG_RUNTIME_DIR, XDG_STATE_HOME, and HOME are unset",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+                }
+            }
+            let cfg = prana.daemon.DaemonConfig {
+                socket_path: sock,
+                sysroot: sysroot.clone(),
+                interval_ms,
+                ring_size: ring,
+                max_ticks,
+            }
+            if prana.daemon.validate_daemon_config(cfg) is .Some(msg) {
+                let env = prana.envelope.make_error_envelope(prana.envelope.ErrorSpec {
+                    command: "prana daemon",
+                    code: "INVALID_CONFIG",
+                    message: msg.clone(),
+                    detail: msg,
+                })
+                return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+            }
+            prana.daemon.run_daemon(cfg)
+        }
+        .Ping { socket, json } => {
+            let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "ping" })
+            run_daemon_client_rpc("ping", socket, req, json)
+        }
+        .Status { socket, json } => {
+            let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "status" })
+            run_daemon_client_rpc("status", socket, req, json)
+        }
+        .Ring { limit, socket, json } => {
+            let req = if limit > 0u64 {
+                std.json.encode<DaemonRingLimitReq>(DaemonRingLimitReq { cmd: "ring", limit })
+            } else {
+                std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "ring" })
+            }
+            run_daemon_client_rpc("ring", socket, req, json)
+        }
+        .Lease(lease_cmd) => match lease_cmd {
+            .List { socket, json } => {
+                let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "leases" })
+                run_daemon_client_rpc("lease list", socket, req, json)
+            }
+            .Create { knob, value, ttl_ms, expect_previous, socket, json } => {
+                let req = std.json.encode<DaemonLeaseCreateClientReq>(DaemonLeaseCreateClientReq {
+                    cmd: "lease_create",
+                    knob: knob.clone(),
+                    value: value.clone(),
+                    ttl_ms,
+                    expect_previous: opt_non_empty(expect_previous),
+                })
+                run_daemon_client_rpc("lease create", socket, req, json)
+            }
+            .Extend { id, ttl_ms, socket, json } => {
+                let req = std.json.encode<DaemonLeaseExtendClientReq>(DaemonLeaseExtendClientReq {
+                    cmd: "lease_extend",
+                    id,
+                    ttl_ms,
+                })
+                run_daemon_client_rpc("lease extend", socket, req, json)
+            }
+            .Revert { id, socket, json } => {
+                let req = std.json.encode<DaemonLeaseRevertClientReq>(DaemonLeaseRevertClientReq {
+                    cmd: "lease_revert",
+                    id,
+                })
+                run_daemon_client_rpc("lease revert", socket, req, json)
+            }
+        },
+        .Shutdown { socket, json } => {
+            let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "shutdown" })
+            run_daemon_client_rpc("shutdown", socket, req, json)
+        }
+    }
+}
+
 fn dispatch_trace(trace_cmd: prana.cli.TraceCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     match trace_cmd {
         .Record { path, json, sysroot } => {
@@ -1241,7 +1461,10 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         .Status { json, sysroot, assets_dir, config_dir } => {
             let home_dir = resolve_live_home(sysroot)
             let resolved_assets: Option<str> = if !assets_dir.trim().is_empty() || home_dir.is_some() {
-                resolve_audio_assets_dir(assets_dir)
+                match resolve_audio_assets_dir(assets_dir) {
+                    .Some(a) => Option.Some(prana.audio.resolve_assets_dir_opt(a)),
+                    .None => Option.None,
+                }
             } else {
                 Option.None
             }
@@ -1461,22 +1684,7 @@ fn dispatch(cmd: prana.cli.Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
                 config_dir: config_dir.clone(),
             })
         }
-        .Daemon { socket, interval_ms, ring, max_ticks, sysroot } => {
-            let sock = match resolve_daemon_socket(socket) {
-                .Some(s) => s,
-                .None => {
-                    std.sys.Stdio.eprintln("prana daemon: neither XDG_RUNTIME_DIR, XDG_STATE_HOME, nor HOME is set; pass --socket PATH")
-                    return prana.envelope.EXIT_INVALID
-                }
-            }
-            prana.daemon.run_daemon(prana.daemon.DaemonConfig {
-                socket_path: sock,
-                sysroot: sysroot.clone(),
-                interval_ms,
-                ring_size: ring,
-                max_ticks,
-            })
-        }
+        .Daemon(daemon_cmd) => dispatch_daemon(daemon_cmd),
         .Tables { json, sysroot } => {
             let report = prana.hw.tables.probe_at(sysroot)
             let out = if json {

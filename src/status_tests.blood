@@ -167,3 +167,117 @@ test "watch discovers Package id 0 on non-temp1_input sensor" {
         assert sample.pkg_temp_mc == Option.Some(56000i64)
     }
 }
+
+test "from_doctor_ro replays identically offline under SysfsRead.Replay + AccessProbe.Replay on Fs.Empty" {
+    let trace_bundle = prana.flight.TraceBundle {
+        version: prana.flight.TRACE_VERSION,
+        model: "83DN",
+        events: [],
+    }
+    let access_records: Vec<prana.sysfs.AccessProbeRecord> = []
+    let doc_report_json = ""
+    let live_status_json = ""
+
+    provide { std.sys.MemFs } {
+        seed_status_sysfs("/st_rep")?
+        write_mem("/home/u/.local/share/prana/audio/Dolby_Music_Balanced.conf", "# music\n")?
+        write_mem("/home/u/.local/share/prana/audio/Dolby_Music_Balanced.irs", "RIFF\n")?
+        std.sys.Fs.make_dir_all("/home/u/.config/pipewire/prana-speaker-tuning.conf.d")?
+        std.sys.Fs.symlink(
+            "/home/u/.local/share/prana/audio/Dolby_Music_Balanced.conf",
+            "/home/u/.config/pipewire/prana-speaker-tuning.conf.d/Dolby_Music_Balanced.conf",
+        )?
+        write_mem("/home/u/.config/systemd/user/prana-speaker-tuning.service", "[Unit]\n")?
+
+        let opts = StatusProbeOpts {
+            root: "/st_rep",
+            home_dir: Option.Some("/home/u"),
+            assets_dir: Option.Some("/home/u/.local/share/prana//audio/."),
+            config_dir: Option.Some("/home/u/.config/."),
+        }
+
+        let doc = provide { prana.sysfs.SysfsRead.FromFs } {
+            prana.doctor.probe_at_with_home_ro("/st_rep", Option.Some("/home/u"))
+        }
+        doc_report_json = std.json.encode<prana.doctor.DoctorReport>(doc)
+
+        let live_rep = provide {
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsRead.Record,
+            prana.sysfs.AccessProbe.FromFs,
+            prana.sysfs.AccessProbe.Record,
+        } {
+            let st = from_doctor_ro(doc, opts)
+            trace_bundle = prana.sysfs.SysfsRead.Record.bundle("LENOVO 83DN")
+            access_records = prana.sysfs.AccessProbe.Record.records()
+            st
+        }
+        live_status_json = std.json.encode<StatusReport>(live_rep)
+    }
+
+    let decoded_doc = std.json.decode<prana.doctor.DoctorReport>(doc_report_json)?
+    let expected_status = std.json.decode<StatusReport>(live_status_json)?
+    let opts_replay = StatusProbeOpts {
+        root: "/st_rep",
+        home_dir: Option.Some("/home/u"),
+        assets_dir: Option.Some("/home/u/.local/share/prana//audio/."),
+        config_dir: Option.Some("/home/u/.config/."),
+    }
+
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay, prana.sysfs.AccessProbe.Replay } {
+        prana.sysfs.SysfsRead.Replay.load(trace_bundle)
+        prana.sysfs.AccessProbe.Replay.load(access_records)
+        let replayed = from_doctor_ro(decoded_doc, opts_replay)
+        assert replayed == expected_status
+        assert replayed.ctl_writable.conservation
+        assert replayed.ctl_writable.epp
+        assert replayed.audio_mode == Option.Some("music")
+        assert replayed.audio_restart_free
+    }
+}
+
+layer DenyCpu1Access(): prana.sysfs.AccessProbe needs { prana.sysfs.AccessProbe } {
+    fn can_write_sysfs(path: str) -> bool fails { prana.sysfs.SysfsError } {
+        if std.text.contains(path, "/cpu1/") {
+            false
+        } else {
+            prana.sysfs.AccessProbe.can_write_sysfs(path)?
+        }
+    }
+}
+
+test "scan_cpu_epp_once detects mixed per-CPU EPP, skips redundant cpu0 read, and short-circuits writability" {
+    provide { std.sys.MemFs } {
+        write_mem("/m_epp/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/m_epp/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+        write_mem("/m_epp/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", "balance_power\n")?
+
+        // 1. Mixed EPP with all CPUs writable: skips re-reading cpu0 when doctor already probed it.
+        provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Audit, prana.sysfs.AccessProbe.FromFs } {
+            let (summary, writable) = scan_cpu_epp_once("/m_epp", Option.Some("performance"))
+            assert summary == Option.Some("mixed")
+            assert writable
+
+            let cpu0_reads: u64 = 0u64
+            for rec in prana.sysfs.SysfsRead.Audit.records() {
+                if rec.op == "read_text" && std.text.contains(rec.path, "/cpu0/") {
+                    cpu0_reads = cpu0_reads + 1u64
+                }
+            }
+            assert cpu0_reads == 0u64
+        }
+
+        // 2. Partial write denial marks all_writable=false and short-circuits further AccessProbe checks.
+        provide {
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            DenyCpu1Access(),
+            prana.sysfs.AccessProbe.Record,
+        } {
+            let (summary, writable) = scan_cpu_epp_once("/m_epp", Option.Some("performance"))
+            assert summary == Option.Some("mixed")
+            assert !writable
+            assert prana.sysfs.AccessProbe.Record.count() <= 2u64
+        }
+    }
+}
