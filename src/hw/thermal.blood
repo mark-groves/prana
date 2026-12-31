@@ -250,7 +250,66 @@ fn is_wifi_hwmon(name: str) -> bool {
 }
 
 fn is_gpu_hwmon(name: str) -> bool {
-    name == "amdgpu" || name == "nouveau"
+    name == "amdgpu" || name == "nouveau" || name == "xe"
+}
+
+fn is_pci_slot_suspended_ro(root: str, pci_slot: Option<str>) -> bool needs { prana.sysfs.SysfsRead } {
+    match pci_slot {
+        Option.Some(slot) => {
+            let st_path = std.path.join(std.path.join(root, "sys/bus/pci/devices"), "$slot/power/runtime_status")
+            prana.sysfs.opt_trimmed_ro(st_path) == Option.Some("suspended")
+        }
+        Option.None => false,
+    }
+}
+
+fn is_device_dir_suspended_ro(root: str, device_dir: str) -> bool needs { prana.sysfs.SysfsRead } {
+    match prana.sysfs.opt_link_basename_ro(device_dir) {
+        Option.Some(slot) => {
+            let st_path = std.path.join(std.path.join(root, "sys/bus/pci/devices"), "$slot/power/runtime_status")
+            match prana.sysfs.opt_trimmed_ro(st_path) {
+                Option.Some(st) => return st == "suspended",
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    prana.sysfs.opt_trimmed_ro(std.path.join(device_dir, "power/runtime_status")) == Option.Some("suspended")
+}
+
+fn is_hwmon_gpu_suspended_ro(
+    root: str,
+    hdir: str,
+    driver_name: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> bool needs { prana.sysfs.SysfsRead } {
+    let dev_link = std.path.join(hdir, "device")
+    match prana.sysfs.opt_link_basename_ro(dev_link) {
+        Option.Some(slot) => {
+            let st_path = std.path.join(std.path.join(root, "sys/bus/pci/devices"), "$slot/power/runtime_status")
+            match prana.sysfs.opt_trimmed_ro(st_path) {
+                Option.Some(st) => return st == "suspended",
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match prana.sysfs.opt_trimmed_ro(std.path.join(dev_link, "power/runtime_status")) {
+        Option.Some(st) => return st == "suspended",
+        Option.None => {}
+    }
+    let matched_slot: Option<str> = Option.None
+    let match_count: u64 = 0u64
+    for p in inv.pci_devices {
+        if p.driver == Option.Some(driver_name.clone()) {
+            matched_slot = Option.Some(p.bdf.clone())
+            match_count = match_count + 1u64
+        }
+    }
+    if match_count == 1u64 {
+        return is_pci_slot_suspended_ro(root, matched_slot)
+    }
+    false
 }
 
 fn is_platform_hwmon(name: str) -> bool {
@@ -391,6 +450,9 @@ fn probe_hwmons_from_inventory(
                 wifi_temps.push(r.clone())
             }
         } else if is_gpu_hwmon(name) {
+            if is_hwmon_gpu_suspended_ro(root, dir, name, inv) {
+                continue
+            }
             let (readings, _) = read_hwmon_temps_from_entries(dir, h.entries, name, quirks.dptf_sen4_sentinel)
             for r in readings {
                 gpu_temps.push(r.clone())
@@ -567,8 +629,20 @@ fn probe_cpu_freq_and_clamp(
         Option.Some(v) => Option.Some(v),
         Option.None => match (scaling_max_freq_khz, cpuinfo_max_freq_khz) {
             (Option.Some(smax), Option.Some(cmax)) if cmax > 0u64 => {
-                let pct = (smax * 100u64) / cmax
-                Option.Some(if pct > 100u64 { 100u64 } else { pct })
+                if smax >= cmax {
+                    Option.Some(100u64)
+                } else {
+                    let delta_khz = cmax - smax
+                    // Tolerate AMD CPPC 1 MHz (and sub-50 MHz / < 1%) rounding so healthy
+                    // Ryzen hosts are never falsely flagged as thermally clamped.
+                    let within_rounding = delta_khz <= 50000u64
+                        || (delta_khz <= 184467440737095516u64 && delta_khz * 100u64 < cmax)
+                    if within_rounding {
+                        Option.Some(100u64)
+                    } else {
+                        Option.Some((smax * 100u64) / cmax)
+                    }
+                }
             }
             _ => Option.None,
         },
@@ -691,11 +765,35 @@ fn find_driver_for_card(
     prana.sysfs.opt_link_basename_ro(std.path.join(std.path.join(root, "sys/class/drm"), "$card/device/driver"))
 }
 
+fn resolve_drm_device_dir_ro(
+    root: str,
+    card_dir: str,
+    pci_slot: Option<str>,
+) -> str needs { prana.sysfs.SysfsRead } {
+    let link_dir = std.path.join(card_dir, "device")
+    let link_readable = (try { prana.sysfs.list_dir_ro(link_dir)? }).is_ok()
+    if link_readable {
+        return link_dir
+    }
+    let resolved_slot: Option<str> = match pci_slot {
+        Option.Some(s) => Option.Some(s.clone()),
+        Option.None => prana.sysfs.opt_link_basename_ro(link_dir),
+    }
+    match resolved_slot {
+        Option.Some(slot) => std.path.join(std.path.join(root, "sys/bus/pci/devices"), slot),
+        Option.None => link_dir,
+    }
+}
+
 fn probe_xe_card_gts(
+    root: str,
     card: str,
     device_dir: str,
 ) -> Vec<GpuThermalInfo> needs { prana.sysfs.SysfsRead } {
     let out: Vec<GpuThermalInfo> = Vec.new()
+    if is_device_dir_suspended_ro(root, device_dir) {
+        return out
+    }
     let tiles = prana.sysfs.list_sorted_names_ro(device_dir)
     for tile in tiles {
         if !tile.starts_with("tile") {
@@ -750,13 +848,16 @@ fn probe_amdgpu_card(
     amd_card_count: u64,
     inv: prana.hw.discovery.SysfsInventory,
 ) -> Option<GpuThermalInfo> needs { prana.sysfs.SysfsRead } {
+    if is_pci_slot_suspended_ro(root, card_pci_slot) || is_device_dir_suspended_ro(root, device_dir) {
+        return Option.None
+    }
     let power_dpm_state = prana.sysfs.opt_trimmed_ro(std.path.join(device_dir, "power_dpm_force_performance_level"))
     let (cur_f, min_f, max_f): (Option<u64>, Option<u64>, Option<u64>) = match prana.sysfs.opt_text_ro(std.path.join(device_dir, "pp_dpm_sclk")) {
         Option.Some(text) => parse_amdgpu_pp_dpm_sclk(text),
         Option.None => (Option.None, Option.None, Option.None),
     }
 
-    // Check card-local device/hwmon/hwmon* first, then fallback to global amdgpu hwmon in inv.
+    // Check card-local device/hwmon/hwmon* first, continuing past entries without readings.
     let power_uw: Option<u64> = Option.None
     let power_cap_uw: Option<u64> = Option.None
     let hwmon_subdir = std.path.join(device_dir, "hwmon")
@@ -766,18 +867,24 @@ fn probe_amdgpu_card(
             continue
         }
         let hdir = std.path.join(hwmon_subdir, hname)
-        power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
-            Option.Some(v) => Option.Some(v),
-            Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+        if power_uw.is_none() {
+            power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
+                Option.Some(v) => Option.Some(v),
+                Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+            }
         }
-        power_cap_uw = prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap"))
+        if power_cap_uw.is_none() {
+            power_cap_uw = prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap"))
+        }
         if cur_f.is_none() {
             match prana.sysfs.opt_u64_ro(std.path.join(hdir, "freq1_input")) {
                 Option.Some(hz) => cur_f = Option.Some(hz / 1000000u64),
                 Option.None => {}
             }
         }
-        break
+        if power_uw.is_some() && power_cap_uw.is_some() && cur_f.is_some() {
+            break
+        }
     }
 
     if power_uw.is_none() && power_cap_uw.is_none() {
@@ -789,6 +896,9 @@ fn probe_amdgpu_card(
         for h in inv.hwmons {
             if h.name == Option.Some("amdgpu") {
                 let hdir = std.path.join(global_hwmon, h.entry)
+                if is_hwmon_gpu_suspended_ro(root, hdir, "amdgpu", inv) {
+                    continue
+                }
                 let hwmon_dev = prana.sysfs.opt_link_basename_ro(std.path.join(hdir, "device"))
                 let matches_card = match card_pci {
                     Option.Some(c) => match hwmon_dev {
@@ -803,18 +913,24 @@ fn probe_amdgpu_card(
                 if !matches_card {
                     continue
                 }
-                power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
-                    Option.Some(v) => Option.Some(v),
-                    Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+                if power_uw.is_none() {
+                    power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
+                        Option.Some(v) => Option.Some(v),
+                        Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+                    }
                 }
-                power_cap_uw = prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap"))
+                if power_cap_uw.is_none() {
+                    power_cap_uw = prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap"))
+                }
                 if cur_f.is_none() {
                     match prana.sysfs.opt_u64_ro(std.path.join(hdir, "freq1_input")) {
                         Option.Some(hz) => cur_f = Option.Some(hz / 1000000u64),
                         Option.None => {}
                     }
                 }
-                break
+                if power_uw.is_some() && power_cap_uw.is_some() && cur_f.is_some() {
+                    break
+                }
             }
         }
     }
@@ -850,10 +966,19 @@ fn probe_drm_gpu_telemetry(
             continue
         }
         let card_dir = std.path.join(drm_dir, entry.name)
-        let device_dir = std.path.join(card_dir, "device")
         let drv = find_driver_for_card(root, entry.name, entry.pci_slot, inv)
-        if drv == Option.Some("amdgpu")
-            || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "pp_dpm_sclk"))
+        if drv == Option.Some("amdgpu") {
+            amd_card_count = amd_card_count + 1u64
+            continue
+        }
+        if is_pci_slot_suspended_ro(root, entry.pci_slot) {
+            continue
+        }
+        let device_dir = resolve_drm_device_dir_ro(root, card_dir, entry.pci_slot)
+        if is_device_dir_suspended_ro(root, device_dir) {
+            continue
+        }
+        if prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "pp_dpm_sclk"))
             || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "power_dpm_force_performance_level"))
         {
             amd_card_count = amd_card_count + 1u64
@@ -865,6 +990,9 @@ fn probe_drm_gpu_telemetry(
             continue
         }
         let card = entry.name.clone()
+        if is_pci_slot_suspended_ro(root, entry.pci_slot) {
+            continue
+        }
         let card_dir = std.path.join(drm_dir, card)
         let gt_root = std.path.join(card_dir, "gt")
         let gts = prana.sysfs.list_sorted_names_ro(gt_root)
@@ -916,8 +1044,11 @@ fn probe_drm_gpu_telemetry(
             })
         }
 
-        let device_dir = std.path.join(card_dir, "device")
-        let xe_gts = probe_xe_card_gts(card, device_dir)
+        let device_dir = resolve_drm_device_dir_ro(root, card_dir, entry.pci_slot)
+        if is_device_dir_suspended_ro(root, device_dir) {
+            continue
+        }
+        let xe_gts = probe_xe_card_gts(root, card, device_dir)
         for xg in xe_gts {
             gpu_telemetry.push(xg.clone())
         }

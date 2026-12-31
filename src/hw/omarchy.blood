@@ -312,9 +312,9 @@ fn parse_ini_kv(line: str) -> Option<(str, str)> {
 
 fn platform_profile_matches_ppd(ppd: str, live: str) -> bool {
     if ppd == "performance" {
-        live == "performance"
+        live == "performance" || live == "balanced-performance"
     } else if ppd == "balanced" {
-        live == "balanced"
+        live == "balanced" || live == "balanced-performance"
     } else if ppd == "power-saver" {
         live == "low-power" || live == "quiet"
     } else {
@@ -397,29 +397,6 @@ fn probe_generic_power_profiles(root: str) -> PowerProfilesInfo needs { prana.sy
     let live_platform_profile = prana.sysfs.opt_trimmed_ro(std.path.join(root, "sys/firmware/acpi/platform_profile"))
     let live_epp = prana.sysfs.opt_trimmed_ro(std.path.join(root, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
 
-    let drift_reasons: Vec<str> = Vec.new()
-    match ppd_profile {
-        Option.Some(ppd) => {
-            match live_platform_profile {
-                Option.Some(live_pp) => {
-                    if !platform_profile_matches_ppd(ppd, live_pp) {
-                        drift_reasons.push("ppd_vs_platform_profile")
-                    }
-                }
-                Option.None => {}
-            }
-            match live_epp {
-                Option.Some(epp) => {
-                    if !epp_matches_ppd(ppd, epp) {
-                        drift_reasons.push("ppd_vs_epp")
-                    }
-                }
-                Option.None => {}
-            }
-        }
-        Option.None => {}
-    }
-
     let tuned_active_profile = match prana.sysfs.opt_trimmed_ro(std.path.join(root, "etc/tuned/active_profile")) {
         Option.Some(p) => Option.Some(p),
         Option.None => prana.sysfs.opt_trimmed_ro(std.path.join(root, "var/lib/tuned/active_profile")),
@@ -444,6 +421,34 @@ fn probe_generic_power_profiles(root: str) -> PowerProfilesInfo needs { prana.sy
         || prana.sysfs.exists_quiet_ro(std.path.join(root, "var/lib/tlp/rfkill-saved"))
         || prana.sysfs.exists_quiet_ro(std.path.join(root, "usr/sbin/tlp"))
         || prana.sysfs.exists_quiet_ro(std.path.join(root, "usr/bin/tlp"))
+
+    // Ignore stale /var/lib/power-profiles-daemon/state.ini when tlp or tuned-ppd has
+    // replaced power-profiles-daemon as the active runtime power manager.
+    let ppd_state_stale = !ppd_active && (tlp_active || tuned_ppd_active)
+    let drift_reasons: Vec<str> = Vec.new()
+    if !ppd_state_stale {
+        match ppd_profile {
+            Option.Some(ppd) => {
+                match live_platform_profile {
+                    Option.Some(live_pp) => {
+                        if !platform_profile_matches_ppd(ppd, live_pp) {
+                            drift_reasons.push("ppd_vs_platform_profile")
+                        }
+                    }
+                    Option.None => {}
+                }
+                match live_epp {
+                    Option.Some(epp) => {
+                        if !epp_matches_ppd(ppd, epp) {
+                            drift_reasons.push("ppd_vs_epp")
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
 
     // Only declare a daemon conflict from live runtime evidence (tmpfs /run), never
     // persistent /var/lib or /etc files left behind after migrating power managers.
@@ -475,6 +480,54 @@ fn probe_generic_power_profiles(root: str) -> PowerProfilesInfo needs { prana.sy
     }
 }
 
+fn is_mains_supply_name(name: str) -> bool {
+    if name.starts_with("ADP") || name == "AC" || name == "ACAD" {
+        return true
+    }
+    if name.starts_with("AC") && name.len() >= 3u64 {
+        return prana.util.is_ascii_digits(name[2u64..name.len()])
+    }
+    false
+}
+
+/// Aggregates AC mains online status across ALL discovered system-scoped mains supplies
+/// (online if ANY mains supply reports `online=1`, matching `ctl.detect_ac_online_ro`).
+fn detect_mains_online_ro(root: str) -> Option<bool> needs { prana.sysfs.SysfsRead } {
+    let ps_dir = std.path.join(root, "sys/class/power_supply")
+    let names = prana.sysfs.list_sorted_names_ro(ps_dir)
+    let saw_online = false
+    let any_online = false
+    for name in names {
+        let dir = std.path.join(ps_dir, name)
+        if prana.sysfs.opt_trimmed_ro(std.path.join(dir, "scope")) == Option.Some("Device") {
+            continue
+        }
+        let stype = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "type"))
+        let is_mains = stype == Option.Some("Mains")
+            || (stype.is_none() && is_mains_supply_name(name))
+        if !is_mains {
+            continue
+        }
+        match prana.sysfs.opt_bool_01_ro(std.path.join(dir, "online")) {
+            Option.Some(true) => {
+                saw_online = true
+                any_online = true
+            }
+            Option.Some(false) => {
+                saw_online = true
+            }
+            Option.None => {}
+        }
+    }
+    if any_online {
+        Option.Some(true)
+    } else if saw_online {
+        Option.Some(false)
+    } else {
+        Option.None
+    }
+}
+
 /// Overlays Omarchy's user-saved AC/battery powerprofile expectations onto a generic `PowerProfilesInfo`.
 fn overlay_omarchy_power_profiles(
     root: str,
@@ -495,24 +548,21 @@ fn overlay_omarchy_power_profiles(
         return base.clone()
     }
 
-    let ac_online: Option<bool> = match prana.sysfs.opt_bool_01_ro(std.path.join(root, "sys/class/power_supply/ADP0/online")) {
-        Option.Some(v) => Option.Some(v),
-        Option.None => match prana.hw.discovery.find_mains_supply_at_ro(root) {
-            Option.Some(name) => prana.sysfs.opt_bool_01_ro(std.path.join(std.path.join(root, "sys/class/power_supply"), "$name/online")),
-            Option.None => Option.None,
-        },
-    }
+    let ac_online = detect_mains_online_ro(root)
     let expected_omarchy_profile: Option<str> = match ac_online {
         Option.Some(true) => omarchy_ac_profile,
         Option.Some(false) => omarchy_battery_profile,
         Option.None => Option.None,
     }
 
+    let ppd_state_stale = !base.ppd_active && (base.tlp_active || base.tuned_ppd_active)
     let drift_reasons: Vec<str> = Vec.new()
-    if base.ppd_profile is .Some(ppd) {
-        if expected_omarchy_profile is .Some(exp) {
-            if ppd != exp {
-                drift_reasons.push("ppd_vs_omarchy_state")
+    if !ppd_state_stale {
+        if base.ppd_profile is .Some(ppd) {
+            if expected_omarchy_profile is .Some(exp) {
+                if ppd != exp {
+                    drift_reasons.push("ppd_vs_omarchy_state")
+                }
             }
         }
     }

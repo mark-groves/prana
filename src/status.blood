@@ -11,6 +11,8 @@ pub struct CtlWritableSummary {
     epp: bool,
     kbd: bool,
     charge_type: bool,
+    charge_start_threshold: bool = false,
+    charge_end_threshold: bool = false,
 }
 
 /// Secondary hardware control readings surfaced by `prana status --json`.
@@ -81,6 +83,76 @@ fn check_path_writable(path: str) -> bool needs { prana.sysfs.AccessProbe } {
         | prana.sysfs.SysfsError.Malformed { .. }
         | prana.sysfs.SysfsError.Io { .. } => false,
     }
+}
+
+fn ordered_batteries_for_status(
+    inv: prana.hw.discovery.SysfsInventory,
+    doc: prana.doctor.DoctorReport,
+) -> Vec<str> {
+    let present_bats: Vec<str> = []
+    let unknown_bats: Vec<str> = []
+    let absent_bats: Vec<str> = []
+    for s in inv.power_supplies {
+        if s.scope == Option.Some("Device") {
+            continue
+        }
+        let is_bat = s.supply_type == Option.Some("Battery")
+            || (s.supply_type.is_none() && s.name.starts_with("BAT"))
+        if !is_bat {
+            continue
+        }
+        match s.present {
+            .Some(true) => present_bats.push(s.name.clone()),
+            .None => unknown_bats.push(s.name.clone()),
+            .Some(false) => absent_bats.push(s.name.clone()),
+        }
+    }
+    let out: Vec<str> = []
+    let groups: Vec<Vec<str>> = [present_bats, unknown_bats]
+    for grp in groups {
+        for b in grp {
+            if b == "BAT0" && !out.contains(b) {
+                out.push(b.clone())
+            }
+        }
+        for b in grp {
+            if b != "BAT0" && !out.contains(b) {
+                out.push(b.clone())
+            }
+        }
+    }
+    if out.is_empty() {
+        for b in absent_bats {
+            if !out.contains(b) {
+                out.push(b.clone())
+            }
+        }
+    }
+    if out.is_empty()
+        && !doc.power.bat0.name.is_empty()
+        && (doc.power.bat0.charge_types.is_some()
+            || doc.power.bat0.present.is_some()
+            || doc.power.bat0.charge_start_threshold.is_some()
+            || doc.power.bat0.charge_end_threshold.is_some())
+    {
+        out.push(doc.power.bat0.name.clone())
+    }
+    out
+}
+
+fn any_bat_attr_writable(base: str, bats: Vec<str>, attr: str) -> bool needs { prana.sysfs.AccessProbe } {
+    for bat_name in bats {
+        if check_path_writable(
+            std.path.join_in(
+                std.path.PathFlavor.Posix,
+                base,
+                "sys/class/power_supply/$bat_name/$attr",
+            ),
+        ) {
+            return true
+        }
+    }
+    false
 }
 
 fn find_kbd_led(leds: Vec<prana.hw.power.LedInfo>) -> (Option<str>, Option<u64>, Option<u64>) {
@@ -287,41 +359,27 @@ pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> 
             .None => false,
         },
     }
-    let primary_bat: Option<str> = if !caps.batteries.is_empty() {
-        let picked = for b in caps.batteries {
-            if b == "BAT0" { break "BAT0" }
-        } else {
-            caps.batteries[0u64].clone()
-        }
-        Option.Some(picked)
-    } else if !doc.power.bat0.name.is_empty()
-        && (doc.power.bat0.charge_types.is_some() || doc.power.bat0.present.is_some())
+    let target_bats = ordered_batteries_for_status(inv, doc)
+    let charge_type_w = if !target_bats.is_empty()
+        && (caps.has_charge_types || doc.power.bat0.charge_types.is_some())
     {
-        Option.Some(doc.power.bat0.name.clone())
+        any_bat_attr_writable(base, target_bats, "charge_types")
     } else {
-        Option.None
+        false
     }
-    let charge_type_w = match primary_bat {
-        .Some(bat_name) => {
-            if caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.StartEndThresholds {
-                check_path_writable(
-                    std.path.join_in(
-                        std.path.PathFlavor.Posix,
-                        base,
-                        "sys/class/power_supply/$bat_name/charge_control_end_threshold",
-                    ),
-                )
-            } else {
-                check_path_writable(
-                    std.path.join_in(
-                        std.path.PathFlavor.Posix,
-                        base,
-                        "sys/class/power_supply/$bat_name/charge_types",
-                    ),
-                )
-            }
-        }
-        .None => false,
+    let charge_start_threshold_w = if !target_bats.is_empty()
+        && (caps.has_charge_thresholds || doc.power.bat0.charge_start_threshold.is_some())
+    {
+        any_bat_attr_writable(base, target_bats, "charge_control_start_threshold")
+    } else {
+        false
+    }
+    let charge_end_threshold_w = if !target_bats.is_empty()
+        && (caps.has_charge_thresholds || doc.power.bat0.charge_end_threshold.is_some())
+    {
+        any_bat_attr_writable(base, target_bats, "charge_control_end_threshold")
+    } else {
+        false
     }
 
     let ctl_writable = CtlWritableSummary {
@@ -333,6 +391,8 @@ pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> 
         epp: epp_writable,
         kbd: kbd_w,
         charge_type: charge_type_w,
+        charge_start_threshold: charge_start_threshold_w,
+        charge_end_threshold: charge_end_threshold_w,
     }
 
     let ctl_values = CtlValuesSummary {
@@ -458,7 +518,9 @@ pub fn format_status_text(r: StatusReport) -> str {
     let clamp_txt = if r.thermald_clamp { "CLAMPED" } else { "nominal" }
     let fans_txt = match (r.fan1_rpm, r.fan2_rpm) {
         (.Some(f1), .Some(f2)) => "$f1 / $f2 RPM",
-        _ => "n/a",
+        (.Some(f1), .None) => "$f1 RPM",
+        (.None, .Some(f2)) => "$f2 RPM",
+        (.None, .None) => "n/a",
     }
     out.push_str("Thermal: pkg=$temp_txt | eff_pl1=$pl1_txt ($clamp_txt) | fans=$fans_txt\n")
 

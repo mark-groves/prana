@@ -376,11 +376,34 @@ fn discover_kbd_backlight_dir_ro(root: str) -> str needs { prana.sysfs.SysfsRead
     fallback ?? "sys/class/leds/platform::kbd_backlight"
 }
 
-fn discover_battery_name_ro(root: str) -> str needs { prana.sysfs.SysfsRead } {
+struct BatteryCandidate {
+    name: str,
+    typed: bool,
+    present: Option<bool>,
+}
+
+fn push_tier_batteries(
+    candidates: Vec<BatteryCandidate>,
+    want_typed: bool,
+    want_present: Option<bool>,
+    mut out: Vec<BatteryCandidate>,
+) {
+    for c in candidates {
+        if c.typed == want_typed && c.present == want_present && c.name == "BAT0" {
+            out.push(c.clone())
+        }
+    }
+    for c in candidates {
+        if c.typed == want_typed && c.present == want_present && c.name != "BAT0" {
+            out.push(c.clone())
+        }
+    }
+}
+
+fn discover_battery_candidates_ro(root: str) -> Vec<BatteryCandidate> needs { prana.sysfs.SysfsRead } {
     let ps_dir = join_root(root, "sys/class/power_supply")
     let names = prana.sysfs.list_sorted_names_ro(ps_dir)
-    let typed_fb: Option<str> = Option.None
-    let name_fb: Option<str> = Option.None
+    let raw: Vec<BatteryCandidate> = []
     for name in names {
         let dir = std.path.join_in(std.path.PathFlavor.Posix, ps_dir, name)
         let scope = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "scope"))
@@ -388,25 +411,60 @@ fn discover_battery_name_ro(root: str) -> str needs { prana.sysfs.SysfsRead } {
             continue
         }
         let stype = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "type"))
-        if stype == Option.Some("Battery") {
-            if name == "BAT0" {
-                return "BAT0"
-            }
-            if typed_fb.is_none() {
-                typed_fb = Option.Some(name.clone())
-            }
-        } else if stype.is_none() && name.starts_with("BAT") {
-            if name == "BAT0" && name_fb.is_none() {
-                name_fb = Option.Some("BAT0")
-            } else if name_fb.is_none() {
-                name_fb = Option.Some(name.clone())
-            }
+        let is_typed = stype == Option.Some("Battery")
+        if is_typed || (stype.is_none() && name.starts_with("BAT")) {
+            let present = prana.sysfs.opt_bool_01_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "present"))
+            raw.push(BatteryCandidate {
+                name: name.clone(),
+                typed: is_typed,
+                present,
+            })
         }
     }
-    match typed_fb {
-        .Some(b) => b,
-        .None => name_fb ?? "BAT0",
+    let ordered: Vec<BatteryCandidate> = []
+    push_tier_batteries(raw, true, Option.Some(true), mut ordered)
+    push_tier_batteries(raw, true, Option.None, mut ordered)
+    push_tier_batteries(raw, false, Option.Some(true), mut ordered)
+    push_tier_batteries(raw, false, Option.None, mut ordered)
+    push_tier_batteries(raw, true, Option.Some(false), mut ordered)
+    push_tier_batteries(raw, false, Option.Some(false), mut ordered)
+    ordered
+}
+
+fn discover_battery_name_ro(root: str) -> str needs { prana.sysfs.SysfsRead } {
+    let ordered = discover_battery_candidates_ro(root)
+    if ordered.is_empty() {
+        "BAT0"
+    } else {
+        ordered[0u64].name.clone()
     }
+}
+
+fn pick_battery_for_attr_ro(root: str, ordered: Vec<BatteryCandidate>, attr: str) -> str needs { prana.sysfs.SysfsRead } {
+    for c in ordered {
+        if c.present == Option.Some(false) {
+            continue
+        }
+        if prana.sysfs.exists_quiet_ro(join_root(root, "sys/class/power_supply/${c.name}/$attr")) {
+            return c.name.clone()
+        }
+    }
+    if ordered.is_empty() {
+        "BAT0"
+    } else {
+        ordered[0u64].name.clone()
+    }
+}
+
+fn discover_battery_for_attr_ro(root: str, attr: str) -> str needs { prana.sysfs.SysfsRead } {
+    pick_battery_for_attr_ro(root, discover_battery_candidates_ro(root), attr)
+}
+
+/// Reads the current numeric battery charge threshold (`charge_control_start_threshold` or
+/// `charge_control_end_threshold`) on the discovered target battery via `SysfsRead`.
+pub fn read_charge_threshold_ro(root: str, attr: str) -> Option<u64> needs { prana.sysfs.SysfsRead } {
+    let bat_name = discover_battery_for_attr_ro(root, attr)
+    prana.sysfs.opt_u64_ro(join_root(root, "sys/class/power_supply/$bat_name/$attr"))
 }
 
 fn discover_mains_names_ro(root: str) -> Vec<str> needs { prana.sysfs.SysfsRead } {
@@ -606,18 +664,21 @@ fn probe_optional_threshold_knob(
 pub fn probe_status_at_cap(root: str) -> CtlStatusReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let dmi = prana.hw.dmi.probe_at_ro(root)
     let ideapad_base = join_root(root, discover_ideapad_dir_ro(root))
-    let bat_name = discover_battery_name_ro(root)
+    let bat_candidates = discover_battery_candidates_ro(root)
+    let charge_types_bat = pick_battery_for_attr_ro(root, bat_candidates, "charge_types")
+    let start_thr_bat = pick_battery_for_attr_ro(root, bat_candidates, "charge_control_start_threshold")
+    let end_thr_bat = pick_battery_for_attr_ro(root, bat_candidates, "charge_control_end_threshold")
     let kbd_dir_rel = discover_kbd_backlight_dir_ro(root)
     let knobs: Vec<KnobStatus> = []
 
     let conservation_mode = probe_bool_knob(ideapad_base, "conservation_mode", mut knobs)
-    let (charge_type_raw, _, _) = read_opt_trimmed(join_root(root, "sys/class/power_supply/$bat_name/charge_types"))
+    let (charge_type_raw, _, _) = read_opt_trimmed(join_root(root, "sys/class/power_supply/$charge_types_bat/charge_types"))
     let (charge_type, charge_type_choices): (Option<str>, Vec<str>) = match charge_type_raw {
         .Some(raw) => parse_charge_types(raw),
         .None => (Option.None, []),
     }
-    let charge_start_threshold = probe_optional_threshold_knob(root, bat_name, "charge_control_start_threshold", mut knobs)
-    let charge_end_threshold = probe_optional_threshold_knob(root, bat_name, "charge_control_end_threshold", mut knobs)
+    let charge_start_threshold = probe_optional_threshold_knob(root, start_thr_bat, "charge_control_start_threshold", mut knobs)
+    let charge_end_threshold = probe_optional_threshold_knob(root, end_thr_bat, "charge_control_end_threshold", mut knobs)
     let camera_power = probe_bool_knob(ideapad_base, "camera_power", mut knobs)
     let fn_lock = probe_bool_knob(ideapad_base, "fn_lock", mut knobs)
     let usb_charging = probe_bool_knob(ideapad_base, "usb_charging", mut knobs)
@@ -1084,7 +1145,7 @@ pub fn set_charge_type_checked_cap(req: StrCtlReq) -> CtlActionReport needs { pr
     } catch {
         e => fail wrap_ctl_err(e),
     }
-    let bat_name = discover_battery_name_ro(req.root)
+    let bat_name = discover_battery_for_attr_ro(req.root, "charge_types")
     let path = join_root(req.root, "sys/class/power_supply/$bat_name/charge_types")
     let raw = try {
         read_sysfs_for_ctl(path)?
@@ -1179,22 +1240,74 @@ fn set_charge_threshold_checked_cap(
     knob: str,
     attr: str,
 ) -> CtlActionReport needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } fails { CtlWriteError } {
-    if req.value > 100u64 {
-        fail CtlWriteError.Ctl(CtlError.OutOfRange {
-            knob: knob.clone(),
-            value: req.value,
-            max: 100u64,
-        })
+    let is_start = attr == "charge_control_start_threshold"
+    if is_start {
+        if req.value >= 100u64 {
+            fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                knob: knob.clone(),
+                value: "${req.value}",
+                allowed: "0..=99 (must be < charge_control_end_threshold)",
+            })
+        }
+    } else {
+        if req.value > 100u64 {
+            fail CtlWriteError.Ctl(CtlError.OutOfRange {
+                knob: knob.clone(),
+                value: req.value,
+                max: 100u64,
+            })
+        }
+        if req.value == 0u64 {
+            fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                knob: knob.clone(),
+                value: "0",
+                allowed: "1..=100 (must be > charge_control_start_threshold)",
+            })
+        }
     }
-    let bat_name = discover_battery_name_ro(req.root)
+    let bat_name = discover_battery_for_attr_ro(req.root, attr)
     let path = join_root(req.root, "sys/class/power_supply/$bat_name/$attr")
     let previous = try {
         read_sysfs_for_ctl(path)?
     } catch {
         e => fail wrap_ctl_err(e),
     }
+    // Enforce start < end against the companion threshold (if present on the same battery)
+    // BEFORE both --dry-run and live writes so dry-run never falsely succeeds on invalid pairs.
+    if is_start {
+        let end_path = join_root(req.root, "sys/class/power_supply/$bat_name/charge_control_end_threshold")
+        if prana.sysfs.opt_u64_ro(end_path) is .Some(end_val) && req.value >= end_val {
+            let allowed_msg = if end_val > 0u64 {
+                let max_start = end_val - 1u64
+                "0..=$max_start (must be < current charge_control_end_threshold $end_val)"
+            } else {
+                "< current charge_control_end_threshold ($end_val)"
+            }
+            fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                knob: knob.clone(),
+                value: "${req.value}",
+                allowed: allowed_msg,
+            })
+        }
+    } else {
+        let start_path = join_root(req.root, "sys/class/power_supply/$bat_name/charge_control_start_threshold")
+        if prana.sysfs.opt_u64_ro(start_path) is .Some(start_val) && req.value <= start_val {
+            let allowed_msg = if start_val < 100u64 {
+                let min_end = start_val + 1u64
+                "$min_end..=100 (must be > current charge_control_start_threshold $start_val)"
+            } else {
+                "> current charge_control_start_threshold ($start_val)"
+            }
+            fail CtlWriteError.Ctl(CtlError.InvalidValue {
+                knob: knob.clone(),
+                value: "${req.value}",
+                allowed: allowed_msg,
+            })
+        }
+    }
     check_expect_previous(knob, req.expect_previous, previous)?
     let requested = "${req.value}"
+    let range_hint = if is_start { "0..=99" } else { "1..=100" }
     if req.dry_run {
         return provide { prana.sysfs.SysfsWrite.DryRun } {
             try {
@@ -1214,7 +1327,7 @@ fn set_charge_threshold_checked_cap(
                 verified: false,
                 cpus_updated: 0,
                 target_paths,
-                note: "dry run: would write '$requested' (0..=100)",
+                note: "dry run: would write '$requested' ($range_hint)",
             }
         }
     }
@@ -2083,7 +2196,7 @@ fn read_knob_value_quiet_ro(root: str, knob: str) -> Option<str> needs { prana.s
         },
         "kbd_backlight" => prana.sysfs.opt_trimmed_ro(join_root(root, "${discover_kbd_backlight_dir_ro(root)}/brightness")),
         "charge_type" => {
-            let bat = discover_battery_name_ro(root)
+            let bat = discover_battery_for_attr_ro(root, "charge_types")
             match prana.sysfs.opt_trimmed_ro(join_root(root, "sys/class/power_supply/$bat/charge_types")) {
                 .Some(raw) => {
                     let (active, _) = parse_charge_types(raw)
@@ -2093,11 +2206,11 @@ fn read_knob_value_quiet_ro(root: str, knob: str) -> Option<str> needs { prana.s
             }
         }
         "charge_control_start_threshold" => {
-            let bat = discover_battery_name_ro(root)
+            let bat = discover_battery_for_attr_ro(root, "charge_control_start_threshold")
             prana.sysfs.opt_trimmed_ro(join_root(root, "sys/class/power_supply/$bat/charge_control_start_threshold"))
         }
         "charge_control_end_threshold" => {
-            let bat = discover_battery_name_ro(root)
+            let bat = discover_battery_for_attr_ro(root, "charge_control_end_threshold")
             prana.sysfs.opt_trimmed_ro(join_root(root, "sys/class/power_supply/$bat/charge_control_end_threshold"))
         }
         _ => Option.None,
@@ -2161,7 +2274,7 @@ fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport ne
                 .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
                     knob: "charge_control_start_threshold",
                     value: trimmed,
-                    allowed: "0..=100",
+                    allowed: "0..=99",
                 }),
             }
             set_charge_start_threshold_checked_cap(U64CtlReq {
@@ -2179,7 +2292,7 @@ fn apply_named_knob_checked_cap(knob: str, req: StrCtlReq) -> CtlActionReport ne
                 .None => fail CtlWriteError.Ctl(CtlError.InvalidValue {
                     knob: "charge_control_end_threshold",
                     value: trimmed,
-                    allowed: "0..=100",
+                    allowed: "1..=100",
                 }),
             }
             set_charge_end_threshold_checked_cap(U64CtlReq {
@@ -2525,7 +2638,10 @@ fn default_yoga_inventory() -> prana.hw.discovery.SysfsInventory {
         },
         ideapad_dir: Option.Some("sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"),
         platform_profile_path: Option.Some("sys/firmware/acpi/platform_profile"),
+        platform_profile_names: ["ideapad-laptop"],
         charge_threshold_kind: prana.hw.discovery.ChargeThresholdKind.ChargeTypes,
+        has_charge_types: true,
+        has_charge_thresholds: false,
         cpu_vendor: prana.hw.discovery.CpuVendor.Intel,
         chassis_type: Option.Some(10u64),
         has_tas2781: true,
@@ -2533,14 +2649,19 @@ fn default_yoga_inventory() -> prana.hw.discovery.SysfsInventory {
     }
 }
 
-fn platform_profile_attr_filter(kind: prana.hw.discovery.PlatformBackendKind) -> str {
-    match kind {
-        .IdeapadAcpi => "ATTR{name}==\"ideapad-laptop\", ",
-        .ThinkpadAcpi => "ATTR{name}==\"thinkpad-acpi\", ",
-        .AsusWmi => "ATTR{name}==\"asus-nb-wmi\", ",
-        .DellLaptop => "ATTR{name}==\"dell-laptop\", ",
-        .CrosEc | .GenericAcpi | .None => "",
+fn is_safe_udev_attr_val(s: str) -> bool {
+    if s.is_empty() {
+        return false
     }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b >= 127u8 || b == 34u8 || b == 92u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
 }
 
 fn discovered_batteries_for_rules(inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
@@ -2603,9 +2724,21 @@ pub fn generate_udev_rules_for_inventory(inv: prana.hw.discovery.SysfsInventory)
     }
 
     if caps.platform_profile_path.is_some() {
-        let filter = platform_profile_attr_filter(caps.platform_backend)
         out.push_str("\n# ACPI platform profile\n")
-        out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ${filter}TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n")
+        let profile_names: Vec<str> = []
+        for raw_name in inv.platform_profile_names {
+            let n = raw_name.trim()
+            if is_safe_udev_attr_val(n) && !profile_names.contains(n) {
+                profile_names.push(n)
+            }
+        }
+        if profile_names.is_empty() {
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n")
+        } else {
+            for pname in profile_names {
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"$pname\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n")
+            }
+        }
     }
 
     if caps.kbd_backlight_path is .Some(kbd_rel) {
@@ -2616,21 +2749,28 @@ pub fn generate_udev_rules_for_inventory(inv: prana.hw.discovery.SysfsInventory)
     }
 
     let bats = discovered_batteries_for_rules(inv)
-    if caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.StartEndThresholds {
-        let targets: Vec<str> = if bats.is_empty() { ["BAT*"] } else { bats.clone() }
+    if caps.has_charge_thresholds || caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.StartEndThresholds {
         out.push_str("\n# Standard Linux battery charge thresholds\n")
-        for bat in targets {
-            let start_p = "/sys/class/power_supply/$bat/charge_control_start_threshold"
-            let end_p = "/sys/class/power_supply/$bat/charge_control_end_threshold"
-            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel $start_p\", RUN+=\"/usr/bin/chmod 0664 $start_p\"\n")
-            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel $end_p\", RUN+=\"/usr/bin/chmod 0664 $end_p\"\n")
+        if bats.is_empty() {
+            let start_p = "/sys/class/power_supply/%k/charge_control_start_threshold"
+            let end_p = "/sys/class/power_supply/%k/charge_control_end_threshold"
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel $start_p\", RUN+=\"/usr/bin/chmod 0664 $start_p\"\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel $end_p\", RUN+=\"/usr/bin/chmod 0664 $end_p\"\n")
+        } else {
+            for bat in bats {
+                let start_p = "/sys/class/power_supply/$bat/charge_control_start_threshold"
+                let end_p = "/sys/class/power_supply/$bat/charge_control_end_threshold"
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel $start_p\", RUN+=\"/usr/bin/chmod 0664 $start_p\"\n")
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel $end_p\", RUN+=\"/usr/bin/chmod 0664 $end_p\"\n")
+            }
         }
     }
 
     out.push_str("\n# CPU energy_performance_preference (all cpu[0-9]* policies)\n")
     out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n")
 
-    if caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.ChargeTypes
+    if caps.has_charge_types
+        || caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.ChargeTypes
         || caps.platform_backend == prana.hw.discovery.PlatformBackendKind.IdeapadAcpi
     {
         let bat_label = if bats.is_empty() { "BAT0" } else { bats[0u64].clone() }

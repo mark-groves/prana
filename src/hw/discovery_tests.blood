@@ -124,6 +124,7 @@ test "single non-NVIDIA AMD GPU classifies as iGPU and HDA 0x0403 audio is disco
             assert disp.len() == 1u64
             assert disp[0u64].bdf == "0000:c1:00.0"
             assert find_battery_supply_at_ro("/amd") == Option.None
+            assert find_mains_supply_at_ro("/amd") == Option.None
         }
     }
 }
@@ -301,5 +302,204 @@ test "capabilities_from_inventory models AMD ThinkPad dual-battery, Intel xe iGP
         assert desk_caps.fan_hwmons == ["nct6775"]
         assert !desk_caps.has_battery
         assert desk_caps.is_desktop
+        assert desk_caps.has_dgpu
+    }
+}
+
+test "probe_inventory_ro reads platform_profile_names and tracks charge_types + thresholds independently" {
+    provide { std.sys.MemFs } {
+        // Real platform-profile class names (unsorted + duplicate + whitespace)
+        std.sys.Fs.make_dir_all("/dell/sys/class/platform-profile/platform-profile-0")?
+        write_mem("/dell/sys/class/platform-profile/platform-profile-0/name", "  dell-pc  \n")?
+        std.sys.Fs.make_dir_all("/dell/sys/class/platform-profile/platform-profile-1")?
+        write_mem("/dell/sys/class/platform-profile/platform-profile-1/name", "acpi-platform-profile\n")?
+        std.sys.Fs.make_dir_all("/dell/sys/class/platform-profile/platform-profile-2")?
+        write_mem("/dell/sys/class/platform-profile/platform-profile-2/name", "dell-pc\n")?
+
+        // Dell/ThinkPad battery exposing BOTH charge_types and start/end thresholds
+        std.sys.Fs.make_dir_all("/dell/sys/class/power_supply/BAT0")?
+        write_mem("/dell/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("/dell/sys/class/power_supply/BAT0/charge_types", "Standard [Custom] Long_Life\n")?
+        write_mem("/dell/sys/class/power_supply/BAT0/charge_control_start_threshold", "75\n")?
+        write_mem("/dell/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+        let inv = probe_inventory_at("/dell")
+        assert inv.platform_profile_names == ["acpi-platform-profile", "dell-pc"]
+        assert inv.has_charge_types
+        assert inv.has_charge_thresholds
+        assert inv.charge_threshold_kind == ChargeThresholdKind.ChargeTypes
+
+        let caps = capabilities_from_inventory(inv)
+        assert caps.platform_profile_names == ["acpi-platform-profile", "dell-pc"]
+        assert caps.has_charge_types
+        assert caps.has_charge_thresholds
+
+        // Dual batteries: BAT0 has charge_types only, BAT1 has charge_control_end_threshold only
+        std.sys.Fs.make_dir_all("/dualbat/sys/class/power_supply/BAT0")?
+        write_mem("/dualbat/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("/dualbat/sys/class/power_supply/BAT0/charge_types", "Fast [Standard]\n")?
+        std.sys.Fs.make_dir_all("/dualbat/sys/class/power_supply/BAT1")?
+        write_mem("/dualbat/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_mem("/dualbat/sys/class/power_supply/BAT1/charge_control_end_threshold", "80\n")?
+
+        let dual_caps = capabilities_from_inventory(probe_inventory_at("/dualbat"))
+        assert dual_caps.has_charge_types
+        assert dual_caps.has_charge_thresholds
+    }
+}
+
+test "find_driver_device_rel ignores unbound built-in platform driver directories" {
+    provide { std.sys.MemFs } {
+        // Built-in CONFIG_THINKPAD_ACPI=y on a non-ThinkPad host exposes only control files.
+        std.sys.Fs.make_dir_all("/builtin/sys/bus/platform/drivers/thinkpad_acpi")?
+        write_mem("/builtin/sys/bus/platform/drivers/thinkpad_acpi/bind", "")?
+        write_mem("/builtin/sys/bus/platform/drivers/thinkpad_acpi/unbind", "")?
+        write_mem("/builtin/sys/bus/platform/drivers/thinkpad_acpi/uevent", "")?
+        std.sys.Fs.make_dir_all("/builtin/sys/bus/platform/drivers/thinkpad_acpi/module")?
+
+        // Actual bound dell-laptop device further down the probe list should win.
+        std.sys.Fs.make_dir_all("/builtin/sys/bus/platform/drivers/dell-laptop/dell-laptop")?
+
+        let b1 = detect_platform_backend_at("/builtin")
+        assert b1.kind == "dell-laptop"
+        assert b1.device_path == Option.Some("sys/bus/platform/drivers/dell-laptop/dell-laptop")
+
+        // When ONLY unbound built-in driver dirs exist, fall back to generic (not ThinkPad!).
+        std.sys.Fs.make_dir_all("/only_builtin/sys/bus/platform/drivers/thinkpad_acpi")?
+        write_mem("/only_builtin/sys/bus/platform/drivers/thinkpad_acpi/bind", "")?
+        write_mem("/only_builtin/sys/bus/platform/drivers/thinkpad_acpi/unbind", "")?
+        write_mem("/only_builtin/sys/bus/platform/drivers/thinkpad_acpi/uevent", "")?
+
+        let b2 = detect_platform_backend_at("/only_builtin")
+        assert b2.kind == "generic"
+        assert b2.device_path == Option.None
+    }
+}
+
+test "multi-GPU classification handles dual-AMD, MUX-switched Intel+AMD/Arc, AMD APU+MUX NVIDIA, and single discrete desktops" {
+    provide { std.sys.MemFs } {
+        // 1. Dual-AMD host: Ryzen APU (boot_vga=0) + Radeon dGPU (boot_vga=1) — with & without device IDs
+        std.sys.Fs.make_dir_all("/dual_amd/proc")?
+        write_mem("/dual_amd/proc/cpuinfo", "vendor_id\t: AuthenticAMD\n")?
+        std.sys.Fs.make_dir_all("/dual_amd/sys/bus/pci/devices/0000:03:00.0")?
+        write_mem("/dual_amd/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")?
+        write_mem("/dual_amd/sys/bus/pci/devices/0000:03:00.0/vendor", "0x1002\n")?
+        write_mem("/dual_amd/sys/bus/pci/devices/0000:03:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/dual_amd/sys/bus/pci/devices/0000:03:00.0/driver")?
+
+        std.sys.Fs.make_dir_all("/dual_amd/sys/bus/pci/devices/0000:c4:00.0")?
+        write_mem("/dual_amd/sys/bus/pci/devices/0000:c4:00.0/class", "0x038000\n")?
+        write_mem("/dual_amd/sys/bus/pci/devices/0000:c4:00.0/vendor", "0x1002\n")?
+        write_mem("/dual_amd/sys/bus/pci/devices/0000:c4:00.0/boot_vga", "0\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/dual_amd/sys/bus/pci/devices/0000:c4:00.0/driver")?
+
+        let dual_amd_inv = probe_inventory_at("/dual_amd")
+        let dual_amd_rep = report_from_inventory(dual_amd_inv)
+        let dual_amd_caps = capabilities_from_inventory(dual_amd_inv)
+        assert dual_amd_rep.primary_igpu_bdf == Option.Some("0000:c4:00.0")
+        assert dual_amd_rep.primary_dgpu_bdf == Option.Some("0000:03:00.0")
+        assert dual_amd_caps.has_dgpu
+
+        // 2a. MUX-switched Intel iGPU (boot_vga=0) + AMD Radeon dGPU (boot_vga=1)
+        std.sys.Fs.make_dir_all("/mux_ia/proc")?
+        write_mem("/mux_ia/proc/cpuinfo", "vendor_id\t: GenuineIntel\n")?
+        std.sys.Fs.make_dir_all("/mux_ia/sys/bus/pci/devices/0000:00:02.0")?
+        write_mem("/mux_ia/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+        write_mem("/mux_ia/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+        write_mem("/mux_ia/sys/bus/pci/devices/0000:00:02.0/boot_vga", "0\n")?
+        std.sys.Fs.symlink("../../../bus/pci/drivers/i915", "/mux_ia/sys/bus/pci/devices/0000:00:02.0/driver")?
+
+        std.sys.Fs.make_dir_all("/mux_ia/sys/bus/pci/devices/0000:03:00.0")?
+        write_mem("/mux_ia/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")?
+        write_mem("/mux_ia/sys/bus/pci/devices/0000:03:00.0/vendor", "0x1002\n")?
+        write_mem("/mux_ia/sys/bus/pci/devices/0000:03:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/mux_ia/sys/bus/pci/devices/0000:03:00.0/driver")?
+
+        let mux_ia_inv = probe_inventory_at("/mux_ia")
+        let mux_ia_rep = report_from_inventory(mux_ia_inv)
+        let mux_ia_caps = capabilities_from_inventory(mux_ia_inv)
+        assert mux_ia_rep.primary_igpu_bdf == Option.Some("0000:00:02.0")
+        assert mux_ia_rep.primary_dgpu_bdf == Option.Some("0000:03:00.0")
+        assert mux_ia_caps.has_dgpu
+
+        // 2b. MUX-switched Intel iGPU (boot_vga=0) + Intel Arc dGPU (boot_vga=1)
+        std.sys.Fs.make_dir_all("/mux_arc/sys/bus/pci/devices/0000:00:02.0")?
+        write_mem("/mux_arc/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+        write_mem("/mux_arc/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+        write_mem("/mux_arc/sys/bus/pci/devices/0000:00:02.0/boot_vga", "0\n")?
+        std.sys.Fs.symlink("../../../bus/pci/drivers/xe", "/mux_arc/sys/bus/pci/devices/0000:00:02.0/driver")?
+
+        std.sys.Fs.make_dir_all("/mux_arc/sys/bus/pci/devices/0000:03:00.0")?
+        write_mem("/mux_arc/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")?
+        write_mem("/mux_arc/sys/bus/pci/devices/0000:03:00.0/vendor", "0x8086\n")?
+        write_mem("/mux_arc/sys/bus/pci/devices/0000:03:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "/mux_arc/sys/bus/pci/devices/0000:03:00.0/driver")?
+
+        let mux_arc_inv = probe_inventory_at("/mux_arc")
+        let mux_arc_rep = report_from_inventory(mux_arc_inv)
+        let mux_arc_caps = capabilities_from_inventory(mux_arc_inv)
+        assert mux_arc_rep.primary_igpu_bdf == Option.Some("0000:00:02.0")
+        assert mux_arc_rep.primary_dgpu_bdf == Option.Some("0000:03:00.0")
+        assert mux_arc_caps.has_dgpu
+
+        // 3. AMD APU (boot_vga=0) + MUX'd NVIDIA dGPU (boot_vga=1) — must NOT turn both into dGPU
+        std.sys.Fs.make_dir_all("/mux_an/proc")?
+        write_mem("/mux_an/proc/cpuinfo", "vendor_id\t: AuthenticAMD\n")?
+        std.sys.Fs.make_dir_all("/mux_an/sys/bus/pci/devices/0000:05:00.0")?
+        write_mem("/mux_an/sys/bus/pci/devices/0000:05:00.0/class", "0x030000\n")?
+        write_mem("/mux_an/sys/bus/pci/devices/0000:05:00.0/vendor", "0x1002\n")?
+        write_mem("/mux_an/sys/bus/pci/devices/0000:05:00.0/boot_vga", "0\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/mux_an/sys/bus/pci/devices/0000:05:00.0/driver")?
+
+        std.sys.Fs.make_dir_all("/mux_an/sys/bus/pci/devices/0000:01:00.0")?
+        write_mem("/mux_an/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")?
+        write_mem("/mux_an/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        write_mem("/mux_an/sys/bus/pci/devices/0000:01:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "/mux_an/sys/bus/pci/devices/0000:01:00.0/driver")?
+
+        let mux_an_inv = probe_inventory_at("/mux_an")
+        let mux_an_rep = report_from_inventory(mux_an_inv)
+        let mux_an_caps = capabilities_from_inventory(mux_an_inv)
+        assert mux_an_rep.primary_igpu_bdf == Option.Some("0000:05:00.0")
+        assert mux_an_rep.primary_dgpu_bdf == Option.Some("0000:01:00.0")
+        assert mux_an_caps.has_dgpu
+        assert mux_an_caps.gpus.len() == 2u64
+        assert mux_an_caps.gpus[0u64].is_dgpu && !mux_an_caps.gpus[0u64].is_igpu
+        assert mux_an_caps.gpus[1u64].is_igpu && !mux_an_caps.gpus[1u64].is_dgpu
+
+        // 4a. Single discrete AMD desktop GPU (chassis_type=3, non-integrated slot) stays dGPU
+        std.sys.Fs.make_dir_all("/desk_amd/sys/class/dmi/id")?
+        write_mem("/desk_amd/sys/class/dmi/id/chassis_type", "3\n")?
+        std.sys.Fs.make_dir_all("/desk_amd/sys/bus/pci/devices/0000:03:00.0")?
+        write_mem("/desk_amd/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")?
+        write_mem("/desk_amd/sys/bus/pci/devices/0000:03:00.0/vendor", "0x1002\n")?
+        write_mem("/desk_amd/sys/bus/pci/devices/0000:03:00.0/device", "0x744c\n")?
+        write_mem("/desk_amd/sys/bus/pci/devices/0000:03:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/desk_amd/sys/bus/pci/devices/0000:03:00.0/driver")?
+
+        let desk_amd_inv = probe_inventory_at("/desk_amd")
+        let desk_amd_rep = report_from_inventory(desk_amd_inv)
+        let desk_amd_caps = capabilities_from_inventory(desk_amd_inv)
+        assert desk_amd_rep.primary_dgpu_bdf == Option.Some("0000:03:00.0")
+        assert desk_amd_rep.primary_igpu_bdf == Option.None
+        assert desk_amd_caps.is_desktop
+        assert desk_amd_caps.has_dgpu
+
+        // 4b. Single discrete Intel Arc desktop GPU (bus > 0, boot_vga=1) stays dGPU
+        std.sys.Fs.make_dir_all("/desk_arc/sys/class/dmi/id")?
+        write_mem("/desk_arc/sys/class/dmi/id/chassis_type", "3\n")?
+        std.sys.Fs.make_dir_all("/desk_arc/sys/bus/pci/devices/0000:03:00.0")?
+        write_mem("/desk_arc/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")?
+        write_mem("/desk_arc/sys/bus/pci/devices/0000:03:00.0/vendor", "0x8086\n")?
+        write_mem("/desk_arc/sys/bus/pci/devices/0000:03:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "/desk_arc/sys/bus/pci/devices/0000:03:00.0/driver")?
+
+        let desk_arc_inv = probe_inventory_at("/desk_arc")
+        let desk_arc_rep = report_from_inventory(desk_arc_inv)
+        let desk_arc_caps = capabilities_from_inventory(desk_arc_inv)
+        assert desk_arc_rep.primary_dgpu_bdf == Option.Some("0000:03:00.0")
+        assert desk_arc_rep.primary_igpu_bdf == Option.None
+        assert desk_arc_caps.is_desktop
+        assert desk_arc_caps.has_dgpu
     }
 }

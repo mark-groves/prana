@@ -259,29 +259,68 @@ fn empty_battery(name: str) -> BatteryInfo {
     }
 }
 
+fn is_mains_supply_name(name: str) -> bool {
+    if name.starts_with("ADP") || name == "AC" || name == "ACAD" {
+        return true
+    }
+    if name.starts_with("AC") && name.len() >= 3u64 {
+        return prana.util.is_ascii_digits(name[2u64..name.len()])
+    }
+    false
+}
+
 fn probe_mains_from_inventory(
     inv: prana.hw.discovery.SysfsInventory,
 ) -> (AdapterInfo, Option<str>) {
-    let fallback_name: Option<str> = Option.None
-    let fallback_online: Option<bool> = Option.None
+    let any_online = false
+    let saw_online = false
+    let online_name: Option<str> = Option.None
+    let adp0_name: Option<str> = Option.None
+    let first_name: Option<str> = Option.None
     for s in inv.power_supplies {
         if !is_system_scope(s.scope) {
             continue
         }
         let is_mains = s.supply_type == Option.Some("Mains")
-            || (s.supply_type.is_none() && (s.name == "ADP0" || s.name == "AC" || s.name == "AC0" || s.name == "ACAD"))
+            || (s.supply_type.is_none() && is_mains_supply_name(s.name))
         if !is_mains {
             continue
         }
         if s.name == "ADP0" {
-            return (AdapterInfo { online: s.online }, Option.Some(s.name.clone()))
+            adp0_name = Option.Some(s.name.clone())
         }
-        if fallback_name.is_none() {
-            fallback_name = Option.Some(s.name.clone())
-            fallback_online = s.online
+        if first_name.is_none() {
+            first_name = Option.Some(s.name.clone())
+        }
+        match s.online {
+            Option.Some(true) => {
+                saw_online = true
+                any_online = true
+                if online_name.is_none() || s.name == "ADP0" {
+                    online_name = Option.Some(s.name.clone())
+                }
+            }
+            Option.Some(false) => {
+                saw_online = true
+            }
+            Option.None => {}
         }
     }
-    (AdapterInfo { online: fallback_online }, fallback_name)
+    let agg_online: Option<bool> = if any_online {
+        Option.Some(true)
+    } else if saw_online {
+        Option.Some(false)
+    } else {
+        Option.None
+    }
+    let chosen_name: Option<str> = if online_name.is_some() {
+        online_name
+    } else if adp0_name.is_some() {
+        adp0_name
+    } else {
+        first_name
+    }
+    (AdapterInfo { online: agg_online }, chosen_name)
 }
 
 fn probe_battery_dir(root: str, name: str) -> BatteryInfo needs { prana.sysfs.SysfsRead } {
@@ -374,6 +413,29 @@ fn probe_battery_dir(root: str, name: str) -> BatteryInfo needs { prana.sysfs.Sy
     }
 }
 
+fn is_battery_present(b: BatteryInfo) -> bool {
+    b.present != Option.Some(false)
+}
+
+fn pick_primary_battery(batteries: Vec<BatteryInfo>) -> BatteryInfo {
+    if batteries.is_empty() {
+        return empty_battery("BAT0")
+    }
+    // Prefer the first present battery actively discharging (e.g. ThinkPad BAT1-first drain).
+    for b in batteries {
+        if is_battery_present(b) && b.status == Option.Some("Discharging") {
+            return b.clone()
+        }
+    }
+    // Otherwise pick the first present battery, skipping empty bays (present=0).
+    for b in batteries {
+        if is_battery_present(b) {
+            return b.clone()
+        }
+    }
+    batteries[0u64].clone()
+}
+
 fn probe_batteries_from_inventory(
     root: str,
     inv: prana.hw.discovery.SysfsInventory,
@@ -406,11 +468,7 @@ fn probe_batteries_from_inventory(
     for name in ordered {
         batteries.push(probe_battery_dir(root, name))
     }
-    let primary = if batteries.is_empty() {
-        empty_battery("BAT0")
-    } else {
-        batteries[0u64].clone()
-    }
+    let primary = pick_primary_battery(batteries)
     (primary, batteries)
 }
 
@@ -597,6 +655,59 @@ fn fan_hwmon_priority(name: Option<str>) -> u64 {
     }
 }
 
+fn is_gpu_fan_hwmon_suspended_ro(
+    root: str,
+    hdir: str,
+    hwmon_name: Option<str>,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> bool needs { prana.sysfs.SysfsRead } {
+    let name = match hwmon_name {
+        Option.Some(n) => n,
+        Option.None => return false,
+    }
+    if name != "amdgpu" && name != "nouveau" && name != "xe" {
+        return false
+    }
+    let dev_path = std.path.join(hdir, "device")
+    match prana.sysfs.opt_link_basename_ro(dev_path) {
+        Option.Some(slot) => {
+            let st = prana.sysfs.opt_trimmed_ro(
+                std.path.join(std.path.join(root, "sys/bus/pci/devices"), "$slot/power/runtime_status"),
+            )
+            if st == Option.Some("suspended") {
+                return true
+            }
+            if st.is_some() {
+                return false
+            }
+        }
+        Option.None => {}
+    }
+    let direct_st = prana.sysfs.opt_trimmed_ro(std.path.join(dev_path, "power/runtime_status"))
+    if direct_st == Option.Some("suspended") {
+        return true
+    }
+    if direct_st.is_some() {
+        return false
+    }
+    let match_slot: Option<str> = Option.None
+    let match_count: u64 = 0u64
+    for p in inv.pci_devices {
+        if p.driver == Option.Some(name.clone()) {
+            match_slot = Option.Some(p.bdf.clone())
+            match_count = match_count + 1u64
+        }
+    }
+    if match_count == 1u64 {
+        if match_slot is .Some(slot) {
+            return prana.sysfs.opt_trimmed_ro(
+                std.path.join(std.path.join(root, "sys/bus/pci/devices"), "$slot/power/runtime_status"),
+            ) == Option.Some("suspended")
+        }
+    }
+    false
+}
+
 fn probe_fans_from_inventory(
     root: str,
     inv: prana.hw.discovery.SysfsInventory,
@@ -612,6 +723,9 @@ fn probe_fans_from_inventory(
             continue
         }
         let dir = std.path.join(hwmon_dir, h.entry)
+        if is_gpu_fan_hwmon_suspended_ro(root, dir, h.name, inv) {
+            continue
+        }
         let fan1 = prana.sysfs.opt_u64_ro(std.path.join(dir, "fan1_input"))
         let fan2 = prana.sysfs.opt_u64_ro(std.path.join(dir, "fan2_input"))
         if fan1.is_none() && fan2.is_none() && h.has_fan_input {

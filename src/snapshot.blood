@@ -39,11 +39,19 @@ fn exec_notify_process(program: str, argv: Vec<str>) -> NotifyExecResult needs {
     }
 }
 
+fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.File && (st.mode.to_u32() & 0x49u32) != 0u32
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 fn program_in_std_dirs(program: str) -> bool needs { std.sys.Fs } {
     for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
         let p = std.path.join_in(std.path.PathFlavor.Posix, dir, program)
-        let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
-        if ok {
+        if is_executable_file(p) {
             return true
         }
     }
@@ -71,8 +79,7 @@ pub layer PathNotifyHost: NotifyHost needs { std.sys.Fs, std.sys.Env, std.sys.Pr
                     continue
                 }
                 let p = std.path.join_in(std.path.PathFlavor.Posix, dir, program)
-                let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
-                if ok {
+                if is_executable_file(p) {
                     return true
                 }
             }
@@ -531,6 +538,91 @@ fn is_mains_supply_name(name: str) -> bool {
     false
 }
 
+fn sanitize_cpuinfo_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.starts_with("serial") {
+            continue
+        }
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+fn copy_sanitized_cpuinfo_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.SysfsRead, std.sys.Fs } fails { SnapshotError } {
+    let src = join_p(src_root, rel)
+    let text_opt: Option<str> = try {
+        Option.Some(prana.sysfs.SysfsRead.read_text(src)?)
+    } catch {
+        prana.sysfs.SysfsError.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.SysfsError.Missing { .. }
+        | prana.sysfs.SysfsError.Malformed { .. }
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
+    }
+    if text_opt is .Some(text) {
+        write_text_file(join_p(dst_root, rel), sanitize_cpuinfo_text(text))?
+        stats.copied = stats.copied + 1u64
+    }
+}
+
+fn pci_device_suspended_ro(src_root: str, bdf: str) -> bool needs { prana.sysfs.SysfsRead } {
+    prana.sysfs.opt_trimmed_ro(
+        join_p(src_root, "sys/bus/pci/devices/$bdf/power/runtime_status"),
+    ) == Option.Some("suspended")
+}
+
+fn copy_gpu_device_telemetry_ro(src_root: str, dst_root: str, dev_rel: str, mut stats: CopyStats) needs { prana.sysfs.SysfsRead, std.sys.Fs } fails { SnapshotError } {
+    // AMD amdgpu DPM / frequency / card-local hwmon telemetry.
+    copy_text_rel_ro(src_root, dst_root, "$dev_rel/pp_dpm_sclk", mut stats)?
+    copy_text_rel_ro(src_root, dst_root, "$dev_rel/power_dpm_force_performance_level", mut stats)?
+    let local_hw_rel = "$dev_rel/hwmon"
+    for hname in prana.sysfs.list_sorted_names_ro(join_p(src_root, local_hw_rel)) {
+        if !hname.starts_with("hwmon") { continue }
+        let h_rel = "$local_hw_rel/$hname"
+        copy_text_rel_ro(src_root, dst_root, "$h_rel/name", mut stats)?
+        for attr in ["power1_average", "power1_input", "power1_cap", "freq1_input"] {
+            copy_text_rel_ro(src_root, dst_root, "$h_rel/$attr", mut stats)?
+        }
+        for f in prana.sysfs.list_sorted_names_ro(join_p(src_root, h_rel)) {
+            if f.starts_with("temp") && (std.text.ends_with(f, "_input") || std.text.ends_with(f, "_label")) {
+                copy_text_rel_ro(src_root, dst_root, "$h_rel/$f", mut stats)?
+            }
+        }
+    }
+
+    // Intel xe tile*/gt*/freq0 frequency and throttle telemetry.
+    for tile in prana.sysfs.list_sorted_names_ro(join_p(src_root, dev_rel)) {
+        if !tile.starts_with("tile") { continue }
+        let tile_rel = "$dev_rel/$tile"
+        for gt in prana.sysfs.list_sorted_names_ro(join_p(src_root, tile_rel)) {
+            if !gt.starts_with("gt") { continue }
+            let freq_rel = "$tile_rel/$gt/freq0"
+            for attr in ["act_freq", "cur_freq", "min_freq", "max_freq"] {
+                copy_text_rel_ro(src_root, dst_root, "$freq_rel/$attr", mut stats)?
+            }
+            let thr_rel = "$freq_rel/throttle"
+            for attr in [
+                "status",
+                "reason_pl1",
+                "reason_pl2",
+                "reason_pl4",
+                "reason_prochot",
+                "reason_ratl",
+                "reason_thermal",
+                "reason_vr_tdc",
+                "reason_vr_thermalert",
+            ] {
+                copy_text_rel_ro(src_root, dst_root, "$thr_rel/$attr", mut stats)?
+            }
+        }
+    }
+}
+
 fn is_snap_temp_hwmon(name: str) -> bool {
     name == "coretemp"
         || name == "k10temp"
@@ -546,6 +638,7 @@ fn is_snap_temp_hwmon(name: str) -> bool {
         || name == "thinkpad"
         || name == "dell_smm"
         || name == "asus-ec-sensors"
+        || name == "asus_ec_sensors"
         || name == "cros_ec"
 }
 
@@ -614,6 +707,7 @@ fn create_snapshot_internal_ro(
                 "capacity",
                 "power_now",
                 "voltage_now",
+                "voltage_min_design",
                 "current_now",
                 "energy_now",
                 "energy_full",
@@ -633,10 +727,42 @@ fn create_snapshot_internal_ro(
         }
     }
 
-    // 3. Discovered platform backend, ACPI platform_profile, CPU EPP/pstate, LEDs, backlights.
+    // 3. Discovered platform backend, ACPI platform_profile, CPU info/EPP/pstate, LEDs, backlights.
+    copy_sanitized_cpuinfo_rel_ro(src_root, dst_root, "proc/cpuinfo", mut stats)?
     if inv.ideapad_dir is .Some(ip_rel) {
         for attr in ["camera_power", "conservation_mode", "fan_mode", "fn_lock", "usb_charging"] {
             copy_text_rel_ro(src_root, dst_root, "$ip_rel/$attr", mut stats)?
+        }
+    }
+    if inv.platform.kind == "thinkpad_acpi"
+        || inv.platform.kind == "asus-nb-wmi"
+        || inv.platform.kind == "dell-laptop"
+        || inv.platform.kind == "cros_ec"
+    {
+        if inv.platform.device_path is .Some(dev_rel) {
+            let dst_dev = join_p(dst_root, dev_rel)
+            reject_symlink_if_exists(dst_dev)?
+            try {
+                std.sys.Fs.make_dir_all(dst_dev)?
+            } catch {
+                e => fail SnapshotError.Io { path: e.path.clone(), detail: "failed to create platform backend directory" },
+            }
+            for attr in [
+                "modalias",
+                "fan_boost_mode",
+                "throttle_thermal_policy",
+                "dytc_lapmode",
+                "version",
+                "charge_control_end_threshold",
+            ] {
+                copy_text_rel_ro(src_root, dst_root, "$dev_rel/$attr", mut stats)?
+            }
+            copy_symlink_rel_ro(src_root, dst_root, "$dev_rel/driver", mut stats)?
+        }
+    }
+    for pp_name in prana.sysfs.list_sorted_names_ro(join_p(src_root, "sys/class/platform-profile")) {
+        for attr in ["name", "profile", "choices"] {
+            copy_text_rel_ro(src_root, dst_root, "sys/class/platform-profile/$pp_name/$attr", mut stats)?
         }
     }
     let cpu_platform_files: Vec<str> = [
@@ -708,6 +834,9 @@ fn create_snapshot_internal_ro(
             copy_text_rel_ro(src_root, dst_root, "$p_rel/$attr", mut stats)?
         }
         copy_symlink_rel_ro(src_root, dst_root, "$p_rel/driver", mut stats)?
+        if !pci_device_suspended_ro(src_root, bdf) {
+            copy_gpu_device_telemetry_ro(src_root, dst_root, p_rel, mut stats)?
+        }
     }
     for bdf in nv_bdfs {
         copy_sanitized_nvidia_rel_ro(src_root, dst_root, "proc/driver/nvidia/gpus/$bdf/information", mut stats)?
@@ -854,7 +983,7 @@ fn create_snapshot_internal_ro(
         }
     }
 
-    // 7. Discovered hwmon sensors (skipping blocking acpitz!).
+    // 7. Discovered hwmon sensors (skipping blocking acpitz and D3cold-suspended GPU sensors!).
     for hw in inv.hwmons {
         let rel_dir = "sys/class/hwmon/${hw.entry}"
         let hname = match hw.name {
@@ -869,10 +998,26 @@ fn create_snapshot_internal_ro(
             continue
         }
         copy_text_rel_ro(src_root, dst_root, "$rel_dir/name", mut stats)?
+        copy_symlink_rel_ro(src_root, dst_root, "$rel_dir/device", mut stats)?
+        let gpu_hw_suspended = if hname == "amdgpu" || hname == "nouveau" {
+            match prana.sysfs.opt_link_basename_ro(join_p(src_root, "$rel_dir/device")) {
+                .Some(bdf) => pci_device_suspended_ro(src_root, bdf),
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if gpu_hw_suspended {
+            continue
+        }
         for f in hw.entries {
             if hw.has_fan_input && f.starts_with("fan") && std.text.ends_with(f, "_input") {
                 copy_text_rel_ro(src_root, dst_root, "$rel_dir/$f", mut stats)?
             } else if want_temps && f.starts_with("temp") && (std.text.ends_with(f, "_input") || std.text.ends_with(f, "_label")) {
+                copy_text_rel_ro(src_root, dst_root, "$rel_dir/$f", mut stats)?
+            } else if hname == "amdgpu"
+                && (f == "power1_average" || f == "power1_input" || f == "power1_cap" || f == "freq1_input")
+            {
                 copy_text_rel_ro(src_root, dst_root, "$rel_dir/$f", mut stats)?
             }
         }
@@ -895,14 +1040,29 @@ fn create_snapshot_internal_ro(
 
     // 9. DRM GT telemetry & PCI device links (strictly omitting raw DRM EDID files).
     for de in inv.drm_entries {
+        if de.is_render {
+            copy_symlink_rel_ro(src_root, dst_root, "sys/class/drm/${de.name}/device", mut stats)?
+            continue
+        }
         if !de.is_card { continue }
         copy_symlink_rel_ro(src_root, dst_root, "sys/class/drm/${de.name}/device", mut stats)?
+        let card_suspended = match de.pci_slot {
+            .Some(bdf) => pci_device_suspended_ro(src_root, bdf),
+            .None => false,
+        }
+        if card_suspended {
+            continue
+        }
         let gt_rel = "sys/class/drm/${de.name}/gt"
         for gt in prana.sysfs.list_sorted_names_ro(join_p(src_root, gt_rel)) {
             if !gt.starts_with("gt") { continue }
             for attr in [
                 "slpc_power_profile",
                 "rc6_residency_ms",
+                "rps_act_freq_mhz",
+                "rps_cur_freq_mhz",
+                "rps_min_freq_mhz",
+                "rps_max_freq_mhz",
                 "throttle_reason_pl1",
                 "throttle_reason_pl2",
                 "throttle_reason_pl4",
@@ -915,6 +1075,9 @@ fn create_snapshot_internal_ro(
             ] {
                 copy_text_rel_ro(src_root, dst_root, "$gt_rel/$gt/$attr", mut stats)?
             }
+        }
+        if de.pci_slot.is_none() {
+            copy_gpu_device_telemetry_ro(src_root, dst_root, "sys/class/drm/${de.name}/device", mut stats)?
         }
     }
 
@@ -1211,7 +1374,7 @@ pub fn create_bundle_ro(req: BundleReq) -> BundleReport needs { prana.sysfs.Sysf
         assets_dir: req.assets_dir.clone(),
         config_dir: req.config_dir.clone(),
     })
-    let explain_rep = prana.explain.from_doctor(base, doc)
+    let explain_rep = prana.explain.from_doctor_ro(base, doc)
 
     let snap_dir = join_p(out_dir, "snapshot")
     let _ = create_snapshot_internal_ro(base, snap_dir, inv, Option.Some(doc.dmi))?
@@ -1518,11 +1681,13 @@ pub fn run_notify_with_host(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, 
         omarchy_action_count = 1u64
     }
 
-    // Standard libnotify `notify-send` argv for non-Omarchy Linux hosts (zero shell interpolation).
+    // Standard libnotify `notify-send` argv for non-Omarchy Linux hosts (zero shell interpolation;
+    // `--` prevents option injection if title or body begins with `-`).
     let fallback_argv: Vec<str> = [
         "--app-name=prana",
         "-u",
         urgency.clone(),
+        "--",
         title.clone(),
         body.clone(),
     ]
