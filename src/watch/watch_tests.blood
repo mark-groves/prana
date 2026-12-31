@@ -73,16 +73,6 @@ fn populate_watch_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.symlink("/dev/nvidia0", "$root/proc/4242/fd/7")?
 }
 
-layer FixedClockAt(mono_ns: u64, wall_ns: i64, tz_offset: i64): std.sys.Clock {
-    fn now() -> u64 { mono_ns }
-    fn sleep(d: std.time.Duration) { let _ = d }
-    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
-    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
-        let _ = t
-        tz_offset
-    }
-}
-
 layer ForbidUnusedWatchReads(): std.sys.Fs needs { std.sys.Fs } {
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
         if path.contains("fan_mode")
@@ -126,10 +116,27 @@ test "next_deadline_sleep_ns prevents drift and clamps late ticks to zero" {
     assert next_deadline_sleep_ns(s0, 3u64, iv, 1530000000u64) == 220000000u64
 }
 
-test "format_hms_from_epoch handles positive and negative timezone offsets" {
+test "format_hms_from_epoch handles positive, negative, and extreme epochs and offsets" {
     // 2026-01-01T00:05:09Z -> +11:00 is 11:05:09; -05:00 is 19:05:09
     assert format_hms_from_epoch(309i64, 39600i64) == "11:05:09"
     assert format_hms_from_epoch(309i64, -18000i64) == "19:05:09"
+    assert format_hms_from_epoch(0i64, 0i64) == "00:00:00"
+    assert format_hms_from_epoch(-1i64, 0i64) == "23:59:59"
+    assert format_hms_from_epoch(-86401i64, -3600i64) == "22:59:59"
+    assert format_hms_from_epoch(86399i64, 1i64) == "00:00:00"
+    // Verify extreme i64 epochs and offsets never overflow and produce exact HH:MM:SS.
+    assert format_hms_from_epoch(std.i64.MIN, 0i64) == "08:29:52"
+    assert format_hms_from_epoch(std.i64.MAX, 0i64) == "15:30:07"
+    assert format_hms_from_epoch(std.i64.MAX, std.i64.MAX) == "07:00:14"
+}
+
+test "format_temp_mc handles i64::MIN, negative, zero, and positive values safely" {
+    assert prana.watch.format.format_temp_mc(std.i64.MIN) == "-9223372036854775.8 C"
+    assert prana.watch.format.format_temp_mc(-54500i64) == "-54.5 C"
+    assert prana.watch.format.format_temp_mc(-100i64) == "-0.1 C"
+    assert prana.watch.format.format_temp_mc(0i64) == "0.0 C"
+    assert prana.watch.format.format_temp_mc(54500i64) == "54.5 C"
+    assert prana.watch.format.format_temp_mc(std.i64.MAX) == "9223372036854775.8 C"
 }
 
 test "rapl_delta_uj and energy_delta_to_uw handle normal deltas and counter wraparound" {
@@ -143,13 +150,12 @@ test "rapl_delta_uj and energy_delta_to_uw handle normal deltas and counter wrap
 }
 
 test "sample_once caches static paths, skips unused sysfs reads, emits structured alerts and ring buffer" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         populate_watch_sysfs("/m")?
         let state = State.with_ring(2u64)
 
-        let s1 = provide { FixedClockAt(1000000000u64, 3600000000000i64, 0i64) } {
-            sample_once("/m", 1u64, mut state)
-        }
+        std.sys.Clock.Test.advance(std.time.seconds(3600i64))
+        let s1 = sample_once("/m", 1u64, mut state)
         assert s1.sample_index == 1u64
         assert s1.elapsed_ms == 0u64
         assert s1.delta_ms == Option.None
@@ -178,7 +184,8 @@ test "sample_once caches static paths, skips unused sysfs reads, emits structure
         write_text_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "20500\n")?
 
         // Prove tick 2 does NOT re-read DMI, max_energy_range_uj, cmdline, or unused EC/LED/USB nodes.
-        let s2 = provide { ForbidUnusedWatchReads(), FixedClockAt(3000000000u64, 3602000000000i64, 0i64) } {
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        let s2 = provide { ForbidUnusedWatchReads() } {
             sample_once("/m", 2u64, mut state)
         }
         assert s2.sample_index == 2u64
@@ -191,7 +198,8 @@ test "sample_once caches static paths, skips unused sysfs reads, emits structure
         assert s2.dgpu_delta_suspended_ms == Option.Some(500u64)
 
         // Third sample evicts #1 from the size-2 ring buffer, preserving chronological order [#2, #3].
-        let s3 = provide { ForbidUnusedWatchReads(), FixedClockAt(4000000000u64, 3603000000000i64, 0i64) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s3 = provide { ForbidUnusedWatchReads() } {
             sample_once("/m", 3u64, mut state)
         }
         assert s3.sample_index == 3u64
@@ -214,18 +222,20 @@ test "sample_once caches static paths, skips unused sysfs reads, emits structure
         assert frame.contains("PID 4242 [chrome]")
         assert frame.contains("ALERT: dGPU active while on battery")
 
-        // Verify unreadable-PID warning is still rendered when clients are present.
+        // Verify unreadable-PID warning and i64::MIN temperature render safely.
         let s2_unread = Sample {
             dgpu_unreadable_pids: 42u64,
+            pkg_temp_mc: Option.Some(std.i64.MIN),
             ..s2
         }
         let frame_unread = prana.watch.format.format_frame(s2_unread, 1000u64)
         assert frame_unread.contains("1 holding dGPU nodes (42 unreadable PIDs; run with sudo for all processes)")
+        assert frame_unread.contains("-9223372036854775.8 C")
     }
 }
 
 test "run_watch_signals exits cleanly on injected SIGINT" {
-    provide { std.sys.MemFs, std.sys.Signals.Test, std.sys.Stdio.Capture, FixedClockAt(1000000000u64, 3600000000000i64, 0i64) } {
+    provide { std.sys.MemFs, std.sys.Signals.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
         populate_watch_sysfs("/m")?
         std.sys.Signals.Test.inject(std.sys.Signal.Int)
         let rc = run_watch_signals(Req {
@@ -252,7 +262,7 @@ layer ForbidProcScanFs(): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "sample_once skips /proc FD scan when dGPU is suspended, scans on active/transition, and supports signed/V*I battery power" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         populate_watch_sysfs("/susp")?
         write_text_mem("/susp/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
         // Test signed negative power_now first, then V*I fallback.
@@ -261,7 +271,8 @@ test "sample_once skips /proc FD scan when dGPU is suspended, scans on active/tr
         let state = State.with_ring(4u64)
 
         // Tick 1: dGPU suspended -> must skip /proc scan cleanly!
-        let s1 = provide { ForbidProcScanFs(), FixedClockAt(1000000000u64, 3600000000000i64, 0i64) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = provide { ForbidProcScanFs() } {
             sample_once("/susp", 1u64, mut state)
         }
         assert s1.dgpu_status == Option.Some("suspended")
@@ -275,22 +286,21 @@ test "sample_once skips /proc FD scan when dGPU is suspended, scans on active/tr
 
         // Tick 2: dGPU wakes active -> scans /proc and finds PID 4242.
         write_text_mem("/susp/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
-        let s2 = provide { FixedClockAt(2000000000u64, 3601000000000i64, 0i64) } {
-            sample_once("/susp", 2u64, mut state)
-        }
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s2 = sample_once("/susp", 2u64, mut state)
         assert s2.dgpu_status == Option.Some("active")
         assert s2.dgpu_clients.len() == 1u64
         assert s2.battery_power_uw == Option.Some(16000000u64)
 
         // Tick 3: transition active -> suspended still scans once, then Tick 4 skips again!
         write_text_mem("/susp/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
-        let s3 = provide { FixedClockAt(3000000000u64, 3602000000000i64, 0i64) } {
-            sample_once("/susp", 3u64, mut state)
-        }
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s3 = sample_once("/susp", 3u64, mut state)
         assert s3.dgpu_status == Option.Some("suspended")
         assert s3.dgpu_clients.len() == 1u64
 
-        let s4 = provide { ForbidProcScanFs(), FixedClockAt(4000000000u64, 3603000000000i64, 0i64) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s4 = provide { ForbidProcScanFs() } {
             sample_once("/susp", 4u64, mut state)
         }
         assert s4.dgpu_status == Option.Some("suspended")
@@ -299,7 +309,7 @@ test "sample_once skips /proc FD scan when dGPU is suspended, scans on active/tr
 }
 
 test "sample_once_ro supports non-Yoga AMD laptop via SysfsInventory without touching /proc when no dGPU" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/amd/sys/class/dmi/id")?
         write_text_mem("/amd/sys/class/dmi/id/sys_vendor", "Framework\n")?
         write_text_mem("/amd/sys/class/dmi/id/product_name", "Laptop 13 (AMD Ryzen 7040Series)\n")?
@@ -342,7 +352,8 @@ test "sample_once_ro supports non-Yoga AMD laptop via SysfsInventory without tou
         write_text_mem("/amd/sys/bus/pci/devices/0000:c1:00.0/vendor", "0x1002\n")?
 
         let state = State.with_ring(2u64)
-        let s1 = provide { ForbidProcScanFs(), FixedClockAt(1000000000u64, 3600000000000i64, 0i64) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = provide { ForbidProcScanFs() } {
             provide { prana.sysfs.Read.FromFs } {
                 sample_once_ro("/amd", 1u64, mut state)
             }
@@ -363,7 +374,8 @@ test "sample_once_ro supports non-Yoga AMD laptop via SysfsInventory without tou
 
         // Tick 2 computes AMD RAPL package watts cleanly via delta.
         write_text_mem("/amd/sys/class/powercap/amd-rapl:0/energy_uj", "13000000\n")?
-        let s2 = provide { ForbidProcScanFs(), ForbidUnusedWatchReads(), FixedClockAt(2000000000u64, 3601000000000i64, 0i64) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s2 = provide { ForbidProcScanFs(), ForbidUnusedWatchReads() } {
             provide { prana.sysfs.Read.FromFs } {
                 sample_once_ro("/amd", 2u64, mut state)
             }
@@ -378,7 +390,7 @@ test "sample_once_ro supports non-Yoga AMD laptop via SysfsInventory without tou
 }
 
 test "watch removes /dev/dri/card0 fallback, aggregates multi-mains & dual batteries, and prefers Ryzen Tdie over Tctl" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let root = "/multi_w"
         std.sys.Fs.make_dir_all("$root/sys/class/dmi/id")?
         write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
@@ -431,9 +443,8 @@ test "watch removes /dev/dri/card0 fallback, aggregates multi-mains & dual batte
         std.sys.Fs.symlink("/dev/dri/renderD129", "$root/proc/9001/fd/6")?
 
         let st = State.with_ring(2u64)
-        let s1 = provide { FixedClockAt(1000000000u64, 3600000000000i64, 0i64) } {
-            sample_once(root, 1u64, mut st)
-        }
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = sample_once(root, 1u64, mut st)
         assert s1.ac_online == Option.Some(true)
         assert s1.battery_status == Option.Some("Discharging")
         assert s1.battery_pct == Option.Some(70u64)
@@ -452,9 +463,8 @@ test "watch removes /dev/dri/card0 fallback, aggregates multi-mains & dual batte
         // Also verify empty-bay BAT0 (present=0) falls through to present BAT1!
         write_text_mem("$root/sys/class/power_supply/AC1/online", "0\n")?
         write_text_mem("$root/sys/class/power_supply/BAT0/present", "0\n")?
-        let s2 = provide { FixedClockAt(2000000000u64, 3601000000000i64, 0i64) } {
-            sample_once(root, 2u64, mut st)
-        }
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s2 = sample_once(root, 2u64, mut st)
         assert s2.ac_online == Option.Some(false)
         assert s2.battery_status == Option.Some("Discharging")
         assert s2.battery_pct == Option.Some(60u64)

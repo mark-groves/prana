@@ -10,31 +10,12 @@ fn write_main_test_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sy
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
-layer MapEnv(pairs: Vec<(str, str)>): std.sys.Env needs { std.sys.Env } {
-    fn var(name: str) -> Option<str> {
-        for (k, v) in pairs {
-            if k == name {
-                return Option.Some(v.clone())
-            }
-        }
-        Option.None
-    }
-    ..
-}
-
 layer SysfsWriteSemantics: std.sys.Fs needs { std.sys.Fs } {
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         std.sys.Fs.truncate(fd, 0u64)?
         std.sys.Fs.write_all(fd, bytes)?
     }
     ..
-}
-
-layer FixedMainClock: std.sys.Clock {
-    fn now() -> u64 { 1000000000u64 }
-    fn sleep(d: std.time.Duration) { let _ = d }
-    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1740000000000000000i64 } }
-    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { let _ = t; 0i64 }
 }
 
 test "prana.util.parse_bool_val, normalize_preset_name, and opt_non_empty parse case-insensitively" {
@@ -57,7 +38,13 @@ test "prana.util.parse_bool_val, normalize_preset_name, and opt_non_empty parse 
 
 test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty env" {
     provide { std.sys.Env.Empty } {
-        provide { MapEnv([("HOME", "/home/dev"), ("XDG_CACHE_HOME", "/cache"), ("XDG_DATA_HOME", "/data"), ("XDG_CONFIG_HOME", "/cfg")]) } {
+        let xdg_env = std.sys.EnvMap.from([
+            ("HOME", "/home/dev"),
+            ("XDG_CACHE_HOME", "/cache"),
+            ("XDG_DATA_HOME", "/data"),
+            ("XDG_CONFIG_HOME", "/cfg"),
+        ])?
+        provide { std.sys.Env.Fixed(move xdg_env) } {
             assert resolve_live_home("/") == Option.Some("/home/dev")
             assert resolve_live_home("") == Option.Some("/home/dev")
             assert resolve_live_home("/tmp/mock") == Option.None
@@ -72,7 +59,8 @@ test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty
             assert resolve_config_dir("") == Option.Some("/cfg")
         }
 
-        provide { MapEnv([("HOME", "/home/dev")]) } {
+        let home_env = std.sys.EnvMap.from([("HOME", "/home/dev")])?
+        provide { std.sys.Env.Fixed(move home_env) } {
             assert resolve_fw_out_dir("") == Option.Some("/home/dev/.cache/prana/fw")
             assert resolve_audio_assets_dir("") == Option.Some("/home/dev/.local/share/prana/audio")
             assert resolve_config_dir("") == Option.Some("/home/dev/.config")
@@ -189,7 +177,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
         write_main_test_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
 
         // Dry run skips verification and never mutates sysfs.
-        provide { FixedMainClock } {
+        provide { std.sys.Clock.Test } {
             let dry_out = apply_and_verify_preset(
                 "/m",
                 prana.ctl.StrCtlReq {
@@ -203,6 +191,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
             )?
             assert !dry_out.rolled_back
             assert dry_out.reason.contains("dry run")
+            assert std.sys.Clock.Test.reading() == 0u64
             assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
         }
 
@@ -231,7 +220,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
 
         // Live clean verify passes without rollback.
         write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "11000000\n")?
-        provide { FixedMainClock } {
+        provide { std.sys.Clock.Test } {
             let ok_out = apply_and_verify_preset(
                 "/m",
                 prana.ctl.StrCtlReq {
@@ -245,6 +234,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
             )?
             assert !ok_out.rolled_back
             assert ok_out.reason.contains("verified")
+            assert std.sys.Clock.Test.reading() == 2000000000u64
             assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
             assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
             assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "power"
@@ -334,34 +324,33 @@ test "dispatch_fw check uses check_catalog_for_device for clean LVFS guidance on
 }
 
 test "dispatch_trace record and replay capture Omarchy PPD drift when live HOME is set" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty } {
-        provide { MapEnv([("HOME", "/home/dev")]) } {
-            write_main_test_mem("/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
-            write_main_test_mem("/sys/class/dmi/id/product_name", "83DN\n")?
-            write_main_test_mem("/sys/firmware/acpi/platform_profile", "low-power\n")?
-            write_main_test_mem("/sys/class/power_supply/ADP0/online", "1\n")?
-            write_main_test_mem("/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=power-saver\n")?
-            write_main_test_mem("/home/dev/.local/state/omarchy/powerprofiles/ac", "performance\n")?
-            std.sys.Fs.make_dir_all("/tmp")?
+    let home_env = std.sys.EnvMap.from([("HOME", "/home/dev")])?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Fixed(move home_env) } {
+        write_main_test_mem("/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("/sys/class/dmi/id/product_name", "83DN\n")?
+        write_main_test_mem("/sys/firmware/acpi/platform_profile", "low-power\n")?
+        write_main_test_mem("/sys/class/power_supply/ADP0/online", "1\n")?
+        write_main_test_mem("/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=power-saver\n")?
+        write_main_test_mem("/home/dev/.local/state/omarchy/powerprofiles/ac", "performance\n")?
+        std.sys.Fs.make_dir_all("/tmp")?
 
-            let rc_rec = dispatch_trace(prana.cli.TraceCommand.Record {
-                path: "/tmp/home-drift.prana-trace",
-                json: true,
-                sysroot: "/",
-            })
-            assert rc_rec == prana.envelope.EXIT_OK
+        let rc_rec = dispatch_trace(prana.cli.TraceCommand.Record {
+            path: "/tmp/home-drift.prana-trace",
+            json: true,
+            sysroot: "/",
+        })
+        assert rc_rec == prana.envelope.EXIT_OK
 
-            let rc_rep = dispatch_trace(prana.cli.TraceCommand.Replay {
-                path: "/tmp/home-drift.prana-trace",
-                json: true,
-                sysroot: "/",
-            })
-            assert rc_rep == prana.envelope.EXIT_OK
-            let out = std.sys.Stdio.Capture.stdout_text()?
-            assert out.contains("\"omarchy_ac_profile\": \"performance\"")
-            assert out.contains("\"expected_omarchy_profile\": \"performance\"")
-            assert out.contains("\"drift_detected\": true")
-        }
+        let rc_rep = dispatch_trace(prana.cli.TraceCommand.Replay {
+            path: "/tmp/home-drift.prana-trace",
+            json: true,
+            sysroot: "/",
+        })
+        assert rc_rep == prana.envelope.EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"omarchy_ac_profile\": \"performance\"")
+        assert out.contains("\"expected_omarchy_profile\": \"performance\"")
+        assert out.contains("\"drift_detected\": true")
     }
 }
 

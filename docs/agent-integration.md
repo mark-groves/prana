@@ -220,7 +220,7 @@ ln -sfn "$PWD/skill" ~/.agents/skills/prana
 - **Exhaustive crash testing & sanitizers (`src/fw/stage_tests.blood`):**
   exercises the real `stage_firmware` flow under `std.sim.SimDisk` +
   `std.sys.SimFs` + `std.sim.sim_fs_cut_sweep()` and `SimFsFaults` (`eio_at`,
-  `short_write_at`, `space`), across a **362-test** suite run in CI under
+  `short_write_at`, `space`), across a **363-test** suite run in CI under
   `--dev`, `--release`, `--guard`, `--asan`, `--ubsan`, and `--fuzz 100`.
 - **Zero-copy, zero-alloc parsers & microbenchmarks:** `std.sys.Fs.mmap_ro_os`
   in `src/fw/inspect.blood`, SIMD `$` marker scanning in `src/fw/insyde.blood`
@@ -237,4 +237,4 @@ ln -sfn "$PWD/skill" ~/.agents/skills/prana
   `std.compress.zstd`) that replay deterministically on `std.sys.Fs.Empty` via
   O(1) `Map`-indexed `prana.sysfs.Read.Replay`.
 - **Portable release build:** `BLOOD_CPU=generic blood build --opt z -o prana`
-  produces a ~2.88 MB self-contained native binary depending only on `libc.so.6`.
+  produces a ~3.22 MB self-contained native binary depending only on `libc.so.6`.

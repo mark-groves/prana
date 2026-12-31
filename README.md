@@ -21,7 +21,7 @@ If you've ever put Linux on a modern high-end laptop, you know the frustration:
 
 Usually, solving those problems means juggling ten cryptic Linux utilities (`sensors`, `upower`, `nvidia-smi`, `fuser`, `dmidecode`, `efibootmgr`, `wpctl`, `powerprofilesctl`, and dozens of hidden `/sys` files) and guessing what connects to what.
 
-**`prana` replaces all of that guesswork with a single ~2.88 MB native command:**
+**`prana` replaces all of that guesswork with a single ~3.22 MB native command:**
 
 - **Instant clarity:** Run `prana status` to see your machine's entire hardware picture — battery draw and health (including dual & µAh batteries, or battery-less desktops), CPU temperature (Intel & AMD `k10temp`), fan speeds, power profile drift, whether your discrete GPU is truly asleep (NVIDIA multi-GPU, AMD `amdgpu`, Intel `i915`/`xe`), and speaker health — in under 40 milliseconds.
 - **Answers, not just numbers:** Run `prana explain` to get plain-English root causes (*why* power is high or *what* woke up the dGPU) with ranked, safety-checked fixes. Run `prana probe-burst` to catch sneaky intermittent spikes over a few seconds.
@@ -86,13 +86,13 @@ prana fw check
 
 | Metric | Measured Result |
 | --- | --- |
-| **Single native binary** | **~2.88 MB** portable release build (`BLOOD_CPU=generic blood build --opt z`; includes CLI, binary parsers, causal engine, zstd FlightRecorder, MCP server, and multiplexed Unix daemon) |
+| **Single native binary** | **~3.22 MB** portable release build (`BLOOD_CPU=generic blood build --opt z`; includes CLI, binary parsers, causal engine, zstd FlightRecorder, MCP server, and multiplexed Unix daemon) |
 | **Runtime dependencies** | **`libc.so.6` only** — no Python, Node, JVM, `libssl`, `libzstd`, or extra Arch packages |
 | **Compile-time sandbox** | **Zero FFI** — `package.blood` (`v0.2.0`, `toolchain: "0.0.28"`) locks capabilities to `[.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]` |
 | **Memory footprint** | **~4.3 MB total RSS** while actively monitoring — only **~276 KB** private heap/stack |
 | **Speed** | **< 1 ms** for fast probes (`tables`, `audio status`), **~4 ms** for hardware controls, **~38 ms** for a full-system `status` snapshot (with parallel `doctor` probing via `std.tasks.PoolTasks`) |
 | **`unsafe` code & lint** | **Zero `unsafe`** across ~47,000+ lines of Blood; strict `blood-lint.json` (`{"lexicon": true}`, zero `allow` suppressions, `blood lint` = `0 warnings, 0 advice`, `blood lint --dead` = `0 dead`) |
-| **Automated verification** | **362 tests** (`--dev`, `--release`, `--guard`, `--asan`, `--ubsan`, `--fuzz 100`) + **4 `blood bench` microbenchmarks** in `src/bench.blood` |
+| **Automated verification** | **363 tests** (`--dev`, `--release`, `--guard`, `--asan`, `--ubsan`, `--fuzz 100`) + **4 `blood bench` microbenchmarks** in `src/bench.blood` |
 
 ### Safety Guarantees You Don't Normally Get in Systems Tools
 
