@@ -1,0 +1,472 @@
+namespace prana.daemon
+
+/// Current on-disk schema version for `<socket>.leases` write-ahead log files.
+pub const LEASE_WAL_VERSION: u64 = 1u64
+
+/// Returns the sibling durable lease WAL path for `socket_path`.
+pub fn wal_path_for_socket(socket_path: str) -> str {
+    "${socket_path}.leases"
+}
+
+/// Returns `true` for Tier-1 knobs backed by embedded-controller / battery NVRAM state
+/// that persist across a system reboot and must therefore be rolled back on post-reboot
+/// crash recovery.
+pub fn is_ec_persistent_knob(knob: str) -> bool {
+    match knob {
+        "conservation_mode"
+        | "charge_type"
+        | "charge_control_start_threshold"
+        | "charge_control_end_threshold"
+        | "fn_lock"
+        | "usb_charging" => true,
+        _ => false,
+    }
+}
+
+/// Single persisted active lease together with its journaled sysfs prior values and
+/// wall-clock expiry timestamp (nanoseconds since Unix epoch) for cross-restart reconciliation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PersistedLease {
+    lease: LeaseRecord,
+    journal: Vec<prana.sysfs.JournalEntry>,
+    expires_at_wall_ns: i64,
+}
+
+/// Durable write-ahead log snapshot persisted atomically at `<socket>.leases` (mode `0600`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseWalState {
+    version: u64,
+    boot_id: str,
+    next_lease_id: u64,
+    entries: Vec<PersistedLease>,
+}
+
+/// Capability service abstracting durable lease WAL persistence so pure in-memory tests can
+/// use `NullWalStore` while live daemons and `SimDisk` crash tests use `FsWalStore`.
+pub service WalStore {
+    fn persist(path: str, state: LeaseWalState) fails { Error };
+    fn load(path: str) -> Option<LeaseWalState> fails { Error };
+    fn remove(path: str) fails { Error };
+}
+
+/// No-op `WalStore` layer for pure in-memory unit tests and benchmarks without disk WAL I/O.
+pub layer NullWalStore: WalStore {
+    fn persist(path: str, state: LeaseWalState) fails { Error } {
+        let _ = path
+        let _ = state
+    }
+
+    fn load(path: str) -> Option<LeaseWalState> fails { Error } {
+        let _ = path
+        Option.None
+    }
+
+    fn remove(path: str) fails { Error } {
+        let _ = path
+    }
+}
+
+fn ensure_wal_path_safe_for_write(path: str) needs { std.sys.Fs } fails { Error } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => Option.None,
+            other => fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to inspect lease WAL path: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "refusing to follow symlink at lease WAL path",
+            }
+        }
+        if st.kind != std.sys.FileKind.File {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "lease WAL path exists and is not a regular file",
+            }
+        }
+    }
+}
+
+fn sync_wal_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, path)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail Error.Io {
+                path: if ep.is_empty() { parent } else { ep },
+                detail: "failed to sync lease WAL parent directory: ${std.sys.IoKind.message(kind)}",
+            },
+        }
+    }
+}
+
+/// Crash-safe `WalStore` layer backed by `std.sys.Fs` using `0600` `AtomicFile` +
+/// `commit_durable(SyncMode.Ordered)` and directory-synced removal.
+pub layer FsWalStore: WalStore needs { std.sys.Fs } {
+    fn persist(path: str, state: LeaseWalState) fails { Error } {
+        ensure_wal_path_safe_for_write(path)?
+        let encoded = std.json.encode<LeaseWalState>(state)
+        let bytes = std.bytes.of_str(encoded)
+        let af = try {
+            std.sys.AtomicFile.create(path, 0o600u32)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to create temp lease WAL: ${std.sys.IoKind.message(kind)}",
+            },
+        }
+        let write_res: Result<(), std.sys.IoError> = try {
+            af.write_all(bytes.view_of())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match write_res {
+            .Ok(_) => {}
+            .Err(std.sys.IoError { kind, path: ep }) => {
+                af.abort()
+                fail Error.Io {
+                    path: if ep.is_empty() { path.clone() } else { ep },
+                    detail: "failed to write lease WAL: ${std.sys.IoKind.message(kind)}",
+                }
+            }
+        }
+        try {
+            af.commit_durable(std.os.SyncMode.Ordered)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to commit durable lease WAL: ${std.sys.IoKind.message(kind)}",
+            },
+        }
+    }
+
+    fn load(path: str) -> Option<LeaseWalState> fails { Error } {
+        let st = try {
+            std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => match kind {
+                .NotFound => return Option.None,
+                other => fail Error.Io {
+                    path: if ep.is_empty() { path.clone() } else { ep },
+                    detail: "failed to stat lease WAL: ${std.sys.IoKind.message(other)}",
+                },
+            },
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "refusing to read symlink at lease WAL path",
+            }
+        }
+        if st.kind != std.sys.FileKind.File {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "lease WAL path is not a regular file",
+            }
+        }
+        let raw = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => match kind {
+                .NotFound => return Option.None,
+                other => fail Error.Io {
+                    path: if ep.is_empty() { path.clone() } else { ep },
+                    detail: "failed to read lease WAL: ${std.sys.IoKind.message(other)}",
+                },
+            },
+            std.Malformed { at } => fail Error.Io {
+                path: path.clone(),
+                detail: "corrupt lease WAL UTF-8 at byte $at",
+            },
+        }
+        let state = try {
+            std.json.decode<LeaseWalState>(raw)?
+        } catch {
+            std.json.Bad { .. } => fail Error.Io {
+                path: path.clone(),
+                detail: "corrupt lease WAL JSON",
+            },
+        }
+        if state.version != LEASE_WAL_VERSION {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "unsupported lease WAL version ${state.version}",
+            }
+        }
+        Option.Some(state)
+    }
+
+    fn remove(path: str) fails { Error } {
+        let removed = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: ep } => match kind {
+                .NotFound => false,
+                other => fail Error.Io {
+                    path: if ep.is_empty() { path.clone() } else { ep },
+                    detail: "failed to remove lease WAL: ${std.sys.IoKind.message(other)}",
+                },
+            },
+        }
+        if removed {
+            sync_wal_parent_dir(path)?
+        }
+    }
+}
+
+fn read_boot_id_ro(sysroot: str) -> str needs { prana.sysfs.Read } {
+    prana.sysfs.opt_trimmed_ro(prana.util.join_root(sysroot, "proc/sys/kernel/random/boot_id")) ?? ""
+}
+
+fn ensure_core_boot_id_ro(mut core: Core) -> str needs { prana.sysfs.Read } {
+    if core.boot_id.is_empty() {
+        core.boot_id = read_boot_id_ro(core.sysroot)
+    }
+    core.boot_id.clone()
+}
+
+fn wall_expiry_for_lease(core: Core, lease: LeaseRecord, mono_now: u64, wall_now: i64) -> i64 {
+    let exp_opt: Option<i64> = (try { core.lease_wall_expiries.get(lease.id)? }).ok()
+    match exp_opt {
+        .Some(w) => w,
+        .None => {
+            if lease.expires_at_ns > mono_now {
+                wall_now + (lease.expires_at_ns - mono_now).to_i64()
+            } else {
+                wall_now
+            }
+        }
+    }
+}
+
+fn build_wal_state_from_core(
+    core: Core,
+    boot_id: str,
+    extra: Option<PersistedLease>,
+    skip_id: Option<u64>,
+    next_id_override: Option<u64>,
+) -> LeaseWalState needs { std.sys.Clock } {
+    let mono_now = std.sys.Clock.now()
+    let wall_now = std.sys.Clock.wall().ns
+    let entries: Vec<PersistedLease> = []
+    for l in core.leases {
+        if skip_id == Option.Some(l.id) {
+            continue
+        }
+        let journal = core.lease_journals.get(l.id) ?? []
+        let exp_wall = wall_expiry_for_lease(core, l, mono_now, wall_now)
+        entries.push(PersistedLease {
+            lease: l.clone(),
+            journal,
+            expires_at_wall_ns: exp_wall,
+        })
+    }
+    if extra is .Some(item) {
+        entries.push(item.clone())
+    }
+    let next_id = next_id_override ?? core.next_lease_id
+    LeaseWalState {
+        version: LEASE_WAL_VERSION,
+        boot_id: boot_id.clone(),
+        next_lease_id: next_id,
+        entries,
+    }
+}
+
+fn sync_wal_from_core_cap(core: Core) needs { WalStore, std.sys.Clock, std.Log } {
+    let wal_path = match core.wal_path {
+        .Some(p) => p,
+        .None => return,
+    }
+    if core.leases.is_empty() {
+        try {
+            WalStore.remove(wal_path)?
+        } catch {
+            e => {
+                std.Log.warn("daemon failed to remove empty lease WAL", [
+                    std.log.Field.Str("path", wal_path),
+                    std.log.Field.Str("error", e.describe()),
+                ])
+            }
+        }
+        return
+    }
+    let state = build_wal_state_from_core(core, core.boot_id, Option.None, Option.None, Option.None)
+    try {
+        WalStore.persist(wal_path, state)?
+    } catch {
+        e => {
+            std.Log.warn("daemon failed to persist lease WAL", [
+                std.log.Field.Str("path", wal_path),
+                std.log.Field.Str("error", e.describe()),
+            ])
+        }
+    }
+}
+
+/// Reconciles any durable lease WAL left behind by an unclean crash or power loss.
+/// Must run after acquiring the exclusive daemon instance lock and before accepting clients.
+///
+/// - Same `boot_id` + expired -> replays LIFO journal rollback immediately (`crash_recovery`).
+/// - Same `boot_id` + unexpired -> re-hydrates active lease with remaining TTL into `core`.
+/// - Different `boot_id` (post-reboot) -> rolls back EC-persistent knobs
+///   (`crash_recovery_post_reboot`) and drops volatile knobs (`crash_recovery_dropped_volatile`).
+/// - Corrupt WAL -> logs warning, removes corrupt WAL, and records `crash_recovery_corrupt`.
+pub fn reconcile_wal_on_startup_cap(
+    mut core: Core,
+) -> Vec<LeaseRollbackEvent> needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Clock,
+    std.Log,
+} {
+    let current_boot_id = read_boot_id_ro(core.sysroot)
+    core.boot_id = current_boot_id.clone()
+    let wal_path = match core.wal_path {
+        .Some(p) => p,
+        .None => return [],
+    }
+    let loaded_opt: Option<LeaseWalState> = try {
+        WalStore.load(wal_path)?
+    } catch {
+        e => {
+            let detail = e.describe()
+            std.Log.warn("daemon startup WAL corrupt or unreadable; removing WAL", [
+                std.log.Field.Str("path", wal_path),
+                std.log.Field.Str("error", detail),
+            ])
+            let _ = try {
+                WalStore.remove(wal_path)?
+                true
+            } catch {
+                rm_err => {
+                    std.Log.warn("daemon failed to remove corrupt WAL", [
+                        std.log.Field.Str("path", wal_path),
+                        std.log.Field.Str("error", rm_err.describe()),
+                    ])
+                    false
+                }
+            }
+            let ev = LeaseRollbackEvent {
+                id: 0u64,
+                knob: "wal",
+                restored_to: "",
+                succeeded: false,
+                error: Option.Some(detail),
+                reason: "crash_recovery_corrupt",
+            }
+            core.crash_recoveries = core.crash_recoveries + 1u64
+            core.recovery_events.push(ev.clone())
+            push_rollback_history(mut core, ev.clone())
+            return [ev]
+        }
+    }
+    let wal = match loaded_opt {
+        .Some(w) => w,
+        .None => return [],
+    }
+
+    if wal.next_lease_id > core.next_lease_id {
+        core.next_lease_id = wal.next_lease_id
+    }
+    for entry in wal.entries {
+        if entry.lease.id >= core.next_lease_id {
+            core.next_lease_id = entry.lease.id + 1u64
+        }
+    }
+
+    let same_boot = wal.boot_id == current_boot_id
+    let mono_now_ns = std.sys.Clock.now()
+    let wall_now_ns = std.sys.Clock.wall().ns
+    let recovered: Vec<LeaseRollbackEvent> = []
+
+    if same_boot {
+        // 1. Roll back expired entries in reverse (LIFO) order.
+        let idx = wal.entries.len()
+        while idx > 0u64 {
+            idx = idx - 1u64
+            let entry = wal.entries[idx].clone()
+            if entry.expires_at_wall_ns <= wall_now_ns {
+                let j_opt: Option<Vec<prana.sysfs.JournalEntry>> = if entry.journal.is_empty() {
+                    Option.None
+                } else {
+                    Option.Some(entry.journal.clone())
+                }
+                let ev = rollback_single_lease_cap(core.sysroot, entry.lease, j_opt, "crash_recovery")
+                core.crash_recoveries = core.crash_recoveries + 1u64
+                core.recovery_events.push(ev.clone())
+                recovered.push(ev.clone())
+                push_rollback_history(mut core, move ev)
+            }
+        }
+        // 2. Re-hydrate unexpired entries in original chronological order.
+        for entry in wal.entries {
+            if entry.expires_at_wall_ns > wall_now_ns {
+                let rem_ns = (entry.expires_at_wall_ns - wall_now_ns).to_u64()
+                let rehydrated = LeaseRecord {
+                    expires_at_ns: mono_now_ns + rem_ns,
+                    ..entry.lease.clone()
+                }
+                core.leases.push(rehydrated.clone())
+                if !entry.journal.is_empty() {
+                    core.lease_journals.insert(rehydrated.id, entry.journal.clone())
+                }
+                core.lease_wall_expiries.insert(rehydrated.id, entry.expires_at_wall_ns)
+                core.rehydrated_leases = core.rehydrated_leases + 1u64
+                std.Log.info("daemon re-hydrated unexpired lease from WAL", [
+                    std.log.Field.Uint("lease_id", rehydrated.id),
+                    std.log.Field.Str("knob", rehydrated.knob),
+                    std.log.Field.Uint("remaining_ms", rem_ns / 1000000u64),
+                ])
+            }
+        }
+    } else {
+        // Different boot_id (post-reboot crash): roll back EC-persistent knobs in LIFO order
+        // and drop volatile knobs whose state was already reset by reboot.
+        let idx = wal.entries.len()
+        while idx > 0u64 {
+            idx = idx - 1u64
+            let entry = wal.entries[idx].clone()
+            let ev = if is_ec_persistent_knob(entry.lease.knob) {
+                let j_opt: Option<Vec<prana.sysfs.JournalEntry>> = if entry.journal.is_empty() {
+                    Option.None
+                } else {
+                    Option.Some(entry.journal.clone())
+                }
+                rollback_single_lease_cap(core.sysroot, entry.lease, j_opt, "crash_recovery_post_reboot")
+            } else {
+                LeaseRollbackEvent {
+                    id: entry.lease.id,
+                    knob: entry.lease.knob.clone(),
+                    restored_to: "reboot_reset",
+                    succeeded: true,
+                    error: Option.None,
+                    reason: "crash_recovery_dropped_volatile",
+                }
+            }
+            core.crash_recoveries = core.crash_recoveries + 1u64
+            core.recovery_events.push(ev.clone())
+            recovered.push(ev.clone())
+            push_rollback_history(mut core, move ev)
+        }
+    }
+
+    sync_wal_from_core_cap(core)
+    recovered
+}

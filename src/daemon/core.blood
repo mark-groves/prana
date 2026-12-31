@@ -1,6 +1,6 @@
 namespace prana.daemon
 
-pub const DAEMON_BACKLOG: i32 = 16i32
+pub const DAEMON_BACKLOG: i32 = 64i32
 pub const DAEMON_SOCKET_MODE: u32 = 0o600u32
 pub const MIN_DAEMON_INTERVAL_MS: u64 = 10u64
 pub const MAX_DAEMON_INTERVAL_MS: u64 = 60000u64
@@ -12,8 +12,14 @@ pub const CLIENT_READ_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
 pub const CLIENT_WRITE_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
 pub const CLIENT_RPC_TIMEOUT_NS: u64 = 2000000000u64 // 2 s
 pub const MAX_ACTIVE_CLIENTS: u64 = 32u64
+pub const MAX_STREAMING_CLIENTS: u64 = 16u64
+pub const MAX_SUBSCRIBER_QUEUE: u64 = 64u64
+pub const MAX_SUBSCRIBER_DROPS: u64 = 256u64
 pub const MAX_ROLLBACK_HISTORY: u64 = 64u64
+pub const ALERT_HYSTERESIS_TICKS: u64 = 2u64
+pub const ALERT_COOLDOWN_NS: u64 = 300000000000u64 // 5 minutes
 
+const MAX_PENDING_EVENTS: u64 = 256u64
 const S_IFMT_MASK: u32 = 0o170000u32
 const S_IFSOCK_BITS: u32 = 0o140000u32
 
@@ -32,6 +38,8 @@ pub struct Config {
     interval_ms: u64 = 2000u64,
     ring_size: u64 = 120u64,
     max_ticks: u64 = 0u64,
+    notify_alerts: bool = false,
+    policy_path: Option<str> = Option.None,
 }
 
 /// Typed error for daemon configuration, lease management, and socket lifecycle.
@@ -63,10 +71,13 @@ pub struct LeaseCreateReq {
     ttl_ms: u64,
     force: bool = false,
     expect_previous: Option<str> = Option.None,
+    owner: str = "manual",
+    policy_rule: Option<str> = Option.None,
+    condition_held: bool = false,
 }
 
-/// Active time-bounded Tier-1 hardware control lease tracked by `DaemonCore`.
-@derive(std.Eq, std.Show, std.Json)
+/// Active time-bounded Tier-1 hardware control lease tracked by `Core`.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
 pub struct LeaseRecord {
     id: u64,
     knob: str,
@@ -74,10 +85,13 @@ pub struct LeaseRecord {
     applied: str,
     created_at_ns: u64,
     expires_at_ns: u64,
+    owner: str = "manual",
+    policy_rule: Option<str> = Option.None,
+    condition_held: bool = false,
 }
 
-/// Audit record emitted whenever a lease is reverted manually, on expiry, or on shutdown.
-@derive(std.Eq, std.Show, std.Json)
+/// Audit record emitted whenever a lease is reverted, committed, expired, or crash-recovered.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
 pub struct LeaseRollbackEvent {
     id: u64,
     knob: str,
@@ -88,7 +102,7 @@ pub struct LeaseRollbackEvent {
 }
 
 /// Recorded dGPU wake burst observed across telemetry ticks.
-@derive(std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
 pub struct WakeBurst {
     sample_index: u64,
     monotonic_ns: u64,
@@ -96,23 +110,72 @@ pub struct WakeBurst {
     clients: Vec<str>,
 }
 
+/// Typed pub-sub event emitted by the daemon on telemetry changes and lease lifecycle transitions.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Event {
+    seq: u64,
+    event_type: str,
+    monotonic_ns: u64,
+    summary: str,
+    sample: Option<prana.watch.Sample> = Option.None,
+    wake_burst: Option<WakeBurst> = Option.None,
+    lease: Option<LeaseRecord> = Option.None,
+    rollback: Option<LeaseRollbackEvent> = Option.None,
+    policy_rule: Option<str> = Option.None,
+}
+
+/// No-op `NotifyHost` layer for non-alerting contexts, benchmarks, and pure in-memory tests.
+pub layer NullNotifyHost: prana.snapshot.NotifyHost {
+    fn has_program(program: str) -> bool {
+        let _ = program
+        false
+    }
+
+    fn exec(program: str, argv: Vec<str>) -> prana.snapshot.NotifyExecResult {
+        let _ = program
+        let _ = argv
+        prana.snapshot.NotifyExecResult.ProgramNotFound
+    }
+}
+
 /// Pure-Blood in-memory state machine backing the user hardware daemon.
 /// Holds the rolling telemetry ring (`WatchState`), dGPU wake-burst ring, time-bounded Tier-1
-/// leases, and per-lease `SysfsWrite.Journal` snapshots for exact LIFO rollback.
+/// leases, per-lease `SysfsWrite.Journal` snapshots, durable WAL metadata, pub-sub events,
+/// alert hysteresis/cooldown tracking, and declarative policy engine state.
 pub struct Core {
     sysroot: str,
     interval_ms: u64,
     ring_size: u64,
+    wal_path: Option<str>,
+    boot_id: str,
+    notify_alerts: bool,
     tick_count: u64,
     watch_state: prana.watch.State,
     latest_sample: Option<prana.watch.Sample>,
     prev_dgpu_active: bool,
+    prev_ac_online: Option<bool>,
+    prev_thermald_clamp: Option<bool>,
+    prev_ppd_drift: Option<bool>,
+    prev_high_draw: bool,
+    latest_thermald_clamp: bool,
+    latest_ppd_drift: bool,
+    latest_external_display: bool,
+    dgpu_active_on_battery_since_ns: Option<u64>,
     wake_bursts: std.VecDeque<WakeBurst>,
     leases: Vec<LeaseRecord>,
     lease_journals: std.Map<u64, Vec<prana.sysfs.JournalEntry>>,
+    lease_wall_expiries: std.Map<u64, i64>,
     next_lease_id: u64,
     expired_rollbacks: u64,
+    crash_recoveries: u64,
+    rehydrated_leases: u64,
     rollback_history: std.VecDeque<LeaseRollbackEvent>,
+    recovery_events: Vec<LeaseRollbackEvent>,
+    pending_events: std.VecDeque<Event>,
+    next_event_seq: u64,
+    alert_streaks: std.Map<str, u64>,
+    alert_last_notified_ns: std.Map<str, u64>,
+    policy_engine: PolicyEngine,
     shutdown_requested: bool,
 }
 
@@ -120,20 +183,46 @@ pub struct Core {
 pub fn Core.new(config: Config) -> Core {
     let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
     let burst_cap = if config.ring_size == 0u64 { 120u64 } else { config.ring_size }
+    let sock_trimmed = config.socket_path.trim()
+    let wal_path: Option<str> = if sock_trimmed.is_empty() {
+        Option.None
+    } else {
+        Option.Some(wal_path_for_socket(sock_trimmed))
+    }
     Core {
         sysroot: base,
         interval_ms: config.interval_ms,
         ring_size: config.ring_size,
+        wal_path,
+        boot_id: "",
+        notify_alerts: config.notify_alerts,
         tick_count: 0u64,
         watch_state: prana.watch.State.with_ring(config.ring_size),
         latest_sample: Option.None,
         prev_dgpu_active: false,
+        prev_ac_online: Option.None,
+        prev_thermald_clamp: Option.None,
+        prev_ppd_drift: Option.None,
+        prev_high_draw: false,
+        latest_thermald_clamp: false,
+        latest_ppd_drift: false,
+        latest_external_display: false,
+        dgpu_active_on_battery_since_ns: Option.None,
         wake_bursts: std.VecDeque.with_capacity<WakeBurst>(burst_cap),
         leases: [],
         lease_journals: std.Map.new(),
+        lease_wall_expiries: std.Map.new(),
         next_lease_id: 1u64,
         expired_rollbacks: 0u64,
+        crash_recoveries: 0u64,
+        rehydrated_leases: 0u64,
         rollback_history: std.VecDeque.with_capacity<LeaseRollbackEvent>(MAX_ROLLBACK_HISTORY),
+        recovery_events: [],
+        pending_events: std.VecDeque.with_capacity<Event>(MAX_PENDING_EVENTS),
+        next_event_seq: 1u64,
+        alert_streaks: std.Map.new(),
+        alert_last_notified_ns: std.Map.new(),
+        policy_engine: PolicyEngine.new(config.policy_path),
         shutdown_requested: false,
     }
 }
@@ -180,6 +269,44 @@ pub fn Core.next_lease_expiry_ns(core: Core) -> Option<u64> {
     earliest
 }
 
+/// Drains and returns all pending `Event`s emitted since the previous drain.
+pub fn Core.drain_events(mut core: Core) -> Vec<Event> {
+    let out = std.Vec.with_capacity<Event>(core.pending_events.len())
+    while core.pending_events.pop_front() is .Some(ev) {
+        out.push(move ev)
+    }
+    out
+}
+
+fn push_daemon_event(
+    mut core: Core,
+    event_type: str,
+    monotonic_ns: u64,
+    summary: str,
+    sample: Option<prana.watch.Sample>,
+    wake_burst: Option<WakeBurst>,
+    lease: Option<LeaseRecord>,
+    rollback: Option<LeaseRollbackEvent>,
+    policy_rule: Option<str>,
+) {
+    let seq = core.next_event_seq
+    core.next_event_seq = core.next_event_seq + 1u64
+    while core.pending_events.len() >= MAX_PENDING_EVENTS {
+        let _ = core.pending_events.pop_front()
+    }
+    core.pending_events.push_back(Event {
+        seq,
+        event_type: event_type.clone(),
+        monotonic_ns,
+        summary: summary.clone(),
+        sample: sample.clone(),
+        wake_burst: wake_burst.clone(),
+        lease: lease.clone(),
+        rollback: rollback.clone(),
+        policy_rule: policy_rule.clone(),
+    })
+}
+
 fn push_bounded_wake_burst(mut core: Core, move burst: WakeBurst) {
     let cap = if core.ring_size == 0u64 { 120u64 } else { core.ring_size }
     while core.wake_bursts.len() >= cap {
@@ -204,9 +331,489 @@ fn deque_to_vec<T: std.Clone>(d: std.VecDeque<T>) -> Vec<T> {
     out
 }
 
-/// Capability-parameterized telemetry tick: expires due leases using the caller's sysfs and
-/// `std.Log` providers, samples hardware into the rolling `WatchState` ring buffer, and logs
-/// any dGPU wake burst.
+fn sanitize_notify_line(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy().trim()
+}
+
+fn send_daemon_notification(
+    title: str,
+    body: str,
+    urgency: str,
+) -> bool needs { prana.snapshot.NotifyHost, std.Log } {
+    let clean_title = sanitize_notify_line(title)
+    let clean_body = sanitize_notify_line(body)
+    let clean_urgency = match urgency.trim() {
+        "low" | "normal" | "critical" => urgency.trim(),
+        _ => "normal",
+    }
+    let omarchy_argv: Vec<str> = [
+        "--app-name",
+        "prana",
+        "-u",
+        clean_urgency.clone(),
+        "--body-text",
+        clean_body.clone(),
+        clean_title.clone(),
+    ]
+    let fallback_argv: Vec<str> = [
+        "--app-name=prana",
+        "-u",
+        clean_urgency,
+        "--",
+        clean_title.clone(),
+        clean_body,
+    ]
+    let has_omarchy = prana.snapshot.NotifyHost.has_program(prana.snapshot.NOTIFY_PROGRAM)
+    let has_fallback = prana.snapshot.NotifyHost.has_program(prana.snapshot.NOTIFY_FALLBACK_PROGRAM)
+    let use_omarchy = has_omarchy || !has_fallback
+    let prog = if use_omarchy {
+        prana.snapshot.NOTIFY_PROGRAM
+    } else {
+        prana.snapshot.NOTIFY_FALLBACK_PROGRAM
+    }
+    let argv = if use_omarchy { omarchy_argv } else { fallback_argv.clone() }
+    match prana.snapshot.NotifyHost.exec(prog, argv) {
+        .Sent => true,
+        .ProgramNotFound => {
+            if use_omarchy {
+                match prana.snapshot.NotifyHost.exec(prana.snapshot.NOTIFY_FALLBACK_PROGRAM, fallback_argv) {
+                    .Sent => true,
+                    .ProgramNotFound => false,
+                    .Failed { detail } => {
+                        std.Log.warn("daemon alert fallback notification failed", [
+                            std.log.Field.Str("title", clean_title),
+                            std.log.Field.Str("error", detail),
+                        ])
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        }
+        .Failed { detail } => {
+            std.Log.warn("daemon alert notification failed", [
+                std.log.Field.Str("title", clean_title),
+                std.log.Field.Str("error", detail),
+            ])
+            false
+        }
+    }
+}
+
+fn probe_thermald_clamp_ro(sysroot: str) -> bool needs { prana.sysfs.Read } {
+    let msr_p = prana.util.join_root(sysroot, "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw")
+    let mmio_p = prana.util.join_root(sysroot, "sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw")
+    match (prana.sysfs.opt_u64_ro(msr_p), prana.sysfs.opt_u64_ro(mmio_p)) {
+        (.Some(msr), .Some(mmio)) if msr > 0u64 && mmio > 0u64 && msr < mmio => return true,
+        _ => {}
+    }
+    let max_perf_p = prana.util.join_root(sysroot, "sys/devices/system/cpu/intel_pstate/max_perf_pct")
+    if prana.sysfs.opt_u64_ro(max_perf_p) is .Some(pct) && pct < 100u64 {
+        return true
+    }
+    let no_turbo_p = prana.util.join_root(sysroot, "sys/devices/system/cpu/intel_pstate/no_turbo")
+    prana.sysfs.opt_bool_01_ro(no_turbo_p) == Option.Some(true)
+}
+
+fn ppd_profile_matches_live(ppd: str, live: str) -> bool {
+    if ppd == "performance" {
+        live == "performance" || live == "balanced-performance"
+    } else if ppd == "balanced" {
+        live == "balanced" || live == "balanced-performance"
+    } else if ppd == "power-saver" {
+        live == "low-power" || live == "quiet"
+    } else {
+        true
+    }
+}
+
+fn ppd_epp_matches_live(ppd: str, epp: str) -> bool {
+    if prana.util.parse_u64_opt(epp) is .Some(n) && n <= 255u64 {
+        if ppd == "performance" {
+            return n <= 32u64
+        } else if ppd == "balanced" {
+            return n >= 64u64 && n <= 200u64
+        } else if ppd == "power-saver" {
+            return n >= 224u64
+        } else {
+            return true
+        }
+    }
+    if ppd == "performance" {
+        epp == "performance"
+    } else if ppd == "balanced" {
+        epp == "balance_performance" || epp == "balance_power"
+    } else if ppd == "power-saver" {
+        epp == "power"
+    } else {
+        true
+    }
+}
+
+fn probe_ppd_drift_ro(
+    sysroot: str,
+    platform_profile: Option<str>,
+    cpu_epp: Option<str>,
+) -> bool needs { prana.sysfs.Read } {
+    let state_path = prana.util.join_root(sysroot, "var/lib/power-profiles-daemon/state.ini")
+    let raw = match prana.sysfs.opt_trimmed_ro(state_path) {
+        .Some(text) => text,
+        .None => return false,
+    }
+    let ppd_profile: Option<str> = Option.None
+    let in_state = false
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with(";") {
+            continue
+        }
+        if t.starts_with("[") && std.text.ends_with(t, "]") {
+            in_state = (t == "[State]")
+            continue
+        }
+        if !in_state {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            Option.Some(std.text.find(t, "=")?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+        if eq_opt is .Some(eq) {
+            let k = t[0u64..eq].trim()
+            let v = t[(eq + 1u64)..t.len()].trim()
+            if k == "Profile" && !v.is_empty() {
+                ppd_profile = Option.Some(v)
+                break
+            }
+        }
+    }
+    let ppd = match ppd_profile {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if platform_profile is .Some(lp) && !ppd_profile_matches_live(ppd, lp) {
+        return true
+    }
+    if cpu_epp is .Some(le) && !ppd_epp_matches_live(ppd, le) {
+        return true
+    }
+    false
+}
+
+fn is_internal_drm_connector(connector: str) -> bool {
+    connector.starts_with("eDP")
+        || connector.starts_with("LVDS")
+        || connector.starts_with("DSI")
+}
+
+fn probe_external_display_ro(sysroot: str) -> bool needs { prana.sysfs.Read } {
+    let drm_dir = prana.util.join_root(sysroot, "sys/class/drm")
+    let entries = prana.sysfs.list_sorted_names_ro(drm_dir)
+    for name in entries {
+        if !name.starts_with("card") {
+            continue
+        }
+        let dash_opt: Option<u64> = try {
+            Option.Some(std.text.find(name, "-")?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+        let dash = match dash_opt {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        if dash + 1u64 >= name.len() {
+            continue
+        }
+        let connector = name[(dash + 1u64)..name.len()]
+        if is_internal_drm_connector(connector) {
+            continue
+        }
+        let status_path = std.path.join_in(
+            std.path.PathFlavor.Posix,
+            std.path.join_in(std.path.PathFlavor.Posix, drm_dir, name),
+            "status",
+        )
+        if prana.sysfs.opt_trimmed_ro(status_path) == Option.Some("connected") {
+            return true
+        }
+    }
+    false
+}
+
+fn is_high_draw_sample(sample: prana.watch.Sample) -> bool {
+    for a in sample.alerts {
+        if a.id == "HIGH_BATTERY_DRAW" {
+            return true
+        }
+    }
+    if sample.ac_online == Option.Some(false) {
+        if sample.battery_power_uw is .Some(pw) && pw >= prana.watch.HIGH_DRAW_ALERT_UW {
+            return true
+        }
+    }
+    false
+}
+
+fn maybe_dispatch_alert(
+    mut core: Core,
+    alert_id: str,
+    is_active: bool,
+    now_ns: u64,
+    title: str,
+    body: str,
+    urgency: str,
+) needs { prana.snapshot.NotifyHost, std.Log } {
+    if !is_active {
+        core.alert_streaks.insert(alert_id.clone(), 0u64)
+        return
+    }
+    let streak = (core.alert_streaks.get(alert_id) ?? 0u64) + 1u64
+    core.alert_streaks.insert(alert_id.clone(), streak)
+    if streak < ALERT_HYSTERESIS_TICKS {
+        return
+    }
+    let last_opt: Option<u64> = (try { core.alert_last_notified_ns.get(alert_id)? }).ok()
+    let cooled_down = match last_opt {
+        .Some(last_ns) => now_ns >= last_ns && (now_ns - last_ns) >= ALERT_COOLDOWN_NS,
+        .None => true,
+    }
+    if !cooled_down {
+        return
+    }
+    if send_daemon_notification(title, body, urgency) {
+        core.alert_last_notified_ns.insert(alert_id.clone(), now_ns)
+    }
+}
+
+/// Full daemon telemetry tick with durable WAL expiry updates, pub-sub event emission,
+/// opt-in `--notify-alerts` dispatch (2-tick hysteresis + 5-min cooldown), and declarative
+/// policy engine evaluation.
+pub fn Core.tick_daemon_cap(
+    mut core: Core,
+) -> prana.watch.Sample needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    WalStore,
+    prana.snapshot.NotifyHost,
+    std.sys.Clock,
+    std.Log,
+} {
+    let _ = expire_due_leases_cap(mut core)
+    core.tick_count = core.tick_count + 1u64
+    let sample = prana.watch.sample_once_ro(core.sysroot, core.tick_count, mut core.watch_state)
+    let now_ns = sample.monotonic_ns
+
+    // Cheap pure-sysfs probes (zero subprocesses).
+    let thermald_clamp = probe_thermald_clamp_ro(core.sysroot)
+    let ppd_drift = probe_ppd_drift_ro(core.sysroot, sample.platform_profile, sample.cpu_epp)
+    let external_display = probe_external_display_ro(core.sysroot)
+    core.latest_thermald_clamp = thermald_clamp
+    core.latest_ppd_drift = ppd_drift
+    core.latest_external_display = external_display
+
+    let active_now = sample.dgpu_status == Option.Some("active")
+    let on_battery = sample.ac_online == Option.Some(false)
+        || sample.battery_status == Option.Some("Discharging")
+    if active_now && on_battery {
+        if core.dgpu_active_on_battery_since_ns.is_none() {
+            core.dgpu_active_on_battery_since_ns = Option.Some(now_ns)
+        }
+    } else {
+        core.dgpu_active_on_battery_since_ns = Option.None
+    }
+
+    push_daemon_event(
+        mut core,
+        "sample",
+        now_ns,
+        "sample #${sample.sample_index}",
+        Option.Some(sample.clone()),
+        Option.None,
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+
+    // AC power state transition event.
+    if core.prev_ac_online is .Some(prev_ac) {
+        if sample.ac_online is .Some(cur_ac) && cur_ac != prev_ac {
+            let state_label = if cur_ac { "online" } else { "battery" }
+            push_daemon_event(
+                mut core,
+                "ac_changed",
+                now_ns,
+                "AC power changed to $state_label",
+                Option.None,
+                Option.None,
+                Option.None,
+                Option.None,
+                Option.None,
+            )
+        }
+    }
+    if sample.ac_online.is_some() {
+        core.prev_ac_online = sample.ac_online
+    }
+
+    // dGPU wake burst detection & event.
+    let delta_ms = match sample.dgpu_delta_active_ms {
+        .Some(d) => d,
+        .None => 0u64,
+    }
+    let wake_burst_now = delta_ms > 0u64 || (active_now && !core.prev_dgpu_active)
+    if wake_burst_now {
+        let client_names: Vec<str> = []
+        for c in sample.dgpu_clients {
+            client_names.push("${c.comm}(${c.pid})")
+        }
+        let burst = WakeBurst {
+            sample_index: sample.sample_index,
+            monotonic_ns: now_ns,
+            delta_active_ms: delta_ms,
+            clients: client_names,
+        }
+        push_daemon_event(
+            mut core,
+            "dgpu_wake_burst",
+            now_ns,
+            "dGPU wake burst (+${delta_ms}ms active)",
+            Option.None,
+            Option.Some(burst.clone()),
+            Option.None,
+            Option.None,
+            Option.None,
+        )
+        push_bounded_wake_burst(mut core, move burst)
+    }
+    core.prev_dgpu_active = active_now
+
+    // Thermal clamp transition event.
+    if core.prev_thermald_clamp is .Some(prev_clamp) && prev_clamp != thermald_clamp {
+        let c_txt = if thermald_clamp { "engaged" } else { "cleared" }
+        push_daemon_event(
+            mut core,
+            "thermal_clamp_changed",
+            now_ns,
+            "thermald PL1 clamp $c_txt",
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        )
+    }
+    core.prev_thermald_clamp = Option.Some(thermald_clamp)
+
+    // PPD drift transition event.
+    if core.prev_ppd_drift is .Some(prev_drift) && prev_drift != ppd_drift {
+        let d_txt = if ppd_drift { "detected" } else { "cleared" }
+        push_daemon_event(
+            mut core,
+            "ppd_drift_changed",
+            now_ns,
+            "power-profiles-daemon drift $d_txt",
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        )
+    }
+    core.prev_ppd_drift = Option.Some(ppd_drift)
+
+    // High battery draw alert event.
+    let high_draw_now = is_high_draw_sample(sample)
+    if high_draw_now && !core.prev_high_draw {
+        let draw_txt = match sample.battery_power_uw {
+            .Some(pw) => prana.util.format_watts_uw(pw),
+            .None => "high draw",
+        }
+        push_daemon_event(
+            mut core,
+            "high_draw_alert",
+            now_ns,
+            "high battery draw detected ($draw_txt)",
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        )
+    }
+    core.prev_high_draw = high_draw_now
+
+    core.latest_sample = Option.Some(sample.clone())
+
+    // Opt-in desktop alert notifications (off by default).
+    if core.notify_alerts {
+        let draw_body = match sample.battery_power_uw {
+            .Some(pw) => "Battery discharge ${prana.util.format_watts_uw(pw)} sustained",
+            .None => "Sustained high battery power draw detected",
+        }
+        maybe_dispatch_alert(
+            mut core,
+            "high_draw_alert",
+            high_draw_now,
+            now_ns,
+            "Prana: High Battery Draw",
+            draw_body,
+            "normal",
+        )
+        maybe_dispatch_alert(
+            mut core,
+            "dgpu_wake_burst",
+            wake_burst_now || (active_now && on_battery),
+            now_ns,
+            "Prana: dGPU Active on Battery",
+            "Discrete GPU woke or remained active on battery",
+            "normal",
+        )
+        maybe_dispatch_alert(
+            mut core,
+            "thermal_clamp",
+            thermald_clamp,
+            now_ns,
+            "Prana: Thermal Clamp Active",
+            "CPU package power or frequency is thermally clamped",
+            "normal",
+        )
+        maybe_dispatch_alert(
+            mut core,
+            "ppd_drift",
+            ppd_drift,
+            now_ns,
+            "Prana: Power Profile Drift",
+            "Live platform_profile/EPP diverged from power-profiles-daemon state",
+            "low",
+        )
+    }
+
+    // Evaluate declarative policies (bounded <= 64 rules, zero subprocesses).
+    if !core.policy_engine.rules.is_empty() {
+        let snap = current_policy_snapshot_from_core(core, now_ns)
+        evaluate_policies_on_tick_cap(mut core, snap, now_ns)
+    }
+
+    sample
+}
+
+/// Backward-compatible capability-parameterized telemetry tick using `NullWalStore` and
+/// `NullNotifyHost` (for pure in-memory callers and benchmarks).
 pub fn Core.tick_cap(
     mut core: Core,
 ) -> prana.watch.Sample needs {
@@ -216,31 +823,9 @@ pub fn Core.tick_cap(
     std.sys.Clock,
     std.Log,
 } {
-    let _ = expire_due_leases_cap(mut core)
-    core.tick_count = core.tick_count + 1u64
-    let sample = prana.watch.sample_once_ro(core.sysroot, core.tick_count, mut core.watch_state)
-
-    let active_now = sample.dgpu_status == Option.Some("active")
-    let delta_ms = match sample.dgpu_delta_active_ms {
-        .Some(d) => d,
-        .None => 0u64,
+    provide { NullWalStore, NullNotifyHost } {
+        Core.tick_daemon_cap(mut core)
     }
-    if delta_ms > 0u64 || (active_now && !core.prev_dgpu_active) {
-        let client_names: Vec<str> = []
-        for c in sample.dgpu_clients {
-            client_names.push("${c.comm}(${c.pid})")
-        }
-        let burst = WakeBurst {
-            sample_index: sample.sample_index,
-            monotonic_ns: sample.monotonic_ns,
-            delta_active_ms: delta_ms,
-            clients: client_names,
-        }
-        push_bounded_wake_burst(mut core, move burst)
-    }
-    core.prev_dgpu_active = active_now
-    core.latest_sample = Option.Some(sample.clone())
-    sample
 }
 
 /// Validates daemon configuration bounds before opening sockets or timers.

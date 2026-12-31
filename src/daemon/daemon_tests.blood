@@ -852,6 +852,7 @@ test "charge_type lease restores parsed active selector on expiry, revert, and s
             prana.sysfs.Write.FromFs,
             KernelChargeTypesWrite(),
             prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
             std.Log.Null,
         } {
             let core = Core.new(Config {
@@ -1628,6 +1629,7 @@ test "lease_revert and shutdown propagate rollback failures with ok=false" {
             prana.sysfs.Read.FromFs,
             prana.sysfs.Write.FromFs,
             prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
             std.Log.Null,
         } {
             let core = Core.new(Config {
@@ -1741,6 +1743,7 @@ test "StderrWarnLog emits Warn/Error to stderr, silences Info/Debug, and capture
             prana.sysfs.Read.FromFs,
             prana.sysfs.Write.FromFs,
             prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
         } {
             let core = Core.new(Config {
                 socket_path: "/tmp/unused-log.sock",
@@ -1852,6 +1855,7 @@ test "daemon rejects overlapping threshold leases that would break independent r
             prana.sysfs.Write.FromFs,
             KernelThresholdBoundsWrite(bat_dir),
             prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
             std.Log.Null,
         } {
             let core = Core.new(Config {
@@ -2020,9 +2024,20 @@ test "Core.tick_cap runs under Fs.Empty with SysfsRead.Replay without requiring 
     provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
         populate_daemon_sysfs("/d_tick_ro")?
         std.sim.ClockCtrl.advance(1000000000u64)
-        let ws = prana.watch.State.with_ring(4u64)
-        bundle = provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Record } {
-            let _ = prana.watch.sample_once_ro("/d_tick_ro", 1u64, mut ws)
+        let rec_core = Core.new(Config {
+            socket_path: "/tmp/unused-tick-ro.sock",
+            sysroot: "/d_tick_ro",
+            interval_ms: 1000u64,
+            ring_size: 4u64,
+        })
+        bundle = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Read.Record,
+            DenyAllSysfsWrites(),
+            prana.sysfs.AccessProbe.ReadOnly,
+            std.Log.Null,
+        } {
+            let _ = tick_cap_without_fs(mut rec_core)
             prana.sysfs.Read.Record.bundle("83DN")
         }
     }
@@ -2056,7 +2071,7 @@ test "Core.tick_cap runs under Fs.Empty with SysfsRead.Replay without requiring 
 }
 
 test "run_daemon_checked_with creates 0700 socket parent dir and fails cleanly when sibling lock is held" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null, NullNotifyHost } {
         let (pid, nonce) = std.sys.Fs.temp_seed("prana-lock")
         let dir = "/tmp/prana-lock-dir-$pid-$nonce"
         let sock_path = "$dir/daemon.sock"
@@ -2529,6 +2544,7 @@ fn run_stateful_model_check(
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
     std.Log,
     WriteFaultCtrl,
 } fails { prana.sysfs.Error } {
@@ -2771,6 +2787,7 @@ test "stateful model-check: DaemonCore preserves lease, threshold, and exact het
             prana.sysfs.Read.FromFs,
             prana.sysfs.Write.FromFs,
             prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
             std.Log.Null,
         } {
             provide { KernelChargeTypesWrite(), KernelThresholdBoundsWrite(bat_dir), ToggleFailWrite() } {
@@ -2796,6 +2813,7 @@ test "stateful model-check: DaemonCore accounts for transient SysfsWrite faults 
             prana.sysfs.Read.FromFs,
             prana.sysfs.Write.FromFs,
             prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
             std.Log.Null,
         } {
             provide { KernelChargeTypesWrite(), KernelThresholdBoundsWrite(bat_dir), ToggleFailWrite() } {
@@ -2809,7 +2827,6 @@ test "DaemonCore Knob unification enforces force/unknown rejection, restores all
     provide {
         std.sim.SimClockStore(),
         std.sim.SimClock,
-        std.tasks.Tasks.Deterministic,
         std.sys.MemFs,
         WriteFaultCtrlMem,
     } {
@@ -2821,6 +2838,7 @@ test "DaemonCore Knob unification enforces force/unknown rejection, restores all
                 prana.sysfs.Read.FromFs,
                 prana.sysfs.Write.FromFs,
                 prana.sysfs.AccessProbe.FromFs,
+                NullWalStore,
                 std.Log.Null,
             } {
                 provide { KernelChargeTypesWrite() } {
@@ -3024,5 +3042,1467 @@ test "DaemonCore Knob unification enforces force/unknown rejection, restores all
                 }
             }
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Stack PR 3 tests: preset leases, lease_commit, crash-safe WAL + SimDisk cut
+// sweeps & faults, pub-sub streaming, --notify-alerts, systemd unit, and policy engine
+// -----------------------------------------------------------------------------
+
+test "preset leases apply quiet/balanced/performance, restore mixed EPP LIFO, and enforce overlap conflicts" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_preset")?
+        std.sys.Fs.make_dir_all("/d_preset/sys/devices/system/cpu/cpu1/cpufreq")?
+        write_text_mem("/d_preset/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_text_mem("/d_preset/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_text_mem("/d_preset/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/tmp/unused-preset.sock",
+                sysroot: "/d_preset",
+                interval_ms: 1000u64,
+                ring_size: 8u64,
+            })
+
+            // 1. Applying preset="quiet" from mixed EPP captures previous="custom" and mutates all paths.
+            let l_preset = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "preset",
+                value: "quiet",
+                ttl_ms: 10000u64,
+            })?
+            assert l_preset.knob == "preset"
+            assert l_preset.previous == "custom"
+            assert l_preset.applied == "quiet"
+            assert l_preset.owner == "manual"
+            assert !l_preset.condition_held
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/firmware/acpi/platform_profile")? == "low-power"
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "power"
+
+            // 2. Active manual preset rejects platform_profile, cpu_epp, and another preset.
+            for bad_knob in ["platform_profile", "cpu_epp", "preset"] {
+                let val = if bad_knob == "cpu_epp" { "performance" } else { "balanced" }
+                let err = try {
+                    let _ = create_lease_cap(mut core, LeaseCreateReq {
+                        knob: bad_knob.clone(),
+                        value: val,
+                        ttl_ms: 5000u64,
+                    })?
+                    Error.LeaseNotFound { id: 0u64 }
+                } catch {
+                    e => e,
+                }
+                assert err is .CtlFailed { .. }
+                assert err.describe().contains("already holds knob")
+            }
+
+            // 3. Reverting preset restores exact prior profile AND mixed per-CPU EPP in LIFO order.
+            let rev = revert_lease_cap(mut core, l_preset.id)?
+            assert rev.succeeded
+            assert rev.restored_to == "custom"
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "power"
+
+            // 4. Conversely, active platform_profile or cpu_epp rejects preset!
+            let lp = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 10000u64,
+            })?
+            let err_p = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "preset",
+                    value: "balanced",
+                    ttl_ms: 5000u64,
+                })?
+                Error.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert err_p is .CtlFailed { .. }
+            let _ = revert_lease_cap(mut core, lp.id)?
+
+            let le = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "cpu_epp",
+                value: "balance_performance",
+                ttl_ms: 10000u64,
+            })?
+            let err_e = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "preset",
+                    value: "performance",
+                    ttl_ms: 5000u64,
+                })?
+                Error.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert err_e is .CtlFailed { .. }
+            let _ = revert_lease_cap(mut core, le.id)?
+
+            // 5. Uniform baseline infers named preset ("balanced") and works via JSON RPC.
+            write_text_mem("/d_preset/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+            write_text_mem("/d_preset/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_performance\n")?
+            let rpc_raw = handle_request_line_daemon_cap(
+                mut core,
+                "{\"cmd\":\"lease_create\",\"knob\":\"preset\",\"value\":\"performance\",\"ttl_ms\":5000,\"expect_previous\":\"balanced\"}",
+                Option.None,
+            )
+            let rpc_dec = std.json.decode<LeaseCreateResp>(rpc_raw)?
+            assert rpc_dec.ok
+            assert rpc_dec.lease.knob == "preset"
+            assert rpc_dec.lease.previous == "balanced"
+            assert rpc_dec.lease.applied == "performance"
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/firmware/acpi/platform_profile")? == "performance"
+            assert prana.sysfs.read_trimmed_ro("/d_preset/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        }
+    }
+}
+
+test "lease_commit removes active lease and WAL without reverting sysfs and emits lease_committed event" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_commit")?
+        std.sys.Fs.make_dir_all("/run")?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            FsWalStore,
+            std.Log.Null,
+        } {
+            let sock = "/run/prana-commit.sock"
+            let wal = wal_path_for_socket(sock)
+            let core = Core.new(Config {
+                socket_path: sock,
+                sysroot: "/d_commit",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+
+            let l1 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 5000u64,
+            })?
+            assert std.sys.Fs.exists(wal)?
+            assert prana.sysfs.read_trimmed_ro("/d_commit/sys/firmware/acpi/platform_profile")? == "performance"
+            let _ = Core.drain_events(mut core)
+
+            // Commit via JSON RPC.
+            let resp_raw = handle_request_line_daemon_cap(
+                mut core,
+                "{\"cmd\":\"lease_commit\",\"id\":${l1.id}}",
+                Option.None,
+            )
+            let resp = std.json.decode<LeaseCommitResp>(resp_raw)?
+            assert resp.ok
+            assert resp.cmd == "lease_commit"
+            assert resp.lease.id == l1.id
+            assert resp.event.reason == "committed"
+            assert resp.event.restored_to == "performance"
+            assert resp.event.succeeded
+            assert resp.event.error.is_none()
+
+            // Lease, journal, and WAL are all gone, while sysfs remains at "performance".
+            assert core.leases.is_empty()
+            assert core.lease_journals.len() == 0u64
+            assert !std.sys.Fs.exists(wal)?
+            assert prana.sysfs.read_trimmed_ro("/d_commit/sys/firmware/acpi/platform_profile")? == "performance"
+
+            // Event stream received "lease_committed".
+            let evs = Core.drain_events(mut core)
+            assert evs.len() == 1u64
+            assert evs[0].event_type == "lease_committed"
+            assert evs[0].lease is .Some(el) && el.id == l1.id
+
+            // Advancing clock past original TTL does NOT revert sysfs.
+            std.sim.ClockCtrl.advance(10000000000u64)
+            let due = expire_due_leases_cap(mut core)
+            assert due.is_empty()
+            assert prana.sysfs.read_trimmed_ro("/d_commit/sys/firmware/acpi/platform_profile")? == "performance"
+
+            // Committing unknown lease ID returns error.
+            let missing_raw = handle_request_line_daemon_cap(mut core, "{\"cmd\":\"lease_commit\",\"id\":999}", Option.None)
+            assert missing_raw.contains("\"ok\":false")
+        }
+    }
+}
+
+test "WAL startup reconciliation handles same-boot expired, same-boot rehydration, post-reboot EC vs volatile, and corrupt WAL" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(10000000000u64)
+        populate_model_sysfs("/d_wal")?
+        std.sys.Fs.make_dir_all("/d_wal/proc/sys/kernel/random")?
+        write_text_mem("/d_wal/proc/sys/kernel/random/boot_id", "boot-uuid-1111\n")?
+        std.sys.Fs.make_dir_all("/run")?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            KernelChargeTypesWrite(),
+            prana.sysfs.AccessProbe.FromFs,
+            FsWalStore,
+            std.Log.Null,
+        } {
+            let sock = "/run/prana-wal.sock"
+            let wal = wal_path_for_socket(sock)
+
+            // Phase 1: Create two leases under boot-uuid-1111 (one short 2s, one long 30s) and simulate crash.
+            let core1 = Core.new(Config {
+                socket_path: sock.clone(),
+                sysroot: "/d_wal",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let short_l = create_lease_cap(mut core1, LeaseCreateReq {
+                knob: "preset",
+                value: "quiet",
+                ttl_ms: 2000u64,
+            })?
+            let long_l = create_lease_cap(mut core1, LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 30000u64,
+            })?
+            assert std.sys.Fs.exists(wal)?
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/firmware/acpi/platform_profile")? == "low-power"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+
+            // Advance 5s on SAME boot: short_l expired, long_l still has 25s left.
+            std.sim.ClockCtrl.advance(5000000000u64)
+            let core2 = Core.new(Config {
+                socket_path: sock.clone(),
+                sysroot: "/d_wal",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let rec2 = reconcile_wal_on_startup_cap(mut core2)
+            assert rec2.len() == 1u64
+            assert rec2[0].id == short_l.id
+            assert rec2[0].reason == "crash_recovery"
+            assert rec2[0].succeeded
+            assert core2.crash_recoveries == 1u64
+            assert core2.rehydrated_leases == 1u64
+            assert core2.leases.len() == 1u64
+            assert core2.leases[0].id == long_l.id
+            assert core2.next_lease_id > long_l.id
+            // Mixed EPP + profile restored for expired preset lease!
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_performance"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference")? == "balance_power"
+            // Unexpired conservation_mode stays active and status surfaces recovery telemetry.
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+            let st_raw = handle_request_line_daemon_cap(mut core2, "{\"cmd\":\"status\"}", Option.None)
+            let st = std.json.decode<StatusResp>(st_raw)?
+            assert st.crash_recoveries == 1u64
+            assert st.rehydrated_leases == 1u64
+            assert st.recovery_events.len() == 1u64
+            assert st.active_leases == 1u64
+
+            // Expiring the rehydrated lease 26s later restores conservation_mode to 0 and deletes WAL.
+            std.sim.ClockCtrl.advance(26000000000u64)
+            let exp_rehyd = expire_due_leases_cap(mut core2)
+            assert exp_rehyd.len() == 1u64 && exp_rehyd[0].succeeded
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+            assert !std.sys.Fs.exists(wal)?
+
+            // Phase 2: Post-reboot crash recovery (different boot_id).
+            // Seed EC-persistent knobs + volatile knobs, then change boot_id.
+            let core3 = Core.new(Config {
+                socket_path: sock.clone(),
+                sysroot: "/d_wal",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "conservation_mode", value: "on", ttl_ms: 60000u64 })?
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "charge_type", value: "Fast", ttl_ms: 60000u64 })?
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "fn_lock", value: "on", ttl_ms: 60000u64 })?
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "usb_charging", value: "on", ttl_ms: 60000u64 })?
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "charge_control_start_threshold", value: "25", ttl_ms: 60000u64 })?
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "charge_control_end_threshold", value: "90", ttl_ms: 60000u64 })?
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "platform_profile", value: "performance", ttl_ms: 60000u64 })?
+            let _ = create_lease_cap(mut core3, LeaseCreateReq { knob: "kbd_backlight", value: "2", ttl_ms: 60000u64 })?
+            assert std.sys.Fs.exists(wal)?
+
+            // Simulate reboot: new boot_id, and volatile sysfs reset by firmware/kernel (we leave
+            // platform_profile at "low-power" to verify volatile knob is NOT overwritten!).
+            write_text_mem("/d_wal/proc/sys/kernel/random/boot_id", "boot-uuid-2222\n")?
+            write_text_mem("/d_wal/sys/firmware/acpi/platform_profile", "low-power\n")?
+            write_text_mem("/d_wal/sys/class/leds/platform::kbd_backlight/brightness", "0\n")?
+
+            let core4 = Core.new(Config {
+                socket_path: sock.clone(),
+                sysroot: "/d_wal",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let rec4 = reconcile_wal_on_startup_cap(mut core4)
+            assert rec4.len() == 8u64
+            assert core4.crash_recoveries == 8u64
+            assert core4.rehydrated_leases == 0u64
+            assert core4.leases.is_empty()
+            assert !std.sys.Fs.exists(wal)?
+
+            // All 6 EC-persistent knobs rolled back cleanly.
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")? == "0"
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging")? == "0"
+            assert prana.sysfs.read_u64_ro("/d_wal/sys/class/power_supply/BAT0/charge_control_start_threshold")? == 40u64
+            assert prana.sysfs.read_u64_ro("/d_wal/sys/class/power_supply/BAT0/charge_control_end_threshold")? == 80u64
+            // Volatile knobs were dropped without touching sysfs!
+            assert prana.sysfs.read_trimmed_ro("/d_wal/sys/firmware/acpi/platform_profile")? == "low-power"
+            assert prana.sysfs.read_u64_ro("/d_wal/sys/class/leds/platform::kbd_backlight/brightness")? == 0u64
+
+            let ec_count: u64 = 0u64
+            let vol_count: u64 = 0u64
+            for ev in rec4 {
+                assert ev.succeeded
+                if ev.reason == "crash_recovery_post_reboot" {
+                    ec_count = ec_count + 1u64
+                } else if ev.reason == "crash_recovery_dropped_volatile" {
+                    assert ev.restored_to == "reboot_reset"
+                    vol_count = vol_count + 1u64
+                }
+            }
+            assert ec_count == 6u64
+            assert vol_count == 2u64
+
+            // Phase 3: Corrupt WAL is logged, removed, and recorded cleanly.
+            write_text_mem(wal, "{not valid json")?
+            let core5 = Core.new(Config {
+                socket_path: sock,
+                sysroot: "/d_wal",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let rec5 = reconcile_wal_on_startup_cap(mut core5)
+            assert rec5.len() == 1u64
+            assert rec5[0].reason == "crash_recovery_corrupt"
+            assert !rec5[0].succeeded
+            assert core5.crash_recoveries == 1u64
+            assert !std.sys.Fs.exists(wal)?
+        }
+    }
+}
+
+test "FsWalStore creates 0600 WAL file on SystemFs and refuses symlink WAL paths" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-wal-mode")
+        let dir = "/tmp/prana-wal-mode-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let root = "$dir/sysroot"
+        populate_daemon_sysfs(root)?
+        let sock = "$dir/daemon.sock"
+        let wal = wal_path_for_socket(sock)
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            FsWalStore,
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: sock.clone(),
+                sysroot: root.clone(),
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let l = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 10000u64,
+            })?
+            let st = std.sys.Fs.lstat(wal)?
+            assert st.kind == std.sys.FileKind.File
+            assert (st.mode & 0o777u16) == 0o600u16
+
+            let _ = revert_lease_cap(mut core, l.id)?
+            assert !std.sys.Fs.exists(wal)?
+
+            // Symlink at WAL path must be refused fail-closed without touching sysfs.
+            let target = "$dir/victim.txt"
+            std.sys.Fs.write(target, std.bytes.of_str("keep"))?
+            std.sys.Fs.symlink(target, wal)?
+            let sym_err = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "platform_profile",
+                    value: "performance",
+                    ttl_ms: 10000u64,
+                })?
+                Error.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert sym_err is .Io { .. }
+            assert sym_err.describe().contains("symlink")
+            assert std.sys.Fs.read_text(target)? == "keep"
+            assert prana.sysfs.read_trimmed_ro("$root/sys/firmware/acpi/platform_profile")? == "balanced"
+        }
+    }
+}
+
+layer SimSysfsWriteSync(): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    }
+    ..
+}
+
+fn seed_wal_cut_sweep_root() needs { std.sys.Fs } fails { std.sys.IoError } {
+    populate_daemon_sysfs("/d")?
+    std.sys.Fs.make_dir_all("/d/sys/devices/system/cpu/cpu1/cpufreq")?
+    write_text_mem("/d/sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_text_mem("/d/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+    write_text_mem("/d/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+    std.sys.Fs.make_dir_all("/d/proc/sys/kernel/random")?
+    write_text_mem("/d/proc/sys/kernel/random/boot_id", "sim-boot-0001\n")?
+    std.sys.Fs.make_dir_all("/run")?
+}
+
+layer WalCutSweepLayer: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        seed_wal_cut_sweep_root()?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        provide { std.sim.SimClockStore(), std.sim.SimClock, FsWalStore, std.Log.Null } {
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let ok = provide {
+                SimSysfsWriteSync(),
+                prana.sysfs.Read.FromFs,
+                prana.sysfs.Write.FromFs,
+                prana.sysfs.AccessProbe.FromFs,
+            } {
+                let core = Core.new(Config {
+                    socket_path: "/run/prana.sock",
+                    sysroot: "/d",
+                    interval_ms: 1000u64,
+                    ring_size: 4u64,
+                })
+                try {
+                    let l = create_lease_cap(mut core, LeaseCreateReq {
+                        knob: "preset",
+                        value: "quiet",
+                        ttl_ms: 5000u64,
+                    })?
+                    let rb = revert_lease_cap(mut core, l.id)?
+                    rb.succeeded
+                } catch {
+                    Error.Io { .. }
+                    | Error.CtlFailed { .. }
+                    | Error.InvalidConfig { .. }
+                    | Error.InvalidTtl { .. }
+                    | Error.LeaseNotFound { .. } => false,
+                }
+            }
+            if !ok {
+                fail std.sys.io(std.sys.IoKind.Other { code: std.sim.CUT_ERRNO }, "wal_cut_sweep")
+            }
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let wal = "/run/prana.sock.leases"
+        provide { std.sim.SimClockStore(), std.sim.SimClock, FsWalStore, std.Log.Null } {
+            // Advance well past the 5s lease TTL so any surviving WAL entry reconciles via rollback.
+            std.sim.ClockCtrl.advance(20000000000u64)
+            if std.sys.Fs.exists(wal)? {
+                let loaded_ok = try {
+                    match WalStore.load(wal)? {
+                        .Some(w) => w.version == LEASE_WAL_VERSION && !w.entries.is_empty(),
+                        .None => false,
+                    }
+                } catch {
+                    Error.Io { .. }
+                    | Error.CtlFailed { .. }
+                    | Error.InvalidConfig { .. }
+                    | Error.InvalidTtl { .. }
+                    | Error.LeaseNotFound { .. } => false,
+                }
+                if !loaded_ok {
+                    return false
+                }
+                provide {
+                    SimSysfsWriteSync(),
+                    prana.sysfs.Read.FromFs,
+                    prana.sysfs.Write.FromFs,
+                    prana.sysfs.AccessProbe.FromFs,
+                } {
+                    let rec_core = Core.new(Config {
+                        socket_path: "/run/prana.sock",
+                        sysroot: "/d",
+                        interval_ms: 1000u64,
+                        ring_size: 4u64,
+                    })
+                    let evs = reconcile_wal_on_startup_cap(mut rec_core)
+                    for ev in evs {
+                        if !ev.succeeded {
+                            return false
+                        }
+                    }
+                }
+                if std.sys.Fs.exists(wal)? {
+                    return false
+                }
+            }
+            try {
+                let p_prof = std.sys.Fs.read_text("/d/sys/firmware/acpi/platform_profile")?.trim()
+                let p_c0 = std.sys.Fs.read_text("/d/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim()
+                let p_c1 = std.sys.Fs.read_text("/d/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")?.trim()
+                p_prof == "balanced" && p_c0 == "performance" && p_c1 == "power"
+            } catch {
+                std.Malformed { .. } => false,
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            }
+        }
+    }
+}
+
+test "WAL write-ahead + preset lease mutation + cleanup survives exhaustive SimDisk cut sweep" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        WalCutSweepLayer,
+    } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline_ok
+        assert sweep.passed
+        assert sweep.edges >= 4u64
+        assert sweep.checks > 0u64
+    }
+}
+
+test "WAL write-ahead aborts BEFORE mutating sysfs on SimFsFaults eio_at, short_write_at, and ENOSPC" {
+    // 1. EIO during WAL write/sync aborts cleanly before touching platform_profile.
+    let faulted_eio: u64 = 0u64
+    let k: u64 = 1u64
+    while k <= 30u64 {
+        provide {
+            std.sim.SimDisk(),
+            std.sys.SimFs,
+            std.sim.SimClockStore(),
+            std.sim.SimClock,
+            FsWalStore,
+            std.Log.Null,
+        } {
+            std.sim.ClockCtrl.advance(1000000000u64)
+            seed_wal_cut_sweep_root()?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0u64 })
+            let res: Result<LeaseRecord, Error> = provide {
+                SysfsWriteSemantics(),
+                prana.sysfs.Read.FromFs,
+                prana.sysfs.Write.FromFs,
+                prana.sysfs.AccessProbe.FromFs,
+            } {
+                let core = Core.new(Config {
+                    socket_path: "/run/prana.sock",
+                    sysroot: "/d",
+                    interval_ms: 1000u64,
+                    ring_size: 4u64,
+                })
+                try {
+                    create_lease_cap(mut core, LeaseCreateReq {
+                        knob: "platform_profile",
+                        value: "performance",
+                        ttl_ms: 5000u64,
+                    })?
+                }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            match res {
+                .Err(Error.Io { .. }) => {
+                    faulted_eio = faulted_eio + 1u64
+                    // WAL write failed -> sysfs MUST NOT have been mutated!
+                    assert std.sys.Fs.read_text("/d/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+                }
+                _ => {}
+            }
+        }
+        k = k + 1u64
+    }
+    assert faulted_eio >= 1u64
+
+    // 2. short_write_at: 1 faults WAL temp write -> aborts BEFORE mutating sysfs.
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        FsWalStore,
+        std.Log.Null,
+    } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        seed_wal_cut_sweep_root()?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, short_write_at: 1u64 })
+        let failed_io = provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/run/prana.sock",
+                sysroot: "/d",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "platform_profile",
+                    value: "performance",
+                    ttl_ms: 5000u64,
+                })?
+                false
+            } catch {
+                Error.Io { .. } => true,
+                other => fail other,
+            }
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        assert failed_io
+        assert !std.sys.Fs.exists("/run/prana.sock.leases")?
+        assert std.sys.Fs.read_text("/d/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+    }
+
+    // 3. ENOSPC space exhaustion -> WAL fails before sysfs mutation.
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        FsWalStore,
+        std.Log.Null,
+    } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        seed_wal_cut_sweep_root()?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 50u64 })
+        let failed_enospc = provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/run/prana.sock",
+                sysroot: "/d",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "platform_profile",
+                    value: "performance",
+                    ttl_ms: 5000u64,
+                })?
+                false
+            } catch {
+                Error.Io { .. } => true,
+                other => fail other,
+            }
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        assert failed_enospc
+        assert !std.sys.Fs.exists("/run/prana.sock.leases")?
+        assert std.sys.Fs.read_text("/d/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+    }
+}
+
+fn close_opt_fd(move f: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move f is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn connect_and_send_line(sock: str, payload: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(sock)?
+    let err_opt: Option<std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str(payload).view_of())?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if err_opt is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    move fd
+}
+
+test "pub-sub subscribe filters matching events, reserves dedicated RPC slots past MAX_STREAMING_CLIENTS, and streams lease events" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-pubsub")
+        let root = "/tmp/prana-pubsub-root-$pid-$nonce"
+        let sock = "/tmp/prana-pubsub-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        populate_daemon_sysfs(root)?
+
+        // probe_daemon_brief returns None immediately when socket is absent.
+        assert probe_daemon_brief(sock).is_none()
+
+        provide { SysfsWriteSemantics() } {
+            let listener_opt: Option<std.os.Fd> = Option.Some(
+                std.sys.Unix.listen_with_mode(sock, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?,
+            )
+            defer close_opt_fd(move listener_opt)
+
+            // Connect filtered subscriber (only lease_created and lease_committed, NOT sample!).
+            let sub_lease = connect_and_send_line(
+                sock,
+                "{\"cmd\":\"subscribe\",\"filters\":[\"lease_created\",\"lease_committed\"]}\n",
+            )?
+            defer std.sys.Net.close_quiet(move sub_lease)
+
+            // Connect 15 more streaming subscribers to hit MAX_STREAMING_CLIENTS (16 total).
+            let extra_subs: Vec<std.os.Fd> = []
+            defer {
+                for sfd in move extra_subs {
+                    std.sys.Net.close_quiet(move sfd)
+                }
+            }
+            let k: u64 = 1u64
+            while k < MAX_STREAMING_CLIENTS {
+                let s = connect_and_send_line(sock, "{\"cmd\":\"subscribe\"}\n")?
+                extra_subs.push(move s)
+                k = k + 1u64
+            }
+
+            // 17th subscriber must be rejected cleanly with ok=false.
+            let sub_overflow = connect_and_send_line(sock, "{\"cmd\":\"subscribe\"}\n")?
+            defer std.sys.Net.close_quiet(move sub_overflow)
+
+            // Dedicated RPC slots still work even with MAX_STREAMING_CLIENTS saturated!
+            let c_ping = connect_and_send_line(sock, "{\"cmd\":\"ping\"}\n")?
+            defer std.sys.Net.close_quiet(move c_ping)
+
+            let c_create = connect_and_send_line(
+                sock,
+                "{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":30000}\n",
+            )?
+            defer std.sys.Net.close_quiet(move c_create)
+
+            let c_commit = connect_and_send_line(sock, "{\"cmd\":\"lease_commit\",\"id\":1}\n")?
+            defer std.sys.Net.close_quiet(move c_commit)
+
+            let cfg = Config {
+                socket_path: sock.clone(),
+                sysroot: root.clone(),
+                interval_ms: 15u64,
+                ring_size: 4u64,
+                max_ticks: 1u64,
+            }
+            let core = Core.new(cfg)
+            let listener = match std.mem.take(mut listener_opt) {
+                .Some(l) => move l,
+                .None => fail std.sys.io(std.sys.IoKind.Invalid, sock),
+            }
+            let rc = serve_daemon_listener(move listener, cfg, mut core)
+            assert rc == 0u8
+
+            // 17th subscriber received max-subscribers error.
+            let ov_resp = recv_all_str(sub_overflow)?
+            assert ov_resp.contains("\"ok\":false")
+            assert ov_resp.contains("max streaming subscribers")
+
+            // RPC clients succeeded despite all 16 streaming slots being full!
+            let ping_resp = recv_all_str(c_ping)?
+            assert ping_resp.contains("\"pong\":true")
+            let create_resp = recv_all_str(c_create)?
+            assert create_resp.contains("\"ok\":true")
+            let commit_resp = recv_all_str(c_commit)?
+            assert commit_resp.contains("\"cmd\":\"lease_commit\"")
+
+            // Filtered subscriber received ack + lease_created + lease_committed, and ZERO "sample" events!
+            let sub_stream = recv_all_str(sub_lease)?
+            assert sub_stream.contains("\"subscribed\":true")
+            assert sub_stream.contains("\"event_type\":\"lease_created\"")
+            assert sub_stream.contains("\"event_type\":\"lease_committed\"")
+            assert !sub_stream.contains("\"event_type\":\"sample\"")
+        }
+    }
+}
+
+layer AlwaysWouldBlockSendNet(): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, buf: std.bytes.Bytes, off: u64) -> u64 fails { std.sys.IoError } {
+        let _ = fd
+        let _ = buf
+        let _ = off
+        fail std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" }
+    }
+    ..
+}
+
+test "slow subscriber bounded queue drops oldest and disconnects after MAX_SUBSCRIBER_DROPS without blocking" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (raw_server_fd, client_fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let server_opt: Option<std.os.Fd> = Option.Some(move raw_server_fd)
+        defer close_opt_fd(move server_opt)
+
+        let poller = std.sys.Poll.open()?
+        defer close_poller_quiet(mut poller)
+
+        let server_fd = match std.mem.take(mut server_opt) {
+            .Some(f) => move f,
+            .None => fail std.sys.io(std.sys.IoKind.Invalid, "server_fd"),
+        }
+        let prep_ok = try {
+            std.sys.Net.set_nonblocking(server_fd, true)?
+            std.sys.Poll.register_fd(
+                mut poller,
+                server_fd.borrow(),
+                std.sys.Token { raw: 500u64 },
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?
+            true
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move server_fd)
+                fail e
+            }
+        }
+        assert prep_ok
+
+        let clients: Vec<ClientConn> = [ClientConn {
+            fd: move server_fd,
+            token: 500u64,
+            peer: Option.None,
+            phase: ClientPhase.Streaming {
+                filters: [],
+                queue: std.VecDeque.with_capacity<str>(MAX_SUBSCRIBER_QUEUE),
+                dropped: 0u64,
+            },
+            read_buf: std.bytes.Bytes.new(),
+            write_buf: std.bytes.Bytes.new(),
+            write_sent: 0u64,
+            deadline_ns: 0u64,
+            timed_out_sent: false,
+            streaming_want_write: false,
+        }]
+        defer close_all_clients(mut poller, move clients)
+
+        let core = Core.new(Config {
+            socket_path: "/tmp/slow-sub.sock",
+            sysroot: "/",
+            interval_ms: 1000u64,
+            ring_size: 4u64,
+        })
+
+        // Push MAX_SUBSCRIBER_QUEUE + 5 events while send always returns WouldBlock -> queue stays
+        // capped at MAX_SUBSCRIBER_QUEUE and subscriber remains connected with 5 drops.
+        provide { AlwaysWouldBlockSendNet() } {
+            let n: u64 = 0u64
+            while n < MAX_SUBSCRIBER_QUEUE + 5u64 {
+                push_daemon_event(mut core, "sample", n, "ev $n", Option.None, Option.None, Option.None, Option.None, Option.None)
+                n = n + 1u64
+            }
+            fan_out_events(mut poller, mut clients, mut core)
+            assert clients.len() == 1u64
+
+            // Push MAX_SUBSCRIBER_DROPS more events -> exceeds MAX_SUBSCRIBER_DROPS and disconnects cleanly!
+            let m: u64 = 0u64
+            while m < MAX_SUBSCRIBER_DROPS {
+                push_daemon_event(mut core, "sample", 1000u64 + m, "drop $m", Option.None, Option.None, Option.None, Option.None, Option.None)
+                m = m + 1u64
+            }
+            fan_out_events(mut poller, mut clients, mut core)
+            assert clients.is_empty()
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+struct RecordedNotify {
+    program: str,
+    argv: Vec<str>,
+}
+
+shareable service MockNotifyCtrl {
+    fn record(program: str, argv: Vec<str>)
+    fn snapshot() -> Vec<RecordedNotify>
+    fn clear()
+}
+
+layer MockNotifyCtrlMem: MockNotifyCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<RecordedNotify>>> =
+        std.sync.Shared.new_mutex<Vec<RecordedNotify>>([])
+
+    fn record(program: str, argv: Vec<str>) {
+        let rec = RecordedNotify { program: program.clone(), argv: argv.clone() }
+        std.sync.Shared.with_mutex<Vec<RecordedNotify>, ()>(state, |mut log: Vec<RecordedNotify>| {
+            log.push(move rec)
+        })
+    }
+
+    fn snapshot() -> Vec<RecordedNotify> {
+        std.sync.Shared.with_mutex<Vec<RecordedNotify>, Vec<RecordedNotify>>(state, |mut log: Vec<RecordedNotify>| {
+            log.clone()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<RecordedNotify>, ()>(state, |mut log: Vec<RecordedNotify>| {
+            log.clear()
+        })
+    }
+}
+
+layer RecordingNotifyHost(has_omarchy: bool): prana.snapshot.NotifyHost needs { MockNotifyCtrl } {
+    fn has_program(program: str) -> bool {
+        if program == prana.snapshot.NOTIFY_PROGRAM {
+            has_omarchy
+        } else {
+            program == prana.snapshot.NOTIFY_FALLBACK_PROGRAM
+        }
+    }
+
+    fn exec(program: str, argv: Vec<str>) -> prana.snapshot.NotifyExecResult {
+        MockNotifyCtrl.record(program, argv)
+        prana.snapshot.NotifyExecResult.Sent
+    }
+}
+
+test "opt-in notify_alerts is off by default and enforces 2-tick hysteresis and 5-minute cooldown when enabled" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, MockNotifyCtrlMem } {
+        populate_daemon_sysfs("/d_alert")?
+        // High discharge power (28W >= 20W threshold) on battery.
+        write_text_mem("/d_alert/sys/class/power_supply/BAT0/power_now", "28000000\n")?
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
+            RecordingNotifyHost(true),
+            std.Log.Null,
+        } {
+            // 1. Default notify_alerts=false -> zero notifications even across 3 ticks.
+            let core_off = Core.new(Config {
+                socket_path: "/tmp/alert-off.sock",
+                sysroot: "/d_alert",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+                notify_alerts: false,
+            })
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core_off)
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core_off)
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core_off)
+            assert MockNotifyCtrl.snapshot().is_empty()
+
+            // 2. Enabled notify_alerts=true:
+            //    Tick 1 -> streak=1 (<2 hysteresis) -> 0 notifications.
+            //    Tick 2 -> streak=2 -> fires 1 notification via omarchy-notification-send.
+            //    Tick 3 (10s later) -> cooldown active -> still 1 notification.
+            //    Tick 4 (5m later) -> cooldown elapsed -> fires 2nd notification!
+            let core_on = Core.new(Config {
+                socket_path: "/tmp/alert-on.sock",
+                sysroot: "/d_alert",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+                notify_alerts: true,
+            })
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core_on)
+            assert MockNotifyCtrl.snapshot().is_empty()
+
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core_on)
+            let after_t2 = MockNotifyCtrl.snapshot()
+            assert after_t2.len() == 1u64
+            assert after_t2[0].program == prana.snapshot.NOTIFY_PROGRAM
+            assert after_t2[0].argv.contains("Prana: High Battery Draw")
+
+            std.sim.ClockCtrl.advance(10000000000u64) // +10s (< 5 min)
+            let _ = Core.tick_daemon_cap(mut core_on)
+            assert MockNotifyCtrl.snapshot().len() == 1u64
+
+            std.sim.ClockCtrl.advance(ALERT_COOLDOWN_NS) // +5 min
+            let _ = Core.tick_daemon_cap(mut core_on)
+            assert MockNotifyCtrl.snapshot().len() == 2u64
+
+            // 3. Fallback to notify-send when omarchy-notification-send is unavailable.
+            MockNotifyCtrl.clear()
+            provide { RecordingNotifyHost(false) } {
+                std.sim.ClockCtrl.advance(ALERT_COOLDOWN_NS)
+                let _ = Core.tick_daemon_cap(mut core_on)
+                let fb = MockNotifyCtrl.snapshot()
+                assert fb.len() == 1u64
+                assert fb[0].program == prana.snapshot.NOTIFY_FALLBACK_PROGRAM
+            }
+        }
+    }
+}
+
+test "daemon_unit_text emits hardened systemd user unit directives" {
+    let unit = daemon_unit_text()
+    assert unit.contains("[Unit]")
+    assert unit.contains("[Service]")
+    assert unit.contains("[Install]")
+    assert unit.contains("UMask=0077")
+    assert unit.contains("KillSignal=SIGTERM")
+    assert unit.contains("TimeoutStopSec=10")
+    assert unit.contains("Restart=on-failure")
+    assert unit.contains("NoNewPrivileges=yes")
+    assert unit.contains("PrivateTmp=yes")
+    assert unit.contains("ExecStart=/usr/bin/prana daemon")
+    assert unit.contains("ExecReload=/bin/kill -HUP $$MAINPID")
+}
+
+test "declarative policy schema rejects unknown fields and validates rules strictly" {
+    // Valid JSON decodes cleanly and produces JSON Schema.
+    let valid_json = "{\"version\":1,\"rules\":[{\"id\":\"bat-quiet\",\"description\":\"Quiet on battery\",\"when\":{\"ac_online\":false,\"battery_pct_lte\":40},\"hold_s\":2,\"cooldown_s\":30,\"action\":{\"kind\":\"preset\",\"preset\":\"quiet\"}}]}"
+    let pf = std.json.decode<PolicyFile>(valid_json)?
+    assert pf.version == 1u64
+    assert pf.rules.len() == 1u64
+    assert validate_policy_file(pf).is_none()
+    let schema = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<PolicyFile>())
+    assert schema.contains("rules")
+    let lease_schema = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<LeaseCreateResp>())
+    assert lease_schema.contains("lease")
+
+    // Unknown field rejected by deny_unknown_fields: true.
+    let bad_unknown = "{\"version\":1,\"bogus_field\":true,\"rules\":[]}"
+    let unknown_rejected = match (try { std.json.decode<PolicyFile>(bad_unknown)?; false }) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert unknown_rejected
+
+    let bad_cond_unknown = "{\"version\":1,\"rules\":[{\"id\":\"r1\",\"when\":{\"unknown_pred\":1},\"action\":{\"kind\":\"preset\",\"preset\":\"quiet\"}}]}"
+    let cond_rejected = match (try { std.json.decode<PolicyFile>(bad_cond_unknown)?; false }) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert cond_rejected
+
+    // Tier-2 / unknown knob rejected by validate_policy_file.
+    let bad_tier2 = PolicyFile {
+        version: 1u64,
+        rules: [PolicyRule {
+            id: "bad-t2",
+            when: PolicyCondition {},
+            action: PolicyAction { kind: "knob", knob: Option.Some("fw_stage"), value: Option.Some("apply") },
+        }],
+    }
+    assert validate_policy_file(bad_tier2).is_some()
+
+    // Unsafe bundle slug rejected.
+    let bad_slug = PolicyFile {
+        version: 1u64,
+        rules: [PolicyRule {
+            id: "bad-slug",
+            when: PolicyCondition {},
+            action: PolicyAction { kind: "bundle", bundle_slug: Option.Some("../escape") },
+        }],
+    }
+    assert validate_policy_file(bad_slug).is_some()
+}
+
+test "declarative policy engine evaluates all 7 predicates, hold_s, cooldown_s, condition-held restore, and Human/Agent Priority" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, MockNotifyCtrlMem } {
+        populate_daemon_sysfs("/d_pol")?
+        std.sys.Fs.make_dir_all("/d_pol/sys/class/hwmon/hwmon0")?
+        write_text_mem("/d_pol/sys/class/hwmon/hwmon0/name", "coretemp\n")?
+        write_text_mem("/d_pol/sys/class/hwmon/hwmon0/temp1_input", "85000\n")?
+        std.sys.Fs.make_dir_all("/d_pol/sys/class/powercap/intel-rapl:0")?
+        write_text_mem("/d_pol/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw", "20000000\n")?
+        std.sys.Fs.make_dir_all("/d_pol/sys/class/powercap/intel-rapl-mmio:0")?
+        write_text_mem("/d_pol/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw", "65000000\n")?
+        std.sys.Fs.make_dir_all("/d_pol/var/lib/power-profiles-daemon")?
+        write_text_mem("/d_pol/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=performance\n")?
+        std.sys.Fs.make_dir_all("/d_pol/sys/class/drm/card1-DP-1")?
+        write_text_mem("/d_pol/sys/class/drm/card1-DP-1/status", "connected\n")?
+        std.sys.Fs.make_dir_all("/d_pol/sys/class/drm/card1-eDP-1")?
+        write_text_mem("/d_pol/sys/class/drm/card1-eDP-1/status", "connected\n")?
+        write_text_mem("/d_pol/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+
+        std.sys.Fs.make_dir_all("/etc/prana")?
+        let pol_path = "/etc/prana/policies.json"
+        let pol_json = std.json.encode<PolicyFile>(PolicyFile {
+            version: 1u64,
+            rules: [
+                PolicyRule {
+                    id: "battery-quiet",
+                    description: "Condition-held quiet preset on battery",
+                    when: PolicyCondition {
+                        ac_online: Option.Some(false),
+                        battery_pct_lte: Option.Some(90u64),
+                        pkg_temp_c_gte: Option.Some(80i64),
+                        thermald_clamp: Option.Some(true),
+                        ppd_drift: Option.Some(true),
+                        external_display_connected: Option.Some(true),
+                    },
+                    hold_s: 3u64,
+                    cooldown_s: 20u64,
+                    action: PolicyAction {
+                        kind: "preset",
+                        preset: Option.Some("quiet"),
+                    },
+                },
+                PolicyRule {
+                    id: "dgpu-bat-notify",
+                    description: "Notify when dGPU active on battery >= 5s",
+                    when: PolicyCondition {
+                        dgpu_active_on_battery_s_gte: Option.Some(5u64),
+                    },
+                    hold_s: 0u64,
+                    cooldown_s: 60u64,
+                    action: PolicyAction {
+                        kind: "notify",
+                        title: Option.Some("dGPU Drain"),
+                        message: Option.Some("dGPU active on battery"),
+                        urgency: Option.Some("normal"),
+                    },
+                },
+                PolicyRule {
+                    id: "clamp-bundle",
+                    description: "Trigger bundle on thermal clamp",
+                    when: PolicyCondition {
+                        thermald_clamp: Option.Some(true),
+                    },
+                    hold_s: 0u64,
+                    cooldown_s: 120u64,
+                    action: PolicyAction {
+                        kind: "bundle",
+                        bundle_slug: Option.Some("thermal-clamp-1"),
+                    },
+                },
+            ],
+        })
+        write_text_mem(pol_path, pol_json)?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
+            RecordingNotifyHost(true),
+            std.Log.Null,
+        } {
+            // Standalone read-only explain works even when daemon is stopped.
+            let explain = explain_policy_file_ro(Option.Some(pol_path.clone()), "/d_pol")
+            assert explain.loaded
+            assert explain.rule_count == 3u64
+            assert explain.snapshot.thermald_clamp
+            assert explain.snapshot.ppd_drift
+            assert explain.snapshot.external_display_connected
+            assert explain.rules[0].matched && explain.rules[0].would_fire
+
+            let core = Core.new(Config {
+                socket_path: "/tmp/pol.sock",
+                sysroot: "/d_pol",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+                policy_path: Option.Some(pol_path),
+            })
+            let rel_raw = handle_request_line_daemon_cap(mut core, "{\"cmd\":\"policy_reload\"}", Option.None)
+            let rel = std.json.decode<PolicyReloadResp>(rel_raw)?
+            assert rel.ok && rel.loaded && rel.rule_count == 3u64
+
+            // Tick 1 at t=1s: battery-quiet hold_s=3 -> matched_since=1s, NOT fired yet;
+            // clamp-bundle hold_s=0 -> fires immediately; dgpu_active_on_battery_s=0 -> not yet.
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.is_empty()
+            assert MockNotifyCtrl.snapshot().is_empty()
+
+            // Tick 2 at t=3s (held 2s < 3s): still NOT fired.
+            std.sim.ClockCtrl.advance(2000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.is_empty()
+
+            // Tick 3 at t=4s (held 3s >= 3s): battery-quiet creates condition-held policy preset lease!
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.len() == 1u64
+            assert core.leases[0].knob == "preset"
+            assert core.leases[0].owner == "policy"
+            assert core.leases[0].policy_rule == Option.Some("battery-quiet")
+            assert core.leases[0].condition_held
+            assert prana.sysfs.read_trimmed_ro("/d_pol/sys/firmware/acpi/platform_profile")? == "low-power"
+
+            // Tick 4 at t=7s (dgpu_active_on_battery_s = 6s >= 5s): dgpu-bat-notify fires!
+            std.sim.ClockCtrl.advance(3000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert MockNotifyCtrl.snapshot().len() == 1u64
+
+            // Human/Agent Priority Rule (Part 1): manual lease on platform_profile PREEMPTS
+            // the active policy preset lease, restoring baseline "balanced" BEFORE applying "performance"!
+            let manual_l = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 10000u64,
+                expect_previous: Option.Some("balanced"),
+            })?
+            assert manual_l.owner == "manual"
+            assert manual_l.previous == "balanced"
+            assert manual_l.applied == "performance"
+            assert core.leases.len() == 1u64
+            // cpu_epp was also restored from policy's "power" back to baseline "balance_performance"!
+            assert prana.sysfs.read_trimmed_ro("/d_pol/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "balance_performance"
+            assert prana.sysfs.read_trimmed_ro("/d_pol/sys/firmware/acpi/platform_profile")? == "performance"
+
+            // Human/Agent Priority Rule (Part 2): while manual lease holds platform_profile,
+            // battery-quiet YIELDS on subsequent ticks (even after cooldown) and never mutates sysfs!
+            std.sim.ClockCtrl.advance(25000000000u64)
+            // Keep manual lease alive by extending it before advancing past expiry? Instead create fresh manual lease:
+            let _ = expire_due_leases_cap(mut core)
+            let m2 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 60000u64,
+            })?
+            let dry_raw = handle_request_line_daemon_cap(mut core, "{\"cmd\":\"policy_dry_run\"}", Option.None)
+            let dry = std.json.decode<PolicyDryRunResp>(dry_raw)?
+            assert dry.ok
+            assert dry.rules[0].matched
+            assert !dry.rules[0].would_fire
+            assert dry.rules[0].blocked_reason is .Some(br) && br.contains("yielded to manual lease")
+
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.len() == 1u64 && core.leases[0].id == m2.id
+            assert prana.sysfs.read_trimmed_ro("/d_pol/sys/firmware/acpi/platform_profile")? == "performance"
+
+            // Revert manual lease -> once cooldown passes, battery-quiet fires again, then clearing AC
+            // triggers condition-held auto-restore ("policy_condition_cleared")!
+            let _ = revert_lease_cap(mut core, m2.id)?
+            std.sim.ClockCtrl.advance(25000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.len() == 1u64 && core.leases[0].owner == "policy"
+            assert prana.sysfs.read_trimmed_ro("/d_pol/sys/firmware/acpi/platform_profile")? == "low-power"
+
+            // Plug in AC -> condition becomes false -> policy lease auto-reverts!
+            write_text_mem("/d_pol/sys/class/power_supply/ADP0/online", "1\n")?
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.is_empty()
+            assert prana.sysfs.read_trimmed_ro("/d_pol/sys/firmware/acpi/platform_profile")? == "balanced"
+
+            // Verify policy_status and policy_history RPCs.
+            let pstat_raw = handle_request_line_daemon_cap(mut core, "{\"cmd\":\"policy_status\"}", Option.None)
+            let pstat = std.json.decode<PolicyStatusResp>(pstat_raw)?
+            assert pstat.ok && pstat.rule_count == 3u64
+
+            let phist_raw = handle_request_line_daemon_cap(mut core, "{\"cmd\":\"policy_history\"}", Option.None)
+            let phist = std.json.decode<PolicyHistoryResp>(phist_raw)?
+            assert phist.ok && !phist.events.is_empty()
+            let saw_preempt = false
+            let saw_cleared = false
+            let saw_bundle = false
+            for pe in phist.events {
+                if pe.outcome == "preempted_by_manual_lease" { saw_preempt = true }
+                if pe.outcome == "condition_cleared_reverted" { saw_cleared = true }
+                if pe.outcome == "bundle_triggered" { saw_bundle = true }
+            }
+            assert saw_preempt && saw_cleared && saw_bundle
+        }
+    }
+}
+
+layer OneShotSigHup(): std.sys.Signals needs { std.sys.Signals } {
+    let sent: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let _ = w
+        let should_send = std.sync.Shared.with_mutex<bool, bool>(sent, |mut s: bool| {
+            if !s {
+                s = true
+                true
+            } else {
+                false
+            }
+        })
+        if should_send {
+            Option.Some(std.sys.Signal.Hup)
+        } else {
+            Option.None
+        }
+    }
+    ..
+}
+
+test "SIGHUP reloads policies live without stopping daemon or reverting active leases" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null, NullNotifyHost } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-sighup")
+        let dir = "/tmp/prana-sighup-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let root = "$dir/root"
+        let sock = "$dir/daemon.sock"
+        let pol_path = "$dir/policies.json"
+        populate_daemon_sysfs(root)?
+        let pol_v2 = std.json.encode<PolicyFile>(PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "reloaded-rule",
+                description: "Loaded via SIGHUP",
+                when: PolicyCondition { ac_online: Option.Some(true) },
+                action: PolicyAction { kind: "bundle", bundle_slug: Option.Some("sighup-ok") },
+            }],
+        })
+        std.sys.Fs.write(pol_path, std.bytes.of_str(pol_v2))?
+
+        provide { SysfsWriteSemantics() } {
+            let cfg = Config {
+                socket_path: sock.clone(),
+                sysroot: root.clone(),
+                interval_ms: 15u64,
+                ring_size: 4u64,
+                max_ticks: 1u64,
+                policy_path: Option.Some(pol_path),
+            }
+            let core = Core.new(cfg)
+            // Seed an active lease BEFORE SIGHUP; it must remain intact during reload (only reverted on exit).
+            let active_l = create_lease(mut core, LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 60000u64,
+            })?
+            assert core.policy_engine.rules.is_empty()
+
+            let listener_opt: Option<std.os.Fd> = Option.Some(
+                std.sys.Unix.listen_with_mode(sock, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?,
+            )
+            defer close_opt_fd(move listener_opt)
+            let c_stat = connect_and_send_line(sock, "{\"cmd\":\"policy_status\"}\n")?
+            defer std.sys.Net.close_quiet(move c_stat)
+
+            let c_leases = connect_and_send_line(sock, "{\"cmd\":\"leases\"}\n")?
+            defer std.sys.Net.close_quiet(move c_leases)
+
+            let listener = match std.mem.take(mut listener_opt) {
+                .Some(l) => move l,
+                .None => fail std.sys.io(std.sys.IoKind.Invalid, sock),
+            }
+            let rc = provide { OneShotSigHup(), FsWalStore } {
+                serve_daemon_listener_checked(move listener, cfg, mut core)?
+            }
+            assert rc == 0u8
+            assert core.tick_count == 1u64
+            assert core.policy_engine.rules.len() == 1u64
+            assert core.policy_engine.rules[0].id == "reloaded-rule"
+
+            // During the daemon's run (after SIGHUP, before max_ticks exit), policy_status saw
+            // the reloaded rule AND active lease was NOT reverted by SIGHUP!
+            let pstat_resp = recv_all_str(c_stat)?
+            let pstat = std.json.decode<PolicyStatusResp>(pstat_resp.trim())?
+            assert pstat.ok && pstat.loaded && pstat.rule_count == 1u64
+
+            let leases_resp = recv_all_str(c_leases)?
+            let ldec = std.json.decode<LeasesResp>(leases_resp.trim())?
+            assert ldec.ok && ldec.leases.len() == 1u64 && ldec.leases[0].id == active_l.id
+        }
+    }
+}
+
+layer MockSinkSendNet(): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, buf: std.bytes.Bytes, off: u64) -> u64 fails { std.sys.IoError } {
+        let _ = fd
+        if off >= buf.len() { 0u64 } else { buf.len() - off }
+    }
+    ..
+}
+
+layer MockWireReplyUnix(wire: str): std.sys.Unix needs { std.sys.Unix, std.sys.Net } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = path
+        let (c, s) = std.sys.Unix.pair()?
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(s, std.bytes.of_str(wire).view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        std.sys.Net.close_quiet(move s)
+        if send_err is .Some(e) {
+            std.sys.Net.close_quiet(move c)
+            fail e
+        }
+        move c
+    }
+    ..
+}
+
+test "connect_subscribe_fd, run_events_client, and probe_daemon_brief handle streaming JSON, human mode, and liveness" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live } {
+        let ev1 = std.json.encode<Event>(Event {
+            seq: 1u64,
+            event_type: "ac_changed",
+            monotonic_ns: 100u64,
+            summary: "AC online",
+        })
+        let ev2 = std.json.encode<Event>(Event {
+            seq: 2u64,
+            event_type: "lease_committed",
+            monotonic_ns: 200u64,
+            summary: "lease #1 committed",
+        })
+
+        // 1. JSON mode with count=2: ack + 2 events sent back-to-back in socket buffer.
+        let wire1 = "{\"ok\":true,\"cmd\":\"subscribe\",\"subscribed\":true,\"filters\":[\"ac_changed\",\"lease_committed\"]}\n$ev1\n$ev2\n"
+        let rc1 = provide { MockWireReplyUnix(wire1), MockSinkSendNet() } {
+            run_events_client("/tmp/mock-sub.sock", ["ac_changed", "lease_committed"], 2u64, true)
+        }
+        assert rc1 == 0u8
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert out1.contains("\"event_type\":\"ac_changed\"")
+        assert out1.contains("\"event_type\":\"lease_committed\"")
+
+        // 2. Human mode with count=1.
+        std.sys.Stdio.Capture.clear_stdout()
+        let wire2 = "{\"ok\":true,\"cmd\":\"subscribe\",\"subscribed\":true,\"filters\":[]}\n$ev1\n"
+        let rc2 = provide { MockWireReplyUnix(wire2), MockSinkSendNet() } {
+            run_events_client("/tmp/mock-sub2.sock", [], 1u64, false)
+        }
+        assert rc2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.contains("[#1] ac_changed: AC online")
+
+        // 3. probe_daemon_brief succeeds against a live responding socket path.
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-brief")
+        let sock_marker = "/tmp/prana-brief-$pid-$nonce.sock"
+        std.sys.Fs.write(sock_marker, std.bytes.of_str(""))?
+        defer {
+            let _ = try { std.sys.Fs.remove(sock_marker)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let status_wire = "{\"ok\":true,\"cmd\":\"status\",\"tick_count\":42,\"active_leases\":2,\"expired_rollbacks\":0,\"ring_len\":4,\"wake_bursts_count\":0,\"latest_sample\":null}\n"
+        let brief = provide { MockWireReplyUnix(status_wire), MockSinkSendNet() } {
+            probe_daemon_brief(sock_marker)
+        }
+        assert brief == Option.Some(BriefStatus { running: true, tick_count: 42u64, active_leases: 2u64 })
     }
 }

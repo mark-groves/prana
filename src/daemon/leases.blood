@@ -1,10 +1,49 @@
 namespace prana.daemon
 
-fn parse_lease_knob(raw: str) -> prana.ctl.Knob fails { Error } {
-    match prana.ctl.Knob.parse(raw) {
-        .Some(k) => k,
-        .None => fail Error.CtlFailed { detail: "unsupported Tier-1 lease knob '${raw.trim()}'" },
+@derive(std.Copy, std.Eq, std.Show)
+enum LeaseTarget {
+    Knob(prana.ctl.Knob),
+    Preset,
+}
+
+fn parse_lease_target(raw: str) -> LeaseTarget fails { Error } {
+    let trimmed = raw.trim()
+    if std.text.ascii_lower_str(trimmed) == "preset" {
+        return LeaseTarget.Preset
     }
+    match prana.ctl.Knob.parse(trimmed) {
+        .Some(k) => LeaseTarget.Knob(k),
+        .None => fail Error.CtlFailed { detail: "unsupported Tier-1 lease knob '$trimmed'" },
+    }
+}
+
+fn LeaseTarget.canonical_name(t: LeaseTarget) -> str {
+    match t {
+        .Preset => "preset",
+        .Knob(k) => k.canonical_name(),
+    }
+}
+
+fn LeaseTarget.uses_raw_journal_rollback(t: LeaseTarget) -> bool {
+    match t {
+        .Preset => true,
+        .Knob(k) => k.uses_raw_journal_rollback(),
+    }
+}
+
+/// Returns `true` when two canonical lease targets control overlapping sysfs state
+/// (`preset` overlaps both `platform_profile` and `cpu_epp`).
+pub fn lease_knobs_overlap(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    if a == "preset" && (b == "platform_profile" || b == "cpu_epp") {
+        return true
+    }
+    if b == "preset" && (a == "platform_profile" || a == "cpu_epp") {
+        return true
+    }
+    false
 }
 
 struct Tier1ApplyReq {
@@ -16,9 +55,14 @@ struct Tier1ApplyReq {
     allow_dmi_override: bool = false,
 }
 
+struct AppliedLeaseInfo {
+    previous: str,
+    applied: str,
+}
+
 fn apply_tier1_ctl_in_journal_cap(
     req: Tier1ApplyReq,
-) -> prana.ctl.ActionReport needs {
+) -> AppliedLeaseInfo needs {
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
@@ -29,17 +73,54 @@ fn apply_tier1_ctl_in_journal_cap(
             detail: "force DMI override is Tier-2 human-gated and refused by daemon",
         }
     }
-    let parsed_knob = parse_lease_knob(req.knob)?
-    try {
-        prana.ctl.apply_knob_checked_in_journal_cap(parsed_knob, prana.ctl.StrCtlReq {
-            root: req.root.clone(),
-            value: req.value.trim(),
-            dry_run: false,
-            force: req.allow_dmi_override,
-            expect_previous: req.expect_previous.clone(),
-        })?
-    } catch {
-        e => fail Error.CtlFailed { detail: e.describe() },
+    let target = parse_lease_target(req.knob)?
+    match target {
+        .Preset => {
+            let preset_rep = try {
+                prana.ctl.set_preset_checked_in_journal_cap(prana.ctl.StrCtlReq {
+                    root: req.root.clone(),
+                    value: req.value.trim(),
+                    dry_run: false,
+                    force: req.allow_dmi_override,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            } catch {
+                e => fail Error.CtlFailed { detail: e.describe() },
+            }
+            let epp_prev = preset_rep.epp.previous ?? "missing"
+            let inferred_prev = prana.ctl.infer_active_preset(preset_rep.profile.previous, epp_prev) ?? "custom"
+            AppliedLeaseInfo {
+                previous: inferred_prev,
+                applied: preset_rep.preset.clone(),
+            }
+        }
+        .Knob(parsed_knob) => {
+            let action = try {
+                prana.ctl.apply_knob_checked_in_journal_cap(parsed_knob, prana.ctl.StrCtlReq {
+                    root: req.root.clone(),
+                    value: req.value.trim(),
+                    dry_run: false,
+                    force: req.allow_dmi_override,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            } catch {
+                e => fail Error.CtlFailed { detail: e.describe() },
+            }
+            let prev = match action.previous {
+                .Some(p) => p,
+                .None => fail Error.CtlFailed {
+                    detail: "no prior value captured for lease rollback on '${parsed_knob.canonical_name()}'",
+                },
+            }
+            let applied = match action.actual {
+                .Some(a) => a,
+                .None => action.requested.clone(),
+            }
+            AppliedLeaseInfo {
+                previous: prev,
+                applied,
+            }
+        }
     }
 }
 
@@ -118,13 +199,9 @@ fn rollback_single_lease_cap(
     prana.sysfs.AccessProbe,
     std.Log,
 } {
-    // Knobs whose raw sysfs read-back text cannot be written back verbatim (such as
-    // `BAT*/charge_types`, which reads back with `[brackets]` while writes accept only
-    // the unbracketed selector token) report `uses_raw_journal_rollback() == false` and
-    // restore via `apply_tier1_ctl_in_journal_cap` using the parsed `lease.previous`.
-    let uses_raw_journal = match prana.ctl.Knob.parse(lease.knob) {
-        .Some(k) => k.uses_raw_journal_rollback(),
-        .None => false,
+    let uses_raw_journal = match (try { parse_lease_target(lease.knob)? }) {
+        .Ok(t) => t.uses_raw_journal_rollback(),
+        .Err(_) => false,
     }
     match journal_opt {
         .Some(entries) if !entries.is_empty() && uses_raw_journal => {
@@ -151,8 +228,8 @@ fn rollback_single_lease_cap(
             }
         }
         _ => {
-            let res: Result<prana.ctl.ActionReport, Error> = provide { prana.sysfs.Write.Journal } {
-                let r: Result<prana.ctl.ActionReport, Error> = try {
+            let res: Result<AppliedLeaseInfo, Error> = provide { prana.sysfs.Write.Journal } {
+                let r: Result<AppliedLeaseInfo, Error> = try {
                     apply_tier1_ctl_in_journal_cap(Tier1ApplyReq {
                         root: root.clone(),
                         knob: lease.knob.clone(),
@@ -212,6 +289,11 @@ fn lease_expiry_ns(now_ns: u64, ttl: prana.util.LeaseTtlMs) -> u64 {
     now_ns + ttl_ms * 1000000u64
 }
 
+fn lease_expiry_wall_ns(wall_now_ns: i64, ttl: prana.util.LeaseTtlMs) -> i64 {
+    let ttl_ms: u64 = ttl
+    wall_now_ns + (ttl_ms * 1000000u64).to_i64()
+}
+
 fn validate_companion_threshold_lease_cap(
     sysroot: str,
     leases: Vec<LeaseRecord>,
@@ -259,9 +341,6 @@ fn validate_companion_threshold_lease_cap(
     }
     let cur_prev_opt = prana.ctl.read_charge_threshold_ro(sysroot, knob_name)
     if is_start {
-        // Active state requires new_val < comp_applied; independent rollback of the end lease
-        // requires new_val < comp_prev; independent rollback of this start lease requires
-        // cur_prev < comp_applied.
         if new_val >= comp_applied {
             fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: charge_control_start_threshold=$new_val must be < active charge_control_end_threshold=$comp_applied (lease id=${companion.id})",
@@ -278,9 +357,6 @@ fn validate_companion_threshold_lease_cap(
             }
         }
     } else {
-        // Active state requires comp_applied < new_val; independent rollback of the start lease
-        // requires comp_prev < new_val; independent rollback of this end lease requires
-        // comp_applied < cur_prev.
         if comp_applied >= new_val {
             fail Error.CtlFailed {
                 detail: "overlapping threshold lease conflict: charge_control_end_threshold=$new_val must be > active charge_control_start_threshold=$comp_applied (lease id=${companion.id})",
@@ -299,6 +375,198 @@ fn validate_companion_threshold_lease_cap(
     }
 }
 
+struct PreWalSnapshot {
+    previous: str,
+    tentative_applied: str,
+    pre_journal: Vec<prana.sysfs.JournalEntry>,
+}
+
+/// Runs a zero-mutation dry-run validation via `prana.ctl` (verifying DMI, choices, bounds,
+/// companion thresholds, and `expect_previous`) and captures every target sysfs path's exact
+/// current raw text into `pre_journal` BEFORE persisting the write-ahead WAL!
+fn capture_pre_wal_snapshot_cap(
+    sysroot: str,
+    target: LeaseTarget,
+    raw_value: str,
+    expect_previous: Option<str>,
+) -> PreWalSnapshot needs {
+    prana.sysfs.Read,
+    prana.sysfs.AccessProbe,
+} fails { Error } {
+    let trimmed_val = raw_value.trim()
+    match target {
+        .Preset => {
+            let dry_rep = provide { prana.sysfs.Write.DryRun } {
+                let res = try {
+                    prana.ctl.set_preset_checked_cap(prana.ctl.StrCtlReq {
+                        root: sysroot.clone(),
+                        value: trimmed_val.clone(),
+                        dry_run: true,
+                        force: false,
+                        expect_previous: expect_previous.clone(),
+                    })?
+                } catch {
+                    e => {
+                        prana.sysfs.Write.DryRun.clear()
+                        fail Error.CtlFailed { detail: e.describe() }
+                    }
+                }
+                prana.sysfs.Write.DryRun.clear()
+                res
+            }
+            let epp_prev = dry_rep.epp.previous ?? "missing"
+            let inferred_prev = prana.ctl.infer_active_preset(dry_rep.profile.previous, epp_prev) ?? "custom"
+            let pre_journal: Vec<prana.sysfs.JournalEntry> = []
+            for p in dry_rep.profile.target_paths {
+                let raw_prev: Option<str> = (try { prana.sysfs.Read.read_text(p)? }).ok()
+                pre_journal.push(prana.sysfs.JournalEntry {
+                    path: p.clone(),
+                    previous: raw_prev,
+                    written: dry_rep.profile_target.clone(),
+                })
+            }
+            for p in dry_rep.epp.target_paths {
+                let raw_prev: Option<str> = (try { prana.sysfs.Read.read_text(p)? }).ok()
+                pre_journal.push(prana.sysfs.JournalEntry {
+                    path: p.clone(),
+                    previous: raw_prev,
+                    written: dry_rep.epp_target.clone(),
+                })
+            }
+            PreWalSnapshot {
+                previous: inferred_prev,
+                tentative_applied: dry_rep.preset.clone(),
+                pre_journal,
+            }
+        }
+        .Knob(knob) => {
+            let dry_rep = provide { prana.sysfs.Write.DryRun } {
+                let res = try {
+                    prana.ctl.apply_knob_checked_cap(knob, prana.ctl.StrCtlReq {
+                        root: sysroot.clone(),
+                        value: trimmed_val.clone(),
+                        dry_run: true,
+                        force: false,
+                        expect_previous: expect_previous.clone(),
+                    })?
+                } catch {
+                    e => {
+                        prana.sysfs.Write.DryRun.clear()
+                        fail Error.CtlFailed { detail: e.describe() }
+                    }
+                }
+                prana.sysfs.Write.DryRun.clear()
+                res
+            }
+            let prev = match dry_rep.previous {
+                .Some(p) => p,
+                .None => fail Error.CtlFailed {
+                    detail: "no prior value captured for lease rollback on '${knob.canonical_name()}'",
+                },
+            }
+            let pre_journal: Vec<prana.sysfs.JournalEntry> = []
+            if knob.uses_raw_journal_rollback() {
+                for p in dry_rep.target_paths {
+                    let raw_prev: Option<str> = (try { prana.sysfs.Read.read_text(p)? }).ok()
+                    pre_journal.push(prana.sysfs.JournalEntry {
+                        path: p.clone(),
+                        previous: raw_prev,
+                        written: dry_rep.requested.clone(),
+                    })
+                }
+            }
+            PreWalSnapshot {
+                previous: prev,
+                tentative_applied: dry_rep.requested.clone(),
+                pre_journal,
+            }
+        }
+    }
+}
+
+/// Validates static value/knob preconditions (ignoring `expect_previous`, which must be checked
+/// AFTER preempting any overlapping policy lease so the baseline is restored first).
+fn preflight_value_before_preempt_cap(
+    sysroot: str,
+    target: LeaseTarget,
+    raw_value: str,
+) needs {
+    prana.sysfs.Read,
+    prana.sysfs.AccessProbe,
+} fails { Error } {
+    let _ = capture_pre_wal_snapshot_cap(sysroot, target, raw_value, Option.None)?
+}
+
+fn preempt_overlapping_policy_leases_cap(
+    mut core: Core,
+    knob: str,
+) needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Clock,
+    std.Log,
+} fails { Error } {
+    let preempt_ids: Vec<u64> = []
+    for existing in core.leases {
+        if existing.owner == "policy" && lease_knobs_overlap(existing.knob, knob) {
+            preempt_ids.push(existing.id)
+        }
+    }
+    if preempt_ids.is_empty() {
+        return
+    }
+    let idx = preempt_ids.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let pid = preempt_ids[idx]
+        let lease_opt: Option<LeaseRecord> = Option.None
+        let keep: Vec<LeaseRecord> = []
+        for l in core.leases {
+            if l.id == pid && lease_opt.is_none() {
+                lease_opt = Option.Some(l.clone())
+            } else {
+                keep.push(l.clone())
+            }
+        }
+        let lease = match lease_opt {
+            .Some(l) => l,
+            .None => continue,
+        }
+        let journal_opt: Option<Vec<prana.sysfs.JournalEntry>> = (try { core.lease_journals.get(lease.id)? }).ok()
+        let ev = rollback_single_lease_cap(core.sysroot, lease, journal_opt, "preempted_by_manual_lease")
+        if !ev.succeeded {
+            let err_txt = match ev.error {
+                .Some(m) => m.clone(),
+                .None => "unknown rollback error",
+            }
+            push_rollback_history(mut core, move ev)
+            fail Error.CtlFailed {
+                detail: "failed to preempt policy lease id=${lease.id} on '${lease.knob}': $err_txt",
+            }
+        }
+        core.leases = keep
+        let _ = core.lease_journals.remove(lease.id)
+        let _ = core.lease_wall_expiries.remove(lease.id)
+        let now_ns = std.sys.Clock.now()
+        note_policy_lease_preempted(mut core, lease, now_ns)
+        push_daemon_event(
+            mut core,
+            "lease_reverted",
+            now_ns,
+            "policy lease #${lease.id} (${lease.knob}) preempted by manual lease",
+            Option.None,
+            Option.None,
+            Option.Some(lease.clone()),
+            Option.Some(ev.clone()),
+            lease.policy_rule,
+        )
+        push_rollback_history(mut core, move ev)
+        sync_wal_from_core_cap(core)
+    }
+}
+
 fn create_lease_validated_cap(
     mut core: Core,
     req: LeaseCreateReq,
@@ -307,6 +575,7 @@ fn create_lease_validated_cap(
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
     std.sys.Clock,
     std.Log,
 } fails { Error } {
@@ -315,69 +584,159 @@ fn create_lease_validated_cap(
             detail: "force DMI override is Tier-2 human-gated and refused by daemon",
         }
     }
-    let parsed_knob = parse_lease_knob(req.knob)?
-    let knob = parsed_knob.canonical_name()
+    let owner = if req.owner == "policy" { "policy" } else { "manual" }
+    let is_policy = owner == "policy"
+    let target = parse_lease_target(req.knob)?
+    let knob = target.canonical_name()
     let _ = expire_due_leases_cap(mut core)
+
+    // Overlap check with Human/Agent Priority Rule:
+    // - Policy leases yield/reject on ANY overlapping manual OR policy lease.
+    // - Manual leases reject on overlapping manual leases, and cleanly preempt overlapping
+    //   policy leases (restoring original baseline) BEFORE applying the manual lease.
+    let has_policy_overlap = false
     for existing in core.leases {
-        if existing.knob == knob {
-            fail Error.CtlFailed {
-                detail: "active lease id=${existing.id} already holds knob '$knob'; revert or wait for expiry before creating an overlapping lease",
+        if lease_knobs_overlap(existing.knob, knob) {
+            if is_policy || existing.owner != "policy" {
+                fail Error.CtlFailed {
+                    detail: "active lease id=${existing.id} already holds knob '${existing.knob}' (conflicts with '$knob'); revert or wait for expiry before creating an overlapping lease",
+                }
             }
+            has_policy_overlap = true
         }
     }
-    validate_companion_threshold_lease_cap(core.sysroot, core.leases, parsed_knob, req.value)?
 
-    let (action, journal_entries) = provide { prana.sysfs.Write.Journal } {
-        let act = apply_tier1_ctl_in_journal_cap(Tier1ApplyReq {
-            root: core.sysroot.clone(),
-            knob: knob.clone(),
-            value: req.value.clone(),
-            force: req.force,
-            expect_previous: req.expect_previous.clone(),
-        })?
-        let entries = prana.sysfs.Write.Journal.entries()
-        prana.sysfs.Write.Journal.clear()
-        (act, entries)
+    if target is .Knob(parsed_knob) {
+        validate_companion_threshold_lease_cap(core.sysroot, core.leases, parsed_knob, req.value)?
     }
 
-    let previous = match action.previous {
-        .Some(p) => p,
-        .None => fail Error.CtlFailed { detail: "no prior value captured for lease rollback on '$knob'" },
+    if has_policy_overlap {
+        // Validate the incoming manual request before preempting an active policy lease
+        // so bogus values never disrupt active policy state.
+        preflight_value_before_preempt_cap(core.sysroot, target, req.value)?
+        preempt_overlapping_policy_leases_cap(mut core, knob)?
     }
-    let applied = match action.actual {
-        .Some(a) => a,
-        .None => action.requested.clone(),
-    }
-    let now_ns = std.sys.Clock.now()
-    let expires_at_ns = lease_expiry_ns(now_ns, ttl)
-    let ttl_ms: u64 = ttl
+
+    // Validate all preconditions (including expect_previous against restored baseline) and
+    // capture exact pre-mutation raw sysfs state BEFORE touching the durable WAL or sysfs.
+    let pre = capture_pre_wal_snapshot_cap(core.sysroot, target, req.value, req.expect_previous)?
+
+    let mono_now_ns = std.sys.Clock.now()
+    let wall_now_ns = std.sys.Clock.wall().ns
+    let expires_at_ns = lease_expiry_ns(mono_now_ns, ttl)
+    let expires_at_wall_ns = lease_expiry_wall_ns(wall_now_ns, ttl)
     let id = core.next_lease_id
-    core.next_lease_id = core.next_lease_id + 1u64
+
+    // Step 1: Write-ahead persist tentative lease + pre_journal BEFORE mutating sysfs!
+    // If WAL persistence fails (ENOSPC / EIO / symlink), abort cleanly without touching sysfs.
+    let wrote_wal = false
+    if core.wal_path is .Some(wal_path) {
+        let boot_id = ensure_core_boot_id_ro(mut core)
+        let tentative_rec = LeaseRecord {
+            id,
+            knob: knob.clone(),
+            previous: pre.previous.clone(),
+            applied: pre.tentative_applied.clone(),
+            created_at_ns: mono_now_ns,
+            expires_at_ns,
+            owner: owner.clone(),
+            policy_rule: req.policy_rule.clone(),
+            condition_held: req.condition_held,
+        }
+        let tentative_entry = PersistedLease {
+            lease: tentative_rec,
+            journal: pre.pre_journal.clone(),
+            expires_at_wall_ns,
+        }
+        let tentative_state = build_wal_state_from_core(
+            core,
+            boot_id,
+            Option.Some(tentative_entry),
+            Option.None,
+            Option.Some(id + 1u64),
+        )
+        WalStore.persist(wal_path, tentative_state)?
+        wrote_wal = true
+    }
+
+    // Step 2: Apply sysfs mutation under Write.Journal.
+    let apply_res: Result<(AppliedLeaseInfo, Vec<prana.sysfs.JournalEntry>), Error> = provide { prana.sysfs.Write.Journal } {
+        let r: Result<(AppliedLeaseInfo, Vec<prana.sysfs.JournalEntry>), Error> = try {
+            let info = apply_tier1_ctl_in_journal_cap(Tier1ApplyReq {
+                root: core.sysroot.clone(),
+                knob: knob.clone(),
+                value: req.value.clone(),
+                force: req.force,
+                expect_previous: req.expect_previous.clone(),
+            })?
+            let entries = prana.sysfs.Write.Journal.entries()
+            (info, entries)
+        }
+        prana.sysfs.Write.Journal.clear()
+        r
+    }
+
+    let (info, journal_entries) = match apply_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            if wrote_wal {
+                // Best-effort restore WAL back to previous active leases.
+                sync_wal_from_core_cap(core)
+            }
+            fail err
+        }
+    }
+
+    // Step 3: Commit in-memory lease + finalize WAL with exact applied values & journal.
+    let ttl_ms: u64 = ttl
+    core.next_lease_id = id + 1u64
     let rec = LeaseRecord {
         id,
         knob: knob.clone(),
-        previous: previous.clone(),
-        applied: applied.clone(),
-        created_at_ns: now_ns,
+        previous: info.previous.clone(),
+        applied: info.applied.clone(),
+        created_at_ns: mono_now_ns,
         expires_at_ns,
+        owner: owner.clone(),
+        policy_rule: req.policy_rule.clone(),
+        condition_held: req.condition_held,
     }
     core.leases.push(rec.clone())
-    if !journal_entries.is_empty() && parsed_knob.uses_raw_journal_rollback() {
+    if !journal_entries.is_empty() && target.uses_raw_journal_rollback() {
         core.lease_journals.insert(id, move journal_entries)
     }
+    core.lease_wall_expiries.insert(id, expires_at_wall_ns)
+
+    if wrote_wal {
+        sync_wal_from_core_cap(core)
+    }
+
+    push_daemon_event(
+        mut core,
+        "lease_created",
+        mono_now_ns,
+        "lease #$id created ($knob: ${info.previous} -> ${info.applied})",
+        Option.None,
+        Option.None,
+        Option.Some(rec.clone()),
+        Option.None,
+        rec.policy_rule,
+    )
+
     std.Log.info("daemon lease created", [
         std.log.Field.Uint("lease_id", id),
         std.log.Field.Str("knob", knob),
-        std.log.Field.Str("previous", previous),
-        std.log.Field.Str("applied", applied),
+        std.log.Field.Str("owner", owner),
+        std.log.Field.Str("previous", info.previous),
+        std.log.Field.Str("applied", info.applied),
         std.log.Field.Uint("ttl_ms", ttl_ms),
     ])
     rec
 }
 
-/// Capability-parameterized lease creation using `SysfsRead`/`SysfsWrite`/`AccessProbe` + `SysfsWrite.Journal`.
-/// Records every touched sysfs path's prior value in the journal so multi-file knobs (including
-/// mixed per-CPU EPP) roll back cleanly on expiry, manual revert, or shutdown.
+/// Capability-parameterized lease creation using `SysfsRead`/`SysfsWrite`/`AccessProbe`,
+/// `WalStore` (write-ahead BEFORE sysfs mutation), and `SysfsWrite.Journal`.
+/// Supports all 10 single Tier-1 knobs AND coordinated `"preset"` (`quiet`/`balanced`/`performance`).
 pub fn create_lease_cap(
     mut core: Core,
     req: LeaseCreateReq,
@@ -385,6 +744,7 @@ pub fn create_lease_cap(
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
     std.sys.Clock,
     std.Log,
 } fails { Error } {
@@ -392,7 +752,7 @@ pub fn create_lease_cap(
     create_lease_validated_cap(mut core, req, valid_ttl)?
 }
 
-/// Applies a time-bounded Tier-1 hardware control mutation and registers an auto-expiring lease.
+/// Applies a time-bounded Tier-1 hardware control mutation in pure in-memory tests (NullWalStore).
 priv fn create_lease(
     mut core: Core,
     req: LeaseCreateReq,
@@ -401,6 +761,7 @@ priv fn create_lease(
         prana.sysfs.Read.FromFs,
         prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
+        NullWalStore,
         std.Log.Null,
     } {
         create_lease_cap(mut core, req)?
@@ -415,18 +776,34 @@ fn extend_lease_validated_cap(
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
     std.sys.Clock,
     std.Log,
 } fails { Error } {
     let _ = expire_due_leases_cap(mut core)
     let now_ns = std.sys.Clock.now()
+    let wall_now_ns = std.sys.Clock.wall().ns
     let new_expiry = lease_expiry_ns(now_ns, ttl)
+    let new_wall_expiry = lease_expiry_wall_ns(wall_now_ns, ttl)
     let ttl_ms: u64 = ttl
     let i: u64 = 0u64
     while i < core.leases.len() {
         if core.leases[i].id == id {
             core.leases[i].expires_at_ns = new_expiry
+            core.lease_wall_expiries.insert(id, new_wall_expiry)
             let updated = core.leases[i].clone()
+            sync_wal_from_core_cap(core)
+            push_daemon_event(
+                mut core,
+                "lease_extended",
+                now_ns,
+                "lease #$id (${updated.knob}) extended by ${ttl_ms}ms",
+                Option.None,
+                Option.None,
+                Option.Some(updated.clone()),
+                Option.None,
+                updated.policy_rule,
+            )
             std.Log.info("daemon lease extended", [
                 std.log.Field.Uint("lease_id", id),
                 std.log.Field.Str("knob", updated.knob),
@@ -448,6 +825,7 @@ pub fn extend_lease_cap(
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
     std.sys.Clock,
     std.Log,
 } fails { Error } {
@@ -455,7 +833,7 @@ pub fn extend_lease_cap(
     extend_lease_validated_cap(mut core, id, valid_ttl)?
 }
 
-/// Extends an active lease's expiry to `now + ttl_ms`.
+/// Extends an active lease's expiry to `now + ttl_ms` in pure in-memory tests (NullWalStore).
 priv fn extend_lease(
     mut core: Core,
     id: u64,
@@ -465,19 +843,98 @@ priv fn extend_lease(
         prana.sysfs.Read.FromFs,
         prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
+        NullWalStore,
         std.Log.Null,
     } {
         extend_lease_cap(mut core, id, ttl_ms)?
     }
 }
 
-/// Capability-parameterized check that removes every expired lease and rolls each back in LIFO order.
+/// Commits an active lease: removes the lease and its rollback journal *without* reverting sysfs,
+/// records a `"committed"` audit event, updates the durable WAL cleanly, and emits `"lease_committed"`.
+pub fn commit_lease_cap(
+    mut core: Core,
+    id: u64,
+) -> (LeaseRecord, LeaseRollbackEvent) needs {
+    WalStore,
+    std.sys.Clock,
+    std.Log,
+} fails { Error } {
+    let found: Option<LeaseRecord> = Option.None
+    let keep: Vec<LeaseRecord> = []
+    for l in core.leases {
+        if l.id == id && found.is_none() {
+            found = Option.Some(l.clone())
+        } else {
+            keep.push(l.clone())
+        }
+    }
+    let lease = match found {
+        .Some(l) => l,
+        .None => fail Error.LeaseNotFound { id },
+    }
+
+    // Persist WAL removal/update BEFORE mutating in-memory lease table so a WAL write failure
+    // leaves state consistent and never silently leaves a stale rollback entry on disk.
+    if core.wal_path is .Some(wal_path) {
+        if keep.is_empty() {
+            WalStore.remove(wal_path)?
+        } else {
+            let state = build_wal_state_from_core(
+                core,
+                core.boot_id,
+                Option.None,
+                Option.Some(id),
+                Option.None,
+            )
+            WalStore.persist(wal_path, state)?
+        }
+    }
+
+    core.leases = keep
+    let _ = core.lease_journals.remove(lease.id)
+    let _ = core.lease_wall_expiries.remove(lease.id)
+    clear_policy_active_lease_ref(mut core.policy_engine, lease.id)
+
+    let now_ns = std.sys.Clock.now()
+    let ev = LeaseRollbackEvent {
+        id: lease.id,
+        knob: lease.knob.clone(),
+        restored_to: lease.applied.clone(),
+        succeeded: true,
+        error: Option.None,
+        reason: "committed",
+    }
+    let ev_out = ev.clone()
+    push_rollback_history(mut core, move ev)
+    push_daemon_event(
+        mut core,
+        "lease_committed",
+        now_ns,
+        "lease #${lease.id} (${lease.knob}=${lease.applied}) committed",
+        Option.None,
+        Option.None,
+        Option.Some(lease.clone()),
+        Option.Some(ev_out.clone()),
+        lease.policy_rule,
+    )
+    std.Log.info("daemon lease committed", [
+        std.log.Field.Uint("lease_id", lease.id),
+        std.log.Field.Str("knob", lease.knob),
+        std.log.Field.Str("applied", lease.applied),
+    ])
+    (lease, ev_out)
+}
+
+/// Capability-parameterized check that removes every expired lease, rolls each back in LIFO
+/// order, updates the durable WAL, and emits `"lease_expired"` events.
 pub fn expire_due_leases_cap(
     mut core: Core,
 ) -> Vec<LeaseRollbackEvent> needs {
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
     std.sys.Clock,
     std.Log,
 } {
@@ -501,13 +958,27 @@ pub fn expire_due_leases_cap(
         idx = idx - 1u64
         let lease = due[idx].clone()
         let journal_opt = core.lease_journals.remove(lease.id)
+        let _ = core.lease_wall_expiries.remove(lease.id)
+        clear_policy_active_lease_ref(mut core.policy_engine, lease.id)
         let ev = rollback_single_lease_cap(core.sysroot, lease, journal_opt, "expired")
         if ev.succeeded {
             core.expired_rollbacks = core.expired_rollbacks + 1u64
         }
         events.push(ev.clone())
+        push_daemon_event(
+            mut core,
+            "lease_expired",
+            now_ns,
+            "lease #${lease.id} (${lease.knob}) expired -> ${ev.restored_to}",
+            Option.None,
+            Option.None,
+            Option.Some(lease.clone()),
+            Option.Some(ev.clone()),
+            lease.policy_rule,
+        )
         push_rollback_history(mut core, move ev)
     }
+    sync_wal_from_core_cap(core)
     events
 }
 
@@ -518,20 +989,23 @@ priv fn expire_due_leases(mut core: Core) -> Vec<LeaseRollbackEvent> needs { std
         prana.sysfs.Read.FromFs,
         prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
+        NullWalStore,
         std.Log.Null,
     } {
         expire_due_leases_cap(mut core)
     }
 }
 
-/// Capability-parameterized immediate rollback and removal of active lease `id`.
-pub fn revert_lease_cap(
+fn revert_lease_with_reason_cap(
     mut core: Core,
     id: u64,
+    reason: str,
 ) -> LeaseRollbackEvent needs {
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Clock,
     std.Log,
 } fails { Error } {
     let found: Option<LeaseRecord> = Option.None
@@ -549,21 +1023,53 @@ pub fn revert_lease_cap(
     }
     core.leases = keep
     let journal_opt = core.lease_journals.remove(lease.id)
-    let ev = rollback_single_lease_cap(core.sysroot, lease, journal_opt, "manual_revert")
+    let _ = core.lease_wall_expiries.remove(lease.id)
+    clear_policy_active_lease_ref(mut core.policy_engine, lease.id)
+
+    let ev = rollback_single_lease_cap(core.sysroot, lease, journal_opt, reason)
     let out = ev.clone()
+    let now_ns = std.sys.Clock.now()
+    push_daemon_event(
+        mut core,
+        "lease_reverted",
+        now_ns,
+        "lease #${lease.id} (${lease.knob}) reverted ($reason)",
+        Option.None,
+        Option.None,
+        Option.Some(lease.clone()),
+        Option.Some(out.clone()),
+        lease.policy_rule,
+    )
     push_rollback_history(mut core, move ev)
+    sync_wal_from_core_cap(core)
     out
 }
 
-/// Immediately reverts and removes the active lease identified by `id`.
+/// Capability-parameterized immediate rollback and removal of active lease `id`.
+pub fn revert_lease_cap(
+    mut core: Core,
+    id: u64,
+) -> LeaseRollbackEvent needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Clock,
+    std.Log,
+} fails { Error } {
+    revert_lease_with_reason_cap(mut core, id, "manual_revert")?
+}
+
+/// Immediately reverts and removes the active lease identified by `id` (NullWalStore).
 priv fn revert_lease(
     mut core: Core,
     id: u64,
-) -> LeaseRollbackEvent needs { std.sys.Fs } fails { Error } {
+) -> LeaseRollbackEvent needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     provide {
         prana.sysfs.Read.FromFs,
         prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
+        NullWalStore,
         std.Log.Null,
     } {
         revert_lease_cap(mut core, id)?
@@ -577,28 +1083,46 @@ pub fn revert_all_leases_cap(
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Clock,
     std.Log,
 } {
     let old = std.mem.take(mut core.leases)
     let events: Vec<LeaseRollbackEvent> = []
+    let now_ns = std.sys.Clock.now()
     let idx = old.len()
     while idx > 0u64 {
         idx = idx - 1u64
         let lease = old[idx].clone()
         let journal_opt = core.lease_journals.remove(lease.id)
+        let _ = core.lease_wall_expiries.remove(lease.id)
+        clear_policy_active_lease_ref(mut core.policy_engine, lease.id)
         let ev = rollback_single_lease_cap(core.sysroot, lease, journal_opt, "shutdown")
         events.push(ev.clone())
+        push_daemon_event(
+            mut core,
+            "lease_reverted",
+            now_ns,
+            "lease #${lease.id} (${lease.knob}) reverted (shutdown)",
+            Option.None,
+            Option.None,
+            Option.Some(lease.clone()),
+            Option.Some(ev.clone()),
+            lease.policy_rule,
+        )
         push_rollback_history(mut core, move ev)
     }
+    sync_wal_from_core_cap(core)
     events
 }
 
-/// Reverts all currently active leases in LIFO order (used on explicit shutdown).
-priv fn revert_all_leases(mut core: Core) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs } {
+/// Reverts all currently active leases in LIFO order (used on explicit shutdown, NullWalStore).
+priv fn revert_all_leases(mut core: Core) -> Vec<LeaseRollbackEvent> needs { std.sys.Fs, std.sys.Clock } {
     provide {
         prana.sysfs.Read.FromFs,
         prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
+        NullWalStore,
         std.Log.Null,
     } {
         revert_all_leases_cap(mut core)
