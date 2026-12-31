@@ -278,3 +278,167 @@ test "sample_once skips /proc FD scan when dGPU is suspended, scans on active/tr
         assert s4.dgpu_clients.is_empty()
     }
 }
+
+test "sample_once_ro supports non-Yoga AMD laptop via SysfsInventory without touching /proc when no dGPU" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/amd/sys/class/dmi/id")?
+        write_text_mem("/amd/sys/class/dmi/id/sys_vendor", "Framework\n")?
+        write_text_mem("/amd/sys/class/dmi/id/product_name", "Laptop 13 (AMD Ryzen 7040Series)\n")?
+
+        std.sys.Fs.make_dir_all("/amd/sys/class/power_supply/ACAD")?
+        write_text_mem("/amd/sys/class/power_supply/ACAD/type", "Mains\n")?
+        write_text_mem("/amd/sys/class/power_supply/ACAD/online", "0\n")?
+
+        std.sys.Fs.make_dir_all("/amd/sys/class/power_supply/BAT1")?
+        write_text_mem("/amd/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_text_mem("/amd/sys/class/power_supply/BAT1/present", "1\n")?
+        write_text_mem("/amd/sys/class/power_supply/BAT1/status", "Discharging\n")?
+        write_text_mem("/amd/sys/class/power_supply/BAT1/capacity", "81\n")?
+        write_text_mem("/amd/sys/class/power_supply/BAT1/voltage_now", "15400000\n")?
+        write_text_mem("/amd/sys/class/power_supply/BAT1/current_now", "-750000\n")?
+
+        std.sys.Fs.make_dir_all("/amd/sys/firmware/acpi")?
+        write_text_mem("/amd/sys/firmware/acpi/platform_profile", "quiet\n")?
+        write_text_mem("/amd/sys/firmware/acpi/platform_profile_choices", "quiet balanced performance\n")?
+
+        std.sys.Fs.make_dir_all("/amd/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_text_mem("/amd/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "power\n")?
+
+        std.sys.Fs.make_dir_all("/amd/sys/class/hwmon/hwmon1")?
+        write_text_mem("/amd/sys/class/hwmon/hwmon1/name", "cros_ec\n")?
+        write_text_mem("/amd/sys/class/hwmon/hwmon1/fan1_input", "2200\n")?
+
+        std.sys.Fs.make_dir_all("/amd/sys/class/hwmon/hwmon2")?
+        write_text_mem("/amd/sys/class/hwmon/hwmon2/name", "k10temp\n")?
+        write_text_mem("/amd/sys/class/hwmon/hwmon2/temp1_label", "Tctl\n")?
+        write_text_mem("/amd/sys/class/hwmon/hwmon2/temp1_input", "48250\n")?
+
+        std.sys.Fs.make_dir_all("/amd/sys/class/powercap/amd-rapl:0")?
+        write_text_mem("/amd/sys/class/powercap/amd-rapl:0/energy_uj", "5000000\n")?
+        write_text_mem("/amd/sys/class/powercap/amd-rapl:0/max_energy_range_uj", "100000000\n")?
+
+        // Single AMD integrated GPU (no dGPU).
+        std.sys.Fs.make_dir_all("/amd/sys/bus/pci/devices/0000:c1:00.0")?
+        write_text_mem("/amd/sys/bus/pci/devices/0000:c1:00.0/class", "0x030000\n")?
+        write_text_mem("/amd/sys/bus/pci/devices/0000:c1:00.0/vendor", "0x1002\n")?
+
+        let state = WatchState.with_ring(2u64)
+        let s1 = provide { ForbidProcScanFs(), FixedClockAt(1000000000u64, 3600000000000i64, 0i64) } {
+            provide { prana.sysfs.SysfsRead.FromFs } {
+                sample_once_ro("/amd", 1u64, mut state)
+            }
+        }
+        assert s1.model == "Framework Laptop 13 (AMD Ryzen 7040Series)"
+        assert s1.ac_online == Option.Some(false)
+        assert s1.battery_status == Option.Some("Discharging")
+        assert s1.battery_pct == Option.Some(81u64)
+        assert s1.battery_power_uw == Option.Some(11550000u64)
+        assert s1.conservation_mode == Option.None
+        assert s1.active_preset == Option.Some("quiet")
+        assert s1.fan1_rpm == Option.Some(2200u64)
+        assert s1.fan2_rpm == Option.None
+        assert s1.pkg_temp_mc == Option.Some(48250i64)
+        assert s1.dgpu_status == Option.None
+        assert s1.dgpu_clients.is_empty()
+        assert s1.alerts.is_empty()
+
+        // Tick 2 computes AMD RAPL package watts cleanly via delta.
+        write_text_mem("/amd/sys/class/powercap/amd-rapl:0/energy_uj", "13000000\n")?
+        let s2 = provide { ForbidProcScanFs(), ForbidUnusedWatchReads(), FixedClockAt(2000000000u64, 3601000000000i64, 0i64) } {
+            provide { prana.sysfs.SysfsRead.FromFs } {
+                sample_once_ro("/amd", 2u64, mut state)
+            }
+        }
+        assert s2.rapl_pkg_power_uw == Option.Some(8000000u64)
+
+        // Single-fan formatting renders clean RPM without "/ ? RPM".
+        let frame = prana.watch.format.format_frame(s1, 1000u64)
+        assert frame.contains("Fans   : 2200 RPM")
+        assert !frame.contains("2200 / ? RPM")
+    }
+}
+
+test "watch removes /dev/dri/card0 fallback, aggregates multi-mains & dual batteries, and prefers Ryzen Tdie over Tctl" {
+    provide { std.sys.MemFs } {
+        let root = "/multi_w"
+        std.sys.Fs.make_dir_all("$root/sys/class/dmi/id")?
+        write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_text_mem("$root/sys/class/dmi/id/product_name", "20L5\n")?
+
+        // Two mains supplies: ADP0 offline, AC1 online -> ac_online must be true!
+        std.sys.Fs.make_dir_all("$root/sys/class/power_supply/ADP0")?
+        write_text_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_text_mem("$root/sys/class/power_supply/ADP0/online", "0\n")?
+        std.sys.Fs.make_dir_all("$root/sys/class/power_supply/AC1")?
+        write_text_mem("$root/sys/class/power_supply/AC1/type", "Mains\n")?
+        write_text_mem("$root/sys/class/power_supply/AC1/online", "1\n")?
+
+        // Dual batteries: BAT0 idle + BAT1 discharging 25W (>20W -> HIGH_BATTERY_DRAW!)
+        std.sys.Fs.make_dir_all("$root/sys/class/power_supply/BAT0")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/status", "Not charging\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/capacity", "80\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/power_now", "0\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/energy_now", "40000000\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/energy_full", "50000000\n")?
+
+        std.sys.Fs.make_dir_all("$root/sys/class/power_supply/BAT1")?
+        write_text_mem("$root/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT1/present", "1\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT1/status", "Discharging\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT1/capacity", "60\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT1/power_now", "25000000\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT1/energy_now", "30000000\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT1/energy_full", "50000000\n")?
+
+        // Ryzen k10temp with Tctl (temp1) and Tdie (temp2) -> MUST prefer Tdie (48000) over Tctl (68000)!
+        std.sys.Fs.make_dir_all("$root/sys/class/hwmon/hwmon2")?
+        write_text_mem("$root/sys/class/hwmon/hwmon2/name", "k10temp\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon2/temp1_label", "Tctl\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon2/temp1_input", "68000\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon2/temp2_label", "Tdie\n")?
+        write_text_mem("$root/sys/class/hwmon/hwmon2/temp2_input", "48000\n")?
+
+        // Active NVIDIA dGPU with NO DRM by-path/sysfs card link; compositor holds iGPU /dev/dri/card0!
+        std.sys.Fs.make_dir_all("$root/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+        write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        std.sys.Fs.make_dir_all("$root/proc/9001/fd")?
+        write_text_mem("$root/proc/9001/comm", "Hyprland\n")?
+        std.sys.Fs.symlink("/dev/dri/card0", "$root/proc/9001/fd/5")?
+        std.sys.Fs.symlink("/dev/dri/renderD129", "$root/proc/9001/fd/6")?
+
+        let st = WatchState.with_ring(2u64)
+        let s1 = provide { FixedClockAt(1000000000u64, 3600000000000i64, 0i64) } {
+            sample_once(root, 1u64, mut st)
+        }
+        assert s1.ac_online == Option.Some(true)
+        assert s1.battery_status == Option.Some("Discharging")
+        assert s1.battery_pct == Option.Some(70u64)
+        assert s1.battery_power_uw == Option.Some(25000000u64)
+        assert s1.pkg_temp_mc == Option.Some(48000i64)
+        // Compositor on /dev/dri/card0 MUST NOT be falsely blamed for dGPU!
+        assert s1.dgpu_clients.is_empty()
+        let has_high_draw = false
+        for a in s1.alerts {
+            if a.id == "HIGH_BATTERY_DRAW" {
+                has_high_draw = true
+            }
+        }
+        assert has_high_draw
+
+        // Also verify empty-bay BAT0 (present=0) falls through to present BAT1!
+        write_text_mem("$root/sys/class/power_supply/AC1/online", "0\n")?
+        write_text_mem("$root/sys/class/power_supply/BAT0/present", "0\n")?
+        let s2 = provide { FixedClockAt(2000000000u64, 3601000000000i64, 0i64) } {
+            sample_once(root, 2u64, mut st)
+        }
+        assert s2.ac_online == Option.Some(false)
+        assert s2.battery_status == Option.Some("Discharging")
+        assert s2.battery_pct == Option.Some(60u64)
+        assert s2.battery_power_uw == Option.Some(25000000u64)
+    }
+}

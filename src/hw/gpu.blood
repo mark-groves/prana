@@ -14,6 +14,27 @@ pub struct PciGpuInfo {
     runtime_active_ms: Option<u64>,
 }
 
+/// Multi-vendor per-GPU telemetry entry supporting Intel (`i915`/`xe`), AMD (`amdgpu`),
+/// NVIDIA (`nvidia` at any PCI slot), and `nouveau`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GpuProbeEntry {
+    pci_slot: str,
+    vendor_id: Option<str>,
+    device_id: Option<str>,
+    driver: Option<str>,
+    vendor_kind: str,
+    is_boot_vga: bool,
+    is_igpu: bool,
+    is_dgpu: bool,
+    drm_card: Option<str>,
+    render_node: Option<str>,
+    nvidia_dev_node: Option<str>,
+    runtime_status: Option<str>,
+    power_control: Option<str>,
+    runtime_suspended_ms: Option<u64>,
+    runtime_active_ms: Option<u64>,
+}
+
 /// Sanitized NVIDIA procfs state for the dGPU. `GPU UUID` is intentionally never stored.
 @derive(std.Json, std.Eq, std.Show)
 pub struct NvidiaInfo {
@@ -31,12 +52,13 @@ pub struct NvidiaInfo {
     enable_s0ix_power_management: Option<u64>,
 }
 
-/// Combined dGPU, iGPU, and NVIDIA runtime PM / S0ix snapshot.
+/// Combined dGPU, iGPU, multi-GPU list, and NVIDIA runtime PM / S0ix snapshot.
 @derive(std.Json, std.Eq, std.Show)
 pub struct GpuReport {
     dgpu: PciGpuInfo,
     igpu: PciGpuInfo,
     nvidia: NvidiaInfo,
+    gpus: Vec<GpuProbeEntry>,
 }
 
 fn parse_u64_opt(s: str) -> Option<u64> {
@@ -69,20 +91,79 @@ fn is_indented(line: str) -> bool {
     b == ' ' || b == '\t'
 }
 
-fn probe_pci_gpu(root: str, bdf: str) -> PciGpuInfo needs { prana.sysfs.SysfsRead } {
+fn classify_vendor_kind(vendor: Option<str>, driver: Option<str>) -> str {
+    match driver {
+        Option.Some(d) => {
+            if d == "i915" || d == "xe" {
+                return "intel"
+            }
+            if d == "amdgpu" || d == "radeon" {
+                return "amd"
+            }
+            if d == "nvidia" || d == "nouveau" {
+                return "nvidia"
+            }
+        }
+        Option.None => {}
+    }
+    match vendor {
+        Option.Some(v) => {
+            if std.text.eq_ignore_ascii_case(v, "0x8086") {
+                "intel"
+            } else if std.text.eq_ignore_ascii_case(v, "0x1002") {
+                "amd"
+            } else if std.text.eq_ignore_ascii_case(v, "0x10de") {
+                "nvidia"
+            } else {
+                "other"
+            }
+        }
+        Option.None => "other",
+    }
+}
+
+fn probe_pci_gpu_pm(
+    root: str,
+    bdf: str,
+    vendor: Option<str>,
+    device: Option<str>,
+    driver: Option<str>,
+) -> PciGpuInfo needs { prana.sysfs.SysfsRead } {
     let dir = std.path.join(std.path.join(root, "sys/bus/pci/devices"), bdf)
     let power_dir = std.path.join(dir, "power")
-    let present = prana.sysfs.exists_quiet_ro(dir)
     PciGpuInfo {
         bdf: bdf.clone(),
-        present,
-        vendor: prana.sysfs.opt_trimmed_ro(std.path.join(dir, "vendor")),
-        device: prana.sysfs.opt_trimmed_ro(std.path.join(dir, "device")),
-        driver: prana.sysfs.opt_link_basename_ro(std.path.join(dir, "driver")),
+        present: true,
+        vendor: vendor.clone(),
+        device: device.clone(),
+        driver: driver.clone(),
         runtime_status: prana.sysfs.opt_trimmed_ro(std.path.join(power_dir, "runtime_status")),
         power_control: prana.sysfs.opt_trimmed_ro(std.path.join(power_dir, "control")),
         runtime_suspended_ms: prana.sysfs.opt_u64_ro(std.path.join(power_dir, "runtime_suspended_time")),
         runtime_active_ms: prana.sysfs.opt_u64_ro(std.path.join(power_dir, "runtime_active_time")),
+    }
+}
+
+fn probe_nvidia_minor_ro(root: str, bdf: str) -> Option<u64> needs { prana.sysfs.SysfsRead } {
+    let info_path = std.path.join(
+        std.path.join(std.path.join(root, "proc/driver/nvidia/gpus"), bdf),
+        "information",
+    )
+    match prana.sysfs.opt_trimmed_ro(info_path) {
+        Option.Some(text) => {
+            for line in text.lines() {
+                match split_key_value(line) {
+                    Option.Some((key, val)) => {
+                        if key == "Device Minor" {
+                            return parse_u64_opt(val)
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None
+        }
+        Option.None => Option.None,
     }
 }
 
@@ -213,12 +294,20 @@ fn absent_pci_gpu(bdf: str) -> PciGpuInfo {
     }
 }
 
-fn is_display_or_unclassified_pci(root: str, bdf: str) -> bool needs { prana.sysfs.SysfsRead } {
-    let dir = std.path.join(std.path.join(root, "sys/bus/pci/devices"), bdf)
-    if !prana.sysfs.exists_quiet_ro(dir) {
-        return false
+fn find_pci_entry(
+    devices: Vec<prana.hw.discovery.PciDeviceEntry>,
+    bdf: str,
+) -> Option<prana.hw.discovery.PciDeviceEntry> {
+    for p in devices {
+        if p.bdf == bdf {
+            return Option.Some(p.clone())
+        }
     }
-    match prana.sysfs.opt_trimmed_ro(std.path.join(dir, "class")) {
+    Option.None
+}
+
+fn is_display_or_unclassified_entry(p: prana.hw.discovery.PciDeviceEntry) -> bool {
+    match p.class_code {
         // When `class` is present, require PCI Display Controller (0x03xxxx) so NVMe/Wi-Fi at
         // 0000:01:00.0 is never misclassified as a dGPU. Allow absent `class` for minimal fixtures.
         Option.Some(cls) => cls.starts_with("0x03") || cls.starts_with("0X03"),
@@ -226,42 +315,185 @@ fn is_display_or_unclassified_pci(root: str, bdf: str) -> bool needs { prana.sys
     }
 }
 
-/// Probes dGPU, iGPU, and NVIDIA procfs state under `root` via strictly read-only `SysfsRead`.
-/// Checks canonical Yoga Pro 9 BDFs first (verifying PCI display class when present) and
-/// falls back to PCI class `0x03*` discovery when absent or non-display.
-pub fn probe_at_ro(root: str) -> GpuReport needs { prana.sysfs.SysfsRead } {
+fn has_gpu_slot(list: Vec<prana.hw.discovery.DiscoveredGpu>, slot: str) -> bool {
+    for g in list {
+        if g.pci_slot == slot {
+            return true
+        }
+    }
+    false
+}
+
+fn find_drm_nodes_for_slot(
+    drm_entries: Vec<prana.hw.discovery.DrmEntry>,
+    slot: str,
+) -> (Option<str>, Option<str>) {
+    let card: Option<str> = Option.None
+    let render: Option<str> = Option.None
+    for e in drm_entries {
+        if e.pci_slot == Option.Some(slot.clone()) {
+            if e.is_card && card.is_none() {
+                card = Option.Some(e.name.clone())
+            } else if e.is_render && render.is_none() {
+                render = Option.Some(e.name.clone())
+            }
+        }
+    }
+    (card, render)
+}
+
+fn to_pci_gpu_info(entry: GpuProbeEntry) -> PciGpuInfo {
+    PciGpuInfo {
+        bdf: entry.pci_slot.clone(),
+        present: true,
+        vendor: entry.vendor_id.clone(),
+        device: entry.device_id.clone(),
+        driver: entry.driver.clone(),
+        runtime_status: entry.runtime_status.clone(),
+        power_control: entry.power_control.clone(),
+        runtime_suspended_ms: entry.runtime_suspended_ms,
+        runtime_active_ms: entry.runtime_active_ms,
+    }
+}
+
+/// Probes all discovered GPUs (Intel `i915`/`xe`, AMD `amdgpu`, NVIDIA `nvidia`, `nouveau`)
+/// using a pre-walked `SysfsInventory`, populating both the multi-GPU `gpus` list and
+/// backward-compatible `dgpu`/`igpu`/`nvidia` fields.
+pub fn probe_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> GpuReport needs { prana.sysfs.SysfsRead } {
     let default_dgpu = "0000:01:00.0"
     let default_igpu = "0000:00:02.0"
-    let dgpu_ok = is_display_or_unclassified_pci(root, default_dgpu)
-    let igpu_ok = is_display_or_unclassified_pci(root, default_igpu)
-    let dgpu_bdf: Option<str> = if dgpu_ok { Option.Some(default_dgpu.clone()) } else { Option.None }
-    let igpu_bdf: Option<str> = if igpu_ok { Option.Some(default_igpu.clone()) } else { Option.None }
-    if !dgpu_ok || !igpu_ok {
-        let discovered = prana.hw.discovery.discover_display_devices_at_ro(root)
-        if !dgpu_ok {
-            dgpu_bdf = prana.hw.discovery.find_primary_dgpu_bdf(discovered)
+
+    let discovered = prana.hw.discovery.discovered_gpus_from_inventory(inv)
+
+    // Preserve minimal fixtures that omit PCI `class` on canonical Yoga slots.
+    match find_pci_entry(inv.pci_devices, default_igpu) {
+        Option.Some(p) => {
+            if is_display_or_unclassified_entry(p) && !has_gpu_slot(discovered, default_igpu) {
+                let (drm_card, render_node) = find_drm_nodes_for_slot(inv.drm_entries, default_igpu)
+                discovered.push(prana.hw.discovery.DiscoveredGpu {
+                    pci_slot: p.bdf.clone(),
+                    vendor_id: p.vendor.clone(),
+                    device_id: p.device.clone(),
+                    driver: p.driver.clone(),
+                    is_boot_vga: p.boot_vga == Option.Some(true),
+                    is_igpu: true,
+                    is_dgpu: false,
+                    drm_card,
+                    render_node,
+                })
+            }
         }
-        if !igpu_ok {
-            igpu_bdf = prana.hw.discovery.find_primary_igpu_bdf(discovered)
-        }
+        Option.None => {}
     }
-    let dgpu_info = match dgpu_bdf {
-        Option.Some(bdf) => probe_pci_gpu(root, bdf),
+    match find_pci_entry(inv.pci_devices, default_dgpu) {
+        Option.Some(p) => {
+            if is_display_or_unclassified_entry(p) && !has_gpu_slot(discovered, default_dgpu) {
+                let (drm_card, render_node) = find_drm_nodes_for_slot(inv.drm_entries, default_dgpu)
+                discovered.push(prana.hw.discovery.DiscoveredGpu {
+                    pci_slot: p.bdf.clone(),
+                    vendor_id: p.vendor.clone(),
+                    device_id: p.device.clone(),
+                    driver: p.driver.clone(),
+                    is_boot_vga: p.boot_vga == Option.Some(true),
+                    is_igpu: false,
+                    is_dgpu: true,
+                    drm_card,
+                    render_node,
+                })
+            }
+        }
+        Option.None => {}
+    }
+
+    let gpus: Vec<GpuProbeEntry> = Vec.new()
+    let nvidia_idx: u64 = 0u64
+    let primary_dgpu: Option<GpuProbeEntry> = Option.None
+    let primary_igpu: Option<GpuProbeEntry> = Option.None
+    let nvidia_bdf: Option<str> = Option.None
+
+    for g in discovered {
+        let pm = probe_pci_gpu_pm(root, g.pci_slot, g.vendor_id, g.device_id, g.driver)
+        let vendor_kind = classify_vendor_kind(g.vendor_id, g.driver)
+        let is_proprietary_nvidia = g.driver == Option.Some("nvidia")
+            || (vendor_kind == "nvidia" && g.driver != Option.Some("nouveau"))
+        let nvidia_dev_node: Option<str> = if is_proprietary_nvidia {
+            let minor = match probe_nvidia_minor_ro(root, g.pci_slot) {
+                Option.Some(m) => m,
+                Option.None => nvidia_idx,
+            }
+            nvidia_idx = nvidia_idx + 1u64
+            if nvidia_bdf.is_none() || g.pci_slot == default_dgpu {
+                nvidia_bdf = Option.Some(g.pci_slot.clone())
+            }
+            Option.Some("/dev/nvidia$minor")
+        } else {
+            Option.None
+        }
+
+        let entry = GpuProbeEntry {
+            pci_slot: g.pci_slot.clone(),
+            vendor_id: g.vendor_id.clone(),
+            device_id: g.device_id.clone(),
+            driver: g.driver.clone(),
+            vendor_kind,
+            is_boot_vga: g.is_boot_vga,
+            is_igpu: g.is_igpu,
+            is_dgpu: g.is_dgpu,
+            drm_card: g.drm_card.clone(),
+            render_node: g.render_node.clone(),
+            nvidia_dev_node,
+            runtime_status: pm.runtime_status.clone(),
+            power_control: pm.power_control.clone(),
+            runtime_suspended_ms: pm.runtime_suspended_ms,
+            runtime_active_ms: pm.runtime_active_ms,
+        }
+
+        if entry.is_dgpu {
+            if entry.pci_slot == default_dgpu || primary_dgpu.is_none() {
+                primary_dgpu = Option.Some(entry.clone())
+            }
+        }
+        if entry.is_igpu {
+            if entry.pci_slot == default_igpu || primary_igpu.is_none() {
+                primary_igpu = Option.Some(entry.clone())
+            }
+        }
+        gpus.push(entry)
+    }
+
+    let dgpu_info = match primary_dgpu {
+        Option.Some(e) => to_pci_gpu_info(e),
         Option.None => absent_pci_gpu(default_dgpu),
     }
-    let igpu_info = match igpu_bdf {
-        Option.Some(bdf) => probe_pci_gpu(root, bdf),
+    let igpu_info = match primary_igpu {
+        Option.Some(e) => to_pci_gpu_info(e),
         Option.None => absent_pci_gpu(default_igpu),
     }
-    let nvidia_bdf = match dgpu_bdf {
+    let effective_nvidia_bdf = match nvidia_bdf {
         Option.Some(bdf) => bdf,
-        Option.None => default_dgpu,
+        Option.None => {
+            if dgpu_info.present {
+                dgpu_info.bdf.clone()
+            } else {
+                default_dgpu
+            }
+        }
     }
+
     GpuReport {
         dgpu: dgpu_info,
         igpu: igpu_info,
-        nvidia: probe_nvidia(root, nvidia_bdf),
+        nvidia: probe_nvidia(root, effective_nvidia_bdf),
+        gpus,
     }
+}
+
+/// Probes dGPU, iGPU, multi-GPU inventory, and NVIDIA procfs state under `root` via strictly read-only `SysfsRead`.
+pub fn probe_at_ro(root: str) -> GpuReport needs { prana.sysfs.SysfsRead } {
+    probe_with_inventory_ro(root, prana.hw.discovery.probe_inventory_ro(root))
 }
 
 /// Probes dGPU, iGPU, and NVIDIA procfs state under `root`.

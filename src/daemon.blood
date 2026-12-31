@@ -227,6 +227,8 @@ fn normalize_knob_name(raw: str) -> str {
         "epp" => "cpu_epp",
         "kbd" => "kbd_backlight",
         "charge-type" => "charge_type",
+        "charge-start-threshold" => "charge_control_start_threshold",
+        "charge-end-threshold" => "charge_control_end_threshold",
         other => other.clone(),
     }
 }
@@ -325,6 +327,38 @@ fn apply_tier1_ctl_in_journal_cap(
                 prana.ctl.set_charge_type_checked_cap(prana.ctl.StrCtlReq {
                     root: req.root.clone(),
                     value,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "charge_control_start_threshold" => {
+                let pct = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        fail DaemonError.CtlFailed { detail: "invalid integer '$value' for charge_control_start_threshold" }
+                    }
+                }
+                prana.ctl.set_charge_start_threshold_checked_cap(prana.ctl.U64CtlReq {
+                    root: req.root.clone(),
+                    value: pct,
+                    dry_run: false,
+                    force: req.force,
+                    expect_previous: req.expect_previous.clone(),
+                })?
+            }
+            "charge_control_end_threshold" => {
+                let pct = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        fail DaemonError.CtlFailed { detail: "invalid integer '$value' for charge_control_end_threshold" }
+                    }
+                }
+                prana.ctl.set_charge_end_threshold_checked_cap(prana.ctl.U64CtlReq {
+                    root: req.root.clone(),
+                    value: pct,
                     dry_run: false,
                     force: req.force,
                     expect_previous: req.expect_previous.clone(),
@@ -521,6 +555,99 @@ fn validate_lease_ttl(ttl_ms: u64) fails { DaemonError } {
     }
 }
 
+fn parse_u64_strict_trimmed(raw: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+fn validate_companion_threshold_lease_cap(
+    sysroot: str,
+    leases: Vec<LeaseRecord>,
+    knob: str,
+    raw_value: str,
+) needs { prana.sysfs.SysfsRead } fails { DaemonError } {
+    let is_start = knob == "charge_control_start_threshold"
+    let is_end = knob == "charge_control_end_threshold"
+    if !is_start && !is_end {
+        return
+    }
+    let companion_knob = if is_start {
+        "charge_control_end_threshold"
+    } else {
+        "charge_control_start_threshold"
+    }
+    let companion_opt: Option<LeaseRecord> = Option.None
+    for existing in leases {
+        if existing.knob == companion_knob {
+            companion_opt = Option.Some(existing.clone())
+            break
+        }
+    }
+    let companion = match companion_opt {
+        .Some(c) => c,
+        .None => return,
+    }
+    let new_val = match parse_u64_strict_trimmed(raw_value) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let comp_prev = match parse_u64_strict_trimmed(companion.previous) {
+        .Some(v) => v,
+        .None => fail DaemonError.CtlFailed {
+            detail: "active companion lease id=${companion.id} on '$companion_knob' has non-numeric previous value '${companion.previous}'",
+        },
+    }
+    let comp_applied = match parse_u64_strict_trimmed(companion.applied) {
+        .Some(v) => v,
+        .None => fail DaemonError.CtlFailed {
+            detail: "active companion lease id=${companion.id} on '$companion_knob' has non-numeric applied value '${companion.applied}'",
+        },
+    }
+    let cur_prev_opt = prana.ctl.read_charge_threshold_ro(sysroot, knob)
+    if is_start {
+        // Active state requires new_val < comp_applied; independent rollback of the end lease
+        // requires new_val < comp_prev; independent rollback of this start lease requires
+        // cur_prev < comp_applied.
+        if new_val >= comp_applied {
+            fail DaemonError.CtlFailed {
+                detail: "overlapping threshold lease conflict: charge_control_start_threshold=$new_val must be < active charge_control_end_threshold=$comp_applied (lease id=${companion.id})",
+            }
+        }
+        if new_val >= comp_prev {
+            fail DaemonError.CtlFailed {
+                detail: "overlapping threshold lease conflict: setting charge_control_start_threshold=$new_val while active lease id=${companion.id} holds charge_control_end_threshold (previous=$comp_prev, applied=$comp_applied) would violate start < end if lease id=${companion.id} rolls back first",
+            }
+        }
+        if cur_prev_opt is .Some(s_prev) && s_prev >= comp_applied {
+            fail DaemonError.CtlFailed {
+                detail: "overlapping threshold lease conflict: restoring charge_control_start_threshold to previous=$s_prev while active lease id=${companion.id} holds charge_control_end_threshold=$comp_applied would violate start < end if the new lease rolls back first",
+            }
+        }
+    } else {
+        // Active state requires comp_applied < new_val; independent rollback of the start lease
+        // requires comp_prev < new_val; independent rollback of this end lease requires
+        // comp_applied < cur_prev.
+        if comp_applied >= new_val {
+            fail DaemonError.CtlFailed {
+                detail: "overlapping threshold lease conflict: charge_control_end_threshold=$new_val must be > active charge_control_start_threshold=$comp_applied (lease id=${companion.id})",
+            }
+        }
+        if comp_prev >= new_val {
+            fail DaemonError.CtlFailed {
+                detail: "overlapping threshold lease conflict: setting charge_control_end_threshold=$new_val while active lease id=${companion.id} holds charge_control_start_threshold (previous=$comp_prev, applied=$comp_applied) would violate start < end if lease id=${companion.id} rolls back first",
+            }
+        }
+        if cur_prev_opt is .Some(e_prev) && comp_applied >= e_prev {
+            fail DaemonError.CtlFailed {
+                detail: "overlapping threshold lease conflict: restoring charge_control_end_threshold to previous=$e_prev while active lease id=${companion.id} holds charge_control_start_threshold=$comp_applied would violate start < end if the new lease rolls back first",
+            }
+        }
+    }
+}
+
 /// Capability-parameterized lease creation using `SysfsRead`/`SysfsWrite`/`AccessProbe` + `SysfsWrite.Journal`.
 /// Records every touched sysfs path's prior value in the journal so multi-file knobs (including
 /// mixed per-CPU EPP) roll back cleanly on expiry, manual revert, or shutdown.
@@ -544,6 +671,7 @@ pub fn create_lease_cap(
             }
         }
     }
+    validate_companion_threshold_lease_cap(core.sysroot, core.leases, knob, req.value)?
 
     let (action, journal_entries) = provide { prana.sysfs.SysfsWrite.Journal } {
         let act = apply_tier1_ctl_in_journal_cap(Tier1ApplyReq {

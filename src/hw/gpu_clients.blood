@@ -5,11 +5,12 @@ fn join_root(root: str, rel: str) -> str {
     std.path.join_in(std.path.PathFlavor.Posix, base, rel)
 }
 
-fn dgpu_card_bypath_rel() -> str { "dev/dri/by-path/pci-0000:01:00.0-card" }
-fn dgpu_render_bypath_rel() -> str { "dev/dri/by-path/pci-0000:01:00.0-render" }
-fn dgpu_power_rel() -> str { "sys/bus/pci/devices/0000:01:00.0/power" }
+fn slot_card_bypath_rel(slot: str) -> str { "dev/dri/by-path/pci-$slot-card" }
+fn slot_render_bypath_rel(slot: str) -> str { "dev/dri/by-path/pci-$slot-render" }
+fn slot_power_rel(slot: str) -> str { "sys/bus/pci/devices/$slot/power" }
+fn dgpu_power_rel() -> str { slot_power_rel("0000:01:00.0") }
 
-/// Cached resolved DRM device node paths for the discrete GPU (`0000:01:00.0`).
+/// Cached resolved DRM device node paths for the primary discrete GPU.
 @derive(std.Eq, std.Show)
 pub struct DrmNodeCache {
     card_path: str,
@@ -43,34 +44,132 @@ pub struct GpuClientsReport {
     observability_gap: Option<str>,
 }
 
-fn resolve_drm_node(root: str, bypath_rel: str, fallback_leaf: str) -> (str, bool) needs { prana.sysfs.SysfsRead } {
+fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return Option.None
+    }
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+fn split_key_value(line: str) -> Option<(str, str)> {
+    let colon = try {
+        std.text.find(line, ":")?
+    } catch {
+        NotFound {} => return Option.None,
+    }
+    let key = line[0u64..colon].trim()
+    let val = line[(colon + 1u64)..line.len()].trim()
+    Option.Some((key, val))
+}
+
+fn resolve_bypath_node(root: str, bypath_rel: str) -> Option<str> needs { prana.sysfs.SysfsRead } {
     let link_path = join_root(root, bypath_rel)
     try {
         let leaf = prana.sysfs.read_link_basename_ro(link_path)?
-        ("/dev/dri/$leaf", false)
+        Option.Some("/dev/dri/$leaf")
     } catch {
         prana.sysfs.SysfsError.Missing { .. }
         | prana.sysfs.SysfsError.NeedsRoot { .. }
         | prana.sysfs.SysfsError.Malformed { .. }
-        | prana.sysfs.SysfsError.Io { .. } => ("/dev/dri/$fallback_leaf", true),
+        | prana.sysfs.SysfsError.Io { .. } => Option.None,
     }
 }
 
-fn resolve_drm_nodes_ro(root: str) -> DrmNodeCache needs { prana.sysfs.SysfsRead } {
-    let (card_path, card_fb) = resolve_drm_node(root, dgpu_card_bypath_rel(), "card0")
-    let (render_path, render_fb) = resolve_drm_node(root, dgpu_render_bypath_rel(), "renderD129")
+fn resolve_drm_nodes_for_slot_ro(
+    root: str,
+    slot: str,
+    inv_card: Option<str>,
+    inv_render: Option<str>,
+) -> DrmNodeCache needs { prana.sysfs.SysfsRead } {
+    // Never fall back to hardcoded /dev/dri/card0 or /dev/dri/renderD129 when a dGPU's DRM
+    // nodes cannot be resolved; doing so falsely blames iGPU compositors/browsers.
+    let card_path: str = match resolve_bypath_node(root, slot_card_bypath_rel(slot)) {
+        Option.Some(p) => p,
+        Option.None => match inv_card {
+            Option.Some(leaf) => "/dev/dri/$leaf",
+            Option.None => "",
+        },
+    }
+    let render_path: str = match resolve_bypath_node(root, slot_render_bypath_rel(slot)) {
+        Option.Some(p) => p,
+        Option.None => match inv_render {
+            Option.Some(leaf) => "/dev/dri/$leaf",
+            Option.None => "",
+        },
+    }
     DrmNodeCache {
         card_path,
         render_path,
-        used_fallback: card_fb || render_fb,
+        used_fallback: false,
     }
 }
 
-/// Resolves dGPU DRM card/render device paths once from `by-path` symlinks so callers
-/// such as `prana watch` can cache and reuse them across samples.
+fn pick_primary_dgpu(
+    dgpus: Vec<prana.hw.discovery.DiscoveredGpu>,
+) -> Option<prana.hw.discovery.DiscoveredGpu> {
+    let first: Option<prana.hw.discovery.DiscoveredGpu> = Option.None
+    for g in dgpus {
+        if g.pci_slot == "0000:01:00.0" {
+            return Option.Some(g.clone())
+        }
+        if first.is_none() {
+            first = Option.Some(g.clone())
+        }
+    }
+    first
+}
+
+fn resolve_drm_nodes_from_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> DrmNodeCache needs { prana.sysfs.SysfsRead } {
+    let discovered = prana.hw.discovery.discovered_gpus_from_inventory(inv)
+    let dgpus: Vec<prana.hw.discovery.DiscoveredGpu> = Vec.new()
+    for g in discovered {
+        if g.is_dgpu {
+            dgpus.push(g.clone())
+        }
+    }
+    match pick_primary_dgpu(dgpus) {
+        Option.Some(primary) => resolve_drm_nodes_for_slot_ro(
+            root,
+            primary.pci_slot,
+            primary.drm_card,
+            primary.render_node,
+        ),
+        Option.None => resolve_drm_nodes_for_slot_ro(root, "0000:01:00.0", Option.None, Option.None),
+    }
+}
+
+/// Resolves dGPU DRM card/render device paths once from `by-path` symlinks (or sysfs DRM entries)
+/// so callers such as `prana watch` can cache and reuse them across samples.
 pub fn resolve_drm_nodes(root: str) -> DrmNodeCache needs { std.sys.Fs } {
     provide { prana.sysfs.SysfsRead.FromFs } {
-        resolve_drm_nodes_ro(root)
+        resolve_drm_nodes_from_inventory_ro(root, prana.hw.discovery.probe_inventory_ro(root))
+    }
+}
+
+fn probe_nvidia_minor_ro(root: str, slot: str) -> Option<u64> needs { prana.sysfs.SysfsRead } {
+    let path = join_root(root, "proc/driver/nvidia/gpus/$slot/information")
+    match prana.sysfs.opt_trimmed_ro(path) {
+        Option.Some(text) => {
+            for line in text.lines() {
+                match split_key_value(line) {
+                    Option.Some((key, val)) => {
+                        if key == "Device Minor" {
+                            return parse_u64_opt(val)
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None
+        }
+        Option.None => Option.None,
     }
 }
 
@@ -83,9 +182,8 @@ fn strip_deleted_suffix(target: str) -> str {
     }
 }
 
-fn is_nvidia_node(path: str) -> bool {
-    if path == "/dev/nvidia0"
-        || path == "/dev/nvidiactl"
+fn is_nvidia_control_node(path: str) -> bool {
+    if path == "/dev/nvidiactl"
         || path == "/dev/nvidia-modeset"
         || path == "/dev/nvidia-uvm"
         || path == "/dev/nvidia-uvm-tools"
@@ -96,8 +194,36 @@ fn is_nvidia_node(path: str) -> bool {
     path.starts_with(caps_prefix) && path.len() > caps_prefix.len()
 }
 
-fn is_dgpu_device(clean_target: str, card_path: str, render_path: str) -> bool {
-    clean_target == card_path || clean_target == render_path || is_nvidia_node(clean_target)
+fn is_proprietary_nvidia_gpu(g: prana.hw.discovery.DiscoveredGpu) -> bool {
+    match g.driver {
+        Option.Some(d) => {
+            if d == "nvidia" {
+                return true
+            }
+            if d == "nouveau" {
+                return false
+            }
+        }
+        Option.None => {}
+    }
+    match g.vendor_id {
+        Option.Some(v) => std.text.eq_ignore_ascii_case(v, "0x10de"),
+        Option.None => false,
+    }
+}
+
+fn matches_target_device(
+    clean_target: str,
+    exact_nodes: Vec<str>,
+    match_nvidia_ctrl: bool,
+) -> bool {
+    if exact_nodes.contains(clean_target) {
+        return true
+    }
+    if match_nvidia_ctrl && is_nvidia_control_node(clean_target) {
+        return true
+    }
+    false
 }
 
 fn is_ascii_digits(s: str) -> bool {
@@ -233,20 +359,49 @@ fn read_fd_target(fd_path: str) -> LinkOutcome needs { prana.sysfs.SysfsRead } {
     }
 }
 
-/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing the RTX 4050 dGPU via strictly read-only `SysfsRead`.
-/// When `include_cmdline` is `false`, skips reading `/proc/<pid>/cmdline` (ideal for `watch`).
-/// When `cached_nodes` is `Some`, reuses resolved DRM `by-path` targets instead of re-reading symlinks.
-/// When `pre_dgpu_status` is `Some`, reuses that runtime status and skips `dgpu/power/*` reads.
-pub fn probe_at_opts_ro(
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing dynamically discovered dGPU
+/// DRM and NVIDIA device nodes using a pre-walked `SysfsInventory`.
+pub fn probe_with_inventory_opts_ro(
     root: str,
+    inv: prana.hw.discovery.SysfsInventory,
     include_cmdline: bool,
     cached_nodes: Option<DrmNodeCache>,
     pre_dgpu_status: Option<str>,
 ) -> GpuClientsReport needs { prana.sysfs.SysfsRead } {
+    let discovered = prana.hw.discovery.discovered_gpus_from_inventory(inv)
+    let dgpus: Vec<prana.hw.discovery.DiscoveredGpu> = Vec.new()
+    for g in discovered {
+        if g.is_dgpu {
+            dgpus.push(g.clone())
+        }
+    }
+
+    // On an iGPU-only system (classified GPUs exist, none are dGPUs), there are no dGPU nodes to lock.
+    if dgpus.is_empty() && !discovered.is_empty() && cached_nodes.is_none() {
+        return GpuClientsReport {
+            dgpu_runtime_status: pre_dgpu_status.clone(),
+            dgpu_power_control: Option.None,
+            dgpu_card_path: "",
+            dgpu_render_path: "",
+            used_drm_fallback: false,
+            matched_device_paths: [],
+            clients: [],
+            scanned_pids: 0u64,
+            unreadable_pids: 0u64,
+            unreadable_ratio_pct: 0u64,
+            observability_gap: Option.None,
+        }
+    }
+
+    let primary_slot = match pick_primary_dgpu(dgpus) {
+        Option.Some(p) => p.pci_slot.clone(),
+        Option.None => "0000:01:00.0",
+    }
+
     let (dgpu_runtime_status, dgpu_power_control): (Option<str>, Option<str>) = match pre_dgpu_status {
         .Some(st) => (Option.Some(st.clone()), Option.None),
         .None => {
-            let power_dir = join_root(root, dgpu_power_rel())
+            let power_dir = join_root(root, slot_power_rel(primary_slot))
             (
                 prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "runtime_status")),
                 prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, power_dir, "control")),
@@ -254,24 +409,85 @@ pub fn probe_at_opts_ro(
         }
     }
 
-    let nodes = match cached_nodes {
+    let primary_nodes = match cached_nodes {
         .Some(n) => n.clone(),
-        .None => resolve_drm_nodes_ro(root),
+        .None => resolve_drm_nodes_from_inventory_ro(root, inv),
     }
-    let dgpu_card_path = nodes.card_path.clone()
-    let dgpu_render_path = nodes.render_path.clone()
-    let used_drm_fallback = nodes.used_fallback
+    let dgpu_card_path = primary_nodes.card_path.clone()
+    let dgpu_render_path = primary_nodes.render_path.clone()
+    let used_drm_fallback = primary_nodes.used_fallback
 
-    let matched_device_paths: Vec<str> = [
-        dgpu_card_path.clone(),
-        dgpu_render_path.clone(),
-        "/dev/nvidia0",
-        "/dev/nvidiactl",
-        "/dev/nvidia-modeset",
-        "/dev/nvidia-uvm",
-        "/dev/nvidia-uvm-tools",
-        "/dev/nvidia-caps/*",
-    ]
+    let exact_nodes: Vec<str> = Vec.new()
+    let matched_device_paths: Vec<str> = Vec.new()
+    if !dgpu_card_path.is_empty() {
+        push_unique(mut exact_nodes, dgpu_card_path)
+        push_unique(mut matched_device_paths, dgpu_card_path)
+    }
+    if !dgpu_render_path.is_empty() {
+        push_unique(mut exact_nodes, dgpu_render_path)
+        push_unique(mut matched_device_paths, dgpu_render_path)
+    }
+
+    let match_nvidia_ctrl = false
+    if dgpus.is_empty() {
+        // Minimal legacy fixture without PCI class/vendor: keep default /dev/nvidia0 + control nodes.
+        match_nvidia_ctrl = true
+        push_unique(mut exact_nodes, "/dev/nvidia0")
+        push_unique(mut matched_device_paths, "/dev/nvidia0")
+    } else {
+        let nv_idx: u64 = 0u64
+        for g in dgpus {
+            if g.pci_slot != primary_slot {
+                match resolve_bypath_node(root, slot_card_bypath_rel(g.pci_slot)) {
+                    Option.Some(p) => {
+                        push_unique(mut exact_nodes, p)
+                        push_unique(mut matched_device_paths, p)
+                    }
+                    Option.None => match g.drm_card {
+                        Option.Some(leaf) => {
+                            let p = "/dev/dri/$leaf"
+                            push_unique(mut exact_nodes, p)
+                            push_unique(mut matched_device_paths, p)
+                        }
+                        Option.None => {}
+                    },
+                }
+                match resolve_bypath_node(root, slot_render_bypath_rel(g.pci_slot)) {
+                    Option.Some(p) => {
+                        push_unique(mut exact_nodes, p)
+                        push_unique(mut matched_device_paths, p)
+                    }
+                    Option.None => match g.render_node {
+                        Option.Some(leaf) => {
+                            let p = "/dev/dri/$leaf"
+                            push_unique(mut exact_nodes, p)
+                            push_unique(mut matched_device_paths, p)
+                        }
+                        Option.None => {}
+                    },
+                }
+            }
+            if is_proprietary_nvidia_gpu(g) {
+                match_nvidia_ctrl = true
+                let minor = match probe_nvidia_minor_ro(root, g.pci_slot) {
+                    Option.Some(m) => m,
+                    Option.None => nv_idx,
+                }
+                nv_idx = nv_idx + 1u64
+                let nv_dev = "/dev/nvidia$minor"
+                push_unique(mut exact_nodes, nv_dev)
+                push_unique(mut matched_device_paths, nv_dev)
+            }
+        }
+    }
+
+    if match_nvidia_ctrl {
+        push_unique(mut matched_device_paths, "/dev/nvidiactl")
+        push_unique(mut matched_device_paths, "/dev/nvidia-modeset")
+        push_unique(mut matched_device_paths, "/dev/nvidia-uvm")
+        push_unique(mut matched_device_paths, "/dev/nvidia-uvm-tools")
+        push_unique(mut matched_device_paths, "/dev/nvidia-caps/*")
+    }
 
     let clients: Vec<GpuClient> = []
     let scanned_pids: u64 = 0
@@ -306,7 +522,7 @@ pub fn probe_at_opts_ro(
                             match read_fd_target(fd_path) {
                                 .Target(target) => {
                                     let clean = strip_deleted_suffix(target)
-                                    if is_dgpu_device(clean, dgpu_card_path, dgpu_render_path) {
+                                    if matches_target_device(clean, exact_nodes, match_nvidia_ctrl) {
                                         push_unique(mut devices, clean)
                                     }
                                 }
@@ -372,12 +588,36 @@ pub fn probe_at_opts_ro(
     }
 }
 
-/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing the RTX 4050 dGPU via strictly read-only `SysfsRead`.
-pub fn probe_at_ro(root: str) -> GpuClientsReport needs { prana.sysfs.SysfsRead } {
-    probe_at_opts_ro(root, true, Option.None, Option.None)
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing discovered dGPU nodes using `inv`.
+pub fn probe_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> GpuClientsReport needs { prana.sysfs.SysfsRead } {
+    probe_with_inventory_opts_ro(root, inv, true, Option.None, Option.None)
 }
 
-/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing the RTX 4050 dGPU.
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing dGPU device nodes via strictly read-only `SysfsRead`.
+pub fn probe_at_opts_ro(
+    root: str,
+    include_cmdline: bool,
+    cached_nodes: Option<DrmNodeCache>,
+    pre_dgpu_status: Option<str>,
+) -> GpuClientsReport needs { prana.sysfs.SysfsRead } {
+    probe_with_inventory_opts_ro(
+        root,
+        prana.hw.discovery.probe_inventory_ro(root),
+        include_cmdline,
+        cached_nodes,
+        pre_dgpu_status,
+    )
+}
+
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing dGPU device nodes via strictly read-only `SysfsRead`.
+pub fn probe_at_ro(root: str) -> GpuClientsReport needs { prana.sysfs.SysfsRead } {
+    probe_with_inventory_ro(root, prana.hw.discovery.probe_inventory_ro(root))
+}
+
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing dGPU device nodes.
 pub fn probe_at_opts(
     root: str,
     include_cmdline: bool,
@@ -389,10 +629,7 @@ pub fn probe_at_opts(
     }
 }
 
-/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing the RTX 4050 dGPU.
-/// Resolves DRM nodes from `by-path` symlinks (falling back to `card0`/`renderD129` only
-/// when absent) and always matches `/dev/nvidia*`. Counts `unreadable_pids` on `NeedsRoot`
-/// without failing.
+/// Scans `<root>/proc/<pid>/fd/*` for open descriptors referencing dGPU device nodes.
 pub fn probe_at(root: str) -> GpuClientsReport needs { std.sys.Fs } {
     provide { prana.sysfs.SysfsRead.FromFs } {
         probe_at_ro(root)

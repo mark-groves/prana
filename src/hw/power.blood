@@ -33,15 +33,17 @@ pub fn charge_types_warning(info: ChargeTypesInfo) -> Option<str> {
     }
 }
 
-/// AC mains adapter (`ADP0`) power supply state.
+/// AC mains adapter (`ADP0` / `AC` / `AC0` / `ACAD`) power supply state.
 @derive(std.Copy, std.Json, std.Eq, std.Show)
 pub struct AdapterInfo {
     online: Option<bool>,
 }
 
-/// Primary battery (`BAT0`) telemetry. `serial_number` is intentionally never read.
+/// System battery telemetry (`BAT0`, `BAT1`, ...). Supports both `energy_*` (µWh) and
+/// `charge_*` (µAh × `voltage_now`) batteries. `serial_number` is intentionally never read.
 @derive(std.Json, std.Eq, std.Show)
 pub struct BatteryInfo {
+    name: str,
     present: Option<bool>,
     status: Option<str>,
     capacity_pct: Option<u64>,
@@ -53,6 +55,8 @@ pub struct BatteryInfo {
     health_pct_x10: Option<u64>,
     cycle_count: Option<u64>,
     charge_types: Option<str>,
+    charge_start_threshold: Option<u64>,
+    charge_end_threshold: Option<u64>,
     manufacturer: Option<str>,
     model_name: Option<str>,
 }
@@ -69,7 +73,7 @@ pub struct UsbPdPort {
     power_now_uw: Option<u64>,
 }
 
-/// Intel RAPL powercap domain under `sys/class/powercap/`.
+/// RAPL powercap domain under `sys/class/powercap/`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct RaplDomain {
     id: str,
@@ -100,7 +104,7 @@ pub struct PlatformProfileInfo {
     choices: Vec<str>,
 }
 
-/// Brightness state for a platform LED under `sys/class/leds/`.
+/// Brightness state for a platform or keyboard LED under `sys/class/leds/`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct LedInfo {
     name: str,
@@ -109,7 +113,8 @@ pub struct LedInfo {
     max_brightness: Option<u64>,
 }
 
-/// Fan speeds reported by the `yogafan` hwmon sensor, when present.
+/// Fan speeds reported by a fan-capable hwmon sensor (`yogafan`, `thinkpad`, `dell_smm`,
+/// `asus-ec-sensors`, `cros_ec`, etc.), when present.
 @derive(std.Json, std.Eq, std.Show)
 pub struct FanInfo {
     hwmon: Option<str>,
@@ -129,17 +134,20 @@ pub struct CpuEppInfo {
     epp_choices: Vec<str>,
 }
 
-/// Combined power, battery, RAPL, EC, LED, fan, and CPU EPP snapshot.
+/// Combined power, multi-battery, USB-C PD, RAPL, EC, LED, fan, and CPU EPP snapshot.
 @derive(std.Json, std.Eq, std.Show)
 pub struct PowerReport {
     adp0: AdapterInfo,
+    mains_supply: Option<str>,
     bat0: BatteryInfo,
+    batteries: Vec<BatteryInfo>,
     usb_pd_ports: Vec<UsbPdPort>,
     rapl_domains: Vec<RaplDomain>,
     ideapad_acpi: IdeapadAcpiInfo,
     platform_profile: PlatformProfileInfo,
     leds: Vec<LedInfo>,
     fans: FanInfo,
+    all_fans: Vec<FanInfo>,
     cpu_epp: CpuEppInfo,
 }
 
@@ -213,54 +221,180 @@ fn power_from_vi(voltage_uv: Option<u64>, current_ua: Option<i64>) -> Option<u64
     }
 }
 
-fn probe_adp0(root: str) -> AdapterInfo needs { prana.sysfs.SysfsRead } {
-    let preferred = std.path.join(root, "sys/class/power_supply/ADP0")
-    let dir = if prana.sysfs.exists_quiet_ro(preferred) {
-        preferred
-    } else {
-        match prana.hw.discovery.find_mains_supply_at_ro(root) {
-            Option.Some(name) => std.path.join(std.path.join(root, "sys/class/power_supply"), name),
-            Option.None => preferred,
-        }
-    }
-    let p = std.path.join(dir, "online")
-    AdapterInfo { online: prana.sysfs.opt_bool_01_ro(p) }
-}
-
-fn probe_bat0(root: str) -> BatteryInfo needs { prana.sysfs.SysfsRead } {
-    let preferred = std.path.join(root, "sys/class/power_supply/BAT0")
-    let dir = if prana.sysfs.exists_quiet_ro(preferred) {
-        preferred
-    } else {
-        match prana.hw.discovery.find_battery_supply_at_ro(root) {
-            Option.Some(name) => std.path.join(std.path.join(root, "sys/class/power_supply"), name),
-            Option.None => preferred,
-        }
-    }
-    let present = prana.sysfs.opt_bool_01_ro(std.path.join(dir, "present"))
-    let status = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "status"))
-    let capacity_pct = prana.sysfs.opt_u64_ro(std.path.join(dir, "capacity"))
-    let voltage_now_uv = prana.sysfs.opt_u64_ro(std.path.join(dir, "voltage_now"))
-    let power_now_uw = match prana.sysfs.opt_u64_abs_ro(std.path.join(dir, "power_now")) {
-        Option.Some(p) => Option.Some(p),
-        Option.None => power_from_vi(voltage_now_uv, prana.sysfs.opt_i64_ro(std.path.join(dir, "current_now"))),
-    }
-    let energy_now_uwh = prana.sysfs.opt_u64_ro(std.path.join(dir, "energy_now"))
-    let energy_full_uwh = prana.sysfs.opt_u64_ro(std.path.join(dir, "energy_full"))
-    let energy_full_design_uwh = prana.sysfs.opt_u64_ro(std.path.join(dir, "energy_full_design"))
-    let health_pct_x10: Option<u64> = match energy_full_uwh {
-        Option.Some(full) => match energy_full_design_uwh {
-            Option.Some(design) => if design > 0u64 { mul_div_u64(full, 1000u64, design) } else { Option.None },
+fn energy_from_charge_uv(charge_uah: Option<u64>, voltage_uv: Option<u64>) -> Option<u64> {
+    match charge_uah {
+        Option.Some(c) => match voltage_uv {
+            Option.Some(v) => if v > 0u64 { mul_div_u64(c, v, 1000000u64) } else { Option.None },
             Option.None => Option.None,
         },
         Option.None => Option.None,
     }
+}
+
+fn is_system_scope(scope: Option<str>) -> bool {
+    match scope {
+        Option.Some(s) => s != "Device",
+        Option.None => true,
+    }
+}
+
+fn empty_battery(name: str) -> BatteryInfo {
+    BatteryInfo {
+        name: name.clone(),
+        present: Option.None,
+        status: Option.None,
+        capacity_pct: Option.None,
+        power_now_uw: Option.None,
+        voltage_now_uv: Option.None,
+        energy_now_uwh: Option.None,
+        energy_full_uwh: Option.None,
+        energy_full_design_uwh: Option.None,
+        health_pct_x10: Option.None,
+        cycle_count: Option.None,
+        charge_types: Option.None,
+        charge_start_threshold: Option.None,
+        charge_end_threshold: Option.None,
+        manufacturer: Option.None,
+        model_name: Option.None,
+    }
+}
+
+fn is_mains_supply_name(name: str) -> bool {
+    if name.starts_with("ADP") || name == "AC" || name == "ACAD" {
+        return true
+    }
+    if name.starts_with("AC") && name.len() >= 3u64 {
+        return prana.util.is_ascii_digits(name[2u64..name.len()])
+    }
+    false
+}
+
+fn probe_mains_from_inventory(
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (AdapterInfo, Option<str>) {
+    let any_online = false
+    let saw_online = false
+    let online_name: Option<str> = Option.None
+    let adp0_name: Option<str> = Option.None
+    let first_name: Option<str> = Option.None
+    for s in inv.power_supplies {
+        if !is_system_scope(s.scope) {
+            continue
+        }
+        let is_mains = s.supply_type == Option.Some("Mains")
+            || (s.supply_type.is_none() && is_mains_supply_name(s.name))
+        if !is_mains {
+            continue
+        }
+        if s.name == "ADP0" {
+            adp0_name = Option.Some(s.name.clone())
+        }
+        if first_name.is_none() {
+            first_name = Option.Some(s.name.clone())
+        }
+        match s.online {
+            Option.Some(true) => {
+                saw_online = true
+                any_online = true
+                if online_name.is_none() || s.name == "ADP0" {
+                    online_name = Option.Some(s.name.clone())
+                }
+            }
+            Option.Some(false) => {
+                saw_online = true
+            }
+            Option.None => {}
+        }
+    }
+    let agg_online: Option<bool> = if any_online {
+        Option.Some(true)
+    } else if saw_online {
+        Option.Some(false)
+    } else {
+        Option.None
+    }
+    let chosen_name: Option<str> = if online_name.is_some() {
+        online_name
+    } else if adp0_name.is_some() {
+        adp0_name
+    } else {
+        first_name
+    }
+    (AdapterInfo { online: agg_online }, chosen_name)
+}
+
+fn probe_battery_dir(root: str, name: str) -> BatteryInfo needs { prana.sysfs.SysfsRead } {
+    let dir = std.path.join(std.path.join(root, "sys/class/power_supply"), name)
+    let present = prana.sysfs.opt_bool_01_ro(std.path.join(dir, "present"))
+    let status = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "status"))
+    let capacity_pct = prana.sysfs.opt_u64_ro(std.path.join(dir, "capacity"))
+    let voltage_now_uv = prana.sysfs.opt_u64_ro(std.path.join(dir, "voltage_now"))
+    let voltage_design_uv = prana.sysfs.opt_u64_ro(std.path.join(dir, "voltage_min_design"))
+    let ref_voltage_uv: Option<u64> = match voltage_now_uv {
+        Option.Some(v) if v > 0u64 => Option.Some(v),
+        _ => voltage_design_uv,
+    }
+    let power_now_uw = match prana.sysfs.opt_u64_abs_ro(std.path.join(dir, "power_now")) {
+        Option.Some(p) => Option.Some(p),
+        Option.None => power_from_vi(voltage_now_uv, prana.sysfs.opt_i64_ro(std.path.join(dir, "current_now"))),
+    }
+
+    let raw_energy_now = prana.sysfs.opt_u64_ro(std.path.join(dir, "energy_now"))
+    let raw_energy_full = prana.sysfs.opt_u64_ro(std.path.join(dir, "energy_full"))
+    let raw_energy_full_design = prana.sysfs.opt_u64_ro(std.path.join(dir, "energy_full_design"))
+
+    let charge_now_uah: Option<u64> = if raw_energy_now.is_none() {
+        prana.sysfs.opt_u64_ro(std.path.join(dir, "charge_now"))
+    } else {
+        Option.None
+    }
+    let charge_full_uah: Option<u64> = if raw_energy_full.is_none() {
+        prana.sysfs.opt_u64_ro(std.path.join(dir, "charge_full"))
+    } else {
+        Option.None
+    }
+    let charge_full_design_uah: Option<u64> = if raw_energy_full_design.is_none() {
+        prana.sysfs.opt_u64_ro(std.path.join(dir, "charge_full_design"))
+    } else {
+        Option.None
+    }
+
+    let energy_now_uwh = match raw_energy_now {
+        Option.Some(v) => Option.Some(v),
+        Option.None => energy_from_charge_uv(charge_now_uah, ref_voltage_uv),
+    }
+    let energy_full_uwh = match raw_energy_full {
+        Option.Some(v) => Option.Some(v),
+        Option.None => energy_from_charge_uv(charge_full_uah, ref_voltage_uv),
+    }
+    let energy_full_design_uwh = match raw_energy_full_design {
+        Option.Some(v) => Option.Some(v),
+        Option.None => energy_from_charge_uv(charge_full_design_uah, ref_voltage_uv),
+    }
+
+    let health_pct_x10: Option<u64> = match raw_energy_full {
+        Option.Some(full) => match raw_energy_full_design {
+            Option.Some(design) => if design > 0u64 { mul_div_u64(full, 1000u64, design) } else { Option.None },
+            Option.None => Option.None,
+        },
+        Option.None => match charge_full_uah {
+            Option.Some(cf) => match charge_full_design_uah {
+                Option.Some(cfd) => if cfd > 0u64 { mul_div_u64(cf, 1000u64, cfd) } else { Option.None },
+                Option.None => Option.None,
+            },
+            Option.None => Option.None,
+        },
+    }
+
     let cycle_count = prana.sysfs.opt_u64_ro(std.path.join(dir, "cycle_count"))
     let charge_types = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "charge_types"))
+    let charge_start_threshold = prana.sysfs.opt_u64_ro(std.path.join(dir, "charge_control_start_threshold"))
+    let charge_end_threshold = prana.sysfs.opt_u64_ro(std.path.join(dir, "charge_control_end_threshold"))
     let manufacturer = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "manufacturer"))
     let model_name = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "model_name"))
     // serial_number is intentionally omitted to avoid exposing device identifiers.
     BatteryInfo {
+        name: name.clone(),
         present,
         status,
         capacity_pct,
@@ -272,20 +406,83 @@ fn probe_bat0(root: str) -> BatteryInfo needs { prana.sysfs.SysfsRead } {
         health_pct_x10,
         cycle_count,
         charge_types,
+        charge_start_threshold,
+        charge_end_threshold,
         manufacturer,
         model_name,
     }
 }
 
-fn probe_usb_pd(root: str) -> Vec<UsbPdPort> needs { prana.sysfs.SysfsRead } {
-    let ps_dir = std.path.join(root, "sys/class/power_supply")
-    let names = prana.sysfs.list_sorted_names_ro(ps_dir)
-    let ports: Vec<UsbPdPort> = Vec.new()
-    for name in names {
-        if !name.starts_with("ucsi-source-psy-") {
+fn is_battery_present(b: BatteryInfo) -> bool {
+    b.present != Option.Some(false)
+}
+
+fn pick_primary_battery(batteries: Vec<BatteryInfo>) -> BatteryInfo {
+    if batteries.is_empty() {
+        return empty_battery("BAT0")
+    }
+    // Prefer the first present battery actively discharging (e.g. ThinkPad BAT1-first drain).
+    for b in batteries {
+        if is_battery_present(b) && b.status == Option.Some("Discharging") {
+            return b.clone()
+        }
+    }
+    // Otherwise pick the first present battery, skipping empty bays (present=0).
+    for b in batteries {
+        if is_battery_present(b) {
+            return b.clone()
+        }
+    }
+    batteries[0u64].clone()
+}
+
+fn probe_batteries_from_inventory(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (BatteryInfo, Vec<BatteryInfo>) needs { prana.sysfs.SysfsRead } {
+    let bat_names: Vec<str> = Vec.new()
+    let has_bat0 = false
+    for s in inv.power_supplies {
+        if !is_system_scope(s.scope) {
             continue
         }
-        let dir = std.path.join(ps_dir, name)
+        let is_bat = s.supply_type == Option.Some("Battery")
+            || (s.supply_type.is_none() && s.name.starts_with("BAT"))
+        if !is_bat {
+            continue
+        }
+        if s.name == "BAT0" {
+            has_bat0 = true
+        } else {
+            bat_names.push(s.name.clone())
+        }
+    }
+    let ordered: Vec<str> = Vec.new()
+    if has_bat0 {
+        ordered.push("BAT0")
+    }
+    for n in bat_names {
+        ordered.push(n.clone())
+    }
+    let batteries: Vec<BatteryInfo> = Vec.new()
+    for name in ordered {
+        batteries.push(probe_battery_dir(root, name))
+    }
+    let primary = pick_primary_battery(batteries)
+    (primary, batteries)
+}
+
+fn probe_usb_pd_from_inventory(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Vec<UsbPdPort> needs { prana.sysfs.SysfsRead } {
+    let ps_dir = std.path.join(root, "sys/class/power_supply")
+    let ports: Vec<UsbPdPort> = Vec.new()
+    for s in inv.power_supplies {
+        if !s.name.starts_with("ucsi-source-psy-") {
+            continue
+        }
+        let dir = std.path.join(ps_dir, s.name)
         let current_now_i64 = prana.sysfs.opt_i64_ro(std.path.join(dir, "current_now"))
         let current_now_ua: Option<u64> = match current_now_i64 {
             Option.Some(c) => Option.Some(prana.sysfs.abs_i64_to_u64(c)),
@@ -293,8 +490,8 @@ fn probe_usb_pd(root: str) -> Vec<UsbPdPort> needs { prana.sysfs.SysfsRead } {
         }
         let voltage_now_uv = prana.sysfs.opt_u64_ro(std.path.join(dir, "voltage_now"))
         ports.push(UsbPdPort {
-            name: name.clone(),
-            online: prana.sysfs.opt_bool_01_ro(std.path.join(dir, "online")),
+            name: s.name.clone(),
+            online: s.online,
             status: prana.sysfs.opt_trimmed_ro(std.path.join(dir, "status")),
             usb_type: prana.sysfs.opt_trimmed_ro(std.path.join(dir, "usb_type")),
             current_now_ua,
@@ -337,19 +534,25 @@ fn probe_rapl(root: str) -> Vec<RaplDomain> needs { prana.sysfs.SysfsRead } {
     domains
 }
 
-fn probe_ideapad_acpi(root: str) -> IdeapadAcpiInfo needs { prana.sysfs.SysfsRead } {
-    let preferred = std.path.join(root, "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00")
-    let dir = if prana.sysfs.exists_quiet_ro(preferred) {
-        preferred
-    } else {
-        match prana.hw.discovery.find_ideapad_device_at_ro(root) {
-            Option.Some(rel) => std.path.join(root, rel),
-            Option.None => preferred,
+fn probe_ideapad_acpi_from_inventory(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> IdeapadAcpiInfo needs { prana.sysfs.SysfsRead } {
+    let dir = match inv.ideapad_dir {
+        Option.Some(rel) => std.path.join(root, rel),
+        Option.None => {
+            return IdeapadAcpiInfo {
+                present: false,
+                camera_power: Option.None,
+                conservation_mode: Option.None,
+                fn_lock: Option.None,
+                usb_charging: Option.None,
+                fan_mode: Option.None,
+            }
         }
     }
-    let present = prana.sysfs.exists_quiet_ro(dir)
     IdeapadAcpiInfo {
-        present,
+        present: true,
         camera_power: prana.sysfs.opt_bool_01_ro(std.path.join(dir, "camera_power")),
         conservation_mode: prana.sysfs.opt_bool_01_ro(std.path.join(dir, "conservation_mode")),
         fn_lock: prana.sysfs.opt_bool_01_ro(std.path.join(dir, "fn_lock")),
@@ -375,42 +578,196 @@ fn probe_led(root: str, name: str) -> LedInfo needs { prana.sysfs.SysfsRead } {
     }
 }
 
-fn probe_leds(root: str) -> Vec<LedInfo> needs { prana.sysfs.SysfsRead } {
+fn is_interesting_extra_led(name: str) -> bool {
+    if name == "platform::kbd_backlight"
+        || name == "platform::fnlock"
+        || name == "platform::micmute"
+    {
+        return false
+    }
+    std.text.ends_with(name, ":kbd_backlight")
+        || std.text.ends_with(name, ":fnlock")
+        || std.text.ends_with(name, ":micmute")
+        || std.text.ends_with(name, ":mute")
+}
+
+fn probe_leds_from_inventory(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Vec<LedInfo> needs { prana.sysfs.SysfsRead } {
     let leds: Vec<LedInfo> = Vec.new()
     leds.push(probe_led(root, "platform::kbd_backlight"))
     leds.push(probe_led(root, "platform::fnlock"))
     leds.push(probe_led(root, "platform::micmute"))
+    for name in inv.leds {
+        if is_interesting_extra_led(name) {
+            leds.push(probe_led(root, name))
+        }
+    }
     leds
 }
 
-fn probe_fans(root: str) -> FanInfo needs { prana.sysfs.SysfsRead } {
+struct IndexedFan {
+    index: u64,
+    file: str,
+}
+
+fn parse_fan_input_index(name: str) -> Option<u64> {
+    if !name.starts_with("fan") || !std.text.ends_with(name, "_input") {
+        return Option.None
+    }
+    if name.len() <= 9u64 {
+        return Option.None
+    }
+    parse_u64_opt(name[3u64..(name.len() - 6u64)])
+}
+
+fn cmp_indexed_fan(a: IndexedFan, b: IndexedFan) -> std.Ordering {
+    if a.index < b.index {
+        std.Ordering.Less
+    } else if a.index > b.index {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn fan_hwmon_priority(name: Option<str>) -> u64 {
+    match name {
+        Option.Some(n) => {
+            if n == "yogafan" {
+                0u64
+            } else if n == "thinkpad"
+                || n == "dell_smm"
+                || n == "asus-ec-sensors"
+                || n == "asus_ec_sensors"
+                || n == "cros_ec"
+                || n == "hp"
+            {
+                1u64
+            } else if n == "nct6775" || n == "it87" || n == "k10temp" {
+                2u64
+            } else {
+                3u64
+            }
+        }
+        Option.None => 4u64,
+    }
+}
+
+fn is_gpu_fan_hwmon_suspended_ro(
+    root: str,
+    hdir: str,
+    hwmon_name: Option<str>,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> bool needs { prana.sysfs.SysfsRead } {
+    let name = match hwmon_name {
+        Option.Some(n) => n,
+        Option.None => return false,
+    }
+    if name != "amdgpu" && name != "nouveau" && name != "xe" {
+        return false
+    }
+    let dev_path = std.path.join(hdir, "device")
+    match prana.sysfs.opt_link_basename_ro(dev_path) {
+        Option.Some(slot) => {
+            let st = prana.sysfs.opt_trimmed_ro(
+                std.path.join(std.path.join(root, "sys/bus/pci/devices"), "$slot/power/runtime_status"),
+            )
+            if st == Option.Some("suspended") {
+                return true
+            }
+            if st.is_some() {
+                return false
+            }
+        }
+        Option.None => {}
+    }
+    let direct_st = prana.sysfs.opt_trimmed_ro(std.path.join(dev_path, "power/runtime_status"))
+    if direct_st == Option.Some("suspended") {
+        return true
+    }
+    if direct_st.is_some() {
+        return false
+    }
+    let match_slot: Option<str> = Option.None
+    let match_count: u64 = 0u64
+    for p in inv.pci_devices {
+        if p.driver == Option.Some(name.clone()) {
+            match_slot = Option.Some(p.bdf.clone())
+            match_count = match_count + 1u64
+        }
+    }
+    if match_count == 1u64 {
+        if match_slot is .Some(slot) {
+            return prana.sysfs.opt_trimmed_ro(
+                std.path.join(std.path.join(root, "sys/bus/pci/devices"), "$slot/power/runtime_status"),
+            ) == Option.Some("suspended")
+        }
+    }
+    false
+}
+
+fn probe_fans_from_inventory(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (FanInfo, Vec<FanInfo>) needs { prana.sysfs.SysfsRead } {
     let hwmon_dir = std.path.join(root, "sys/class/hwmon")
-    let names = prana.sysfs.list_sorted_names_ro(hwmon_dir)
-    for entry in names {
-        if !entry.starts_with("hwmon") {
+    let all_fans: Vec<FanInfo> = Vec.new()
+    let best: Option<FanInfo> = Option.None
+    let best_prio: u64 = 99u64
+
+    for h in inv.hwmons {
+        let is_yogafan = h.name == Option.Some("yogafan")
+        if !h.has_fan_input && !is_yogafan {
             continue
         }
-        let dir = std.path.join(hwmon_dir, entry)
-        match prana.sysfs.opt_trimmed_ro(std.path.join(dir, "name")) {
-            Option.Some(sensor_name) => {
-                if sensor_name == "yogafan" {
-                    return FanInfo {
-                        hwmon: Option.Some(entry.clone()),
-                        name: Option.Some(sensor_name),
-                        fan1_rpm: prana.sysfs.opt_u64_ro(std.path.join(dir, "fan1_input")),
-                        fan2_rpm: prana.sysfs.opt_u64_ro(std.path.join(dir, "fan2_input")),
-                    }
+        let dir = std.path.join(hwmon_dir, h.entry)
+        if is_gpu_fan_hwmon_suspended_ro(root, dir, h.name, inv) {
+            continue
+        }
+        let fan1 = prana.sysfs.opt_u64_ro(std.path.join(dir, "fan1_input"))
+        let fan2 = prana.sysfs.opt_u64_ro(std.path.join(dir, "fan2_input"))
+        if fan1.is_none() && fan2.is_none() && h.has_fan_input {
+            let indexed: Vec<IndexedFan> = Vec.new()
+            for f in h.entries {
+                match parse_fan_input_index(f) {
+                    Option.Some(idx) => indexed.push(IndexedFan { index: idx, file: f.clone() }),
+                    Option.None => {}
                 }
             }
-            Option.None => {}
+            indexed.sort_by(cmp_indexed_fan)
+            if indexed.len() >= 1u64 {
+                fan1 = prana.sysfs.opt_u64_ro(std.path.join(dir, indexed[0u64].file))
+            }
+            if indexed.len() >= 2u64 {
+                fan2 = prana.sysfs.opt_u64_ro(std.path.join(dir, indexed[1u64].file))
+            }
         }
+        let info = FanInfo {
+            hwmon: Option.Some(h.entry.clone()),
+            name: h.name.clone(),
+            fan1_rpm: fan1,
+            fan2_rpm: fan2,
+        }
+        let prio = fan_hwmon_priority(h.name)
+        if best.is_none() || prio < best_prio {
+            best = Option.Some(info.clone())
+            best_prio = prio
+        }
+        all_fans.push(info)
     }
-    FanInfo {
-        hwmon: Option.None,
-        name: Option.None,
-        fan1_rpm: Option.None,
-        fan2_rpm: Option.None,
+
+    let primary = match best {
+        Option.Some(f) => f,
+        Option.None => FanInfo {
+            hwmon: Option.None,
+            name: Option.None,
+            fan1_rpm: Option.None,
+            fan2_rpm: Option.None,
+        },
     }
+    (primary, all_fans)
 }
 
 fn probe_cpu_epp(root: str) -> CpuEppInfo needs { prana.sysfs.SysfsRead } {
@@ -449,19 +806,34 @@ pub fn read_battery_power_uw_at(bat_dir: str) -> Option<u64> needs { std.sys.Fs 
     }
 }
 
-/// Probes power, battery, USB-C PD, RAPL, EC, LED, fan, and CPU EPP state under `root` via strictly read-only `SysfsRead`.
-pub fn probe_at_ro(root: str) -> PowerReport needs { prana.sysfs.SysfsRead } {
+/// Probes power, multi-battery, USB-C PD, RAPL, EC, LED, fan, and CPU EPP state under `root`
+/// reusing a pre-walked `SysfsInventory`.
+pub fn probe_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> PowerReport needs { prana.sysfs.SysfsRead } {
+    let (adp0, mains_supply) = probe_mains_from_inventory(inv)
+    let (bat0, batteries) = probe_batteries_from_inventory(root, inv)
+    let (fans, all_fans) = probe_fans_from_inventory(root, inv)
     PowerReport {
-        adp0: probe_adp0(root),
-        bat0: probe_bat0(root),
-        usb_pd_ports: probe_usb_pd(root),
+        adp0,
+        mains_supply,
+        bat0,
+        batteries,
+        usb_pd_ports: probe_usb_pd_from_inventory(root, inv),
         rapl_domains: probe_rapl(root),
-        ideapad_acpi: probe_ideapad_acpi(root),
+        ideapad_acpi: probe_ideapad_acpi_from_inventory(root, inv),
         platform_profile: probe_platform_profile(root),
-        leds: probe_leds(root),
-        fans: probe_fans(root),
+        leds: probe_leds_from_inventory(root, inv),
+        fans,
+        all_fans,
         cpu_epp: probe_cpu_epp(root),
     }
+}
+
+/// Probes power, battery, USB-C PD, RAPL, EC, LED, fan, and CPU EPP state under `root` via strictly read-only `SysfsRead`.
+pub fn probe_at_ro(root: str) -> PowerReport needs { prana.sysfs.SysfsRead } {
+    probe_with_inventory_ro(root, prana.hw.discovery.probe_inventory_ro(root))
 }
 
 /// Probes power, battery, USB-C PD, RAPL, EC, LED, fan, and CPU EPP state under `root`.

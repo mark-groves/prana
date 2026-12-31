@@ -1747,3 +1747,237 @@ test "StderrWarnLog emits Warn/Error to stderr, silences Info/Debug, and capture
         }
     }
 }
+
+test "daemon leases support charge_control_start_threshold and charge_control_end_threshold with rollback" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_thr")?
+        write_text_mem("/d_thr/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_text_mem("/d_thr/sys/class/power_supply/BAT0/charge_control_start_threshold", "40\n")?
+        write_text_mem("/d_thr/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+        provide { SysfsWriteSemantics() } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-thr.sock",
+                sysroot: "/d_thr",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let l1 = create_lease(mut core, LeaseCreateReq {
+                knob: "charge-start-threshold",
+                value: "50",
+                ttl_ms: 10000u64,
+            })?
+            assert l1.knob == "charge_control_start_threshold"
+            assert l1.previous == "40"
+            assert prana.sysfs.read_trimmed("/d_thr/sys/class/power_supply/BAT0/charge_control_start_threshold")? == "50"
+
+            let l2 = create_lease(mut core, LeaseCreateReq {
+                knob: "charge_control_end_threshold",
+                value: "95",
+                ttl_ms: 10000u64,
+            })?
+            assert l2.previous == "80"
+            assert prana.sysfs.read_trimmed("/d_thr/sys/class/power_supply/BAT0/charge_control_end_threshold")? == "95"
+
+            let rolled = revert_all_leases(mut core)
+            assert rolled.len() == 2u64
+            assert rolled[0].succeeded && rolled[1].succeeded
+            assert prana.sysfs.read_trimmed("/d_thr/sys/class/power_supply/BAT0/charge_control_start_threshold")? == "40"
+            assert prana.sysfs.read_trimmed("/d_thr/sys/class/power_supply/BAT0/charge_control_end_threshold")? == "80"
+        }
+    }
+}
+
+layer KernelThresholdBoundsWrite(bat_dir: str): prana.sysfs.SysfsWrite needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite } {
+    fn write_sysfs(path: str, value: str) fails { prana.sysfs.SysfsError } {
+        let start_p = "$bat_dir/charge_control_start_threshold"
+        let end_p = "$bat_dir/charge_control_end_threshold"
+        if path == start_p {
+            let s = match parse_u64_strict_trimmed(value) {
+                .Some(n) => n,
+                .None => fail prana.sysfs.SysfsError.Io { path: path.clone(), detail: "EINVAL" },
+            }
+            if prana.sysfs.opt_u64_ro(end_p) is .Some(e) && s >= e {
+                fail prana.sysfs.SysfsError.Io {
+                    path: path.clone(),
+                    detail: "EINVAL: kernel rejects start ($s) >= end ($e)",
+                }
+            }
+        } else if path == end_p {
+            let e = match parse_u64_strict_trimmed(value) {
+                .Some(n) => n,
+                .None => fail prana.sysfs.SysfsError.Io { path: path.clone(), detail: "EINVAL" },
+            }
+            if prana.sysfs.opt_u64_ro(start_p) is .Some(s) && e <= s {
+                fail prana.sysfs.SysfsError.Io {
+                    path: path.clone(),
+                    detail: "EINVAL: kernel rejects end ($e) <= start ($s)",
+                }
+            }
+        }
+        prana.sysfs.SysfsWrite.write_sysfs(path, value)?
+    }
+}
+
+test "daemon rejects overlapping threshold leases that would break independent rollback and succeeds on safe overlaps" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_tovl")?
+        let bat_dir = "/d_tovl/sys/class/power_supply/BAT0"
+        write_text_mem("$bat_dir/type", "Battery\n")?
+        write_text_mem("$bat_dir/present", "1\n")?
+        write_text_mem("$bat_dir/charge_control_start_threshold", "40\n")?
+        write_text_mem("$bat_dir/charge_control_end_threshold", "80\n")?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsWrite.FromFs,
+            KernelThresholdBoundsWrite(bat_dir),
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-tovl.sock",
+                sysroot: "/d_tovl",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+
+            // Invalid standalone bounds rejected (start=100, end=0).
+            let bad_s100 = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "charge_control_start_threshold",
+                    value: "100",
+                    ttl_ms: 5000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert bad_s100 is .CtlFailed { .. }
+
+            let bad_e0 = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "charge_control_end_threshold",
+                    value: "0",
+                    ttl_ms: 5000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert bad_e0 is .CtlFailed { .. }
+
+            // Case 1: Active start lease lowers 40 -> 20; conflicting end lease 80 -> 30 (or 40)
+            // MUST be rejected because rolling back start (20 -> 40) first would violate start < end!
+            let s1 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_control_start_threshold",
+                value: "20",
+                ttl_ms: 5000u64,
+            })?
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_start_threshold")? == "20"
+
+            let conflict_e30 = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "charge_control_end_threshold",
+                    value: "30",
+                    ttl_ms: 10000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert conflict_e30 is .CtlFailed { .. }
+            assert conflict_e30.describe().contains("overlapping threshold lease conflict")
+            assert core.leases.len() == 1u64
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_end_threshold")? == "80"
+
+            let conflict_e40 = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "charge_control_end_threshold",
+                    value: "40",
+                    ttl_ms: 10000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert conflict_e40 is .CtlFailed { .. }
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_end_threshold")? == "80"
+
+            // Safe overlapping end lease 80 -> 50 (40 < 50 and 20 < 80) succeeds AND rolls back cleanly
+            // even when start lease s1 expires BEFORE end lease e1!
+            let e1 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_control_end_threshold",
+                value: "50",
+                ttl_ms: 10000u64,
+            })?
+            assert e1.applied == "50"
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_end_threshold")? == "50"
+
+            // Expire s1 first (start 20 -> 40 while end is still 50) under strict kernel bounds check!
+            std.sim.ClockCtrl.advance(6000000000u64)
+            let exp1 = expire_due_leases_cap(mut core)
+            assert exp1.len() == 1u64 && exp1[0].id == s1.id && exp1[0].succeeded
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_start_threshold")? == "40"
+
+            // Then expire e1 (end 50 -> 80 while start is 40).
+            std.sim.ClockCtrl.advance(5000000000u64)
+            let exp2 = expire_due_leases_cap(mut core)
+            assert exp2.len() == 1u64 && exp2[0].id == e1.id && exp2[0].succeeded
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_end_threshold")? == "80"
+
+            // Case 2: Active end lease raises 80 -> 95; conflicting start lease 40 -> 85 (or 80)
+            // MUST be rejected because rolling back end (95 -> 80) first would violate start < end!
+            let e2 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_control_end_threshold",
+                value: "95",
+                ttl_ms: 5000u64,
+            })?
+            let conflict_s85 = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "charge_control_start_threshold",
+                    value: "85",
+                    ttl_ms: 10000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert conflict_s85 is .CtlFailed { .. }
+            assert conflict_s85.describe().contains("overlapping threshold lease conflict")
+            assert core.leases.len() == 1u64
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_start_threshold")? == "40"
+
+            let conflict_s80 = try {
+                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: "charge_control_start_threshold",
+                    value: "80",
+                    ttl_ms: 10000u64,
+                })?
+                DaemonError.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert conflict_s80 is .CtlFailed { .. }
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_start_threshold")? == "40"
+
+            // Safe overlapping start lease 40 -> 70 (70 < 80 and 40 < 95) succeeds AND end lease e2
+            // expires cleanly before start lease s2!
+            let s2 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_control_start_threshold",
+                value: "70",
+                ttl_ms: 10000u64,
+            })?
+            std.sim.ClockCtrl.advance(6000000000u64)
+            let exp3 = expire_due_leases_cap(mut core)
+            assert exp3.len() == 1u64 && exp3[0].id == e2.id && exp3[0].succeeded
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_end_threshold")? == "80"
+
+            let rev_s2 = revert_lease_cap(mut core, s2.id)?
+            assert rev_s2.succeeded
+            assert prana.sysfs.read_trimmed_ro("$bat_dir/charge_control_start_threshold")? == "40"
+        }
+    }
+}

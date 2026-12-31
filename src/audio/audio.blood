@@ -60,20 +60,9 @@ fn run_systemctl_restart(args: Vec<str>) -> () needs { std.sys.Process } fails {
 }
 
 fn format_exit_failure(program: str, out: std.sys.Output) -> AudioError {
-    if out.timed_out {
-        return AudioError.CommandFailed { program: program.clone(), detail: "timed out" }
-    }
-    let err_txt = out.stderr.trim()
-    match out.status {
-        .Code { code } => {
-            if err_txt.is_empty() {
-                AudioError.CommandFailed { program: program.clone(), detail: "exit $code" }
-            } else {
-                AudioError.CommandFailed { program: program.clone(), detail: "exit $code: $err_txt" }
-            }
-        }
-        .Signal { number } => AudioError.CommandFailed { program: program.clone(), detail: "killed by signal $number" },
-        .Unknown => AudioError.CommandFailed { program: program.clone(), detail: "unknown exit status" },
+    AudioError.CommandFailed {
+        program: program.clone(),
+        detail: prana.util.format_exit_failure(out),
     }
 }
 
@@ -146,6 +135,23 @@ pub fn filter_unit_text_for(conf_path: str) -> str fails { AudioError } {
     "[Unit]\nDescription=Prana speaker tuning filter-chain (restart-free)\nAfter=pipewire.service wireplumber.service\nWants=wireplumber.service\nRequires=pipewire.service\nPartOf=pipewire.service\n\n[Service]\nType=simple\nExecStart=/usr/bin/pipewire -c $trimmed\nRestart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=pipewire.service\n"
 }
 
+/// Speaker profile management backend detected for the host.
+/// - `LenovoYogaDolby`: Lenovo Yoga TAS2781 quad-amp / Dolby convolver PipeWire profiles.
+/// - `GenericPipewire`: Standard Linux PipeWire / WirePlumber audio host without Yoga Dolby assets or TAS2781 hardware.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub enum AudioProfileBackend {
+    LenovoYogaDolby,
+    GenericPipewire,
+}
+
+/// Returns the stable machine-readable identifier for an `AudioProfileBackend`.
+pub fn AudioProfileBackend.label(backend: AudioProfileBackend) -> str {
+    match backend {
+        .LenovoYogaDolby => "lenovo_yoga_dolby",
+        .GenericPipewire => "generic_pipewire",
+    }
+}
+
 /// Request payload for `prana audio status`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct AudioStatusReq {
@@ -154,7 +160,7 @@ pub struct AudioStatusReq {
     sysroot: str,
 }
 
-/// Read-only status of installed Lenovo Dolby PipeWire speaker profiles and quad-amp readiness.
+/// Read-only status of installed audio profiles (Lenovo Yoga Dolby EQ or generic PipeWire/WirePlumber).
 @derive(std.Eq, std.Show, std.Json)
 pub struct AudioStatusReport {
     active_mode: Option<str>,
@@ -167,6 +173,12 @@ pub struct AudioStatusReport {
     no_suspend_installed: bool,
     quad_amp_ready: bool,
     ready: bool,
+    backend: AudioProfileBackend = AudioProfileBackend.LenovoYogaDolby,
+    backend_label: str = "lenovo_yoga_dolby",
+    pipewire_present: bool = false,
+    wireplumber_present: bool = false,
+    quad_amp_applicable: bool = true,
+    note: Option<str> = Option.None,
 }
 
 /// Request payload for `prana audio set <music|dynamic>`.
@@ -378,46 +390,138 @@ fn detect_filter_unit_ro(config_dir: str) -> Option<str> needs { prana.sysfs.Sys
     }
 }
 
-/// Strictly read-only (`SysfsRead`) probe of Lenovo Dolby speaker assets, active PipeWire drop-in mode,
-/// dedicated restart-free filter unit presence, WirePlumber no-suspend rule, and quad-amp readiness.
+fn has_tas2781_sysfs_ro(sysroot_base: str) -> bool needs { prana.sysfs.SysfsRead } {
+    prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "sys/bus/acpi/devices/TIAS2781:00"))
+        || prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "sys/bus/i2c/devices/i2c-TIAS2781:00"))
+}
+
+fn probe_pipewire_present_ro(sysroot_base: str, config_dir: str) -> bool needs { prana.sysfs.SysfsRead } {
+    prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "usr/bin/pipewire"))
+        || prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "bin/pipewire"))
+        || prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "usr/share/pipewire"))
+        || (!config_dir.is_empty() && prana.sysfs.exists_quiet_ro(join_posix(config_dir, "pipewire")))
+}
+
+fn probe_wireplumber_present_ro(sysroot_base: str, config_dir: str) -> bool needs { prana.sysfs.SysfsRead } {
+    prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "usr/bin/wireplumber"))
+        || prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "bin/wireplumber"))
+        || prana.sysfs.exists_quiet_ro(join_posix(sysroot_base, "usr/share/wireplumber"))
+        || (!config_dir.is_empty() && prana.sysfs.exists_quiet_ro(join_posix(config_dir, "wireplumber")))
+}
+
+/// Detects whether a host uses the Lenovo Yoga Dolby/TAS2781 profile backend or generic PipeWire/WirePlumber,
+/// without touching UEFI efivars (`CALI_DATA`).
+pub fn detect_backend_ro(req: AudioStatusReq) -> AudioProfileBackend needs { prana.sysfs.SysfsRead } {
+    let sysroot_base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
+    let filter_unit = detect_filter_unit_ro(req.config_dir)
+    let (_, pipewire_dir) = filter_conf_paths(req.config_dir, filter_unit)
+
+    let has_yoga_assets = !req.assets_dir.is_empty() && (
+        file_present_non_dir_ro(join_posix(req.assets_dir, MUSIC_CONF))
+        || file_present_non_dir_ro(join_posix(req.assets_dir, MUSIC_IRS))
+        || file_present_non_dir_ro(join_posix(req.assets_dir, DYNAMIC_CONF))
+        || file_present_non_dir_ro(join_posix(req.assets_dir, DYNAMIC_IRS))
+    )
+    let has_yoga_profile_link = detect_active_mode_ro(pipewire_dir).is_some()
+        || file_present_non_dir_ro(join_posix(pipewire_dir, LEGACY_EQ_CONF))
+    let bypass = prana.hw.audio.probe_bypass_script_at_ro(sysroot_base)
+    if has_yoga_assets || has_yoga_profile_link || bypass.present || has_tas2781_sysfs_ro(sysroot_base) {
+        AudioProfileBackend.LenovoYogaDolby
+    } else {
+        AudioProfileBackend.GenericPipewire
+    }
+}
+
+/// Strictly read-only (`SysfsRead`) probe of audio profile capability, detecting either
+/// `LenovoYogaDolby` (Dolby assets, PipeWire drop-in mode, filter unit, no-suspend, quad-amp readiness)
+/// or `GenericPipewire` (clean generic PipeWire/WirePlumber status without assuming Yoga files exist).
 pub fn probe_status_ro(req: AudioStatusReq) -> AudioStatusReport needs { prana.sysfs.SysfsRead } {
     let resolved_assets = req.assets_dir.clone()
+    let sysroot_base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
     let filter_unit = detect_filter_unit_ro(req.config_dir)
     let (_, pipewire_dir) = filter_conf_paths(req.config_dir, filter_unit)
     let wireplumber_dir = join_posix(req.config_dir, "wireplumber/wireplumber.conf.d")
 
-    let available_modes: Vec<str> = []
-    if !resolved_assets.is_empty()
-        && file_present_non_dir_ro(join_posix(resolved_assets, MUSIC_CONF))
-        && file_present_non_dir_ro(join_posix(resolved_assets, MUSIC_IRS))
-    {
-        available_modes.push("music")
-    }
-    if !resolved_assets.is_empty()
-        && file_present_non_dir_ro(join_posix(resolved_assets, DYNAMIC_CONF))
-        && file_present_non_dir_ro(join_posix(resolved_assets, DYNAMIC_IRS))
-    {
-        available_modes.push("dynamic")
-    }
-
-    let active_mode = detect_active_mode_ro(pipewire_dir)
     let restart_free = filter_unit.is_some()
     let no_suspend_installed = file_present_non_dir_ro(join_posix(wireplumber_dir, NO_SUSPEND_CONF))
-    let sysroot_base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
-    let bypass = prana.hw.audio.probe_bypass_script_at_ro(sysroot_base)
-    let quad_amp_ready = bypass.present && bypass.quad_amp
+    let pipewire_present = probe_pipewire_present_ro(sysroot_base, req.config_dir)
+    let wireplumber_present = probe_wireplumber_present_ro(sysroot_base, req.config_dir)
+    let backend = detect_backend_ro(AudioStatusReq {
+        assets_dir: resolved_assets.clone(),
+        config_dir: req.config_dir.clone(),
+        sysroot: sysroot_base.clone(),
+    })
+    let backend_label = backend.label()
 
-    AudioStatusReport {
-        active_mode,
-        available_modes: available_modes.clone(),
-        assets_dir: resolved_assets,
-        pipewire_dir,
-        wireplumber_dir,
-        filter_unit,
-        restart_free,
-        no_suspend_installed,
-        quad_amp_ready,
-        ready: !available_modes.is_empty(),
+    match backend {
+        .LenovoYogaDolby => {
+            let available_modes: Vec<str> = []
+            if !resolved_assets.is_empty()
+                && file_present_non_dir_ro(join_posix(resolved_assets, MUSIC_CONF))
+                && file_present_non_dir_ro(join_posix(resolved_assets, MUSIC_IRS))
+            {
+                available_modes.push("music")
+            }
+            if !resolved_assets.is_empty()
+                && file_present_non_dir_ro(join_posix(resolved_assets, DYNAMIC_CONF))
+                && file_present_non_dir_ro(join_posix(resolved_assets, DYNAMIC_IRS))
+            {
+                available_modes.push("dynamic")
+            }
+            let active_mode = detect_active_mode_ro(pipewire_dir)
+            let bypass = prana.hw.audio.probe_bypass_script_at_ro(sysroot_base)
+            let quad_amp_ready = bypass.present && bypass.quad_amp
+            let ready = !available_modes.is_empty()
+            let note: Option<str> = if ready {
+                Option.None
+            } else {
+                Option.Some("Lenovo Yoga Dolby backend detected, but Dolby_{Music,Dynamic}_Balanced.{conf,irs} assets were not found in assets_dir")
+            }
+            AudioStatusReport {
+                active_mode,
+                available_modes: available_modes.clone(),
+                assets_dir: resolved_assets,
+                pipewire_dir,
+                wireplumber_dir,
+                filter_unit,
+                restart_free,
+                no_suspend_installed,
+                quad_amp_ready,
+                ready,
+                backend,
+                backend_label,
+                pipewire_present,
+                wireplumber_present,
+                quad_amp_applicable: true,
+                note,
+            }
+        }
+        .GenericPipewire => {
+            let ready = pipewire_present || wireplumber_present
+            let note = if ready {
+                Option.Some("generic PipeWire/WirePlumber host detected (Yoga Dolby EQ profiles and 2pa-byps.sh quad-amp script are not applicable)")
+            } else {
+                Option.Some("generic Linux audio host: PipeWire/WirePlumber not detected in sysroot or config dir")
+            }
+            AudioStatusReport {
+                active_mode: Option.None,
+                available_modes: [],
+                assets_dir: resolved_assets,
+                pipewire_dir,
+                wireplumber_dir,
+                filter_unit,
+                restart_free,
+                no_suspend_installed,
+                quad_amp_ready: false,
+                ready,
+                backend,
+                backend_label,
+                pipewire_present,
+                wireplumber_present,
+                quad_amp_applicable: false,
+                note,
+            }
+        }
     }
 }
 

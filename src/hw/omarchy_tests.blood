@@ -40,6 +40,8 @@ test "probe_at_with_home parses sleep-history, PPD drift, ASPM, nvme0/power (not
         write_mem("/sys/class/nvme/nvme0/device/power/control", "WRONG\n")?
         write_mem("/sys/class/nvme/nvme0/device/power/pm_qos_latency_tolerance_us", "99999\n")?
 
+        std.sys.Fs.make_dir_all("/sys/bus/acpi/devices/TIAS2781:00")?
+        write_mem("/sys/bus/acpi/devices/TIAS2781:00/status", "15\n")?
         std.sys.Fs.make_dir_all("/sys/bus/pci/devices/0000:00:15.2/power")?
         write_mem("/sys/bus/pci/devices/0000:00:15.2/power/control", "on\n")?
 
@@ -75,7 +77,10 @@ test "probe_at_with_home parses sleep-history, PPD drift, ASPM, nvme0/power (not
         assert r.nvme_pm.pm_qos_latency_tolerance_us == Option.Some(15000i64)
 
         assert r.tas2781_i2c_pm.present
+        assert r.tas2781_i2c_pm.applicable
+        assert r.tas2781_i2c_pm.status == "pinned_on"
         assert r.tas2781_i2c_pm.control == Option.Some("on")
+        assert r.desktop_env == "omarchy"
 
         assert r.zram0.present
         assert r.zram0.active_algorithm == Option.Some("lzo-rle")
@@ -189,5 +194,130 @@ test "probe_at scans multi-NVMe controllers, resolves dynamic TAS2781 PCI parent
         assert r_active.power_profiles.tlp_active
         assert r_active.power_profiles.drift_detected
         assert r_active.power_profiles.drift_reasons.contains("conflicting_power_daemons")
+    }
+}
+
+test "non-Omarchy non-TAS2781 Linux host reports generic desktop_env, not_applicable I2C PM, and clean LinuxPmReport" {
+    provide { std.sys.MemFs } {
+        // Non-Yoga Intel/AMD Linux host (e.g., Fedora/Arch without Omarchy or TAS2781).
+        // Even if PCI 0000:00:15.2 exists for an unrelated I2C controller (e.g., touchpad),
+        // absence of TIAS2781 must report not_applicable instead of assuming Yoga amp hardware.
+        std.sys.Fs.make_dir_all("/generic/sys/bus/pci/devices/0000:00:15.2/power")?
+        write_mem("/generic/sys/bus/pci/devices/0000:00:15.2/power/control", "auto\n")?
+
+        std.sys.Fs.make_dir_all("/generic/var/lib/power-profiles-daemon")?
+        write_mem("/generic/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\nCpuDriver=amd_pstate\n")?
+        std.sys.Fs.make_dir_all("/generic/sys/firmware/acpi")?
+        write_mem("/generic/sys/firmware/acpi/platform_profile", "balanced\n")?
+        std.sys.Fs.make_dir_all("/generic/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_mem("/generic/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+        std.sys.Fs.make_dir_all("/generic/sys/module/pcie_aspm/parameters")?
+        write_mem("/generic/sys/module/pcie_aspm/parameters/policy", "default performance [powersave] powersupersave\n")?
+        std.sys.Fs.make_dir_all("/generic/sys/class/nvme/nvme0/power")?
+        write_mem("/generic/sys/class/nvme/nvme0/power/control", "auto\n")?
+        write_mem("/generic/sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us", "25000\n")?
+        std.sys.Fs.make_dir_all("/generic/sys/block/zram0")?
+        write_mem("/generic/sys/block/zram0/comp_algorithm", "lzo [zstd]\n")?
+        write_mem("/generic/sys/block/zram0/disksize", "8589934592\n")?
+        std.sys.Fs.make_dir_all("/generic/sys/module/usbcore/parameters")?
+        write_mem("/generic/sys/module/usbcore/parameters/autosuspend", "2\n")?
+        std.sys.Fs.make_dir_all("/home/alice/.config")?
+
+        let pm = provide { prana.sysfs.SysfsRead.FromFs } {
+            probe_linux_pm_at_ro("/generic")
+        }
+        assert pm.power_profiles.ppd_profile == Option.Some("balanced")
+        assert !pm.power_profiles.drift_detected
+        assert pm.pcie_aspm.active == Option.Some("powersave")
+        assert pm.nvme_pm.control == Option.Some("auto")
+        assert pm.zram0.active_algorithm == Option.Some("zstd")
+        assert pm.usb_autosuspend.autosuspend_s == Option.Some(2i64)
+
+        let r = probe_at_with_home("/generic", Option.Some("/home/alice"))
+        assert r.desktop_env == "generic"
+        assert !r.sleep_history.present
+        assert r.power_profiles.omarchy_ac_profile == Option.None
+        assert r.power_profiles.omarchy_battery_profile == Option.None
+        assert !r.power_profiles.drift_detected
+        assert !r.tas2781_i2c_pm.present
+        assert !r.tas2781_i2c_pm.applicable
+        assert r.tas2781_i2c_pm.status == "not_applicable"
+        assert r.tas2781_i2c_pm.pci_bdf == Option.None
+        assert r.tas2781_i2c_pm.control == Option.None
+
+        // JSON round-trip preserves new fields cleanly.
+        let encoded = std.json.encode<OmarchyReport>(r)
+        let decoded = std.json.decode<OmarchyReport>(encoded)?
+        assert decoded == r
+    }
+}
+
+test "omarchy recognizes balanced-performance, ignores stale PPD state when tlp/tuned-ppd active, and aggregates multi-mains AC" {
+    provide { std.sys.MemFs } {
+        // 1. balanced-performance profile comparison avoids false PPD conflict
+        assert platform_profile_matches_ppd("balanced", "balanced-performance")
+        assert platform_profile_matches_ppd("performance", "balanced-performance")
+        assert !platform_profile_matches_ppd("power-saver", "balanced-performance")
+
+        std.sys.Fs.make_dir_all("/bp/var/lib/power-profiles-daemon")?
+        write_mem("/bp/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\n")?
+        std.sys.Fs.make_dir_all("/bp/sys/firmware/acpi")?
+        write_mem("/bp/sys/firmware/acpi/platform_profile", "balanced-performance\n")?
+        let r_bp = probe_at("/bp")
+        assert !r_bp.power_profiles.drift_detected
+        assert r_bp.power_profiles.drift_reasons.is_empty()
+
+        // 2. Stale PPD state.ini must NOT trigger drift when tlp is active instead of PPD
+        std.sys.Fs.make_dir_all("/tlp_mig/var/lib/power-profiles-daemon")?
+        write_mem("/tlp_mig/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=performance\n")?
+        std.sys.Fs.make_dir_all("/tlp_mig/run/tlp")?
+        write_mem("/tlp_mig/run/tlp/last_pwr", "0\n")?
+        std.sys.Fs.make_dir_all("/tlp_mig/sys/firmware/acpi")?
+        write_mem("/tlp_mig/sys/firmware/acpi/platform_profile", "low-power\n")?
+        std.sys.Fs.make_dir_all("/tlp_mig/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_mem("/tlp_mig/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "power\n")?
+        std.sys.Fs.make_dir_all("/tlp_mig/sys/class/power_supply/ADP0")?
+        write_mem("/tlp_mig/sys/class/power_supply/ADP0/online", "1\n")?
+        std.sys.Fs.make_dir_all("/home/tlp/.local/state/omarchy/powerprofiles")?
+        write_mem("/home/tlp/.local/state/omarchy/powerprofiles/ac", "balanced\n")?
+
+        let r_tlp = probe_at_with_home("/tlp_mig", Option.Some("/home/tlp"))
+        assert r_tlp.power_profiles.tlp_active
+        assert !r_tlp.power_profiles.ppd_active
+        assert !r_tlp.power_profiles.drift_detected
+        assert r_tlp.power_profiles.drift_reasons.is_empty()
+
+        // 3. Stale PPD state.ini must NOT trigger drift when tuned-ppd is active instead of PPD
+        std.sys.Fs.make_dir_all("/tuned_mig/var/lib/power-profiles-daemon")?
+        write_mem("/tuned_mig/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=performance\n")?
+        std.sys.Fs.make_dir_all("/tuned_mig/run/tuned")?
+        write_mem("/tuned_mig/run/tuned/tuned-ppd.pid", "5678\n")?
+        std.sys.Fs.make_dir_all("/tuned_mig/sys/firmware/acpi")?
+        write_mem("/tuned_mig/sys/firmware/acpi/platform_profile", "low-power\n")?
+        std.sys.Fs.make_dir_all("/tuned_mig/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_mem("/tuned_mig/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "power\n")?
+
+        let r_tuned = probe_at("/tuned_mig")
+        assert r_tuned.power_profiles.tuned_ppd_active
+        assert !r_tuned.power_profiles.ppd_active
+        assert !r_tuned.power_profiles.drift_detected
+        assert r_tuned.power_profiles.drift_reasons.is_empty()
+
+        // 4. Multi-mains AC aggregation: ADP0=0 + AC1=1 => online=true => expects AC profile (not battery)
+        std.sys.Fs.make_dir_all("/multi_ac/var/lib/power-profiles-daemon")?
+        write_mem("/multi_ac/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\n")?
+        std.sys.Fs.make_dir_all("/multi_ac/sys/class/power_supply/ADP0")?
+        write_mem("/multi_ac/sys/class/power_supply/ADP0/type", "Mains\n")?
+        write_mem("/multi_ac/sys/class/power_supply/ADP0/online", "0\n")?
+        std.sys.Fs.make_dir_all("/multi_ac/sys/class/power_supply/AC1")?
+        write_mem("/multi_ac/sys/class/power_supply/AC1/type", "Mains\n")?
+        write_mem("/multi_ac/sys/class/power_supply/AC1/online", "1\n")?
+        std.sys.Fs.make_dir_all("/home/ac/.local/state/omarchy/powerprofiles")?
+        write_mem("/home/ac/.local/state/omarchy/powerprofiles/ac", "balanced\n")?
+        write_mem("/home/ac/.local/state/omarchy/powerprofiles/battery", "power-saver\n")?
+
+        let r_ac = probe_at_with_home("/multi_ac", Option.Some("/home/ac"))
+        assert r_ac.power_profiles.expected_omarchy_profile == Option.Some("balanced")
+        assert !r_ac.power_profiles.drift_detected
     }
 }

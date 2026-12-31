@@ -91,3 +91,126 @@ test "make_curl_args, make_file_curl_args, format_exit_failure, and TransportErr
     let mm = TransportError.ChecksumMismatch { expected: "aaa", actual: "bbb" }
     assert mm.describe().contains("SHA-256 mismatch")
 }
+
+test "provider URL policies enforce per-provider HTTPS allowlists and reject cross-provider or empty policies" {
+    let lvfs = lvfs_url_policy()
+    validate_url_for_policy("https://cdn.fwupd.org/downloads/firmware.cab", lvfs)?
+    validate_url_for_policy("https://fwupd.org/downloads/firmware.xml.xz", lvfs)?
+
+    // Lenovo URL must be rejected under LVFS-only policy.
+    let cross_lenovo = try {
+        validate_url_for_policy("https://download.lenovo.com/catalog/83DN_Win11.xml", lvfs)?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert cross_lenovo is TransportError.InvalidUrl { .. }
+
+    // LVFS URL must be rejected under Lenovo-only policy.
+    let cross_lvfs = try {
+        validate_lenovo_url("https://cdn.fwupd.org/downloads/firmware.cab")?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert cross_lvfs is TransportError.InvalidUrl { .. }
+
+    // Default policy allows both explicit Lenovo and LVFS HTTPS hosts, but rejects arbitrary hosts.
+    let def_pol = default_url_policy()
+    validate_url_for_policy("https://download.lenovo.com/catalog/83DN_Win11.xml", def_pol)?
+    validate_url_for_policy("https://cdn.fwupd.org/downloads/metadata.xml.gz", def_pol)?
+    let bad_other = try {
+        validate_url_for_policy("https://untrusted.example.org/fw.cap", def_pol)?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert bad_other is TransportError.InvalidUrl { .. }
+
+    // Non-HTTPS prefixes in a policy are refused defense-in-depth, and empty policy refuses all URLs.
+    let bad_prefix = try {
+        validate_url_with_prefixes("http://cdn.fwupd.org/fw.cab", ["http://cdn.fwupd.org/"])?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert bad_prefix is TransportError.InvalidUrl { .. }
+
+    let empty_pol = UrlPolicy { provider: "local_capsule_only", allowed_prefixes: [] }
+    let blocked = try {
+        validate_url_for_policy("https://cdn.fwupd.org/fw.cab", empty_pol)?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert blocked is TransportError.InvalidUrl { .. }
+}
+
+test "validate_url_with_prefixes enforces trailing slash host boundaries and blocks traversal/encoding variants" {
+    // Host-suffix spoofing & prefix missing trailing '/' must be rejected.
+    let bad_suffix = try {
+        validate_url_with_prefixes(
+            "https://download.lenovo.com.evil.com/catalog/83DN_Win11.xml",
+            ["https://download.lenovo.com"],
+        )?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert bad_suffix is TransportError.InvalidUrl { .. }
+
+    let bad_no_slash_prefix = try {
+        validate_url_with_prefixes(
+            "https://download.lenovo.com/catalog/83DN_Win11.xml",
+            ["https://download.lenovo.com"],
+        )?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert bad_no_slash_prefix is TransportError.InvalidUrl { .. }
+
+    let bad_empty_host_prefix = try {
+        validate_url_with_prefixes("https:///etc/passwd", ["https:///"])?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert bad_empty_host_prefix is TransportError.InvalidUrl { .. }
+
+    let bad_lvfs_suffix = try {
+        validate_url_for_policy("https://fwupd.org/downloads-evil/fw.cab", lvfs_url_policy())?
+        TransportError.Io { detail: "ok" }
+    } catch {
+        e => e
+    }
+    assert bad_lvfs_suffix is TransportError.InvalidUrl { .. }
+
+    // Path traversal variants: ..?, ..#, ..\, %2e%2e (mixed case), %2f, %5c, double-encoded, empty path before ?/#.
+    let malicious_urls: Vec<str> = [
+        "https://download.lenovo.com/catalog/..?foo=1",
+        "https://download.lenovo.com/catalog/..#frag",
+        "https://download.lenovo.com/catalog/..\\secret.xml",
+        "https://download.lenovo.com/catalog/%2e%2e/secret.xml",
+        "https://download.lenovo.com/catalog/%2E%2e/secret.xml",
+        "https://download.lenovo.com/catalog/.%2E/secret.xml",
+        "https://download.lenovo.com/catalog/%2f../secret.xml",
+        "https://download.lenovo.com/catalog/..%2Fsecret.xml",
+        "https://download.lenovo.com/catalog/..%5csecret.xml",
+        "https://download.lenovo.com/catalog/%252e%252e/secret.xml",
+        "https://download.lenovo.com/?query=only",
+        "https://download.lenovo.com/#frag",
+    ]
+    for bad in malicious_urls {
+        let res = try {
+            validate_lenovo_url(bad)?
+            TransportError.Io { detail: "ok" }
+        } catch {
+            e => e
+        }
+        assert res is TransportError.InvalidUrl { .. }
+    }
+
+    // Legitimate filename containing interior dots remains accepted.
+    validate_lenovo_url("https://download.lenovo.com/consumer/mobiles/v1..2_nkcn35ww.xml")?
+}

@@ -386,3 +386,303 @@ test "create_bundle runs doctor.probe_at_with_home once instead of 3 separate ti
         assert n == 2u64
     }
 }
+
+layer GenericLinuxNotifyHost(
+    log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    has_omarchy: bool,
+    has_fallback: bool,
+    omarchy_not_found: bool,
+): NotifyHost {
+    fn has_program(program: str) -> bool {
+        if program == NOTIFY_PROGRAM {
+            has_omarchy
+        } else if program == NOTIFY_FALLBACK_PROGRAM {
+            has_fallback
+        } else {
+            false
+        }
+    }
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult {
+        let entry = "$program::${std.text.join(argv, "|")}"
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut xs: Vec<str>| {
+            xs.push(entry)
+        })
+        if program == NOTIFY_PROGRAM && omarchy_not_found {
+            NotifyExecResult.ProgramNotFound
+        } else {
+            NotifyExecResult.Sent
+        }
+    }
+}
+
+test "run_notify_with_host falls back cleanly to standard notify-send on generic non-Omarchy Linux hosts" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        seed_snapshot_source("/nsrc", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        let _ = create_bundle(BundleReq { root: "/nsrc", out_dir: "/nbundle" })?
+
+        let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+
+        // Case 1: non-Omarchy Linux host with notify-send installed (dry-run + live).
+        let dry = provide { GenericLinuxNotifyHost(log, false, true, false) } {
+            run_notify_with_host(NotifyReq { bundle_dir: "/nbundle", dry_run: true })?
+        }
+        assert dry.dry_run
+        assert !dry.invoked
+        assert dry.program == NOTIFY_FALLBACK_PROGRAM
+        assert dry.action_count == 0u64
+        assert dry.argv.contains("--app-name=prana")
+        assert !dry.argv.contains("--body-text")
+
+        let sent = provide { GenericLinuxNotifyHost(log, false, true, false) } {
+            run_notify_with_host(NotifyReq { bundle_dir: "/nbundle", dry_run: false })?
+        }
+        assert sent.invoked
+        assert sent.program == NOTIFY_FALLBACK_PROGRAM
+        let calls1 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut xs: Vec<str>| xs.clone())
+        assert calls1.len() == 1u64
+        assert calls1[0].starts_with("notify-send::--app-name=prana|-u|")
+
+        // Case 2: runtime ENOENT on omarchy-notification-send falls back seamlessly to notify-send.
+        let log2: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log2)
+        let fb = provide { GenericLinuxNotifyHost(log2, true, true, true) } {
+            run_notify_with_host(NotifyReq { bundle_dir: "/nbundle", dry_run: false })?
+        }
+        assert fb.invoked
+        assert fb.program == NOTIFY_FALLBACK_PROGRAM
+        assert fb.action_count == 0u64
+        let calls2 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log2, |mut xs: Vec<str>| xs.clone())
+        assert calls2.len() == 2u64
+        assert calls2[0].starts_with("omarchy-notification-send::")
+        assert calls2[1].starts_with("notify-send::")
+    }
+}
+
+test "create_snapshot_ro captures discovered non-Yoga ThinkPad/AMD sysfs and redacts BAT1 serial" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        write_mem("/tp_src/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("/tp_src/sys/class/dmi/id/product_name", "21KC\n")?
+        write_mem("/tp_src/sys/class/dmi/id/bios_version", "N3NET55W\n")?
+        write_mem("/tp_src/sys/class/power_supply/AC/type", "Mains\n")?
+        write_mem("/tp_src/sys/class/power_supply/AC/online", "1\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/status", "Charging\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/capacity", "65\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/charge_control_end_threshold", "80\n")?
+        write_mem("/tp_src/sys/class/power_supply/BAT1/serial_number", "SECRET-TP-BAT-SERIAL\n")?
+        write_mem("/tp_src/sys/class/leds/tpacpi::kbd_backlight/brightness", "1\n")?
+        write_mem("/tp_src/sys/class/leds/tpacpi::kbd_backlight/max_brightness", "2\n")?
+        write_mem("/tp_src/sys/class/hwmon/hwmon1/name", "k10temp\n")?
+        write_mem("/tp_src/sys/class/hwmon/hwmon1/temp1_label", "Tctl\n")?
+        write_mem("/tp_src/sys/class/hwmon/hwmon1/temp1_input", "49000\n")?
+
+        let meta = provide { prana.sysfs.SysfsRead.FromFs } {
+            create_snapshot_ro("/tp_src", "/tp_snap")?
+        }
+        assert meta.ok
+        assert meta.bios_version == "N3NET55W"
+        assert std.sys.Fs.exists("/tp_snap/sys/class/power_supply/AC/online")?
+        assert std.sys.Fs.exists("/tp_snap/sys/class/power_supply/BAT1/charge_control_end_threshold")?
+        assert std.sys.Fs.exists("/tp_snap/sys/class/leds/tpacpi::kbd_backlight/brightness")?
+        assert std.sys.Fs.exists("/tp_snap/sys/class/hwmon/hwmon1/temp1_input")?
+        assert !(std.sys.Fs.exists("/tp_snap/sys/class/power_supply/BAT1/serial_number")?)
+    }
+}
+
+test "create_bundle_ro preserves injected SysfsRead and AccessProbe capabilities in explain.from_doctor_ro" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        seed_snapshot_source("/cap_src", "NKCN32WW", "balanced", "80000000", "active", "85")?
+        write_mem("/cap_src/sys/class/power_supply/BAT0/charge_types", "[Fast] Standard Long_Life\n")?
+        std.sys.Fs.make_dir_all("/cap_src/proc/777/fd")?
+        write_mem("/cap_src/proc/777/comm", "blender\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "/cap_src/proc/777/fd/3")?
+
+        let saw_proc_list = false
+        provide {
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsRead.Audit,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            let b = create_bundle_ro(BundleReq {
+                root: "/cap_src",
+                out_dir: "/cap_bundle",
+            })?
+            assert b.ok
+            for rec in prana.sysfs.SysfsRead.Audit.records() {
+                if rec.op == "list_dir" && rec.path == "/cap_src/proc" {
+                    saw_proc_list = true
+                }
+            }
+        }
+        assert saw_proc_list
+
+        // AccessProbe.ReadOnly must have been honored (human_gated pkexec remediation, NOT autonomous_safe!).
+        let exp_raw = std.sys.Fs.read_text("/cap_bundle/explain.json")?
+        let exp = std.json.decode<prana.explain.ExplainReport>(exp_raw)?
+        let found_rc = false
+        for c in exp.chains {
+            if c.id == "BAT_RAPID_CHARGE" {
+                found_rc = true
+                assert !c.remediations.is_empty()
+                assert c.remediations[0u64].tier == "human_gated"
+                assert c.remediations[0u64].id == "REM_SET_CHARGE_TYPE_LONG_LIFE_ROOT"
+            }
+        }
+        assert found_rc
+    }
+}
+
+layer FakePathEnv(path_val: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "PATH" { Option.Some(path_val.clone()) } else { Option.None }
+    }
+    ..
+}
+
+layer ModeOverrideFs(
+    exec_paths: Vec<str>,
+    non_exec_paths: Vec<str>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        let s = path.display_safe()
+        if st.kind == std.sys.FileKind.Dir {
+            return std.sys.Stat { mode: 0o040755u16, ..st }
+        }
+        if exec_paths.contains(s) {
+            return std.sys.Stat { mode: 0o100755u16, ..st }
+        }
+        if non_exec_paths.contains(s) {
+            return std.sys.Stat { mode: 0o100644u16, ..st }
+        }
+        std.sys.Stat { mode: 0o100644u16, ..st }
+    }
+    ..
+}
+
+test "notify-send passes -- before title/body and PathNotifyHost requires executable regular files" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        seed_snapshot_source("/pnsrc", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        let _ = create_bundle(BundleReq { root: "/pnsrc", out_dir: "/pnbundle" })?
+
+        // Case 1: non-executable file at /opt/bin/omarchy-notification-send + executable /opt/bin/notify-send.
+        write_mem("/opt/bin/omarchy-notification-send", "#!/bin/sh\n")?
+        write_mem("/opt/bin/notify-send", "#!/bin/sh\n")?
+        let dry1 = provide {
+            ModeOverrideFs(["/opt/bin/notify-send"], ["/opt/bin/omarchy-notification-send"]),
+            std.sys.SystemEnv,
+            std.sys.SystemProcess,
+        } {
+            provide { FakePathEnv("/opt/bin") } {
+                provide { PathNotifyHost } {
+                    run_notify_with_host(NotifyReq { bundle_dir: "/pnbundle", dry_run: true })?
+                }
+            }
+        }
+        assert dry1.program == NOTIFY_FALLBACK_PROGRAM
+        assert dry1.argv == ["--app-name=prana", "-u", dry1.urgency.clone(), "--", dry1.title.clone(), dry1.body.clone()]
+
+        // Case 2: directory named omarchy-notification-send (even with 0755) must NOT match!
+        std.sys.Fs.make_dir_all("/dirbin/omarchy-notification-send")?
+        write_mem("/dirbin/notify-send", "#!/bin/sh\n")?
+        let dry2 = provide {
+            ModeOverrideFs(["/dirbin/notify-send"], []),
+            std.sys.SystemEnv,
+            std.sys.SystemProcess,
+        } {
+            provide { FakePathEnv("/dirbin") } {
+                provide { PathNotifyHost } {
+                    run_notify_with_host(NotifyReq { bundle_dir: "/pnbundle", dry_run: true })?
+                }
+            }
+        }
+        assert dry2.program == NOTIFY_FALLBACK_PROGRAM
+
+        // Case 3: executable regular file /execbin/omarchy-notification-send IS selected.
+        write_mem("/execbin/omarchy-notification-send", "#!/bin/sh\n")?
+        write_mem("/execbin/notify-send", "#!/bin/sh\n")?
+        let dry3 = provide {
+            ModeOverrideFs(["/execbin/omarchy-notification-send", "/execbin/notify-send"], []),
+            std.sys.SystemEnv,
+            std.sys.SystemProcess,
+        } {
+            provide { FakePathEnv("/execbin") } {
+                provide { PathNotifyHost } {
+                    run_notify_with_host(NotifyReq { bundle_dir: "/pnbundle", dry_run: true })?
+                }
+            }
+        }
+        assert dry3.program == NOTIFY_PROGRAM
+    }
+}
+
+test "create_snapshot_ro captures proc/cpuinfo, non-IdeaPad backends, hwmon/device links, amdgpu/xe telemetry, and skips D3cold-suspended GPU sensors" {
+    provide { std.sys.MemFs, FixedSnapClock } {
+        let src = "/mh_src"
+        write_mem("$src/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("$src/sys/class/dmi/id/product_name", "21K3\n")?
+        write_mem("$src/sys/class/dmi/id/bios_version", "R2FET58W\n")?
+        write_mem("$src/proc/cpuinfo", "processor\t: 0\nvendor_id\t: AuthenticAMD\nSerial\t\t: SECRET-ARM-SERIAL\n")?
+        std.sys.Fs.make_dir_all("$src/sys/devices/platform/thinkpad_acpi")?
+        write_mem("$src/sys/devices/platform/thinkpad_acpi/dytc_lapmode", "0\n")?
+        write_mem("$src/sys/class/platform-profile/platform-profile-0/name", "thinkpad-acpi-profile\n")?
+
+        // Active AMD iGPU with amdgpu telemetry + hwmon*/device link
+        write_mem("$src/sys/bus/pci/devices/0000:c1:00.0/class", "0x030000\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:c1:00.0/vendor", "0x1002\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:c1:00.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "$src/sys/bus/pci/devices/0000:c1:00.0/driver")?
+        write_mem("$src/sys/bus/pci/devices/0000:c1:00.0/power/runtime_status", "active\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:c1:00.0/pp_dpm_sclk", "0: 400Mhz\n1: 1200Mhz *\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:c1:00.0/power_dpm_force_performance_level", "auto\n")?
+        std.sys.Fs.make_dir_all("$src/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../0000:c1:00.0", "$src/sys/class/drm/card0/device")?
+        write_mem("$src/sys/class/hwmon/hwmon2/name", "amdgpu\n")?
+        std.sys.Fs.symlink("../../../0000:c1:00.0", "$src/sys/class/hwmon/hwmon2/device")?
+        write_mem("$src/sys/class/hwmon/hwmon2/temp1_input", "47000\n")?
+        write_mem("$src/sys/class/hwmon/hwmon2/power1_average", "11000000\n")?
+
+        // Active Intel xe GPU with tile0/gt0/freq0 telemetry
+        write_mem("$src/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "$src/sys/bus/pci/devices/0000:00:02.0/driver")?
+        write_mem("$src/sys/bus/pci/devices/0000:00:02.0/power/runtime_status", "active\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/act_freq", "650\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/throttle/reason_thermal", "0\n")?
+
+        // Suspended AMD dGPU: snapshot MUST NOT read its pp_dpm_sclk or hwmon sensors!
+        write_mem("$src/sys/bus/pci/devices/0000:03:00.0/class", "0x038000\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:03:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "$src/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_mem("$src/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "suspended\n")?
+        write_mem("$src/sys/bus/pci/devices/0000:03:00.0/pp_dpm_sclk", "0: 300Mhz *\n")?
+        write_mem("$src/sys/class/hwmon/hwmon3/name", "amdgpu\n")?
+        std.sys.Fs.symlink("../../../0000:03:00.0", "$src/sys/class/hwmon/hwmon3/device")?
+        write_mem("$src/sys/class/hwmon/hwmon3/temp1_input", "35000\n")?
+
+        let woke_suspended_gpu = false
+        provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Audit } {
+            let meta = create_snapshot_ro(src, "/mh_snap")?
+            assert meta.ok
+            for rec in prana.sysfs.SysfsRead.Audit.records() {
+                if rec.path.contains("0000:03:00.0/pp_dpm_sclk") || rec.path.contains("hwmon3/temp1_input") {
+                    woke_suspended_gpu = true
+                }
+            }
+        }
+        assert !woke_suspended_gpu
+
+        let cpuinfo = std.sys.Fs.read_text("/mh_snap/proc/cpuinfo")?
+        assert cpuinfo.contains("AuthenticAMD")
+        assert !cpuinfo.contains("SECRET-ARM-SERIAL")
+        assert std.sys.Fs.exists("/mh_snap/sys/devices/platform/thinkpad_acpi/dytc_lapmode")?
+        assert std.sys.Fs.exists("/mh_snap/sys/class/platform-profile/platform-profile-0/name")?
+        assert std.sys.Fs.read_link("/mh_snap/sys/class/hwmon/hwmon2/device")? == "../../../0000:c1:00.0"
+        assert std.sys.Fs.exists("/mh_snap/sys/class/hwmon/hwmon2/power1_average")?
+        assert std.sys.Fs.exists("/mh_snap/sys/bus/pci/devices/0000:c1:00.0/pp_dpm_sclk")?
+        assert std.sys.Fs.exists("/mh_snap/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/act_freq")?
+        assert std.sys.Fs.exists("/mh_snap/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/throttle/reason_thermal")?
+        assert !(std.sys.Fs.exists("/mh_snap/sys/bus/pci/devices/0000:03:00.0/pp_dpm_sclk")?)
+    }
+}

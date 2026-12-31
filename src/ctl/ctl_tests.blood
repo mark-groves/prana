@@ -639,7 +639,7 @@ layer CountDmiReads(counter: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs n
     ..
 }
 
-test "set_preset deduplicates DMI/CPU reads and enforces expect_previous CAS conflict" {
+test "set_preset skips DMI guard for standard Linux knobs and enforces expect_previous CAS conflict" {
     provide { std.sys.MemFs } {
         populate_yoga_ctl_sysfs("/m", 4u64)?
         let dmi_reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -657,7 +657,7 @@ test "set_preset deduplicates DMI/CPU reads and enforces expect_previous CAS con
             assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
 
             let count = std.sync.Shared.with_mutex(dmi_reads) { (mut n: u64) -> u64 => n }
-            assert count == 1u64
+            assert count == 0u64
 
             // Conflicting expect_previous must fail StateConflict without mutating anything.
             let conflict = try {
@@ -1497,5 +1497,419 @@ test "set_preset_checked rolls back platform_profile on verify mismatch and surf
             assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
             assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "performance"
         }
+    }
+}
+
+test "ThinkPad unlocks platform_profile, tpacpi::kbd_backlight, and charge_control_end_threshold without --force" {
+    provide { std.sys.MemFs, SysfsWriteSemantics() } {
+        populate_dmi("/tp", "LENOVO", "21KC001GUS")?
+        std.sys.Fs.make_dir_all("/tp/sys/bus/platform/drivers/thinkpad_acpi/thinkpad_acpi")?
+        std.sys.Fs.make_dir_all("/tp/sys/firmware/acpi")?
+        write_mem("/tp/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_mem("/tp/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+        std.sys.Fs.make_dir_all("/tp/sys/class/leds/tpacpi::kbd_backlight")?
+        write_mem("/tp/sys/class/leds/tpacpi::kbd_backlight/brightness", "0\n")?
+        write_mem("/tp/sys/class/leds/tpacpi::kbd_backlight/max_brightness", "2\n")?
+        std.sys.Fs.make_dir_all("/tp/sys/class/power_supply/AC")?
+        write_mem("/tp/sys/class/power_supply/AC/type", "Mains\n")?
+        write_mem("/tp/sys/class/power_supply/AC/online", "1\n")?
+        std.sys.Fs.make_dir_all("/tp/sys/class/power_supply/BAT0")?
+        write_mem("/tp/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("/tp/sys/class/power_supply/BAT0/status", "Not charging\n")?
+        write_mem("/tp/sys/class/power_supply/BAT0/charge_control_start_threshold", "40\n")?
+        write_mem("/tp/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+        std.sys.Fs.make_dir_all("/tp/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_mem("/tp/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+        write_mem("/tp/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences", "performance balance_performance balance_power power\n")?
+
+        let st = probe_status_at("/tp")
+        assert !st.is_target_model
+        assert st.charge_start_threshold == Option.Some(40u64)
+        assert st.charge_end_threshold == Option.Some(80u64)
+        assert st.kbd_brightness == Option.Some(0u64)
+        assert st.kbd_max_brightness == Option.Some(2u64)
+        let st_txt = prana.ctl.format.format_status_text(st)
+        assert st_txt.contains("ChargeStart: 40%")
+        assert st_txt.contains("ChargeEnd  : 80%")
+
+        // Standard Linux knobs succeed without --force!
+        let prof = set_profile(StrCtlReq { root: "/tp", value: "low-power", dry_run: false, force: false })?
+        assert prof.verified
+        assert prof.actual == Option.Some("low-power")
+
+        let kbd = set_kbd_backlight(U64CtlReq { root: "/tp", value: 2u64, dry_run: false, force: false })?
+        assert kbd.verified
+        assert kbd.path == "/tp/sys/class/leds/tpacpi::kbd_backlight/brightness"
+        assert prana.sysfs.read_trimmed("/tp/sys/class/leds/tpacpi::kbd_backlight/brightness")? == "2"
+
+        let end_thr = set_charge_end_threshold(U64CtlReq { root: "/tp", value: 85u64, dry_run: false, force: false })?
+        assert end_thr.verified
+        assert end_thr.actual == Option.Some("85")
+        assert prana.sysfs.read_trimmed("/tp/sys/class/power_supply/BAT0/charge_control_end_threshold")? == "85"
+
+        let start_thr = set_charge_start_threshold(U64CtlReq { root: "/tp", value: 50u64, dry_run: false, force: false })?
+        assert start_thr.verified
+        assert prana.sysfs.read_trimmed("/tp/sys/class/power_supply/BAT0/charge_control_start_threshold")? == "50"
+
+        // Out-of-range (>100) rejected cleanly.
+        let bad_thr = try {
+            let _ = set_charge_end_threshold(U64CtlReq { root: "/tp", value: 101u64, dry_run: false, force: false })?
+            CtlError.NoCpusFound { path: "" }
+        } catch {
+            e => e
+        }
+        assert bad_thr == CtlError.OutOfRange {
+            knob: "charge_control_end_threshold",
+            value: 101u64,
+            max: 100u64,
+        }
+
+        // Dynamic udev rules omit guessed ATTR{name} when /sys/class/platform-profile is absent,
+        // and emit real kernel ATTR{name} when /sys/class/platform-profile/*/name is present.
+        let rules = generate_udev_rules("/tp")
+        assert rules.contains("/etc/udev/rules.d/90-prana.rules")
+        assert rules.contains("platform backend: thinkpad_acpi")
+        assert !rules.contains("ATTR{name}==\"thinkpad-acpi\"")
+        assert rules.contains("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", TEST==\"/sys/firmware/acpi/platform_profile\"")
+        assert rules.contains("tpacpi::kbd_backlight/brightness")
+        assert rules.contains("/sys/class/power_supply/BAT0/charge_control_end_threshold")
+        assert rules.contains("/sys/class/power_supply/BAT0/charge_control_start_threshold")
+        assert !rules.contains("VPC2004:00")
+
+        std.sys.Fs.make_dir_all("/tp/sys/class/platform-profile/platform-profile-0")?
+        write_mem("/tp/sys/class/platform-profile/platform-profile-0/name", "thinkpad-acpi-profile\n")?
+        let rules_real = generate_udev_rules("/tp")
+        assert rules_real.contains("ATTR{name}==\"thinkpad-acpi-profile\"")
+        assert !rules_real.contains("ATTR{name}==\"thinkpad-acpi\"")
+
+        let ap_rules = generate_auto_power_udev_rules("/tp", "balanced", "quiet")?
+        assert ap_rules.contains("KERNEL==\"AC\"")
+        assert !ap_rules.contains("KERNEL==\"ADP0\"")
+    }
+}
+
+test "ASUS laptop resolves quiet preset to 'quiet' profile (not 'low-power') without --force" {
+    provide { std.sys.MemFs, SysfsWriteSemantics() } {
+        populate_dmi("/asus", "ASUSTeK COMPUTER INC.", "ROG Zephyrus G14")?
+        std.sys.Fs.make_dir_all("/asus/sys/bus/platform/drivers/asus-nb-wmi/asus-nb-wmi")?
+        std.sys.Fs.make_dir_all("/asus/sys/firmware/acpi")?
+        write_mem("/asus/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_mem("/asus/sys/firmware/acpi/platform_profile_choices", "quiet balanced performance\n")?
+        std.sys.Fs.make_dir_all("/asus/sys/class/leds/asus::kbd_backlight")?
+        write_mem("/asus/sys/class/leds/asus::kbd_backlight/brightness", "1\n")?
+        write_mem("/asus/sys/class/leds/asus::kbd_backlight/max_brightness", "3\n")?
+        std.sys.Fs.make_dir_all("/asus/sys/class/power_supply/ACAD")?
+        write_mem("/asus/sys/class/power_supply/ACAD/type", "Mains\n")?
+        write_mem("/asus/sys/class/power_supply/ACAD/online", "0\n")?
+        std.sys.Fs.make_dir_all("/asus/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_mem("/asus/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+        write_mem("/asus/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences", "performance balance_performance balance_power power\n")?
+
+        let ap = auto_power(AutoPowerReq {
+            root: "/asus",
+            ac_preset: "balanced",
+            battery_preset: "quiet",
+            dry_run: false,
+            force: false,
+        })?
+        assert ap.power_source == "battery"
+        assert ap.selected_preset == "quiet"
+        assert ap.action.profile_target == "quiet"
+        assert ap.action.verified
+        assert prana.sysfs.read_trimmed("/asus/sys/firmware/acpi/platform_profile")? == "quiet"
+        assert prana.sysfs.read_trimmed("/asus/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+
+        let st = probe_status_at("/asus")
+        assert st.active_preset == Option.Some("quiet")
+
+        let rules = generate_udev_rules("/asus")
+        assert rules.contains("platform backend: asus-nb-wmi")
+        assert !rules.contains("ATTR{name}==\"asus-nb-wmi\"")
+        assert rules.contains("asus::kbd_backlight/brightness")
+        assert !rules.contains("VPC2004:00")
+
+        std.sys.Fs.make_dir_all("/asus/sys/class/platform-profile/platform-profile-0")?
+        write_mem("/asus/sys/class/platform-profile/platform-profile-0/name", "asus-wmi\n")?
+        let rules_real = generate_udev_rules("/asus")
+        assert rules_real.contains("ATTR{name}==\"asus-wmi\"")
+        assert !rules_real.contains("ATTR{name}==\"asus-nb-wmi\"")
+
+        let ap_rules = generate_auto_power_udev_rules("/asus", "balanced", "quiet")?
+        assert ap_rules.contains("KERNEL==\"ACAD\"")
+    }
+}
+
+test "generic desktop allows cpu_epp without --force and emits minimal CPU-only udev rules" {
+    provide { std.sys.MemFs, SysfsWriteSemantics() } {
+        populate_dmi("/desk", "Micro-Star International Co., Ltd.", "MS-7E12")?
+        write_mem("/desk/sys/class/dmi/id/chassis_type", "3\n")?
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let cdir = "/desk/sys/devices/system/cpu/cpu$i/cpufreq"
+            std.sys.Fs.make_dir_all(cdir)?
+            write_mem("$cdir/energy_performance_preference", "balance_performance\n")?
+            if i == 0u64 {
+                write_mem("$cdir/energy_performance_available_preferences", "performance balance_performance balance_power power\n")?
+            }
+            i += 1u64
+        }
+
+        let res = set_epp(StrCtlReq { root: "/desk", value: "power", dry_run: false, force: false })?
+        assert res.verified
+        assert res.cpus_updated == 4u64
+        assert prana.sysfs.read_trimmed("/desk/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference")? == "power"
+
+        let rules = generate_udev_rules("/desk")
+        assert rules.contains("/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference")
+        assert !rules.contains("VPC2004:00")
+        assert !rules.contains("platform_profile")
+        assert !rules.contains("kbd_backlight")
+        assert !rules.contains("charge_types")
+    }
+}
+
+test "infer_active_preset distinguishes balanced vs performance on balanced-performance hosts and passes CAS" {
+    provide { std.sys.MemFs, SysfsWriteSemantics() } {
+        populate_dmi("/bp", "LENOVO", "21K5")?
+        std.sys.Fs.make_dir_all("/bp/sys/firmware/acpi")?
+        write_mem("/bp/sys/firmware/acpi/platform_profile", "low-power\n")?
+        write_mem("/bp/sys/firmware/acpi/platform_profile_choices", "low-power balanced-performance\n")?
+        std.sys.Fs.make_dir_all("/bp/sys/devices/system/cpu/cpu0/cpufreq")?
+        write_mem("/bp/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "power\n")?
+        write_mem("/bp/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences", "performance balance_performance balance_power power\n")?
+
+        let b_res = set_preset_checked(StrCtlReq {
+            root: "/bp",
+            value: "balanced",
+            dry_run: false,
+            force: false,
+            expect_previous: Option.Some("quiet"),
+        })?
+        assert b_res.profile_target == "balanced-performance"
+        assert b_res.epp_target == "balance_performance"
+        assert probe_status_at("/bp").active_preset == Option.Some("balanced")
+
+        let p_res = set_preset_checked(StrCtlReq {
+            root: "/bp",
+            value: "performance",
+            dry_run: false,
+            force: false,
+            expect_previous: Option.Some("balanced"),
+        })?
+        assert p_res.profile_target == "balanced-performance"
+        assert p_res.epp_target == "performance"
+        assert probe_status_at("/bp").active_preset == Option.Some("performance")
+
+        let back = set_preset_checked(StrCtlReq {
+            root: "/bp",
+            value: "balanced",
+            dry_run: false,
+            force: false,
+            expect_previous: Option.Some("performance"),
+        })?
+        assert back.verified
+        assert probe_status_at("/bp").active_preset == Option.Some("balanced")
+
+        assert infer_active_preset(Option.Some("balanced-performance"), "power") == Option.None
+    }
+}
+
+test "generate_udev_rules handles dual charge_types+thresholds, real platform-profile names, and empty-battery %k rules" {
+    provide { std.sys.MemFs } {
+        // Dell/ThinkPad host exposing BOTH charge_types AND charge_control_{start,end}_threshold,
+        // plus real /sys/class/platform-profile/*/name == "dell-pc".
+        populate_dmi("/dell", "Dell Inc.", "XPS 15 9530")?
+        std.sys.Fs.make_dir_all("/dell/sys/bus/platform/drivers/dell-laptop/dell-laptop")?
+        std.sys.Fs.make_dir_all("/dell/sys/firmware/acpi")?
+        write_mem("/dell/sys/firmware/acpi/platform_profile", "balanced\n")?
+        std.sys.Fs.make_dir_all("/dell/sys/class/platform-profile/platform-profile-0")?
+        write_mem("/dell/sys/class/platform-profile/platform-profile-0/name", "dell-pc\n")?
+        std.sys.Fs.make_dir_all("/dell/sys/class/power_supply/BAT0")?
+        write_mem("/dell/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("/dell/sys/class/power_supply/BAT0/present", "1\n")?
+        write_mem("/dell/sys/class/power_supply/BAT0/charge_types", "Standard [Custom] Fast\n")?
+        write_mem("/dell/sys/class/power_supply/BAT0/charge_control_start_threshold", "50\n")?
+        write_mem("/dell/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+        let dell_rules = generate_udev_rules("/dell")
+        assert dell_rules.contains("ATTR{name}==\"dell-pc\"")
+        assert !dell_rules.contains("ATTR{name}==\"dell-laptop\"")
+        // Threshold rules MUST still be emitted even when charge_types is also present!
+        assert dell_rules.contains("/sys/class/power_supply/BAT0/charge_control_start_threshold")
+        assert dell_rules.contains("/sys/class/power_supply/BAT0/charge_control_end_threshold")
+        assert !dell_rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/class/power_supply/BAT0/charge_types\"")
+        assert dell_rules.contains("Optional (disabled by default)")
+    }
+
+    // Empty battery list with has_charge_thresholds=true MUST use KERNEL=="BAT*" with %k (never literal BAT* in RUN+=).
+    let empty_bat_inv = prana.hw.discovery.SysfsInventory {
+        pci_devices: [],
+        hwmons: [],
+        power_supplies: [],
+        drm_entries: [],
+        leds: [],
+        backlights: [],
+        platform: prana.hw.discovery.PlatformBackend {
+            kind: "thinkpad_acpi",
+            driver: Option.Some("thinkpad_acpi"),
+            device_path: Option.Some("sys/bus/platform/drivers/thinkpad_acpi/thinkpad_acpi"),
+            platform_profile_present: true,
+        },
+        ideapad_dir: Option.None,
+        platform_profile_path: Option.Some("sys/firmware/acpi/platform_profile"),
+        platform_profile_names: ["amd-pmf", "thinkpad-acpi-profile"],
+        charge_threshold_kind: prana.hw.discovery.ChargeThresholdKind.StartEndThresholds,
+        has_charge_types: false,
+        has_charge_thresholds: true,
+        cpu_vendor: prana.hw.discovery.CpuVendor.Amd,
+        chassis_type: Option.Some(10u64),
+        has_tas2781: false,
+        tas2781_i2c_parent_slot: Option.None,
+    }
+    let rules = generate_udev_rules_for_inventory(empty_bat_inv)
+    assert rules.contains("ATTR{name}==\"amd-pmf\"")
+    assert rules.contains("ATTR{name}==\"thinkpad-acpi-profile\"")
+    assert rules.contains("KERNEL==\"BAT*\", TEST==\"/sys/class/power_supply/%k/charge_control_start_threshold\"")
+    assert rules.contains("RUN+=\"/usr/bin/chgrp wheel /sys/class/power_supply/%k/charge_control_start_threshold\"")
+    assert rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/class/power_supply/%k/charge_control_start_threshold\"")
+    assert rules.contains("KERNEL==\"BAT*\", TEST==\"/sys/class/power_supply/%k/charge_control_end_threshold\"")
+    assert rules.contains("RUN+=\"/usr/bin/chgrp wheel /sys/class/power_supply/%k/charge_control_end_threshold\"")
+    assert rules.contains("RUN+=\"/usr/bin/chmod 0664 /sys/class/power_supply/%k/charge_control_end_threshold\"")
+    assert !rules.contains("/sys/class/power_supply/BAT*/")
+}
+
+test "charge thresholds reject start>=end, start>=100, and end==0 in both dry_run and live apply" {
+    provide { std.sys.MemFs, SysfsWriteSemantics() } {
+        populate_dmi("/thr", "LENOVO", "21KC")?
+        std.sys.Fs.make_dir_all("/thr/sys/class/power_supply/BAT0")?
+        write_mem("/thr/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("/thr/sys/class/power_supply/BAT0/present", "1\n")?
+        write_mem("/thr/sys/class/power_supply/BAT0/charge_control_start_threshold", "40\n")?
+        write_mem("/thr/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+        let modes: Vec<bool> = [true, false]
+        for is_dry in modes {
+            // start == 100 rejected with InvalidValue
+            let s100 = try {
+                let _ = set_charge_start_threshold(U64CtlReq { root: "/thr", value: 100u64, dry_run: is_dry, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert s100 is CtlError.InvalidValue { .. }
+
+            // end == 0 rejected with InvalidValue
+            let e0 = try {
+                let _ = set_charge_end_threshold(U64CtlReq { root: "/thr", value: 0u64, dry_run: is_dry, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert e0 is CtlError.InvalidValue { .. }
+
+            // start == end (80 >= 80) rejected with InvalidValue
+            let s_eq = try {
+                let _ = set_charge_start_threshold(U64CtlReq { root: "/thr", value: 80u64, dry_run: is_dry, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert s_eq is CtlError.InvalidValue { .. }
+
+            // start > end (85 >= 80) rejected with InvalidValue
+            let s_gt = try {
+                let _ = set_charge_start_threshold(U64CtlReq { root: "/thr", value: 85u64, dry_run: is_dry, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert s_gt is CtlError.InvalidValue { .. }
+
+            // end == start (40 <= 40) rejected with InvalidValue
+            let e_eq = try {
+                let _ = set_charge_end_threshold(U64CtlReq { root: "/thr", value: 40u64, dry_run: is_dry, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert e_eq is CtlError.InvalidValue { .. }
+
+            // end < start (30 <= 40) rejected with InvalidValue
+            let e_lt = try {
+                let _ = set_charge_end_threshold(U64CtlReq { root: "/thr", value: 30u64, dry_run: is_dry, force: false })?
+                CtlError.NoCpusFound { path: "" }
+            } catch {
+                e => e
+            }
+            assert e_lt is CtlError.InvalidValue { .. }
+        }
+
+        // Sysfs values remained untouched across all failed dry-run and apply calls.
+        assert prana.sysfs.read_trimmed("/thr/sys/class/power_supply/BAT0/charge_control_start_threshold")? == "40"
+        assert prana.sysfs.read_trimmed("/thr/sys/class/power_supply/BAT0/charge_control_end_threshold")? == "80"
+
+        // Valid boundary values succeed: start=0, end=100, start=99.
+        let s0 = set_charge_start_threshold(U64CtlReq { root: "/thr", value: 0u64, dry_run: false, force: false })?
+        assert s0.verified && s0.actual == Option.Some("0")
+        let e100 = set_charge_end_threshold(U64CtlReq { root: "/thr", value: 100u64, dry_run: false, force: false })?
+        assert e100.verified && e100.actual == Option.Some("100")
+        let s99 = set_charge_start_threshold(U64CtlReq { root: "/thr", value: 99u64, dry_run: false, force: false })?
+        assert s99.verified && s99.actual == Option.Some("99")
+    }
+}
+
+test "dual-battery ctl discovery skips empty-bay BAT0(present=0) and selects present BAT1 or threshold-bearing battery" {
+    provide { std.sys.MemFs, SysfsWriteSemantics() } {
+        // Case 1: BAT0 empty bay (present=0) + BAT1 installed (present=1)
+        populate_dmi("/dual", "LENOVO", "20L5")?
+        std.sys.Fs.make_dir_all("/dual/sys/class/power_supply/BAT0")?
+        write_mem("/dual/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("/dual/sys/class/power_supply/BAT0/present", "0\n")?
+        write_mem("/dual/sys/class/power_supply/BAT0/charge_control_start_threshold", "20\n")?
+        write_mem("/dual/sys/class/power_supply/BAT0/charge_control_end_threshold", "70\n")?
+        std.sys.Fs.make_dir_all("/dual/sys/class/power_supply/BAT1")?
+        write_mem("/dual/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_mem("/dual/sys/class/power_supply/BAT1/present", "1\n")?
+        write_mem("/dual/sys/class/power_supply/BAT1/status", "Discharging\n")?
+        write_mem("/dual/sys/class/power_supply/BAT1/charge_control_start_threshold", "45\n")?
+        write_mem("/dual/sys/class/power_supply/BAT1/charge_control_end_threshold", "85\n")?
+
+        let st = probe_status_at("/dual")
+        assert st.charge_start_threshold == Option.Some(45u64)
+        assert st.charge_end_threshold == Option.Some(85u64)
+        let txt = prana.ctl.format.format_status_text(st)
+        assert txt.contains("ChargeStart: 45%")
+        assert txt.contains("ChargeEnd  : 85%")
+
+        let end_res = set_charge_end_threshold(U64CtlReq { root: "/dual", value: 90u64, dry_run: false, force: false })?
+        assert end_res.verified
+        assert end_res.path == "/dual/sys/class/power_supply/BAT1/charge_control_end_threshold"
+        assert prana.sysfs.read_trimmed("/dual/sys/class/power_supply/BAT1/charge_control_end_threshold")? == "90"
+        assert prana.sysfs.read_trimmed("/dual/sys/class/power_supply/BAT0/charge_control_end_threshold")? == "70"
+
+        let start_res = set_charge_start_threshold(U64CtlReq { root: "/dual", value: 50u64, dry_run: false, force: false })?
+        assert start_res.verified
+        assert start_res.path == "/dual/sys/class/power_supply/BAT1/charge_control_start_threshold"
+        assert prana.sysfs.read_trimmed("/dual/sys/class/power_supply/BAT1/charge_control_start_threshold")? == "50"
+        assert prana.sysfs.read_trimmed("/dual/sys/class/power_supply/BAT0/charge_control_start_threshold")? == "20"
+
+        // Case 2: Both BAT0 and BAT1 present=1, only BAT1 exposes thresholds.
+        populate_dmi("/dual2", "LENOVO", "20L6")?
+        std.sys.Fs.make_dir_all("/dual2/sys/class/power_supply/BAT0")?
+        write_mem("/dual2/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("/dual2/sys/class/power_supply/BAT0/present", "1\n")?
+        std.sys.Fs.make_dir_all("/dual2/sys/class/power_supply/BAT1")?
+        write_mem("/dual2/sys/class/power_supply/BAT1/type", "Battery\n")?
+        write_mem("/dual2/sys/class/power_supply/BAT1/present", "1\n")?
+        write_mem("/dual2/sys/class/power_supply/BAT1/charge_control_start_threshold", "30\n")?
+        write_mem("/dual2/sys/class/power_supply/BAT1/charge_control_end_threshold", "75\n")?
+
+        let st2 = probe_status_at("/dual2")
+        assert st2.charge_start_threshold == Option.Some(30u64)
+        assert st2.charge_end_threshold == Option.Some(75u64)
+        let e2 = set_charge_end_threshold(U64CtlReq { root: "/dual2", value: 80u64, dry_run: false, force: false })?
+        assert e2.verified
+        assert e2.path == "/dual2/sys/class/power_supply/BAT1/charge_control_end_threshold"
+        assert prana.sysfs.read_trimmed("/dual2/sys/class/power_supply/BAT1/charge_control_end_threshold")? == "80"
     }
 }

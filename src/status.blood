@@ -11,6 +11,8 @@ pub struct CtlWritableSummary {
     epp: bool,
     kbd: bool,
     charge_type: bool,
+    charge_start_threshold: bool = false,
+    charge_end_threshold: bool = false,
 }
 
 /// Secondary hardware control readings surfaced by `prana status --json`.
@@ -83,13 +85,93 @@ fn check_path_writable(path: str) -> bool needs { prana.sysfs.AccessProbe } {
     }
 }
 
-fn find_kbd_led(leds: Vec<prana.hw.power.LedInfo>) -> (Option<u64>, Option<u64>) {
-    for led in leds {
-        if led.name == "platform::kbd_backlight" {
-            return (led.brightness, led.max_brightness)
+fn ordered_batteries_for_status(
+    inv: prana.hw.discovery.SysfsInventory,
+    doc: prana.doctor.DoctorReport,
+) -> Vec<str> {
+    let present_bats: Vec<str> = []
+    let unknown_bats: Vec<str> = []
+    let absent_bats: Vec<str> = []
+    for s in inv.power_supplies {
+        if s.scope == Option.Some("Device") {
+            continue
+        }
+        let is_bat = s.supply_type == Option.Some("Battery")
+            || (s.supply_type.is_none() && s.name.starts_with("BAT"))
+        if !is_bat {
+            continue
+        }
+        match s.present {
+            .Some(true) => present_bats.push(s.name.clone()),
+            .None => unknown_bats.push(s.name.clone()),
+            .Some(false) => absent_bats.push(s.name.clone()),
         }
     }
-    (Option.None, Option.None)
+    let out: Vec<str> = []
+    let groups: Vec<Vec<str>> = [present_bats, unknown_bats]
+    for grp in groups {
+        for b in grp {
+            if b == "BAT0" && !out.contains(b) {
+                out.push(b.clone())
+            }
+        }
+        for b in grp {
+            if b != "BAT0" && !out.contains(b) {
+                out.push(b.clone())
+            }
+        }
+    }
+    if out.is_empty() {
+        for b in absent_bats {
+            if !out.contains(b) {
+                out.push(b.clone())
+            }
+        }
+    }
+    if out.is_empty()
+        && !doc.power.bat0.name.is_empty()
+        && (doc.power.bat0.charge_types.is_some()
+            || doc.power.bat0.present.is_some()
+            || doc.power.bat0.charge_start_threshold.is_some()
+            || doc.power.bat0.charge_end_threshold.is_some())
+    {
+        out.push(doc.power.bat0.name.clone())
+    }
+    out
+}
+
+fn any_bat_attr_writable(base: str, bats: Vec<str>, attr: str) -> bool needs { prana.sysfs.AccessProbe } {
+    for bat_name in bats {
+        if check_path_writable(
+            std.path.join_in(
+                std.path.PathFlavor.Posix,
+                base,
+                "sys/class/power_supply/$bat_name/$attr",
+            ),
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_kbd_led(leds: Vec<prana.hw.power.LedInfo>) -> (Option<str>, Option<u64>, Option<u64>) {
+    let fallback: Option<(str, Option<u64>, Option<u64>)> = Option.None
+    for led in leds {
+        if !led.present {
+            continue
+        }
+        if led.name == "platform::kbd_backlight" {
+            return (Option.Some(led.name.clone()), led.brightness, led.max_brightness)
+        }
+        if std.text.ends_with(led.name, ":kbd_backlight") && fallback.is_none() {
+            fallback = Option.Some((led.name.clone(), led.brightness, led.max_brightness))
+        }
+    }
+    match fallback {
+        .Some((name, b, mb)) => (Option.Some(name), b, mb),
+        .None => (Option.None, Option.None, Option.None),
+    }
 }
 
 fn is_cpu_dir_name(name: str) -> bool {
@@ -182,16 +264,6 @@ fn build_model_str(dmi: prana.hw.dmi.DmiReport) -> str {
     }
 }
 
-fn format_watts_uw(uw: u64) -> str {
-    let whole = uw / 1000000u64
-    let centi = (uw % 1000000u64) / 10000u64
-    if centi < 10u64 {
-        "${whole}.0${centi} W"
-    } else {
-        "${whole}.${centi} W"
-    }
-}
-
 fn format_tenths_pct(x10: u64) -> str {
     let whole = x10 / 10u64
     let frac = x10 % 10u64
@@ -206,12 +278,15 @@ fn opt_str_or(o: Option<str>, fallback: str) -> str {
 }
 
 /// Builds an atomic `StatusReport` from an already-probed `DoctorReport` via `SysfsRead` and
-/// `AccessProbe`, avoiding redundant sysfs walks (e.g. `bundle`).
+/// `AccessProbe`, using `SysfsInventory` / `DeviceCapabilities` for multi-device control paths.
 pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> StatusReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let norm = canonicalize_status_opts(opts)
     let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
-    let gpu_clients = prana.hw.gpu_clients.probe_at_opts_ro(
+    let inv = prana.hw.discovery.probe_inventory_ro(base)
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
         base,
+        inv,
         false,
         Option.None,
         doc.gpu.dgpu.runtime_status,
@@ -242,22 +317,6 @@ pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> 
         ),
     }
 
-    let vpc_dir = std.path.join_in(
-        std.path.PathFlavor.Posix,
-        base,
-        "sys/bus/platform/drivers/ideapad_acpi/VPC2004:00",
-    )
-    let profile_path = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/firmware/acpi/platform_profile")
-    let kbd_path = std.path.join_in(
-        std.path.PathFlavor.Posix,
-        base,
-        "sys/class/leds/platform::kbd_backlight/brightness",
-    )
-    let charge_types_path = std.path.join_in(
-        std.path.PathFlavor.Posix,
-        base,
-        "sys/class/power_supply/BAT0/charge_types",
-    )
     let (scanned_epp, epp_writable) = scan_cpu_epp_once(base, doc.power.cpu_epp.epp_raw)
     let cpu_epp: Option<str> = match scanned_epp {
         .Some(v) => Option.Some(v),
@@ -271,17 +330,69 @@ pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> 
         doc.power.platform_profile.current,
         epp_summary_for_preset,
     )
-    let (kbd_level, kbd_max) = find_kbd_led(doc.power.leds)
+    let (kbd_led_name, kbd_level, kbd_max) = find_kbd_led(doc.power.leds)
+
+    let (cons_w, cam_w, fn_w, usb_w): (bool, bool, bool, bool) = match caps.ideapad_dir {
+        .Some(ip_rel) => {
+            let ip_dir = std.path.join_in(std.path.PathFlavor.Posix, base, ip_rel)
+            (
+                check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, ip_dir, "conservation_mode")),
+                check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, ip_dir, "camera_power")),
+                check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, ip_dir, "fn_lock")),
+                check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, ip_dir, "usb_charging")),
+            )
+        }
+        .None => (false, false, false, false),
+    }
+    let profile_w = match caps.platform_profile_path {
+        .Some(prof_rel) => check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, base, prof_rel)),
+        .None => false,
+    }
+    let kbd_w = match caps.kbd_backlight_path {
+        .Some(kbd_rel) => check_path_writable(
+            std.path.join_in(std.path.PathFlavor.Posix, base, "$kbd_rel/brightness"),
+        ),
+        .None => match kbd_led_name {
+            .Some(lname) => check_path_writable(
+                std.path.join_in(std.path.PathFlavor.Posix, base, "sys/class/leds/$lname/brightness"),
+            ),
+            .None => false,
+        },
+    }
+    let target_bats = ordered_batteries_for_status(inv, doc)
+    let charge_type_w = if !target_bats.is_empty()
+        && (caps.has_charge_types || doc.power.bat0.charge_types.is_some())
+    {
+        any_bat_attr_writable(base, target_bats, "charge_types")
+    } else {
+        false
+    }
+    let charge_start_threshold_w = if !target_bats.is_empty()
+        && (caps.has_charge_thresholds || doc.power.bat0.charge_start_threshold.is_some())
+    {
+        any_bat_attr_writable(base, target_bats, "charge_control_start_threshold")
+    } else {
+        false
+    }
+    let charge_end_threshold_w = if !target_bats.is_empty()
+        && (caps.has_charge_thresholds || doc.power.bat0.charge_end_threshold.is_some())
+    {
+        any_bat_attr_writable(base, target_bats, "charge_control_end_threshold")
+    } else {
+        false
+    }
 
     let ctl_writable = CtlWritableSummary {
-        conservation: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "conservation_mode")),
-        camera: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "camera_power")),
-        fn_lock: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "fn_lock")),
-        usb_charging: check_path_writable(std.path.join_in(std.path.PathFlavor.Posix, vpc_dir, "usb_charging")),
-        profile: check_path_writable(profile_path),
+        conservation: cons_w,
+        camera: cam_w,
+        fn_lock: fn_w,
+        usb_charging: usb_w,
+        profile: profile_w,
         epp: epp_writable,
-        kbd: check_path_writable(kbd_path),
-        charge_type: check_path_writable(charge_types_path),
+        kbd: kbd_w,
+        charge_type: charge_type_w,
+        charge_start_threshold: charge_start_threshold_w,
+        charge_end_threshold: charge_end_threshold_w,
     }
 
     let ctl_values = CtlValuesSummary {
@@ -368,14 +479,6 @@ fn canonicalize_status_opts(opts: StatusProbeOpts) -> StatusProbeOpts {
     }
 }
 
-/// Builds an atomic `StatusReport` from an already-probed `DoctorReport`, avoiding redundant
-/// sysfs walks when `doctor`, `status`, and `explain` share one point-in-time probe (e.g. `bundle`).
-pub fn from_doctor(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> StatusReport needs { std.sys.Fs } {
-    provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.AccessProbe.FromFs } {
-        from_doctor_ro(doc, opts)
-    }
-}
-
 /// Probes complete atomic hardware status under `opts.root` via `SysfsRead` and `AccessProbe`.
 pub fn probe_with_opts_ro(opts: StatusProbeOpts) -> StatusReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let norm = canonicalize_status_opts(opts)
@@ -404,18 +507,20 @@ pub fn format_status_text(r: StatusReport) -> str {
     let ac_txt = match r.ac_online { .Some(true) => "AC", .Some(false) => "BAT", .None => "?" }
     let pct_txt = match r.battery_pct { .Some(v) => "$v%", .None => "?" }
     let st_txt = opt_str_or(r.battery_status, "?")
-    let pw_txt = match r.battery_power_uw { .Some(uw) => format_watts_uw(uw), .None => "n/a" }
+    let pw_txt = match r.battery_power_uw { .Some(uw) => prana.util.format_watts_uw(uw), .None => "n/a" }
     let hlth_txt = match r.battery_health_pct_x10 { .Some(h) => format_tenths_pct(h), .None => "?" }
     let ct_txt = opt_str_or(r.charge_type, "n/a")
     let cons_txt = match r.conservation_mode { .Some(true) => "on", .Some(false) => "off", .None => "n/a" }
     out.push_str("Power  : $ac_txt | BAT0 $pct_txt ($st_txt, $pw_txt, health=$hlth_txt) | charge=$ct_txt | conserve=$cons_txt\n")
 
     let temp_txt = match r.pkg_temp_mc { .Some(mc) => "${mc / 1000i64}C", .None => "n/a" }
-    let pl1_txt = match r.effective_pl1_uw { .Some(uw) => format_watts_uw(uw), .None => "n/a" }
+    let pl1_txt = match r.effective_pl1_uw { .Some(uw) => prana.util.format_watts_uw(uw), .None => "n/a" }
     let clamp_txt = if r.thermald_clamp { "CLAMPED" } else { "nominal" }
     let fans_txt = match (r.fan1_rpm, r.fan2_rpm) {
         (.Some(f1), .Some(f2)) => "$f1 / $f2 RPM",
-        _ => "n/a",
+        (.Some(f1), .None) => "$f1 RPM",
+        (.None, .Some(f2)) => "$f2 RPM",
+        (.None, .None) => "n/a",
     }
     out.push_str("Thermal: pkg=$temp_txt | eff_pl1=$pl1_txt ($clamp_txt) | fans=$fans_txt\n")
 

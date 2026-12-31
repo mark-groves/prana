@@ -91,16 +91,6 @@ pub fn validate_probe_burst_seconds(seconds: u64) -> Option<str> {
     }
 }
 
-fn format_watts_uw(uw: u64) -> str {
-    let whole = uw / 1000000u64
-    let centi = (uw % 1000000u64) / 10000u64
-    if centi < 10u64 {
-        "${whole}.0${centi} W"
-    } else {
-        "${whole}.${centi} W"
-    }
-}
-
 fn opt_str_or(o: Option<str>, fallback: str) -> str {
     match o {
         .Some(s) => s.clone(),
@@ -128,6 +118,78 @@ fn map_ppd_to_preset(ppd: str) -> Option<str> {
     }
 }
 
+fn battery_is_present(b: prana.hw.power.BatteryInfo) -> bool {
+    match b.present {
+        .Some(p) => p,
+        .None => b.status.is_some()
+            || b.capacity_pct.is_some()
+            || b.power_now_uw.is_some()
+            || b.health_pct_x10.is_some()
+            || b.charge_types.is_some(),
+    }
+}
+
+fn present_batteries(power: prana.hw.power.PowerReport) -> Vec<prana.hw.power.BatteryInfo> {
+    let out: Vec<prana.hw.power.BatteryInfo> = []
+    if !power.batteries.is_empty() {
+        for b in power.batteries {
+            if battery_is_present(b) {
+                out.push(b.clone())
+            }
+        }
+    } else if battery_is_present(power.bat0) {
+        out.push(power.bat0.clone())
+    }
+    out
+}
+
+fn is_any_battery_discharging(power: prana.hw.power.PowerReport) -> bool {
+    for b in present_batteries(power) {
+        if b.status == Option.Some("Discharging") {
+            return true
+        }
+    }
+    false
+}
+
+fn discharging_power_uw(power: prana.hw.power.PowerReport) -> Option<u64> {
+    let total: u64 = 0u64
+    let saw = false
+    for b in present_batteries(power) {
+        if b.status == Option.Some("Discharging") {
+            if b.power_now_uw is .Some(pw) {
+                total = total + pw
+                saw = true
+            }
+        }
+    }
+    if saw { Option.Some(total) } else { Option.None }
+}
+
+fn is_desktop_doc(doc: prana.doctor.DoctorReport) -> bool {
+    doc.capabilities.is_desktop
+        && !doc.dmi.is_target_model
+        && present_batteries(doc.power).is_empty()
+}
+
+fn is_intel_laptop_doc(doc: prana.doctor.DoctorReport) -> bool {
+    doc.dmi.is_target_model
+        || (doc.capabilities.cpu_vendor == prana.hw.discovery.CpuVendor.Intel && !is_desktop_doc(doc))
+}
+
+fn i915_gt_already_throttled(gts: Vec<prana.hw.thermal.I915GtInfo>, card: str, gt: Option<str>) -> bool {
+    let gt_name = match gt {
+        .Some(g) => g,
+        .None => return false,
+    }
+    for entry in gts {
+        if entry.any_throttling && entry.card == card && entry.gt == gt_name {
+            return true
+        }
+    }
+    false
+}
+
 fn build_thermal_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
     let clamp = doc.thermal.thermald_clamp
     let any_gt_throttle = false
@@ -147,22 +209,39 @@ fn build_thermal_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
             throttled_gts.push("${gt.card}/${gt.gt} ($joined)")
         }
     }
+    let any_gpu_throttle = false
+    let throttled_gpus: Vec<str> = []
+    for g in doc.thermal.gpu_telemetry {
+        if !g.throttle_active {
+            continue
+        }
+        if g.driver == "i915" && i915_gt_already_throttled(doc.thermal.i915_gts, g.card, g.gt) {
+            continue
+        }
+        any_gpu_throttle = true
+        let loc = match g.gt {
+            .Some(gt_name) => "${g.card}/$gt_name",
+            .None => g.card.clone(),
+        }
+        throttled_gpus.push("${g.driver} $loc")
+    }
     let pkg_high = match doc.thermal.coretemp.package_mc {
         .Some(mc) => mc >= 90000i64,
         .None => false,
     }
-    if !clamp.active_clamp && !any_gt_throttle && !pkg_high {
+    if !clamp.active_clamp && !any_gt_throttle && !any_gpu_throttle && !pkg_high {
         return Option.None
     }
 
     let evidence: Vec<str> = []
     if doc.thermal.coretemp.package_mc is .Some(mc) {
-        evidence.push("coretemp package=${mc / 1000i64}C")
+        let sensor = opt_str_or(doc.thermal.cpu_sensor_name, "coretemp")
+        evidence.push("$sensor package=${mc / 1000i64}C")
     }
     if doc.thermal.rapl.effective_pl1_uw is .Some(eff) {
-        let eff_w = format_watts_uw(eff)
+        let eff_w = prana.util.format_watts_uw(eff)
         if doc.thermal.rapl.msr_clamped_below_mmio {
-            let mmio_w = match doc.thermal.rapl.mmio.pl1_uw { .Some(m) => format_watts_uw(m), .None => "?" }
+            let mmio_w = match doc.thermal.rapl.mmio.pl1_uw { .Some(m) => prana.util.format_watts_uw(m), .None => "?" }
             evidence.push("MSR PL1=$eff_w clamped below MMIO PL1=$mmio_w")
         } else {
             evidence.push("effective PL1=$eff_w")
@@ -180,12 +259,19 @@ fn build_thermal_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
     if !throttled_gts.is_empty() {
         evidence.push("i915 GT throttling: ${std.text.join(throttled_gts, "; ")}")
     }
+    if !throttled_gpus.is_empty() {
+        evidence.push("GPU throttling: ${std.text.join(throttled_gpus, "; ")}")
+    }
     if doc.power.fans.fan1_rpm is .Some(f1) {
-        let f2 = doc.power.fans.fan2_rpm ?? 0u64
-        evidence.push("yogafan RPM=${f1}/${f2}")
+        let fan_name = opt_str_or(doc.power.fans.name, "fan")
+        let fan_str = match doc.power.fans.fan2_rpm {
+            .Some(f2) => "${f1}/${f2}",
+            .None => "$f1",
+        }
+        evidence.push("$fan_name RPM=$fan_str")
     }
 
-    let confidence: u64 = if clamp.msr_pl1_below_mmio && (any_gt_throttle || pkg_high) {
+    let confidence: u64 = if clamp.msr_pl1_below_mmio && (any_gt_throttle || any_gpu_throttle || pkg_high) {
         94u64
     } else if clamp.active_clamp {
         86u64
@@ -206,7 +292,7 @@ fn build_thermal_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
         },
     ]
     if doc.power.platform_profile.current == Option.Some("performance") {
-        let target_preset = if doc.power.bat0.status == Option.Some("Discharging") { "quiet" } else { "balanced" }
+        let target_preset = if is_any_battery_discharging(doc.power) { "quiet" } else { "balanced" }
         let epp_str = match doc.power.cpu_epp.epp_raw {
             .Some(v) => v.clone(),
             .None => "missing",
@@ -273,7 +359,7 @@ fn build_ppd_conflict_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChai
         if map_ppd_to_preset(exp) is .Some(preset) {
             let prev_profile = opt_str_or(pp.live_platform_profile, "balanced")
             let rollback_preset = match prev_profile {
-                "low-power" => "quiet",
+                "low-power" | "quiet" => "quiet",
                 "performance" => "performance",
                 _ => "balanced",
             }
@@ -305,8 +391,8 @@ fn build_high_idle_draw_chain(
     doc: prana.doctor.DoctorReport,
     gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
 ) -> Option<CausalChain> {
-    let discharging = doc.power.bat0.status == Option.Some("Discharging")
-    let pw_uw = match doc.power.bat0.power_now_uw {
+    let discharging = is_any_battery_discharging(doc.power)
+    let pw_uw = match discharging_power_uw(doc.power) {
         .Some(v) => v,
         .None => return Option.None,
     }
@@ -315,7 +401,7 @@ fn build_high_idle_draw_chain(
     }
 
     let evidence: Vec<str> = [
-        "battery draw=${format_watts_uw(pw_uw)} while discharging (>20.00 W threshold)",
+        "battery draw=${prana.util.format_watts_uw(pw_uw)} while discharging (>20.00 W threshold)",
         "dgpu runtime_status=${opt_str_or(doc.gpu.dgpu.runtime_status, "unknown")}, control=${opt_str_or(doc.gpu.dgpu.power_control, "unknown")}",
         "platform_profile=${opt_str_or(doc.power.platform_profile.current, "unknown")}, epp=${opt_str_or(doc.power.cpu_epp.epp_raw, "unknown")}",
     ]
@@ -345,7 +431,9 @@ fn build_high_idle_draw_chain(
             polkit_reason: Option.None,
         },
     ]
-    if doc.power.platform_profile.current != Option.Some("low-power") {
+    if doc.power.platform_profile.current != Option.Some("low-power")
+        && doc.power.platform_profile.current != Option.Some("quiet")
+    {
         let prev_preset = match doc.power.platform_profile.current {
             .Some("performance") => "performance",
             _ => "balanced",
@@ -377,7 +465,7 @@ fn build_gpu_wake_lock_chain(
     doc: prana.doctor.DoctorReport,
     gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
 ) -> Option<CausalChain> {
-    if !doc.gpu.dgpu.present {
+    if !doc.gpu.dgpu.present || is_desktop_doc(doc) {
         return Option.None
     }
     let ctrl_bad = match doc.gpu.dgpu.power_control {
@@ -385,7 +473,7 @@ fn build_gpu_wake_lock_chain(
         .None => false,
     }
     let active = doc.gpu.dgpu.runtime_status == Option.Some("active")
-    let discharging = doc.power.bat0.status == Option.Some("Discharging")
+    let discharging = is_any_battery_discharging(doc.power)
     let has_clients = !gpu_clients.clients.is_empty()
 
     if !ctrl_bad && !(active && (discharging || has_clients)) {
@@ -487,9 +575,12 @@ fn build_sleep_s0ix_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain>
         },
         _ => false,
     }
-    let wrong_mode = active_mode != "s2idle" && active_mode != "unknown"
+    let expects_s2idle = is_intel_laptop_doc(doc)
+    let wrong_mode = expects_s2idle && active_mode != "s2idle" && active_mode != "unknown"
     let has_failures = fail_count > 0u64
-    let zero_res_after_suspend = success_count > 0u64 && res_us == Option.Some(0u64)
+    let zero_res_after_suspend = active_mode == "s2idle"
+        && success_count > 0u64
+        && res_us == Option.Some(0u64)
     let nv_s0ix_disabled = doc.gpu.nvidia.s0ix_platform_support == Option.Some("Supported")
         && doc.gpu.nvidia.s0ix_status == Option.Some("Disabled")
 
@@ -533,7 +624,7 @@ fn build_sleep_s0ix_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain>
             polkit_reason: Option.None,
         },
     ]
-    if sleep.pmc_core_status == "needs_root" {
+    if expects_s2idle && sleep.pmc_core_status == "needs_root" {
         remediations.push(Remediation {
             id: "REM_READ_PMC_CORE_ROOT",
             tier: "human_gated",
@@ -558,9 +649,20 @@ fn build_sleep_s0ix_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain>
 }
 
 fn build_audio_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
+    let has_tas2781 = doc.capabilities.has_tas2781
+        || doc.audio.acpi_tas2781.present
+        || doc.audio.i2c_tas2781.present
+        || doc.discovery.has_tas2781
+    if !has_tas2781 {
+        return Option.None
+    }
+    let is_yoga_83dn = doc.quirks.profile_id == "lenovo-yoga-pro-9-16imh9"
     let audio = doc.audio
     let fw_missing: Vec<str> = []
     for f in audio.firmware {
+        if !is_yoga_83dn && f.name == "TAS2XXX38D6.bin" {
+            continue
+        }
         if !f.present {
             fw_missing.push(f.name.clone())
         }
@@ -568,7 +670,8 @@ fn build_audio_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
     let prereqs_bad = !audio.sof_hda_dsp_present
         || audio.acpi_tas2781.status != Option.Some(15u64)
         || !fw_missing.is_empty()
-    let quad_missing = audio.tas2781_i2c_blacklisted
+    let quad_missing = is_yoga_83dn
+        && audio.tas2781_i2c_blacklisted
         && audio.bypass_script_present
         && !audio.bypass_script_quad_amp
         && match audio.cali_amp_count { .Some(n) => n >= 4u64, .None => false }
@@ -613,15 +716,26 @@ fn build_audio_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
         },
     ]
     if quad_missing || i2c_pm_bad {
+        let (rem_title, rem_reason): (str, str) = if is_yoga_83dn {
+            (
+                "Human-review /usr/local/bin/2pa-byps.sh (0x3e/0x3d) and $tas_bdf power/control=on udev rule",
+                "Editing /usr/local/bin/2pa-byps.sh or /etc/udev/rules.d requires root administrator approval",
+            )
+        } else {
+            (
+                "Human-review $tas_bdf power/control=on udev rule",
+                "Editing /etc/udev/rules.d requires root administrator approval",
+            )
+        }
         remediations.push(Remediation {
             id: "REM_REVIEW_TAS2781_SYSTEM_FIX",
             tier: "human_gated",
-            title: "Human-review /usr/local/bin/2pa-byps.sh (0x3e/0x3d) and $tas_bdf power/control=on udev rule",
+            title: rem_title,
             argv: ["prana", "doctor", "--only-issues", "--json"],
             verify_argv: ["prana", "audio", "status", "--json"],
             rollback_argv: [],
             requires_reboot: false,
-            polkit_reason: Option.Some("Editing /usr/local/bin/2pa-byps.sh or /etc/udev/rules.d requires root administrator approval"),
+            polkit_reason: Option.Some(rem_reason),
         })
     }
 
@@ -637,20 +751,27 @@ fn build_audio_chain(doc: prana.doctor.DoctorReport) -> Option<CausalChain> {
 }
 
 fn build_rapid_charge_chain(root: str, doc: prana.doctor.DoctorReport) -> Option<CausalChain> needs { prana.sysfs.AccessProbe } {
-    let raw_ct = match doc.power.bat0.charge_types {
-        .Some(r) => r,
+    let matched: Option<(prana.hw.power.BatteryInfo, str)> = Option.None
+    for b in present_batteries(doc.power) {
+        if b.charge_types is .Some(raw) {
+            let ct = prana.hw.power.parse_charge_types(raw)
+            if ct.fast_charge_active {
+                matched = Option.Some((b.clone(), raw.clone()))
+                break
+            }
+        }
+    }
+    let (bat, raw_ct) = match matched {
+        .Some(pair) => pair,
         .None => return Option.None,
     }
-    let ct = prana.hw.power.parse_charge_types(raw_ct)
-    if !ct.fast_charge_active {
-        return Option.None
-    }
+    let bat_name = if bat.name.is_empty() { "BAT0" } else { bat.name }
 
     let evidence: Vec<str> = [
-        "BAT0/charge_types='$raw_ct' (Fast rapid-charge active)",
+        "$bat_name/charge_types='$raw_ct' (Fast rapid-charge active)",
     ]
-    if doc.power.bat0.cycle_count is .Some(c) {
-        evidence.push("BAT0 cycle_count=$c")
+    if bat.cycle_count is .Some(c) {
+        evidence.push("$bat_name cycle_count=$c")
     }
     if doc.power.ideapad_acpi.conservation_mode is .Some(cm) {
         evidence.push("conservation_mode=$cm")
@@ -659,7 +780,7 @@ fn build_rapid_charge_chain(root: str, doc: prana.doctor.DoctorReport) -> Option
     let ct_path = std.path.join_in(
         std.path.PathFlavor.Posix,
         root,
-        "sys/class/power_supply/BAT0/charge_types",
+        "sys/class/power_supply/$bat_name/charge_types",
     )
     let writable = check_path_writable(ct_path)
     let remediations: Vec<Remediation> = if writable {
@@ -667,7 +788,7 @@ fn build_rapid_charge_chain(root: str, doc: prana.doctor.DoctorReport) -> Option
             Remediation {
                 id: "REM_SET_CHARGE_TYPE_LONG_LIFE",
                 tier: "autonomous_safe",
-                title: "Switch BAT0 charge_type from Fast to Long_Life with CAS guard",
+                title: "Switch $bat_name charge_type from Fast to Long_Life with CAS guard",
                 argv: ["prana", "ctl", "charge-type", "Long_Life", "--expect-previous", "Fast", "--verify-seconds", "2", "--json"],
                 verify_argv: ["prana", "ctl", "status", "--json"],
                 rollback_argv: ["prana", "ctl", "charge-type", "Fast", "--json"],
@@ -680,12 +801,12 @@ fn build_rapid_charge_chain(root: str, doc: prana.doctor.DoctorReport) -> Option
             Remediation {
                 id: "REM_SET_CHARGE_TYPE_LONG_LIFE_ROOT",
                 tier: "human_gated",
-                title: "Switch opt-in BAT0 charge_type from Fast to Long_Life via pkexec",
+                title: "Switch opt-in $bat_name charge_type from Fast to Long_Life via pkexec",
                 argv: ["pkexec", "prana", "ctl", "charge-type", "Long_Life", "--expect-previous", "Fast", "--json"],
                 verify_argv: ["prana", "ctl", "status", "--json"],
                 rollback_argv: ["pkexec", "prana", "ctl", "charge-type", "Fast", "--json"],
                 requires_reboot: false,
-                polkit_reason: Option.Some("Write opt-in /sys/class/power_supply/BAT0/charge_types to disable Rapid Charge"),
+                polkit_reason: Option.Some("Write opt-in /sys/class/power_supply/$bat_name/charge_types to disable Rapid Charge"),
             },
         ]
     }
@@ -721,7 +842,7 @@ fn collect_observability_gaps(
     if rapl_root > 0u64 {
         gaps.push("RAPL energy_uj requires root on $rapl_root domain(s)")
     }
-    if doc.sleep.pmc_core_status == "needs_root" {
+    if is_intel_laptop_doc(doc) && doc.sleep.pmc_core_status == "needs_root" {
         gaps.push("/sys/kernel/debug/pmc_core requires root for S0ix substate breakdown")
     }
     if doc.efivars.status == "needs_root" {
@@ -734,12 +855,28 @@ fn collect_observability_gaps(
 /// `SysfsRead` and `AccessProbe`, avoiding redundant sysfs walks (e.g. `bundle`).
 pub fn from_doctor_ro(root: str, doc: prana.doctor.DoctorReport) -> ExplainReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let base = if root.is_empty() { "/" } else { root.clone() }
-    let gpu_clients = prana.hw.gpu_clients.probe_at_opts_ro(
-        base,
-        false,
-        Option.None,
-        doc.gpu.dgpu.runtime_status,
-    )
+    let gpu_clients = if doc.gpu.dgpu.present || doc.capabilities.has_dgpu {
+        prana.hw.gpu_clients.probe_at_opts_ro(
+            base,
+            false,
+            Option.None,
+            doc.gpu.dgpu.runtime_status,
+        )
+    } else {
+        prana.hw.gpu_clients.GpuClientsReport {
+            dgpu_runtime_status: Option.None,
+            dgpu_power_control: Option.None,
+            dgpu_card_path: "",
+            dgpu_render_path: "",
+            used_drm_fallback: false,
+            matched_device_paths: [],
+            clients: [],
+            scanned_pids: 0u64,
+            unreadable_pids: 0u64,
+            unreadable_ratio_pct: 0u64,
+            observability_gap: Option.None,
+        }
+    }
 
     let chains: Vec<CausalChain> = []
     if build_thermal_chain(doc) is .Some(c) { chains.push(c) }
@@ -783,10 +920,6 @@ pub fn explain_at_with_home(root: str, home_dir: Option<str>) -> ExplainReport n
     }
 }
 
-fn cmp_u64(a: u64, b: u64) -> std.Ordering {
-    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
-}
-
 fn cmp_burst_client(a: ProbeBurstClient, b: ProbeBurstClient) -> std.Ordering {
     if a.pid < b.pid { std.Ordering.Less } else if a.pid > b.pid { std.Ordering.Greater } else { std.Ordering.Equal }
 }
@@ -796,7 +929,7 @@ fn compute_p95_u64(values: Vec<u64>) -> Option<u64> {
         return Option.None
     }
     let sorted = values.clone()
-    sorted.sort_by(cmp_u64)
+    sorted.sort_by(prana.util.cmp_u64)
     let n = sorted.len()
     let rank = (n * 95u64 + 99u64) / 100u64
     let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
@@ -811,7 +944,7 @@ struct TrackedClient {
     seen_samples: u64,
 }
 
-fn record_client(mut tracked: Vec<TrackedClient>, c: prana.watch.WatchGpuClient, is_initial: bool) {
+fn record_gpu_client(mut tracked: Vec<TrackedClient>, c: prana.hw.gpu_clients.GpuClient, is_initial: bool) {
     let i: u64 = 0u64
     while i < tracked.len() {
         if tracked[i].pid == c.pid {
@@ -839,10 +972,119 @@ fn record_client(mut tracked: Vec<TrackedClient>, c: prana.watch.WatchGpuClient,
     })
 }
 
-/// Runs a short active micro-experiment across `req.seconds` (bounded `1..=10`), sampling
-/// power draw, dGPU duty cycle, transient vs persistent GPU clients, and package temperature delta.
-/// Uses injectable `std.sys.Clock` for deterministic, zero-wait unit testing.
-pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, std.sys.Clock } {
+fn find_burst_battery_dirs(root: str, inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for s in inv.power_supplies {
+        let is_sys = match s.scope {
+            .Some(sc) => sc != "Device",
+            .None => true,
+        }
+        if !is_sys {
+            continue
+        }
+        let is_bat = s.supply_type == Option.Some("Battery")
+            || (s.supply_type.is_none() && s.name.starts_with("BAT"))
+        if !is_bat || s.present == Option.Some(false) {
+            continue
+        }
+        if s.name == "BAT0" {
+            dirs.push(std.path.join_in(std.path.PathFlavor.Posix, root, "sys/class/power_supply/BAT0"))
+        }
+    }
+    for s in inv.power_supplies {
+        let is_sys = match s.scope {
+            .Some(sc) => sc != "Device",
+            .None => true,
+        }
+        if !is_sys {
+            continue
+        }
+        let is_bat = s.supply_type == Option.Some("Battery")
+            || (s.supply_type.is_none() && s.name.starts_with("BAT"))
+        if !is_bat || s.present == Option.Some(false) || s.name == "BAT0" {
+            continue
+        }
+        dirs.push(std.path.join_in(std.path.PathFlavor.Posix, root, "sys/class/power_supply/${s.name}"))
+    }
+    dirs
+}
+
+fn find_burst_pkg_temp_path_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Option<str> needs { prana.sysfs.SysfsRead } {
+    for h in inv.hwmons {
+        let is_intel = h.name == Option.Some("coretemp")
+        let is_amd = h.name == Option.Some("k10temp") || h.name == Option.Some("zenpower")
+        if !is_intel && !is_amd {
+            continue
+        }
+        let dir = std.path.join_in(std.path.PathFlavor.Posix, root, "sys/class/hwmon/${h.entry}")
+        let fallback_input: Option<str> = Option.None
+        let tctl_input: Option<str> = Option.None
+        for f in h.entries {
+            if !f.starts_with("temp") || !std.text.ends_with(f, "_input") || f.len() <= 10u64 {
+                continue
+            }
+            let idx = f[4u64..(f.len() - 6u64)]
+            let input_path = std.path.join_in(std.path.PathFlavor.Posix, dir, f)
+            if fallback_input.is_none() {
+                fallback_input = Option.Some(input_path.clone())
+            }
+            let label = prana.sysfs.opt_trimmed_ro(
+                std.path.join_in(std.path.PathFlavor.Posix, dir, "temp${idx}_label"),
+            )
+            if is_intel {
+                if label is .Some(lbl) && lbl.starts_with("Package id") {
+                    return Option.Some(input_path)
+                }
+            } else {
+                if label == Option.Some("Tdie") {
+                    return Option.Some(input_path)
+                }
+                if label == Option.Some("Tctl") && tctl_input.is_none() {
+                    tctl_input = Option.Some(input_path)
+                }
+            }
+        }
+        if tctl_input.is_some() {
+            return tctl_input
+        }
+        if fallback_input.is_some() {
+            return fallback_input
+        }
+    }
+    Option.None
+}
+
+fn find_burst_dgpu_power_dir(root: str, inv: prana.hw.discovery.SysfsInventory) -> Option<str> {
+    let displays = prana.hw.discovery.display_devices_from_inventory(inv)
+    if prana.hw.discovery.find_primary_dgpu_bdf(displays) is .Some(bdf) {
+        return Option.Some(
+            std.path.join_in(std.path.PathFlavor.Posix, root, "sys/bus/pci/devices/$bdf/power"),
+        )
+    }
+    // Preserve minimal fixtures that omit PCI `class` on canonical 0000:01:00.0 slot.
+    for p in inv.pci_devices {
+        if p.bdf == "0000:01:00.0" {
+            let allow = match p.class_code {
+                .Some(c) => c.starts_with("0x03") || c.starts_with("0X03"),
+                .None => true,
+            }
+            if allow {
+                return Option.Some(
+                    std.path.join_in(std.path.PathFlavor.Posix, root, "sys/bus/pci/devices/0000:01:00.0/power"),
+                )
+            }
+        }
+    }
+    Option.None
+}
+
+/// Runs a short active micro-experiment across `req.seconds` (bounded `1..=10`) via strictly
+/// read-only `SysfsRead` + `AccessProbe`, sampling power draw, dGPU duty cycle, transient vs
+/// persistent GPU clients, and package temperature delta using injectable `std.sys.Clock`.
+pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe, std.sys.Clock } {
     let base = if req.root.is_empty() { "/" } else { req.root.clone() }
     let clamped_secs = if req.seconds < PROBE_BURST_MIN_SECONDS {
         PROBE_BURST_MIN_SECONDS
@@ -855,7 +1097,12 @@ pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, s
     let interval_ns = interval_ms * 1000000u64
     let sample_count = clamped_secs * 2u64 + 1u64
 
-    let state = prana.watch.WatchState.new()
+    let inv = prana.hw.discovery.probe_inventory_ro(base)
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    let bat_dirs = find_burst_battery_dirs(base, inv)
+    let pkg_temp_path = find_burst_pkg_temp_path_ro(base, inv)
+    let dgpu_power_dir = find_burst_dgpu_power_dir(base, inv)
+
     let powers: Vec<u64> = []
     let power_sum: u64 = 0u64
     let active_samples: u64 = 0u64
@@ -863,6 +1110,7 @@ pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, s
     let last_act_ms: Option<u64> = Option.None
     let first_susp_ms: Option<u64> = Option.None
     let last_susp_ms: Option<u64> = Option.None
+    let prev_dgpu_status: Option<str> = Option.None
     let pkg_temp_start_mc: Option<i64> = Option.None
     let pkg_temp_end_mc: Option<i64> = Option.None
     let observability_gap: Option<str> = Option.None
@@ -870,31 +1118,65 @@ pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, s
 
     let idx: u64 = 1u64
     while idx <= sample_count {
-        let s = prana.watch.sample_once(base, idx, mut state)
-        if s.battery_power_uw is .Some(pw) {
-            powers.push(pw)
-            power_sum = power_sum + pw
+        if !bat_dirs.is_empty() {
+            let sample_pw: u64 = 0u64
+            let saw_pw = false
+            for bdir in bat_dirs {
+                if prana.hw.power.read_battery_power_uw_ro(bdir) is .Some(pw) {
+                    sample_pw = sample_pw + pw
+                    saw_pw = true
+                }
+            }
+            if saw_pw {
+                powers.push(sample_pw)
+                power_sum = power_sum + sample_pw
+            }
         }
-        if s.dgpu_status == Option.Some("active") {
-            active_samples = active_samples + 1u64
+        if pkg_temp_path is .Some(tp) {
+            if prana.sysfs.opt_i64_ro(tp) is .Some(tmc) {
+                if pkg_temp_start_mc.is_none() { pkg_temp_start_mc = Option.Some(tmc) }
+                pkg_temp_end_mc = Option.Some(tmc)
+            }
         }
-        if s.dgpu_active_ms is .Some(am) {
-            if first_act_ms.is_none() { first_act_ms = Option.Some(am) }
-            last_act_ms = Option.Some(am)
-        }
-        if s.dgpu_suspended_ms is .Some(sm) {
-            if first_susp_ms.is_none() { first_susp_ms = Option.Some(sm) }
-            last_susp_ms = Option.Some(sm)
-        }
-        if s.pkg_temp_mc is .Some(tmc) {
-            if pkg_temp_start_mc.is_none() { pkg_temp_start_mc = Option.Some(tmc) }
-            pkg_temp_end_mc = Option.Some(tmc)
-        }
-        if s.dgpu_observability_gap is .Some(gap) {
-            observability_gap = Option.Some(gap)
-        }
-        for c in s.dgpu_clients {
-            record_client(mut tracked, c, idx == 1u64)
+        if dgpu_power_dir is .Some(pdir) {
+            let dgpu_status = prana.sysfs.opt_trimmed_ro(
+                std.path.join_in(std.path.PathFlavor.Posix, pdir, "runtime_status"),
+            )
+            let dgpu_active_ms = prana.sysfs.opt_u64_ro(
+                std.path.join_in(std.path.PathFlavor.Posix, pdir, "runtime_active_time"),
+            )
+            let dgpu_suspended_ms = prana.sysfs.opt_u64_ro(
+                std.path.join_in(std.path.PathFlavor.Posix, pdir, "runtime_suspended_time"),
+            )
+            if dgpu_status == Option.Some("active") {
+                active_samples = active_samples + 1u64
+            }
+            if dgpu_active_ms is .Some(am) {
+                if first_act_ms.is_none() { first_act_ms = Option.Some(am) }
+                last_act_ms = Option.Some(am)
+            }
+            if dgpu_suspended_ms is .Some(sm) {
+                if first_susp_ms.is_none() { first_susp_ms = Option.Some(sm) }
+                last_susp_ms = Option.Some(sm)
+            }
+            let skip_proc_scan = dgpu_status == Option.Some("suspended")
+                && prev_dgpu_status != Option.Some("active")
+            if !skip_proc_scan {
+                let clients_rep = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
+                    base,
+                    inv,
+                    false,
+                    Option.None,
+                    dgpu_status,
+                )
+                if clients_rep.observability_gap is .Some(gap) {
+                    observability_gap = Option.Some(gap)
+                }
+                for c in clients_rep.clients {
+                    record_gpu_client(mut tracked, c, idx == 1u64)
+                }
+            }
+            prev_dgpu_status = dgpu_status
         }
         if idx < sample_count {
             std.sys.Clock.sleep(std.time.Duration { ns: interval_ns.to_i64() })
@@ -948,7 +1230,7 @@ pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, s
         _ => Option.None,
     }
 
-    let exp = explain_at_with_home(base, req.home_dir)
+    let exp = explain_at_with_home_ro(base, req.home_dir)
     let chains = exp.chains
     // Enrich or append GPU_WAKE_LOCK if burst observed new/persistent clients or active dGPU duty.
     let has_gpu_chain = false
@@ -957,7 +1239,8 @@ pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, s
             has_gpu_chain = true
         }
     }
-    if !has_gpu_chain && (dgpu_active_duty_pct > 0u64 || !new_gpu_clients.is_empty() || !persistent_gpu_clients.is_empty()) {
+    let is_desktop_burst = caps.is_desktop && bat_dirs.is_empty()
+    if !has_gpu_chain && !is_desktop_burst && (dgpu_active_duty_pct > 0u64 || !new_gpu_clients.is_empty() || !persistent_gpu_clients.is_empty()) {
         let ev: Vec<str> = [
             "burst dGPU active duty=${dgpu_active_duty_pct}% across $sample_count samples (${clamped_secs}s)",
             "persistent_clients=${persistent_gpu_clients.len()}, new_clients=${new_gpu_clients.len()}",
@@ -1005,6 +1288,15 @@ pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, s
     }
 }
 
+/// Runs a short active micro-experiment across `req.seconds` (bounded `1..=10`), sampling
+/// power draw, dGPU duty cycle, transient vs persistent GPU clients, and package temperature delta.
+/// Uses injectable `std.sys.Clock` for deterministic, zero-wait unit testing.
+pub fn probe_burst(req: ProbeBurstReq) -> ProbeBurstReport needs { std.sys.Fs, std.sys.Clock } {
+    provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        probe_burst_ro(req)
+    }
+}
+
 /// Formats an `ExplainReport` as human-readable terminal text.
 pub fn format_explain_text(r: ExplainReport) -> str {
     let out = std.bytes.Bytes.new()
@@ -1038,8 +1330,8 @@ pub fn format_explain_text(r: ExplainReport) -> str {
 pub fn format_probe_burst_text(r: ProbeBurstReport) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("prana probe-burst (${r.seconds}s, ${r.sample_count} samples @ ${r.interval_ms}ms)\n")
-    let mean_w = match r.mean_power_uw { .Some(w) => format_watts_uw(w), .None => "n/a" }
-    let p95_w = match r.p95_power_uw { .Some(w) => format_watts_uw(w), .None => "n/a" }
+    let mean_w = match r.mean_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
+    let p95_w = match r.p95_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
     out.push_str("Power : mean=$mean_w, p95=$p95_w\n")
     out.push_str("dGPU  : active_duty=${r.dgpu_active_duty_pct}%, persistent_clients=${r.persistent_gpu_clients.len()}, new_clients=${r.new_gpu_clients.len()}\n")
     let t_start = match r.pkg_temp_start_mc { .Some(v) => "${v / 1000i64}C", .None => "n/a" }
