@@ -1,28 +1,386 @@
 namespace prana.sysfs
 
+/// Test-only `std.sys.Fs` read wrappers & instrumentation layers (shared across `*_tests.blood`).
+pub fn read_trimmed(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail map_io_error(std.sys.IoError { kind, path: err_path })
+        }
+        std.Malformed { at } => {
+            fail Error.Malformed { path: path.clone(), detail: "invalid utf-8 at byte $at" }
+        }
+    }
+    text.trim()
+}
+
+pub fn read_u64(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let s = read_trimmed(path)?
+    parse_u64_value(path, s)?
+}
+
+pub fn read_i64(path: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let s = read_trimmed(path)?
+    parse_i64_value(path, s)?
+}
+
+pub fn read_bool_01(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = read_trimmed(path)?
+    parse_bool_01_value(path, s)?
+}
+
+pub fn read_link_basename(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let target = try {
+        std.sys.Fs.read_link(path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    extract_link_basename(path, target)?
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum AccessProbeOutcome {
+    Ok { writable: bool },
+    Err { error: Error },
+}
+
+@derive(std.Eq, std.Show)
+pub struct AccessProbeRecord {
+    path: str,
+    outcome: AccessProbeOutcome,
+}
+
+pub service AccessProbe.RecordControl {
+    fn records() -> Vec<AccessProbeRecord>;
+    fn count() -> u64;
+    fn clear();
+}
+
+pub layer AccessProbe.Record: AccessProbe, AccessProbe.RecordControl needs { AccessProbe } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<AccessProbeRecord>>> =
+        std.sync.Shared.new_mutex<Vec<AccessProbeRecord>>([])
+
+    fn can_write_sysfs(path: str) -> bool fails { Error } {
+        let res: Result<bool, Error> = try { AccessProbe.can_write_sysfs(path)? }
+        let outcome = match res {
+            .Ok(writable) => AccessProbeOutcome.Ok { writable },
+            .Err(error) => AccessProbeOutcome.Err { error: error.clone() },
+        }
+        let rec = AccessProbeRecord { path: path.clone(), outcome }
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, ()>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn records() -> Vec<AccessProbeRecord> {
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, Vec<AccessProbeRecord>>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.clone()
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, u64>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, ()>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.clear()
+        })
+    }
+}
+
+pub fn AccessProbe.Record.records() -> Vec<AccessProbeRecord> needs { AccessProbe.RecordControl } {
+    AccessProbe.RecordControl.records()
+}
+
+pub fn AccessProbe.Record.count() -> u64 needs { AccessProbe.RecordControl } {
+    AccessProbe.RecordControl.count()
+}
+
+pub fn AccessProbe.Record.clear() needs { AccessProbe.RecordControl } {
+    AccessProbe.RecordControl.clear()
+}
+
+struct AccessReplayState {
+    records: Vec<AccessProbeRecord>,
+    queues: std.Map<str, std.VecDeque<u64>>,
+    last_idx: std.Map<str, u64>,
+    remaining: u64,
+}
+
+fn empty_access_replay_state() -> AccessReplayState {
+    AccessReplayState {
+        records: [],
+        queues: std.Map.new(),
+        last_idx: std.Map.new(),
+        remaining: 0u64,
+    }
+}
+
+fn rebuild_access_replay_index(mut st: AccessReplayState) {
+    st.queues.clear()
+    st.last_idx.clear()
+    st.remaining = st.records.len()
+    let i: u64 = 0u64
+    while i < st.records.len() {
+        let idx = i
+        let _ = st.queues.update_or_insert(
+            st.records[i].path.clone(),
+            || {
+                let q = std.VecDeque.new<u64>()
+                q.push_back(idx)
+                q
+            },
+            |mut q: std.VecDeque<u64>| {
+                q.push_back(idx)
+            },
+        )
+        st.last_idx.insert(st.records[i].path.clone(), idx)
+        i = i + 1u64
+    }
+}
+
+fn take_access_replay_outcome(mut st: AccessReplayState, path: str) -> Option<AccessProbeOutcome> {
+    let popped: Option<u64> = Option.None
+    let _ = st.queues.modify(path, |mut q: std.VecDeque<u64>| {
+        popped = q.pop_front()
+    })
+    if popped is .Some(idx) {
+        if st.remaining > 0u64 {
+            st.remaining = st.remaining - 1u64
+        }
+        return Option.Some(st.records[idx].outcome.clone())
+    }
+    if st.last_idx.lookup(path) is .Some(idx) {
+        return Option.Some(st.records[idx].outcome.clone())
+    }
+    Option.None
+}
+
+pub service AccessProbe.ReplayControl {
+    fn load(records: Vec<AccessProbeRecord>);
+    fn reset();
+    fn remaining() -> u64;
+}
+
+pub layer AccessProbe.Replay: AccessProbe, AccessProbe.ReplayControl {
+    let state: std.sync.Shared<std.sync.Mutex<AccessReplayState>> =
+        std.sync.Shared.new_mutex<AccessReplayState>(empty_access_replay_state())
+
+    fn load(records: Vec<AccessProbeRecord>) {
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            st.records = records.clone()
+            rebuild_access_replay_index(mut st)
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            rebuild_access_replay_index(mut st)
+        })
+    }
+
+    fn remaining() -> u64 {
+        std.sync.Shared.with_mutex<AccessReplayState, u64>(state, |mut st: AccessReplayState| {
+            st.remaining
+        })
+    }
+
+    fn can_write_sysfs(path: str) -> bool fails { Error } {
+        let opt = std.sync.Shared.with_mutex<AccessReplayState, Option<AccessProbeOutcome>>(state, |mut st: AccessReplayState| {
+            take_access_replay_outcome(mut st, path)
+        })
+        match opt {
+            .Some(.Ok { writable }) => writable,
+            .Some(.Err { error }) => fail error,
+            .None => fail Error.Missing { path: path.clone() },
+        }
+    }
+}
+
+pub fn AccessProbe.Replay.load(records: Vec<AccessProbeRecord>) needs { AccessProbe.ReplayControl } {
+    AccessProbe.ReplayControl.load(records)
+}
+
+pub fn AccessProbe.Replay.reset() needs { AccessProbe.ReplayControl } {
+    AccessProbe.ReplayControl.reset()
+}
+
+pub fn AccessProbe.Replay.remaining() -> u64 needs { AccessProbe.ReplayControl } {
+    AccessProbe.ReplayControl.remaining()
+}
+
+@derive(std.Eq, std.Show)
+pub struct AuditRecord {
+    op: str,
+    path: str,
+    ok: bool,
+}
+
+pub service Read.AuditControl {
+    fn records() -> Vec<AuditRecord>;
+    fn count() -> u64;
+    fn clear();
+}
+
+pub layer Read.Audit: Read, Read.AuditControl needs { Read } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<AuditRecord>>> =
+        std.sync.Shared.new_mutex<Vec<AuditRecord>>([])
+
+    fn read_text(path: str) -> str fails { Error } {
+        let res: Result<str, Error> = try {
+            Result.Ok(Read.read_text(path)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let ok = match res { .Ok(_) => true, .Err(_) => false }
+        let rec = AuditRecord { op: "read_text", path: path.clone(), ok }
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, ()>(state, |mut log: Vec<AuditRecord>| {
+            log.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn read_bytes(path: str) -> Vec<u8> fails { Error } {
+        let res: Result<Vec<u8>, Error> = try {
+            Result.Ok(Read.read_bytes(path)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let ok = match res { .Ok(_) => true, .Err(_) => false }
+        let rec = AuditRecord { op: "read_bytes", path: path.clone(), ok }
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, ()>(state, |mut log: Vec<AuditRecord>| {
+            log.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn read_link(path: str) -> str fails { Error } {
+        let res: Result<str, Error> = try {
+            Result.Ok(Read.read_link(path)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let ok = match res { .Ok(_) => true, .Err(_) => false }
+        let rec = AuditRecord { op: "read_link", path: path.clone(), ok }
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, ()>(state, |mut log: Vec<AuditRecord>| {
+            log.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn list_dir(dir: str) -> Vec<std.sys.DirEntry> fails { Error } {
+        let res: Result<Vec<std.sys.DirEntry>, Error> = try {
+            Result.Ok(Read.list_dir(dir)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let ok = match res { .Ok(_) => true, .Err(_) => false }
+        let rec = AuditRecord { op: "list_dir", path: dir.clone(), ok }
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, ()>(state, |mut log: Vec<AuditRecord>| {
+            log.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn exists(path: str) -> bool fails { Error } {
+        let res: Result<bool, Error> = try {
+            Result.Ok(Read.exists(path)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let ok = match res { .Ok(_) => true, .Err(_) => false }
+        let rec = AuditRecord { op: "exists", path: path.clone(), ok }
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, ()>(state, |mut log: Vec<AuditRecord>| {
+            log.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn records() -> Vec<AuditRecord> {
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, Vec<AuditRecord>>(state, |mut log: Vec<AuditRecord>| {
+            log.clone()
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, u64>(state, |mut log: Vec<AuditRecord>| {
+            log.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<AuditRecord>, ()>(state, |mut log: Vec<AuditRecord>| {
+            log.clear()
+        })
+    }
+}
+
+pub fn Read.Audit.records() -> Vec<AuditRecord> needs { Read.AuditControl } {
+    Read.AuditControl.records()
+}
+
+pub fn Read.Audit.count() -> u64 needs { Read.AuditControl } {
+    Read.AuditControl.count()
+}
+
+pub fn Read.Audit.clear() needs { Read.AuditControl } {
+    Read.AuditControl.clear()
+}
+
 fn write_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
 test "map_io_error distinguishes missing, needs_root, and io" {
     let missing = map_io_error(std.sys.io(std.sys.IoKind.NotFound, "/sys/missing"))
-    assert missing == SysfsError.Missing { path: "/sys/missing" }
+    assert missing == Error.Missing { path: "/sys/missing" }
     assert missing.describe() == "missing: /sys/missing"
 
     let denied = map_io_error(std.sys.io(std.sys.IoKind.Denied, "/sys/secret"))
-    assert denied == SysfsError.NeedsRoot { path: "/sys/secret" }
+    assert denied == Error.NeedsRoot { path: "/sys/secret" }
     assert denied.describe() == "needs root: /sys/secret"
 
     let busy = map_io_error(std.sys.io(std.sys.IoKind.WouldBlock, "/sys/busy"))
     let busy_msg = std.sys.IoKind.message(std.sys.IoKind.WouldBlock)
     assert !busy_msg.is_empty()
-    assert busy == SysfsError.Io { path: "/sys/busy", detail: busy_msg.clone() }
+    assert busy == Error.Io { path: "/sys/busy", detail: busy_msg.clone() }
     assert busy.describe() == "io error /sys/busy: $busy_msg"
 
     let other = map_io_error(std.sys.io(std.sys.IoKind.Other { code: 5 }, "/sys/eio"))
     let eio_msg = std.sys.IoKind.message(std.sys.IoKind.Other { code: 5 })
     assert !eio_msg.is_empty()
-    assert other == SysfsError.Io { path: "/sys/eio", detail: eio_msg }
+    assert other == Error.Io { path: "/sys/eio", detail: eio_msg }
 }
 
 test "read_trimmed reads and trims whitespace and maps missing" {
@@ -34,11 +392,11 @@ test "read_trimmed reads and trims whitespace and maps missing" {
 
         let err = try {
             let _ = read_trimmed("/sys/class/dmi/id/absent")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e
         }
-        assert err == SysfsError.Missing { path: "/sys/class/dmi/id/absent" }
+        assert err == Error.Missing { path: "/sys/class/dmi/id/absent" }
     }
 }
 
@@ -50,11 +408,11 @@ test "read_trimmed maps invalid utf-8 to malformed" {
 
         let err = try {
             let _ = read_trimmed("/sys/test/bad")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e
         }
-        assert err == SysfsError.Malformed { path: "/sys/test/bad", detail: "invalid utf-8 at byte 0" }
+        assert err == Error.Malformed { path: "/sys/test/bad", detail: "invalid utf-8 at byte 0" }
     }
 }
 
@@ -68,14 +426,14 @@ test "read_u64 parses valid values and rejects empty, invalid, and overflow" {
 
         assert read_u64("/sys/num/ok")? == 42000000u64
 
-        let empty_err = try { let _ = read_u64("/sys/num/empty")?; SysfsError.Missing { path: "" } } catch { e => e }
-        assert empty_err == SysfsError.Malformed { path: "/sys/num/empty", detail: "empty integer" }
+        let empty_err = try { let _ = read_u64("/sys/num/empty")?; Error.Missing { path: "" } } catch { e => e }
+        assert empty_err == Error.Malformed { path: "/sys/num/empty", detail: "empty integer" }
 
-        let bad_err = try { let _ = read_u64("/sys/num/bad")?; SysfsError.Missing { path: "" } } catch { e => e }
-        assert bad_err == SysfsError.Malformed { path: "/sys/num/bad", detail: "expected u64, got '-1'" }
+        let bad_err = try { let _ = read_u64("/sys/num/bad")?; Error.Missing { path: "" } } catch { e => e }
+        assert bad_err == Error.Malformed { path: "/sys/num/bad", detail: "expected u64, got '-1'" }
 
-        let ov_err = try { let _ = read_u64("/sys/num/overflow")?; SysfsError.Missing { path: "" } } catch { e => e }
-        assert ov_err == SysfsError.Malformed { path: "/sys/num/overflow", detail: "u64 overflow for '99999999999999999999999999'" }
+        let ov_err = try { let _ = read_u64("/sys/num/overflow")?; Error.Missing { path: "" } } catch { e => e }
+        assert ov_err == Error.Malformed { path: "/sys/num/overflow", detail: "u64 overflow for '99999999999999999999999999'" }
     }
 }
 
@@ -91,14 +449,14 @@ test "read_i64 parses signed values and rejects invalid and overflow" {
         assert read_i64("/sys/num/neg")? == -12345i64
         assert read_i64("/sys/num/pos")? == 987i64
 
-        let empty_err = try { let _ = read_i64("/sys/num/empty")?; SysfsError.Missing { path: "" } } catch { e => e }
-        assert empty_err == SysfsError.Malformed { path: "/sys/num/empty", detail: "empty integer" }
+        let empty_err = try { let _ = read_i64("/sys/num/empty")?; Error.Missing { path: "" } } catch { e => e }
+        assert empty_err == Error.Malformed { path: "/sys/num/empty", detail: "empty integer" }
 
-        let bad_err = try { let _ = read_i64("/sys/num/bad")?; SysfsError.Missing { path: "" } } catch { e => e }
-        assert bad_err == SysfsError.Malformed { path: "/sys/num/bad", detail: "expected i64, got 'abc'" }
+        let bad_err = try { let _ = read_i64("/sys/num/bad")?; Error.Missing { path: "" } } catch { e => e }
+        assert bad_err == Error.Malformed { path: "/sys/num/bad", detail: "expected i64, got 'abc'" }
 
-        let ov_err = try { let _ = read_i64("/sys/num/overflow")?; SysfsError.Missing { path: "" } } catch { e => e }
-        assert ov_err == SysfsError.Malformed { path: "/sys/num/overflow", detail: "i64 overflow for '99999999999999999999999999'" }
+        let ov_err = try { let _ = read_i64("/sys/num/overflow")?; Error.Missing { path: "" } } catch { e => e }
+        assert ov_err == Error.Malformed { path: "/sys/num/overflow", detail: "i64 overflow for '99999999999999999999999999'" }
     }
 }
 
@@ -112,8 +470,8 @@ test "read_bool_01 handles 0, 1, and rejects others" {
         assert !read_bool_01("/sys/bool/off")?
         assert read_bool_01("/sys/bool/on")?
 
-        let err = try { let _ = read_bool_01("/sys/bool/bad")?; SysfsError.Missing { path: "" } } catch { e => e }
-        assert err == SysfsError.Malformed { path: "/sys/bool/bad", detail: "expected '0' or '1', got '2'" }
+        let err = try { let _ = read_bool_01("/sys/bool/bad")?; Error.Missing { path: "" } } catch { e => e }
+        assert err == Error.Malformed { path: "/sys/bool/bad", detail: "expected '0' or '1', got '2'" }
     }
 }
 
@@ -125,11 +483,11 @@ test "read_link_basename resolves final component and maps errors" {
 
         assert read_link_basename("/sys/bus/pci/devices/0000:01:00.0/driver")? == "nvidia"
 
-        let missing_err = try { let _ = read_link_basename("/sys/bus/pci/devices/0000:01:00.0/missing")?; SysfsError.Io { path: "", detail: "" } } catch { e => e }
-        assert missing_err == SysfsError.Missing { path: "/sys/bus/pci/devices/0000:01:00.0/missing" }
+        let missing_err = try { let _ = read_link_basename("/sys/bus/pci/devices/0000:01:00.0/missing")?; Error.Io { path: "", detail: "" } } catch { e => e }
+        assert missing_err == Error.Missing { path: "/sys/bus/pci/devices/0000:01:00.0/missing" }
 
-        let root_err = try { let _ = read_link_basename("/sys/bus/pci/devices/0000:01:00.0/rootlink")?; SysfsError.Io { path: "", detail: "" } } catch { e => e }
-        assert root_err == SysfsError.Malformed { path: "/sys/bus/pci/devices/0000:01:00.0/rootlink", detail: "symlink target has no basename: '/'" }
+        let root_err = try { let _ = read_link_basename("/sys/bus/pci/devices/0000:01:00.0/rootlink")?; Error.Io { path: "", detail: "" } } catch { e => e }
+        assert root_err == Error.Malformed { path: "/sys/bus/pci/devices/0000:01:00.0/rootlink", detail: "symlink target has no basename: '/'" }
     }
 }
 
@@ -145,8 +503,8 @@ test "list_dir and exists reflect memfs layout and missing paths" {
         let entries = list_dir("/sys/firmware/efi/esrt/entries")?
         assert entries.len() == 2
 
-        let err = try { let _ = list_dir("/sys/firmware/efi/absent")?; SysfsError.Io { path: "", detail: "" } } catch { e => e }
-        assert err == SysfsError.Missing { path: "/sys/firmware/efi/absent" }
+        let err = try { let _ = list_dir("/sys/firmware/efi/absent")?; Error.Io { path: "", detail: "" } } catch { e => e }
+        assert err == Error.Missing { path: "/sys/firmware/efi/absent" }
     }
 }
 
@@ -160,11 +518,11 @@ test "write_sysfs writes existing file in place and fails missing without creati
 
         let err = try {
             write_sysfs("/sys/ec/nonexistent", "1")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e
         }
-        assert err == SysfsError.Missing { path: "/sys/ec/nonexistent" }
+        assert err == Error.Missing { path: "/sys/ec/nonexistent" }
         assert !exists("/sys/ec/nonexistent")?
     }
 }
@@ -180,11 +538,11 @@ test "read_bytes reads binary payload and maps missing" {
 
         let err = try {
             let _ = read_bytes("/sys/firmware/efi/efivars/absent")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e
         }
-        assert err == SysfsError.Missing { path: "/sys/firmware/efi/efivars/absent" }
+        assert err == Error.Missing { path: "/sys/firmware/efi/efivars/absent" }
     }
 }
 
@@ -209,7 +567,7 @@ layer NotPermittedWritePrefixFs(prefix: str): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "SysfsRead.FromFs and typed *_ro helpers support every read capability" {
-    provide { std.sys.MemFs, SysfsRead.FromFs } {
+    provide { std.sys.MemFs, Read.FromFs } {
         std.sys.Fs.make_dir_all("/sys/cap/sub")?
         write_mem("/sys/cap/name", "  83DN \n")?
         write_mem("/sys/cap/uval", "123456\n")?
@@ -253,43 +611,43 @@ test "AccessProbe.FromFs distinguishes writable, denied, and missing paths" {
 
         let err = try {
             let _ = can_write_sysfs_cap("/sys/ec/missing")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e
         }
-        assert err == SysfsError.Missing { path: "/sys/ec/missing" }
+        assert err == Error.Missing { path: "/sys/ec/missing" }
     }
 }
 
 test "SysfsWrite.DryRun intercepts writes with zero live SysfsWrite capability in scope" {
     // Standalone DryRun requires neither `SysfsWrite.FromFs` nor `std.sys.Fs`.
-    provide { SysfsWrite.DryRun } {
+    provide { Write.DryRun } {
         write_sysfs_cap("/sys/ec/conservation_mode", "1")?
         write_sysfs_cap("/sys/ec/fn_lock", "1")?
 
-        let planned = SysfsWrite.DryRun.planned()
+        let planned = Write.DryRun.planned()
         assert planned.len() == 2u64
         assert planned[0] == PlannedWrite { path: "/sys/ec/conservation_mode", value: "1" }
         assert planned[1] == PlannedWrite { path: "/sys/ec/fn_lock", value: "1" }
 
-        SysfsWrite.DryRun.clear()
-        assert SysfsWrite.DryRun.planned().is_empty()
+        Write.DryRun.clear()
+        assert Write.DryRun.planned().is_empty()
     }
 
     // DryRun alongside MemFs + SysfsRead.FromFs (still without SysfsWrite.FromFs) leaves files untouched.
-    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.DryRun } {
+    provide { std.sys.MemFs, Read.FromFs, Write.DryRun } {
         std.sys.Fs.make_dir_all("/sys/ec")?
         write_mem("/sys/ec/conservation_mode", "0")?
         write_sysfs_cap("/sys/ec/conservation_mode", "1")?
         assert read_trimmed_ro("/sys/ec/conservation_mode")? == "0"
-        assert SysfsWrite.DryRun.planned() == [
+        assert Write.DryRun.planned() == [
             PlannedWrite { path: "/sys/ec/conservation_mode", value: "1" },
         ]
     }
 }
 
 test "SysfsWrite.Journal records prior values and rolls back multi-step writes in LIFO order" {
-    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.FromFs, SysfsWrite.Journal } {
+    provide { std.sys.MemFs, Read.FromFs, Write.FromFs, Write.Journal } {
         std.sys.Fs.make_dir_all("/sys/ec")?
         write_mem("/sys/ec/conservation_mode", "0")?
         write_mem("/sys/ec/profile", "mode-a")?
@@ -302,7 +660,7 @@ test "SysfsWrite.Journal records prior values and rolls back multi-step writes i
         assert read_trimmed_ro("/sys/ec/profile")? == "mode-c"
         assert read_trimmed_ro("/sys/ec/conservation_mode")? == "1"
 
-        let entries = SysfsWrite.Journal.entries()
+        let entries = Write.Journal.entries()
         assert entries.len() == 3u64
         assert entries[0] == JournalEntry { path: "/sys/ec/profile", previous: .Some("mode-a"), written: "mode-b" }
         assert entries[1] == JournalEntry { path: "/sys/ec/conservation_mode", previous: .Some("0"), written: "1" }
@@ -313,25 +671,25 @@ test "SysfsWrite.Journal records prior values and rolls back multi-step writes i
             write_sysfs_cap("/sys/ec/does_not_exist", "1")?
             false
         } catch {
-            SysfsError.Missing { .. } => true,
+            Error.Missing { .. } => true,
             other => fail other,
         }
         assert write_failed
-        assert SysfsWrite.Journal.entries().len() == 3u64
+        assert Write.Journal.entries().len() == 3u64
 
-        let restored = SysfsWrite.Journal.rollback()?
+        let restored = Write.Journal.rollback()?
         assert restored == 3u64
-        assert SysfsWrite.Journal.entries().is_empty()
+        assert Write.Journal.entries().is_empty()
         assert read_trimmed_ro("/sys/ec/profile")? == "mode-a"
         assert read_trimmed_ro("/sys/ec/conservation_mode")? == "0"
 
         // Second rollback on empty journal is a clean no-op.
-        assert SysfsWrite.Journal.rollback()? == 0u64
+        assert Write.Journal.rollback()? == 0u64
     }
 }
 
 test "SysfsRead.Audit records successful and failing reads transparently" {
-    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsRead.Audit } {
+    provide { std.sys.MemFs, Read.FromFs, Read.Audit } {
         std.sys.Fs.make_dir_all("/sys/audit")?
         write_mem("/sys/audit/val", "42\n")?
         std.sys.Fs.write("/sys/audit/raw", [1u8, 2u8])?
@@ -347,13 +705,13 @@ test "SysfsRead.Audit records successful and failing reads transparently" {
             let _ = read_trimmed_ro("/sys/audit/missing")?
             false
         } catch {
-            SysfsError.Missing { .. } => true,
+            Error.Missing { .. } => true,
             other => fail other,
         }
         assert missing_failed
 
-        assert SysfsRead.Audit.count() == 6u64
-        let recs = SysfsRead.Audit.records()
+        assert Read.Audit.count() == 6u64
+        let recs = Read.Audit.records()
         assert recs[0] == AuditRecord { op: "read_text", path: "/sys/audit/val", ok: true }
         assert recs[1] == AuditRecord { op: "read_bytes", path: "/sys/audit/raw", ok: true }
         assert recs[2] == AuditRecord { op: "read_link", path: "/sys/audit/lnk", ok: true }
@@ -361,8 +719,8 @@ test "SysfsRead.Audit records successful and failing reads transparently" {
         assert recs[4] == AuditRecord { op: "list_dir", path: "/sys/audit", ok: true }
         assert recs[5] == AuditRecord { op: "read_text", path: "/sys/audit/missing", ok: false }
 
-        SysfsRead.Audit.clear()
-        assert SysfsRead.Audit.count() == 0u64
+        Read.Audit.clear()
+        assert Read.Audit.count() == 0u64
     }
 }
 
@@ -372,10 +730,10 @@ test "middleware stacking composes Audit, DryRun, and Journal in predictable ord
     // and Journal.rollback() replays restores into DryRun too!
     provide {
         std.sys.MemFs,
-        SysfsRead.FromFs,
-        SysfsRead.Audit,
-        SysfsWrite.DryRun,
-        SysfsWrite.Journal,
+        Read.FromFs,
+        Read.Audit,
+        Write.DryRun,
+        Write.Journal,
     } {
         std.sys.Fs.make_dir_all("/sys/stack")?
         write_mem("/sys/stack/knob", "0")?
@@ -383,18 +741,18 @@ test "middleware stacking composes Audit, DryRun, and Journal in predictable ord
         write_sysfs_cap("/sys/stack/knob", "1")?
         // Disk is untouched because DryRun sits below Journal.
         assert read_trimmed_ro("/sys/stack/knob")? == "0"
-        assert SysfsWrite.Journal.entries() == [
+        assert Write.Journal.entries() == [
             JournalEntry { path: "/sys/stack/knob", previous: .Some("0"), written: "1" },
         ]
-        assert SysfsWrite.DryRun.planned() == [
+        assert Write.DryRun.planned() == [
             PlannedWrite { path: "/sys/stack/knob", value: "1" },
         ]
         // Audit observed both Journal's prior-value read_text and our verification read_trimmed_ro.
-        assert SysfsRead.Audit.count() == 2u64
+        assert Read.Audit.count() == 2u64
 
-        let restored = SysfsWrite.Journal.rollback()?
+        let restored = Write.Journal.rollback()?
         assert restored == 1u64
-        assert SysfsWrite.DryRun.planned() == [
+        assert Write.DryRun.planned() == [
             PlannedWrite { path: "/sys/stack/knob", value: "1" },
             PlannedWrite { path: "/sys/stack/knob", value: "0" },
         ]
@@ -403,19 +761,19 @@ test "middleware stacking composes Audit, DryRun, and Journal in predictable ord
     // Stack 2: Inner DryRun shadows outer Journal over FromFs -> Journal sees 0 writes.
     provide {
         std.sys.MemFs,
-        SysfsRead.FromFs,
-        SysfsWrite.FromFs,
-        SysfsWrite.Journal,
+        Read.FromFs,
+        Write.FromFs,
+        Write.Journal,
     } {
         std.sys.Fs.make_dir_all("/sys/stack")?
         write_mem("/sys/stack/knob", "0")?
 
-        provide { SysfsWrite.DryRun } {
+        provide { Write.DryRun } {
             write_sysfs_cap("/sys/stack/knob", "1")?
-            assert SysfsWrite.DryRun.planned().len() == 1u64
+            assert Write.DryRun.planned().len() == 1u64
         }
         assert read_trimmed_ro("/sys/stack/knob")? == "0"
-        assert SysfsWrite.Journal.entries().is_empty()
+        assert Write.Journal.entries().is_empty()
     }
 }
 
@@ -433,9 +791,9 @@ test "SysfsWrite.Journal.rollback fails on previous=None while restoring earlier
     provide {
         std.sys.MemFs,
         DenyReadPathFs("/sys/ec/write_only"),
-        SysfsRead.FromFs,
-        SysfsWrite.FromFs,
-        SysfsWrite.Journal,
+        Read.FromFs,
+        Write.FromFs,
+        Write.Journal,
     } {
         std.sys.Fs.make_dir_all("/sys/ec")?
         write_mem("/sys/ec/write_only", "0")?
@@ -444,23 +802,23 @@ test "SysfsWrite.Journal.rollback fails on previous=None while restoring earlier
         write_sysfs_cap("/sys/ec/normal", "1")?
         write_sysfs_cap("/sys/ec/write_only", "1")?
 
-        let entries = SysfsWrite.Journal.entries()
+        let entries = Write.Journal.entries()
         assert entries.len() == 2u64
         assert entries[0].previous == .Some("0")
         assert entries[1].previous == .None
 
         // Rollback restores readable entry, drains journal, and surfaces an error for write_only.
         let err = try {
-            let _ = SysfsWrite.Journal.rollback()?
-            SysfsError.Missing { path: "unexpected ok" }
+            let _ = Write.Journal.rollback()?
+            Error.Missing { path: "unexpected ok" }
         } catch {
             e => e,
         }
-        assert err is SysfsError.Io { .. }
+        assert err is Error.Io { .. }
         let desc = err.describe()
         assert desc.contains("/sys/ec/write_only")
         assert desc.contains("no previous value")
-        assert SysfsWrite.Journal.entries().is_empty()
+        assert Write.Journal.entries().is_empty()
         assert read_trimmed_ro("/sys/ec/normal")? == "0"
     }
 }
@@ -488,9 +846,9 @@ test "SysfsWrite.Journal.rollback aggregates multiple rollback errors across all
         std.sys.MemFs,
         DenyReadPathFs("/sys/ec/write_only"),
         FailWriteAfterCountFs("/sys/ec/c", 2u64),
-        SysfsRead.FromFs,
-        SysfsWrite.FromFs,
-        SysfsWrite.Journal,
+        Read.FromFs,
+        Write.FromFs,
+        Write.Journal,
     } {
         std.sys.Fs.make_dir_all("/sys/ec")?
         write_mem("/sys/ec/a", "0")?
@@ -508,12 +866,12 @@ test "SysfsWrite.Journal.rollback aggregates multiple rollback errors across all
         std.sys.Fs.remove("/sys/ec/b")?
 
         let err = try {
-            let _ = SysfsWrite.Journal.rollback()?
-            SysfsError.Missing { path: "unexpected ok" }
+            let _ = Write.Journal.rollback()?
+            Error.Missing { path: "unexpected ok" }
         } catch {
             e => e,
         }
-        assert err is SysfsError.Io { .. }
+        assert err is Error.Io { .. }
         let desc = err.describe()
         assert desc.contains("3 rollback errors")
         assert desc.contains("/sys/ec/c")
@@ -522,12 +880,12 @@ test "SysfsWrite.Journal.rollback aggregates multiple rollback errors across all
         assert desc.contains("/sys/ec/b")
         // Earliest entry /sys/ec/a was STILL restored and the journal was drained.
         assert read_trimmed_ro("/sys/ec/a")? == "0"
-        assert SysfsWrite.Journal.entries().is_empty()
+        assert Write.Journal.entries().is_empty()
     }
 }
 
 test "SysfsWrite.Journal.rollback still restores earlier entries when top entry restore fails" {
-    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.FromFs, SysfsWrite.Journal } {
+    provide { std.sys.MemFs, Read.FromFs, Write.FromFs, Write.Journal } {
         std.sys.Fs.make_dir_all("/sys/ec")?
         write_mem("/sys/ec/first", "0")?
         write_mem("/sys/ec/second", "0")?
@@ -539,15 +897,15 @@ test "SysfsWrite.Journal.rollback still restores earlier entries when top entry 
         std.sys.Fs.remove("/sys/ec/second")?
 
         let err = try {
-            let _ = SysfsWrite.Journal.rollback()?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            let _ = Write.Journal.rollback()?
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e,
         }
-        assert err == SysfsError.Missing { path: "/sys/ec/second" }
+        assert err == Error.Missing { path: "/sys/ec/second" }
         // Earlier entry was still restored and journal was drained cleanly.
         assert read_trimmed_ro("/sys/ec/first")? == "0"
-        assert SysfsWrite.Journal.entries().is_empty()
+        assert Write.Journal.entries().is_empty()
     }
 }
 
@@ -573,7 +931,7 @@ test "centralized opt_*_ro, list_sorted_names_ro, and parse_bracketed_list helpe
     assert none_act == Option.None
     assert plain == ["low-power", "balanced", "performance"]
 
-    provide { std.sys.MemFs, SysfsRead.FromFs } {
+    provide { std.sys.MemFs, Read.FromFs } {
         std.sys.Fs.make_dir_all("/sys/h/sub")?
         write_mem("/sys/h/text", "  hello \n")?
         write_mem("/sys/h/empty", "   \n")?
@@ -609,9 +967,9 @@ test "centralized opt_*_ro, list_sorted_names_ro, and parse_bracketed_list helpe
     }
 }
 
-layer CustomBatchSysfs(tag: str): SysfsRead needs { SysfsRead } {
-    fn read_text_batch(paths: [str]) -> Vec<Result<str, SysfsError>> {
-        let out = std.Vec.with_capacity<Result<str, SysfsError>>(paths.len())
+layer CustomBatchSysfs(tag: str): Read needs { Read } {
+    fn read_text_batch(paths: [str]) -> Vec<Result<str, Error>> {
+        let out = std.Vec.with_capacity<Result<str, Error>>(paths.len())
         for p in paths {
             out.push(Result.Ok("$tag:$p"))
         }
@@ -621,7 +979,7 @@ layer CustomBatchSysfs(tag: str): SysfsRead needs { SysfsRead } {
 }
 
 test "SysfsRead.read_text_batch default body and custom layer override" {
-    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsRead.Audit } {
+    provide { std.sys.MemFs, Read.FromFs, Read.Audit } {
         std.sys.Fs.make_dir_all("/sys/batch")?
         write_mem("/sys/batch/a", "alpha\n")?
         write_mem("/sys/batch/b", "beta\n")?
@@ -636,17 +994,17 @@ test "SysfsRead.read_text_batch default body and custom layer override" {
         let results = read_text_batch_ro(paths.view_of())
         assert results.len() == 4u64
         assert results[0] == Result.Ok("alpha\n")
-        assert results[1] == Result.Err(SysfsError.Missing { path: "/sys/batch/missing" })
+        assert results[1] == Result.Err(Error.Missing { path: "/sys/batch/missing" })
         assert results[2] == Result.Ok("beta\n")
-        assert results[3] == Result.Err(SysfsError.Malformed {
+        assert results[3] == Result.Err(Error.Malformed {
             path: "/sys/batch/bad",
             detail: "invalid utf-8 at byte 0",
         })
         // Default body dispatches through active SysfsRead, so Audit observed all 4 reads.
-        assert SysfsRead.Audit.count() == 4u64
+        assert Read.Audit.count() == 4u64
 
         // Layer override replaces read_text_batch without calling underlying read_text.
-        SysfsRead.Audit.clear()
+        Read.Audit.clear()
         provide { CustomBatchSysfs("fast") } {
             let custom = read_text_batch_ro(paths.view_of())
             assert custom.len() == 4u64
@@ -655,12 +1013,12 @@ test "SysfsRead.read_text_batch default body and custom layer override" {
             assert custom[2] == Result.Ok("fast:/sys/batch/b")
             assert custom[3] == Result.Ok("fast:/sys/batch/bad")
         }
-        assert SysfsRead.Audit.count() == 0u64
+        assert Read.Audit.count() == 0u64
     }
 }
 
 test "shareable SysfsRead works across concurrent std.tasks forks" {
-    provide { std.tasks.PoolTasks, std.sys.MemFs, SysfsRead.FromFs, SysfsRead.Audit } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, Read.FromFs, Read.Audit } {
         std.sys.Fs.make_dir_all("/sys/par")?
         write_mem("/sys/par/one", "11\n")?
         write_mem("/sys/par/two", "22\n")?
@@ -672,7 +1030,7 @@ test "shareable SysfsRead works across concurrent std.tasks forks" {
         }
         assert a == Option.Some(11u64)
         assert b == Option.Some(22u64)
-        assert SysfsRead.Audit.count() == 2u64
+        assert Read.Audit.count() == 2u64
     }
 }
 
@@ -688,11 +1046,11 @@ test "AccessProbe.Record and AccessProbe.Replay capture and replay writability o
         assert !can_write_sysfs_cap("/sys/locked/epp")?
         let missing_err = try {
             let _ = can_write_sysfs_cap("/sys/ec/absent")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e,
         }
-        assert missing_err == SysfsError.Missing { path: "/sys/ec/absent" }
+        assert missing_err == Error.Missing { path: "/sys/ec/absent" }
         assert AccessProbe.Record.count() == 3u64
 
         captured = AccessProbe.Record.records()
@@ -709,11 +1067,11 @@ test "AccessProbe.Record and AccessProbe.Replay capture and replay writability o
         assert can_write_sysfs_cap("/sys/ec/profile")?
         let replay_missing = try {
             let _ = can_write_sysfs_cap("/sys/ec/absent")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e,
         }
-        assert replay_missing == SysfsError.Missing { path: "/sys/ec/absent" }
+        assert replay_missing == Error.Missing { path: "/sys/ec/absent" }
         assert AccessProbe.Replay.remaining() == 0u64
 
         // Fallback for repeated static probe of an already-consumed path.
@@ -723,11 +1081,11 @@ test "AccessProbe.Record and AccessProbe.Replay capture and replay writability o
         // Unrecorded path fails Missing cleanly.
         let unrecorded = try {
             let _ = can_write_sysfs_cap("/sys/never/probed")?
-            SysfsError.Io { path: "", detail: "unexpected ok" }
+            Error.Io { path: "", detail: "unexpected ok" }
         } catch {
             e => e,
         }
-        assert unrecorded == SysfsError.Missing { path: "/sys/never/probed" }
+        assert unrecorded == Error.Missing { path: "/sys/never/probed" }
 
         // Reset replays from the start cleanly.
         AccessProbe.Replay.reset()

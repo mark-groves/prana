@@ -6,7 +6,7 @@
 
 **One tiny, ultra-fast tool that makes modern Linux laptops actually feel great to own — and gives AI agents safe eyes and hands on your hardware.**
 
-Built in pure safe **[Blood](https://github.com/anomalyco/blood)** for the **Lenovo Yoga Pro 9 16IMH9 (`83DN`)** on [Omarchy](https://omarchy.org) Linux, with an architecture designed to unlock smooth, agent-assisted hardware support across the wider Linux laptop community.
+Built in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.27`) for modern Linux laptops and desktops — across AMD, Intel, NVIDIA, ThinkPad, Lenovo Yoga, ASUS, Dell, and Framework/ChromeOS EC hardware — with first-class [Omarchy](https://omarchy.org) integration and full end-to-end verification on the **Lenovo Yoga Pro 9 16IMH9 (`83DN`)**.
 
 ---
 
@@ -21,13 +21,13 @@ If you've ever put Linux on a modern high-end laptop, you know the frustration:
 
 Usually, solving those problems means juggling ten cryptic Linux utilities (`sensors`, `upower`, `nvidia-smi`, `fuser`, `dmidecode`, `efibootmgr`, `wpctl`, `powerprofilesctl`, and dozens of hidden `/sys` files) and guessing what connects to what.
 
-**`prana` replaces all of that guesswork with a single 2.6 MB native command:**
+**`prana` replaces all of that guesswork with a single ~2.88 MB native command:**
 
-- **Instant clarity:** Run `prana status` to see your laptop's entire hardware picture — battery draw and health, CPU temperature, fan speeds, power profile drift, whether your NVIDIA GPU is truly asleep, and speaker health — in under 40 milliseconds.
-- **Answers, not just numbers:** Run `prana explain` to get plain-English root causes (*why* power is high or *what* woke up the GPU) with ranked, safety-checked fixes. Run `prana probe-burst` to catch sneaky intermittent spikes over a few seconds.
-- **Effortless everyday control:** Switch between `quiet`, `balanced`, and `performance` presets with one command, protect your battery lifespan with conservation mode, toggle the camera killswitch or keyboard backlight, and switch Dolby speaker tuning (`music` ↔ `dynamic`) **without interrupting your music or calls**.
-- **BIOS updates from Linux, no Windows or `fwupd` needed:** `prana` checks Lenovo's official catalog over HTTPS, verifies cryptographic checksums, checks 14 hardware safety gates, stages a UEFI Capsule-on-Disk update, and verifies everything came back healthy after reboot — **proven end-to-end on real hardware**.
-- **Built for AI-first Linux (Omarchy & MCP):** Every command speaks clean, structured JSON (`--json`) with safety guardrails built in. Point an AI assistant at `prana` (via the built-in MCP server or Omarchy skill) and it can diagnose battery drain, test a reversible tweak, verify it worked, and automatically roll back if anything regresses — while **never** being allowed to touch high-risk actions like firmware flashing without your explicit approval.
+- **Instant clarity:** Run `prana status` to see your machine's entire hardware picture — battery draw and health (including dual & µAh batteries, or battery-less desktops), CPU temperature (Intel & AMD `k10temp`), fan speeds, power profile drift, whether your discrete GPU is truly asleep (NVIDIA multi-GPU, AMD `amdgpu`, Intel `i915`/`xe`), and speaker health — in under 40 milliseconds.
+- **Answers, not just numbers:** Run `prana explain` to get plain-English root causes (*why* power is high or *what* woke up the dGPU) with ranked, safety-checked fixes. Run `prana probe-burst` to catch sneaky intermittent spikes over a few seconds.
+- **Effortless everyday control:** Switch between `quiet`, `balanced`, and `performance` presets with one command, manage standard Linux battery charge thresholds (`charge_control_{start,end}_threshold`) or conservation mode, toggle keyboard backlights (`*:kbd_backlight`), and switch Dolby speaker tuning (`music` ↔ `dynamic`) **without interrupting your music or calls**. Standard Linux knobs work out of the box on any Linux host without `--force`.
+- **BIOS updates from Linux, no Windows or `fwupd` needed:** On supported Lenovo Yoga `83DN` hardware, `prana` checks Lenovo's official catalog over HTTPS, verifies cryptographic checksums, checks 14 hardware safety gates, stages a UEFI Capsule-on-Disk update via crash-safe `AtomicFile.commit_durable_staged`, and verifies everything came back healthy after reboot — **proven end-to-end on real hardware**. On other Linux machines, `prana fw check` inspects live UEFI ESRT/capsule readiness and provides LVFS and local-capsule guidance.
+- **Built for AI-first Linux (Omarchy, standard DEs & MCP):** Every command speaks clean, structured JSON (`--json`, including structured JSON flag-parse errors) with safety guardrails built in. Desktop notifications prefer `omarchy-notification-send` and fall back cleanly to standard `notify-send --` (strict argv with `--` option terminator) on non-Omarchy DEs. Point an AI assistant at `prana` (via the built-in MCP server with 11 read-only tools or the Omarchy skill) and it can diagnose battery drain, test a reversible tweak, verify it worked, and automatically roll back if anything regresses — while **never** being allowed to touch high-risk actions like firmware flashing without your explicit approval.
 
 ---
 
@@ -40,7 +40,7 @@ Fixing Linux quirks on modern laptops has always had one huge bottleneck: **a de
 1. Someone running Linux on a tricky laptop runs one command to capture a **privacy-redacted recording** of their machine's hardware state (all serial numbers and hardware UUIDs stripped automatically).
 2. A maintainer — or an AI coding agent — replays that exact laptop's hardware snapshot offline on an empty filesystem, diagnoses the quirk, writes the fix, and tests it in CI **without ever needing physical access to the laptop**.
 
-Right now, `prana` is proven end-to-end on one notoriously complex flagship laptop (Lenovo Yoga Pro 9 16IMH9). Combined with its expanding multi-vendor hardware auto-discovery (ThinkPad, Lenovo Yoga, ASUS, Dell, and generic Linux laptops), it lays the groundwork for community-verified laptop support that scales far beyond one machine.
+`prana` combines single-pass hardware discovery (`SysfsInventory` in `src/hw/discovery.blood`) with a declarative quirk table (`src/hw/quirks.blood`) that keeps Lenovo Yoga Pro 9 16IMH9 (`83DN`) specifics cleanly isolated from generic Linux support — making multi-vendor laptop and desktop support straightforward to extend and verify in CI.
 
 ---
 
@@ -86,11 +86,13 @@ prana fw check
 
 | Metric | Measured Result |
 | --- | --- |
-| **Single native binary** | **2.6 MB** (includes CLI, binary parsers, causal engine, zstd FlightRecorder, MCP server, and background daemon) |
-| **Runtime dependencies** | **`libc` only** — no Python, Node, JVM, `libssl`, `libzstd`, or extra Arch packages |
+| **Single native binary** | **~2.88 MB** portable release build (`BLOOD_CPU=generic blood build --opt z`; includes CLI, binary parsers, causal engine, zstd FlightRecorder, MCP server, and multiplexed Unix daemon) |
+| **Runtime dependencies** | **`libc.so.6` only** — no Python, Node, JVM, `libssl`, `libzstd`, or extra Arch packages |
+| **Compile-time sandbox** | **Zero FFI** — `package.blood` (`v0.2.0`, `toolchain: "0.0.27"`) locks capabilities to `[.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]` |
 | **Memory footprint** | **~4.3 MB total RSS** while actively monitoring — only **~276 KB** private heap/stack |
-| **Speed** | **< 1 ms** for fast probes (`tables`, `audio status`), **~4 ms** for hardware controls, **~38 ms** for a full-system `status` snapshot |
-| **`unsafe` code** | **Zero** across ~38,000 lines of Blood (`228` tests total, including `9` property fuzzers) |
+| **Speed** | **< 1 ms** for fast probes (`tables`, `audio status`), **~4 ms** for hardware controls, **~38 ms** for a full-system `status` snapshot (with parallel `doctor` probing via `std.tasks.PoolTasks`) |
+| **`unsafe` code & lint** | **Zero `unsafe`** across ~47,000+ lines of Blood; strict `blood-lint.json` (`{"lexicon": true}`, zero `allow` suppressions, `blood lint` = `0 warnings, 0 advice`, `blood lint --dead` = `0 dead`) |
+| **Automated verification** | **362 tests** (`--dev`, `--release`, `--guard`, `--asan`, `--ubsan`, `--fuzz 100`) + **4 `blood bench` microbenchmarks** in `src/bench.blood` |
 
 ### Safety Guarantees You Don't Normally Get in Systems Tools
 
@@ -114,11 +116,11 @@ Want the full technical breakdown and benchmarks? Read **[Why Blood? Performance
 ### Build & Install
 
 ```sh
-# 1. Run all checks, tests, and fuzzers
-blood check && blood lint && blood test && blood test --fuzz 10
+# 1. Run checks, strict lint, tests, fuzzers, and microbenchmarks
+blood check && blood lint && blood lint --dead && blood test && blood test --fuzz 100
 
-# 2. Build a compact, self-contained binary
-blood build --opt z -o prana
+# 2. Build a compact, portable, self-contained binary
+BLOOD_CPU=generic blood build --opt z -o prana
 
 # 3. Install onto your PATH (choose one)
 install -Dm755 prana ~/.local/bin/prana                      # User install
@@ -155,7 +157,8 @@ prana watch                  # Live dashboard (Ctrl+C to exit)
 | Dry-run a BIOS capsule update check | `prana fw stage <FILE>` |
 | Package a redacted report for an AI agent | `prana bundle --out ~/prana-report` |
 | Record an offline hardware trace | `prana trace record laptop.prana-trace` |
-| Start the AI MCP server (read-only by default) | `prana mcp` |
+| Start the AI MCP server (11 read-only tools by default) | `prana mcp` |
+| Query or manage the user hardware daemon & leases | `prana daemon status` / `prana daemon lease list` |
 
 Every command supports `--json` for scripts and AI agents. See the **[Complete CLI Reference](docs/cli-reference.md)** for all commands, flags, firmware workflows, daemon options, and exit codes.
 
@@ -163,13 +166,17 @@ Every command supports `--json` for scripts and AI agents. See the **[Complete C
 
 ## Hardware Support
 
-- **Verified End-to-End Today — Lenovo Yoga Pro 9 16IMH9 (`LENOVO` / `83DN`):**
+- **Heterogeneous Linux Hardware (Laptops & Desktops):**
+  - **CPUs, Thermals & GPUs:** Supports AMD (`amd-pstate-epp`, `k10temp`, `amdgpu`), Intel (`i915`, `xe`), NVIDIA (including multi-GPU hosts), dual & µAh batteries, and battery-less desktops via single-pass `SysfsInventory` discovery (`src/hw/discovery.blood`).
+  - **Platform EC Backends:** Auto-discovers `thinkpad_acpi`, `asus-nb-wmi`, `dell-laptop`, `cros_ec`, `ideapad_acpi`, and generic ACPI `platform_profile`.
+  - **Standard Controls Without `--force`:** Standard Linux knobs (`platform_profile`, `cpu_epp`, `charge_control_{start,end}_threshold` via `charge-start-threshold` `0..=99` and `charge-end-threshold` `1..=100` with `start < end` cross-threshold validation, `*:kbd_backlight`, `preset`, `auto-power`) work directly on any Linux host without `--force`. `prana ctl udev-rules` generates dynamic, device-scoped `90-prana.rules` tailored to the hardware discovered on your machine.
+  - **Desktop & Firmware Flexibility:** `prana notify` uses `omarchy-notification-send` when available and falls back cleanly to standard Linux `notify-send --` (strict argv with `--` option terminator, zero shell interpolation) on non-Omarchy DEs; `prana fw check` provides LVFS and local-capsule guidance on non-Lenovo hosts.
+- **Verified End-to-End Flagship — Lenovo Yoga Pro 9 16IMH9 (`LENOVO` / `83DN`):**
+  - Model-specific quirks are isolated in a declarative quirk table (`src/hw/quirks.blood`) so generic Linux hosts never inherit Yoga-only assumptions.
   - **BIOS & EC Firmware:** Verified live end-to-end upgrading `NKCN32WW` → **`NKCN35WW`** and EC `1.29` → **`1.30`** via pure-Blood UEFI Capsule-on-Disk, with automatic post-reboot verification catching EC charge-mode drift.
   - **Audio:** Verified live with 4-woofer TI `TAS2781` smart-amps and restart-free Dolby **Music / Dynamic** speaker switching.
   - **Power & Controls:** Verified live with passwordless `wheel` udev rules, AC/battery auto-switching, conservation mode persistence, and live bar cockpit.
-- **Expanding to More Laptops:**
-  - Hardware writes fail-closed on unsupported models unless explicitly overridden.
-  - Multi-vendor auto-discovery (`ideapad_acpi`, `thinkpad_acpi`, `asus-nb-wmi`, `dell-laptop`, generic ACPI `platform-profile`, PCI GPUs, backlights, and power supplies) is already built in, and `prana trace record` makes adding verified profiles for new laptops straightforward.
+  - IdeaPad-specific ACPI toggles (`conservation`, `camera`, `fn-lock`, `usb-charging`) and `prana ctl charge-type` (`BAT*/charge_types`, `set_charge_type_checked_cap`) remain fail-closed outside `LENOVO / 83DN` unless `--force` is passed.
 
 ---
 
