@@ -10,30 +10,12 @@ pub enum SysfsError {
     Io { path: str, detail: str },
 }
 
-fn io_kind_label(kind: std.sys.IoKind) -> str {
-    match kind {
-        .NotFound => "not found",
-        .Denied => "permission denied",
-        .NotPermitted => "operation not permitted",
-        .Exists => "already exists",
-        .NotDir => "not a directory",
-        .IsDir => "is a directory",
-        .Invalid => "invalid argument",
-        .Other { code } => "os error $code",
-        .NotEmpty => "directory not empty",
-        .TimedOut => "timed out",
-        .BrokenPipe => "broken pipe",
-        .UnexpectedEof => "unexpected eof",
-        .WouldBlock => "would block",
-    }
-}
-
 /// Maps a `std.sys.IoError` to a typed `SysfsError`.
 pub fn map_io_error(err: std.sys.IoError) -> SysfsError {
     match err.kind {
         .NotFound => SysfsError.Missing { path: err.path.clone() },
         .Denied | .NotPermitted => SysfsError.NeedsRoot { path: err.path.clone() },
-        other => SysfsError.Io { path: err.path.clone(), detail: io_kind_label(other) },
+        other => SysfsError.Io { path: err.path.clone(), detail: std.sys.IoKind.message(other) },
     }
 }
 
@@ -193,12 +175,19 @@ pub fn write_sysfs(path: str, value: str) -> () needs { std.sys.Fs } fails { Sys
 
 /// Read-only sysfs/procfs capability service.
 /// Functions that require only `SysfsRead` cannot mutate hardware or filesystem state.
-pub service SysfsRead {
+pub shareable service SysfsRead {
     fn read_text(path: str) -> str fails { SysfsError };
     fn read_bytes(path: str) -> Vec<u8> fails { SysfsError };
     fn read_link(path: str) -> str fails { SysfsError };
     fn list_dir(dir: str) -> Vec<std.sys.DirEntry> fails { SysfsError };
     fn exists(path: str) -> bool fails { SysfsError };
+    fn read_text_batch(paths: [str]) -> Vec<Result<str, SysfsError>> {
+        let out = std.Vec.with_capacity<Result<str, SysfsError>>(paths.len())
+        for p in paths {
+            out.push(try { SysfsRead.read_text(p)? })
+        }
+        out
+    }
 }
 
 /// Write capability service for direct in-place sysfs attribute writes.
@@ -208,7 +197,7 @@ pub service SysfsWrite {
 
 /// Capability service for probing whether an existing sysfs attribute is writable
 /// without modifying its value.
-pub service AccessProbe {
+pub shareable service AccessProbe {
     fn can_write_sysfs(path: str) -> bool fails { SysfsError };
 }
 
@@ -294,6 +283,198 @@ pub layer AccessProbe.ReadOnly: AccessProbe {
     }
 }
 
+/// Outcome observed for one `AccessProbe.can_write_sysfs` call.
+@derive(std.Eq, std.Show)
+pub enum AccessProbeOutcome {
+    Ok { writable: bool },
+    Err { error: SysfsError },
+}
+
+/// One recorded `AccessProbe.can_write_sysfs` call.
+@derive(std.Eq, std.Show)
+pub struct AccessProbeRecord {
+    path: str,
+    outcome: AccessProbeOutcome,
+}
+
+/// Control service paired with `AccessProbe.Record`.
+pub service AccessProbe.RecordControl {
+    fn records() -> Vec<AccessProbeRecord>;
+    fn count() -> u64;
+    fn clear();
+}
+
+/// Forwarding middleware layer over `AccessProbe` that records every `can_write_sysfs`
+/// outcome so `status`/`ctl status` writability probes can be replayed offline.
+pub layer AccessProbe.Record: AccessProbe, AccessProbe.RecordControl needs { AccessProbe } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<AccessProbeRecord>>> =
+        std.sync.Shared.new_mutex<Vec<AccessProbeRecord>>([])
+
+    fn can_write_sysfs(path: str) -> bool fails { SysfsError } {
+        let res: Result<bool, SysfsError> = try { AccessProbe.can_write_sysfs(path)? }
+        let outcome = match res {
+            .Ok(writable) => AccessProbeOutcome.Ok { writable },
+            .Err(error) => AccessProbeOutcome.Err { error: error.clone() },
+        }
+        let rec = AccessProbeRecord { path: path.clone(), outcome }
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, ()>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn records() -> Vec<AccessProbeRecord> {
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, Vec<AccessProbeRecord>>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.clone()
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, u64>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<AccessProbeRecord>, ()>(state, |mut log: Vec<AccessProbeRecord>| {
+            log.clear()
+        })
+    }
+}
+
+/// Returns all recorded writability probes captured by the active `AccessProbe.Record` layer.
+pub fn AccessProbe.Record.records() -> Vec<AccessProbeRecord> needs { AccessProbe.RecordControl } {
+    AccessProbe.RecordControl.records()
+}
+
+/// Returns the number of writability probes captured by the active `AccessProbe.Record` layer.
+pub fn AccessProbe.Record.count() -> u64 needs { AccessProbe.RecordControl } {
+    AccessProbe.RecordControl.count()
+}
+
+/// Clears the active `AccessProbe.Record` log.
+pub fn AccessProbe.Record.clear() needs { AccessProbe.RecordControl } {
+    AccessProbe.RecordControl.clear()
+}
+
+struct AccessReplayState {
+    records: Vec<AccessProbeRecord>,
+    queues: std.Map<str, std.VecDeque<u64>>,
+    last_idx: std.Map<str, u64>,
+    remaining: u64,
+}
+
+fn empty_access_replay_state() -> AccessReplayState {
+    AccessReplayState {
+        records: [],
+        queues: std.Map.new(),
+        last_idx: std.Map.new(),
+        remaining: 0u64,
+    }
+}
+
+fn rebuild_access_replay_index(mut st: AccessReplayState) {
+    st.queues.clear()
+    st.last_idx.clear()
+    st.remaining = st.records.len()
+    let i: u64 = 0u64
+    while i < st.records.len() {
+        let idx = i
+        let _ = st.queues.update_or_insert(
+            st.records[i].path.clone(),
+            || {
+                let q = std.VecDeque.new<u64>()
+                q.push_back(idx)
+                q
+            },
+            |mut q: std.VecDeque<u64>| {
+                q.push_back(idx)
+            },
+        )
+        st.last_idx.insert(st.records[i].path.clone(), idx)
+        i = i + 1u64
+    }
+}
+
+fn take_access_replay_outcome(mut st: AccessReplayState, path: str) -> Option<AccessProbeOutcome> {
+    let popped: Option<u64> = Option.None
+    let _ = st.queues.modify(path, |mut q: std.VecDeque<u64>| {
+        popped = q.pop_front()
+    })
+    if popped is .Some(idx) {
+        if st.remaining > 0u64 {
+            st.remaining = st.remaining - 1u64
+        }
+        return Option.Some(st.records[idx].outcome.clone())
+    }
+    if st.last_idx.lookup(path) is .Some(idx) {
+        return Option.Some(st.records[idx].outcome.clone())
+    }
+    Option.None
+}
+
+/// Control service paired with `AccessProbe.Replay`.
+pub service AccessProbe.ReplayControl {
+    fn load(records: Vec<AccessProbeRecord>);
+    fn reset();
+    fn remaining() -> u64;
+}
+
+/// Offline replay layer for `AccessProbe` serving recorded writability outcomes
+/// deterministically without touching any live filesystem.
+pub layer AccessProbe.Replay: AccessProbe, AccessProbe.ReplayControl {
+    let state: std.sync.Shared<std.sync.Mutex<AccessReplayState>> =
+        std.sync.Shared.new_mutex<AccessReplayState>(empty_access_replay_state())
+
+    fn load(records: Vec<AccessProbeRecord>) {
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            st.records = records.clone()
+            rebuild_access_replay_index(mut st)
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            rebuild_access_replay_index(mut st)
+        })
+    }
+
+    fn remaining() -> u64 {
+        std.sync.Shared.with_mutex<AccessReplayState, u64>(state, |mut st: AccessReplayState| {
+            st.remaining
+        })
+    }
+
+    fn can_write_sysfs(path: str) -> bool fails { SysfsError } {
+        let opt = std.sync.Shared.with_mutex<AccessReplayState, Option<AccessProbeOutcome>>(state, |mut st: AccessReplayState| {
+            take_access_replay_outcome(mut st, path)
+        })
+        match opt {
+            .Some(.Ok { writable }) => writable,
+            .Some(.Err { error }) => fail error,
+            .None => fail SysfsError.Missing { path: path.clone() },
+        }
+    }
+}
+
+/// Loads `records` into the active `AccessProbe.Replay` layer.
+pub fn AccessProbe.Replay.load(records: Vec<AccessProbeRecord>) needs { AccessProbe.ReplayControl } {
+    AccessProbe.ReplayControl.load(records)
+}
+
+/// Resets the replay queues of the active `AccessProbe.Replay` layer back to their loaded state.
+pub fn AccessProbe.Replay.reset() needs { AccessProbe.ReplayControl } {
+    AccessProbe.ReplayControl.reset()
+}
+
+/// Returns how many recorded probe events have not yet been consumed by the active `AccessProbe.Replay` layer.
+pub fn AccessProbe.Replay.remaining() -> u64 needs { AccessProbe.ReplayControl } {
+    AccessProbe.ReplayControl.remaining()
+}
+
 /// One write intercepted by `SysfsWrite.DryRun`.
 @derive(std.Eq, std.Show)
 pub struct PlannedWrite {
@@ -307,9 +488,9 @@ pub service SysfsWrite.DryRunControl {
     fn clear();
 }
 
-/// Middleware layer that intercepts every `SysfsWrite.write_sysfs` call, records it as a
-/// `PlannedWrite`, and suppresses forwarding to the underlying `SysfsWrite`.
-pub layer SysfsWrite.DryRun: SysfsWrite, SysfsWrite.DryRunControl needs { SysfsWrite } {
+/// Standalone layer that intercepts every `SysfsWrite.write_sysfs` call, records it as a
+/// `PlannedWrite`, and requires zero underlying `SysfsWrite` capability in scope.
+pub layer SysfsWrite.DryRun: SysfsWrite, SysfsWrite.DryRunControl {
     let state: std.sync.Shared<std.sync.Mutex<Vec<PlannedWrite>>> =
         std.sync.Shared.new_mutex<Vec<PlannedWrite>>([])
 
@@ -365,14 +546,7 @@ pub layer SysfsWrite.Journal: SysfsWrite, SysfsWrite.JournalControl needs { Sysf
         std.sync.Shared.new_mutex<Vec<JournalEntry>>([])
 
     fn write_sysfs(path: str, value: str) -> () fails { SysfsError } {
-        let prev: Option<str> = try {
-            Option.Some(SysfsRead.read_text(path)?)
-        } catch {
-            SysfsError.Missing { .. }
-            | SysfsError.NeedsRoot { .. }
-            | SysfsError.Malformed { .. }
-            | SysfsError.Io { .. } => Option.None,
-        }
+        let prev: Option<str> = (try { SysfsRead.read_text(path)? }).ok()
         SysfsWrite.write_sysfs(path, value)?
         let entry = JournalEntry {
             path: path.clone(),
@@ -673,28 +847,19 @@ pub fn parse_bracketed_list(raw: str) -> (Option<str>, Vec<str>) {
     (active, available)
 }
 
+/// Reads a batch of UTF-8 text files via `SysfsRead.read_text_batch`.
+pub fn read_text_batch_ro(paths: [str]) -> Vec<Result<str, SysfsError>> needs { SysfsRead } {
+    SysfsRead.read_text_batch(paths)
+}
+
 /// Reads raw UTF-8 text via `SysfsRead`, returning `None` on any `SysfsError`.
 pub fn opt_text_ro(path: str) -> Option<str> needs { SysfsRead } {
-    try {
-        Option.Some(SysfsRead.read_text(path)?)
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => Option.None,
-    }
+    (try { SysfsRead.read_text(path)? }).ok()
 }
 
 /// Reads trimmed UTF-8 text via `SysfsRead`, returning `None` on any `SysfsError`.
 pub fn opt_trimmed_ro(path: str) -> Option<str> needs { SysfsRead } {
-    try {
-        Option.Some(read_trimmed_ro(path)?)
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => Option.None,
-    }
+    (try { read_trimmed_ro(path)? }).ok()
 }
 
 /// Reads non-empty trimmed UTF-8 text via `SysfsRead`, returning `None` if empty or unreadable.
@@ -707,26 +872,12 @@ pub fn opt_nonempty_ro(path: str) -> Option<str> needs { SysfsRead } {
 
 /// Reads a trimmed `u64` via `SysfsRead`, returning `None` on any `SysfsError`.
 pub fn opt_u64_ro(path: str) -> Option<u64> needs { SysfsRead } {
-    try {
-        Option.Some(read_u64_ro(path)?)
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => Option.None,
-    }
+    (try { read_u64_ro(path)? }).ok()
 }
 
 /// Reads a trimmed `i64` via `SysfsRead`, returning `None` on any `SysfsError`.
 pub fn opt_i64_ro(path: str) -> Option<i64> needs { SysfsRead } {
-    try {
-        Option.Some(read_i64_ro(path)?)
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => Option.None,
-    }
+    (try { read_i64_ro(path)? }).ok()
 }
 
 /// Reads a signed integer via `SysfsRead` and returns its unsigned magnitude, or `None` on error.
@@ -739,62 +890,27 @@ pub fn opt_u64_abs_ro(path: str) -> Option<u64> needs { SysfsRead } {
 
 /// Reads a `"0"`/`"1"` boolean attribute via `SysfsRead`, returning `None` on any `SysfsError`.
 pub fn opt_bool_01_ro(path: str) -> Option<bool> needs { SysfsRead } {
-    try {
-        Option.Some(read_bool_01_ro(path)?)
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => Option.None,
-    }
+    (try { read_bool_01_ro(path)? }).ok()
 }
 
 /// Reads a symlink basename via `SysfsRead`, returning `None` on any `SysfsError`.
 pub fn opt_link_basename_ro(path: str) -> Option<str> needs { SysfsRead } {
-    try {
-        Option.Some(read_link_basename_ro(path)?)
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => Option.None,
-    }
+    (try { read_link_basename_ro(path)? }).ok()
 }
 
 /// Reads raw bytes via `SysfsRead`, returning `None` on any `SysfsError`.
 pub fn opt_bytes_ro(path: str) -> Option<Vec<u8>> needs { SysfsRead } {
-    try {
-        Option.Some(read_bytes_ro(path)?)
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => Option.None,
-    }
+    (try { read_bytes_ro(path)? }).ok()
 }
 
 /// Returns whether `path` exists via `SysfsRead`, returning `false` on any `SysfsError`.
 pub fn exists_quiet_ro(path: str) -> bool needs { SysfsRead } {
-    try {
-        exists_ro(path)?
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => false,
-    }
+    exists_ro(path) ?? false
 }
 
 /// Lists entry names in `dir` sorted lexicographically via `SysfsRead`, returning `[]` on error.
 pub fn list_sorted_names_ro(dir: str) -> Vec<str> needs { SysfsRead } {
-    let entries = try {
-        list_dir_ro(dir)?
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => return [],
-    }
+    let entries = list_dir_ro(dir) ?? return []
     let names: Vec<str> = []
     for e in entries {
         names.push(e.name.clone())
@@ -805,14 +921,7 @@ pub fn list_sorted_names_ro(dir: str) -> Vec<str> needs { SysfsRead } {
 
 /// Counts entries in `dir` via `SysfsRead`, returning `0` on any `SysfsError`.
 pub fn count_dir_entries_ro(dir: str) -> u64 needs { SysfsRead } {
-    try {
-        list_dir_ro(dir)?.len()
-    } catch {
-        SysfsError.Missing { .. }
-        | SysfsError.NeedsRoot { .. }
-        | SysfsError.Malformed { .. }
-        | SysfsError.Io { .. } => 0u64,
-    }
+    (try { list_dir_ro(dir)?.len() }).ok() ?? 0u64
 }
 
 /// Reads a `u64` via `SysfsRead` together with a status string (`"ok"`, `"needs_root"`, `"missing"`, `"error"`).

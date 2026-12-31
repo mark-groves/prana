@@ -389,3 +389,103 @@ test "set_mode rolls back symlinks when PipeWire restart fails" {
         assert std.sys.Fs.read_link("/cfg/pipewire/pipewire.conf.d/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
     }
 }
+
+layer TrackAtomicSymlinkSwap(
+    forbid_remove_paths: Vec<str>,
+    renames: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        for p in forbid_remove_paths {
+            if path == p {
+                fail std.sys.io(std.sys.IoKind.Denied, path)
+            }
+        }
+        std.sys.Fs.remove(path)?
+    }
+    fn rename(src: str, to: str) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(renames) { (mut xs: Vec<str>) -> () => xs.push("$src->$to") }
+        std.sys.Fs.rename(src, to)?
+    }
+    ..
+}
+
+layer FailRollbackRemove(deny_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == deny_path {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "set_mode replaces existing symlinks atomically via temp symlink + rename without unlinking target" {
+    provide { std.sys.MemFs, MockAudioHost(true) } {
+        populate_audio_assets("/assets", "/sysroot")?
+        let pw_dir = "/cfg/pipewire/pipewire.conf.d"
+        let wp_dir = "/cfg/wireplumber/wireplumber.conf.d"
+        std.sys.Fs.make_dir_all(pw_dir)?
+        std.sys.Fs.make_dir_all(wp_dir)?
+        // Seed existing symlinks at both target locations to prove atomic replacement never unlinks them.
+        std.sys.Fs.symlink("/old/stale-music.conf", "$pw_dir/$MUSIC_CONF")?
+        std.sys.Fs.symlink("/old/stale-no-suspend.conf", "$wp_dir/$NO_SUSPEND_CONF")?
+
+        let renames: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move renames)
+        let forbidden: Vec<str> = ["$pw_dir/$MUSIC_CONF", "$wp_dir/$NO_SUSPEND_CONF"]
+
+        provide { TrackAtomicSymlinkSwap(forbidden, renames) } {
+            let applied = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: true,
+            })?
+            assert applied.verified
+        }
+
+        let ops = std.sync.Shared.with_mutex(renames) { (mut xs: Vec<str>) -> Vec<str> => xs.clone() }
+        assert ops.len() == 2u64
+        assert ops[0].contains(".prana-lnk-") && ops[0].ends_with("->$pw_dir/$MUSIC_CONF")
+        assert ops[1].contains(".prana-lnk-") && ops[1].ends_with("->$wp_dir/$NO_SUSPEND_CONF")
+        assert std.sys.Fs.read_link("$pw_dir/$MUSIC_CONF")? == "/assets/$MUSIC_CONF"
+        assert std.sys.Fs.read_link("$wp_dir/$NO_SUSPEND_CONF")? == "/assets/$NO_SUSPEND_CONF"
+    }
+}
+
+test "set_mode surfaces rollback errors when restore_entry_best_effort fails" {
+    provide { std.sys.MemFs } {
+        populate_audio_assets("/assets", "/sysroot")?
+        provide { MockAudioHost(true) } {
+            let _ = set_mode(AudioSetReq {
+                mode: "music",
+                assets_dir: "/assets",
+                config_dir: "/cfg",
+                dry_run: false,
+                no_restart: false,
+            })?
+        }
+
+        let dyn_link = "/cfg/pipewire/pipewire.conf.d/$DYNAMIC_CONF"
+        provide { MockAudioHost(false), FailRollbackRemove(dyn_link) } {
+            let err = try {
+                let _ = set_mode(AudioSetReq {
+                    mode: "dynamic",
+                    assets_dir: "/assets",
+                    config_dir: "/cfg",
+                    dry_run: false,
+                    no_restart: false,
+                })?
+                AudioError.Io { path: "", detail: "" }
+            } catch {
+                e => e,
+            }
+            assert err is AudioError.CommandFailed { .. }
+            let desc = err.describe()
+            assert desc.contains("mock restart failed")
+            assert desc.contains("rollback incomplete")
+            assert desc.contains(dyn_link)
+        }
+    }
+}

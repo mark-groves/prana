@@ -477,15 +477,121 @@ fn snapshot_entry_best_effort(path: str) -> SavedEntry needs { std.sys.Fs } {
     }
 }
 
-fn restore_entry_best_effort(path: str, saved: SavedEntry) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+fn atomic_symlink_replace(target: str, link_path: str, detail: str) -> () needs { std.sys.Fs } fails { AudioError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, link_path)?
+    } catch {
+        std.NotFound {} => fail AudioError.Io {
+            path: link_path.clone(),
+            detail: "symlink path has no parent directory",
+        },
+    }
+    let leaf = try {
+        std.path.file_name_in(std.path.PathFlavor.Posix, link_path)?
+    } catch {
+        std.NotFound {} => fail AudioError.Io {
+            path: link_path.clone(),
+            detail: "symlink path has no file name",
+        },
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed("prana-lnk")
+    let tmp_link = ""
+    let created = false
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let cand = join_posix(parent, ".prana-lnk-$leaf-$pid-${seed + attempt}.tmp")
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.symlink(target, cand)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(_) => {
+                tmp_link = cand
+                created = true
+                break
+            }
+            .Err(err) => match err.kind {
+                .Exists => { attempt += 1u64 }
+                _ => fail AudioError.Io { path: err.path.clone(), detail: detail.clone() },
+            },
+        }
+    }
+    if !created {
+        fail AudioError.Io {
+            path: link_path.clone(),
+            detail: "failed to allocate temporary symlink for atomic swap",
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp_link, link_path)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_link)?; true } catch { std.sys.IoError { .. } => false }
+            fail AudioError.Io { path: e.path.clone(), detail: detail.clone() }
+        }
+    }
+}
+
+fn append_rollback_errors(err: AudioError, rb_detail: str) -> AudioError {
+    match err {
+        .CommandFailed { program, detail } => AudioError.CommandFailed {
+            program: program.clone(),
+            detail: "$detail (rollback incomplete: $rb_detail)",
+        },
+        .Io { path, detail } => AudioError.Io {
+            path: path.clone(),
+            detail: "$detail (rollback incomplete: $rb_detail)",
+        },
+        .VerifyFailed { path, expected, actual } => AudioError.VerifyFailed {
+            path: path.clone(),
+            expected: expected.clone(),
+            actual: "$actual (rollback incomplete: $rb_detail)",
+        },
+        .InvalidMode { mode, allowed } => AudioError.InvalidMode {
+            mode: mode.clone(),
+            allowed: "$allowed (rollback incomplete: $rb_detail)",
+        },
+        .MissingAsset { path, detail } => AudioError.MissingAsset {
+            path: path.clone(),
+            detail: "$detail (rollback incomplete: $rb_detail)",
+        },
+    }
+}
+
+fn remove_for_rollback(path: str, mut rollback_errors: Vec<str>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        e => {
+            rollback_errors.push("remove ${e.path}: ${prana.sysfs.map_io_error(e).describe()}")
+            false
+        }
+    }
+}
+
+fn restore_entry_best_effort(path: str, saved: SavedEntry, mut rollback_errors: Vec<str>) needs { std.sys.Fs } {
     match saved {
-        .Missing => {}
+        .Missing => {
+            let _ = remove_for_rollback(path, mut rollback_errors)
+        }
         .Symlink(target) => {
-            let _ = try { std.sys.Fs.symlink(target, path)?; true } catch { std.sys.IoError { .. } => false }
+            try {
+                atomic_symlink_replace(target, path, "failed to restore symlink")?
+            } catch {
+                e => rollback_errors.push(e.describe()),
+            }
         }
         .File(bytes) => {
-            let _ = try { std.sys.Fs.write(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = remove_for_rollback(path, mut rollback_errors)
+            try {
+                std.sys.Fs.write(path, bytes)?
+            } catch {
+                e => rollback_errors.push("restore file ${e.path}: ${prana.sysfs.map_io_error(e).describe()}"),
+            }
         }
     }
 }
@@ -611,7 +717,10 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
             e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create PipeWire config dir" },
         }
 
-        remove_if_exists(symlink_path)?
+        // Atomically swap the active profile symlink via sibling temp symlink + rename
+        // (never unlinking an existing symlink in place), then remove competing profile links.
+        atomic_symlink_replace(target_conf, symlink_path, "failed to create PipeWire filter symlink")?
+
         remove_if_exists(other_link)?
         remove_if_exists(legacy_link)?
         if host_conf_path.is_some() {
@@ -620,24 +729,13 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
             remove_if_exists(stale_daemon_legacy)?
         }
 
-        try {
-            std.sys.Fs.symlink(target_conf, symlink_path)?
-        } catch {
-            e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create PipeWire filter symlink" },
-        }
-
         if has_no_suspend {
             try {
                 std.sys.Fs.make_dir_all(wireplumber_dir)?
             } catch {
                 e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create WirePlumber config dir" },
             }
-            remove_if_exists(no_suspend_link)?
-            try {
-                std.sys.Fs.symlink(no_suspend_src, no_suspend_link)?
-            } catch {
-                e => fail AudioError.Io { path: e.path.clone(), detail: "failed to create WirePlumber no-suspend symlink" },
-            }
+            atomic_symlink_replace(no_suspend_src, no_suspend_link, "failed to create WirePlumber no-suspend symlink")?
         }
 
         let actual_target = match read_link_opt(symlink_path) {
@@ -682,19 +780,23 @@ pub fn set_mode(req: AudioSetReq) -> AudioSetReport needs { std.sys.Fs, AudioHos
     let restarted = match apply_res {
         .Ok(r) => r,
         .Err(err) => {
-            restore_entry_best_effort(symlink_path, prev_symlink)
-            restore_entry_best_effort(other_link, prev_other)
-            restore_entry_best_effort(legacy_link, prev_legacy)
+            let rollback_errors: Vec<str> = []
+            restore_entry_best_effort(symlink_path, prev_symlink, mut rollback_errors)
+            restore_entry_best_effort(other_link, prev_other, mut rollback_errors)
+            restore_entry_best_effort(legacy_link, prev_legacy, mut rollback_errors)
             if host_conf_path is .Some(hp) {
-                restore_entry_best_effort(stale_daemon_music, prev_daemon_music)
-                restore_entry_best_effort(stale_daemon_dynamic, prev_daemon_dynamic)
-                restore_entry_best_effort(stale_daemon_legacy, prev_daemon_legacy)
+                restore_entry_best_effort(stale_daemon_music, prev_daemon_music, mut rollback_errors)
+                restore_entry_best_effort(stale_daemon_dynamic, prev_daemon_dynamic, mut rollback_errors)
+                restore_entry_best_effort(stale_daemon_legacy, prev_daemon_legacy, mut rollback_errors)
                 if created_host_conf {
-                    let _ = try { std.sys.Fs.remove(hp)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = remove_for_rollback(hp, mut rollback_errors)
                 }
             }
             if has_no_suspend {
-                restore_entry_best_effort(no_suspend_link, prev_no_suspend)
+                restore_entry_best_effort(no_suspend_link, prev_no_suspend, mut rollback_errors)
+            }
+            if !rollback_errors.is_empty() {
+                fail append_rollback_errors(err, std.text.join(rollback_errors, "; "))
             }
             fail err
         }

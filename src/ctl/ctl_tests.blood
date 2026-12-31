@@ -1199,3 +1199,126 @@ test "rollback_journal_and_verify fails when any unique journaled path had previ
         assert prana.sysfs.read_trimmed("/m/a")? == "orig_a"
     }
 }
+
+test "apply_and_verify catches cpu_epp drift on cpu1 (not just cpu0) and rolls back all CPUs" {
+    provide { std.sys.MemFs } {
+        populate_yoga_ctl_sysfs("/m", 4u64)?
+        write_mem("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_power\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/m/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference", "balance_performance\n")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/power_now", "10000000\n")?
+        std.sys.Fs.make_dir_all("/m/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_mem("/m/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        // During verification wait, ONLY cpu1 drifts back to "performance" while cpu0 stays "power".
+        provide {
+            SysfsWriteSemantics(),
+            MutateKnobOnSleep(
+                "/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference",
+                "performance\n",
+            ),
+        } {
+            let outcome = apply_and_verify(
+                "/m",
+                "cpu_epp",
+                StrCtlReq {
+                    root: "/m",
+                    value: "power",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("mixed"),
+                },
+                3u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert outcome.baseline.value == Option.Some("mixed")
+            assert outcome.after.value == Option.Some("mixed")
+            assert outcome.rolled_back
+            assert outcome.rollback_succeeded
+            assert outcome.rollback_error == Option.None
+            assert outcome.reason.contains("drifted")
+            assert outcome.reason.contains("cpu1")
+
+            // Every CPU must be restored to its original pre-change value.
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "balance_performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference")? == "balance_performance"
+        }
+    }
+}
+
+test "public *_cap ctl entrypoints run with injected SysfsRead/SysfsWrite/AccessProbe layers" {
+    provide { std.sys.MemFs, SysfsWriteSemantics() } {
+        populate_yoga_ctl_sysfs("/m", 2u64)?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/ADP0")?
+        std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
+        write_mem("/m/sys/class/power_supply/ADP0/online", "1\n")?
+        write_mem("/m/sys/class/power_supply/BAT0/status", "Charging\n")?
+
+        provide {
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsWrite.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InstantClock(),
+        } {
+            let cons = set_conservation_checked_cap(BoolCtlReq {
+                root: "/m",
+                value: true,
+                dry_run: false,
+                force: false,
+            })?
+            assert cons.verified
+            assert cons.actual == Option.Some("1")
+
+            let prof = set_profile_checked_cap(StrCtlReq {
+                root: "/m",
+                value: "balanced",
+                dry_run: false,
+                force: false,
+            })?
+            assert prof.verified
+            assert prof.actual == Option.Some("balanced")
+
+            let epp = set_epp_checked_cap(StrCtlReq {
+                root: "/m",
+                value: "power",
+                dry_run: false,
+                force: false,
+            })?
+            assert epp.verified
+            assert epp.cpus_updated == 2u64
+
+            let ap = auto_power_cap(AutoPowerReq {
+                root: "/m",
+                ac_preset: "balanced",
+                battery_preset: "quiet",
+                dry_run: false,
+                force: false,
+            })?
+            assert ap.selected_preset == "balanced"
+            assert ap.action.verified
+
+            let verified = apply_and_verify_cap(
+                "/m",
+                "kbd_backlight",
+                StrCtlReq {
+                    root: "/m",
+                    value: "1",
+                    dry_run: false,
+                    force: false,
+                },
+                1u64,
+                VerifyGuard {},
+            )?
+            assert !verified.rolled_back
+            assert verified.after.value == Option.Some("1")
+        }
+    }
+}

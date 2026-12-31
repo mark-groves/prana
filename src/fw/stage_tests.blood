@@ -1454,3 +1454,69 @@ test "discover_esp_mount auto-discovers /efi and /boot/efi when --esp is omitted
         assert err == StageError.InvalidState { detail: "not an ESP: /boot" }
     }
 }
+
+layer FailSecondClearImmutableEspHost(): EspHost {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn verify_esp_mount(path: str) -> EspMountInfo fails { StageError } {
+        EspMountInfo {
+            mount_target: path.clone(),
+            fstype: "vfat",
+            source: "/dev/nvme0n1p1",
+            parttype: EFI_SYSTEM_PARTITION_GUID,
+        }
+    }
+    fn free_bytes(path: str) -> u64 fails { StageError } {
+        let _ = path
+        906313728u64
+    }
+    fn clear_immutable(path: str) -> () fails { StageError } {
+        let n = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| {
+            c += 1u64
+            c
+        })
+        if n >= 2u64 {
+            fail StageError.CommandFailed {
+                program: "chattr",
+                detail: "simulated immutable clear failure during rollback on $path",
+            }
+        }
+    }
+}
+
+test "apply_with_permit surfaces critical error when Step 4 OsIndications disarm rollback fails" {
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_path = "/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"
+    provide {
+        std.sys.MemFs,
+        CorruptedOsIndReadbackFs(ind_path),
+        MockStageTransport,
+        MockExtractor,
+        FailSecondClearImmutableEspHost(),
+    } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?)?
+
+        let err = try {
+            let _ = stage_firmware(StageRequest {
+                path: "/dl/WinNKCN35WW.fd",
+                sysroot: "/sys",
+                esp_dir: "/esp",
+                apply: true,
+            })?
+            StageError.Io { detail: "unexpected success" }
+        } catch {
+            e => e,
+        }
+        assert err is StageError.InvalidState { .. }
+        let msg = err.describe()
+        assert msg.contains("CRITICAL")
+        assert msg.contains("disarm rollback failed")
+        assert msg.contains("simulated immutable clear failure")
+        assert msg.contains("OsIndications bit 0x04 may still be armed")
+        // Capsule was still rolled back from ESP.
+        assert !std.sys.Fs.exists(cap_path)?
+    }
+}
