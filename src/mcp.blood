@@ -7,6 +7,15 @@ pub const ERR_INVALID_REQUEST: i64 = -32600i64
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601i64
 pub const ERR_INVALID_PARAMS: i64 = -32602i64
 pub const ERR_WRITE_DISABLED: i64 = -32001i64
+pub const ERR_RESOURCE_UNAVAILABLE: i64 = -32002i64
+
+pub const RESOURCE_URI_STATUS: str = "prana://status"
+pub const RESOURCE_URI_EXPLAIN: str = "prana://explain"
+pub const RESOURCE_URI_DAEMON_RING: str = "prana://daemon/ring"
+pub const RESOURCE_URI_DAEMON_LEASES: str = "prana://daemon/leases"
+
+const DEFAULT_VERIFY_MAX_POWER_INC_UW: u64 = 5000000u64
+const SUB_RELAY_POLL_TIMEOUT_NS: u64 = 25000000u64 // 25 ms
 
 /// Configuration for the stdio MCP JSON-RPC 2.0 server.
 @derive(std.Eq, std.Show, std.Json)
@@ -16,10 +25,26 @@ pub struct Config {
     assets_dir: str = "",
     config_dir: str = "",
     home_dir: Option<str> = Option.None,
+    socket_path: str = "",
+}
+
+/// Mutable per-connection MCP session tracking negotiated protocol version and subscribed resource URIs.
+@derive(std.Eq, std.Show)
+pub struct Session {
+    protocol_version: str,
+    subscribed_uris: Vec<str>,
+}
+
+/// Creates a fresh MCP session initialized to the latest supported protocol version.
+pub fn Session.new() -> Session {
+    Session {
+        protocol_version: MCP_PROTOCOL_VERSION,
+        subscribed_uris: [],
+    }
 }
 
 /// Structured non-executing approval plan returned whenever a Tier-2 mutation is requested.
-@derive(std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
 pub struct ApprovalPlan {
     tier: u8,
     action: str,
@@ -57,6 +82,32 @@ pub struct PlanTier2Args {
     target: Option<str> = Option.None,
 }
 
+/// Arguments for `prana_probe_burst` (short read-only active micro-experiment).
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ProbeBurstArgs {
+    /// Duration of the micro-experiment burst in seconds (`1..=10`, default `3`).
+    seconds: u64 = 3u64,
+}
+
+/// Arguments for `prana_daemon_ring` (read-only daemon rolling telemetry ring buffer query).
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct DaemonRingArgs {
+    /// Optional maximum number of most recent telemetry samples to return.
+    limit: Option<u64> = Option.None,
+}
+
+/// Arguments for `prana_diff` (read-only comparison between two absolute sysroot or snapshot directories).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct DiffArgs {
+    /// Absolute normalized path to the baseline sysroot or snapshot directory.
+    base: str,
+    /// Absolute normalized path to the current sysroot or snapshot directory.
+    cur: str,
+}
+
 /// Supported Tier-1 hardware control knobs for `prana_ctl_set`.
 @derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
@@ -83,7 +134,7 @@ pub enum CtlPreset {
     Performance,
 }
 
-/// Arguments for `prana_ctl_set` (Tier-1 hardware control mutation with dry-run default and CAS).
+/// Arguments for `prana_ctl_set` (Tier-1 hardware control mutation with dry-run default, CAS, daemon leases, and verification).
 @derive(std.Eq, std.Show, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields: true)
 pub struct CtlSetArgs {
@@ -97,6 +148,10 @@ pub struct CtlSetArgs {
     dry_run: bool = true,
     /// Compare-and-swap precondition: fail with a conflict if the current value differs.
     expect_previous: Option<str> = Option.None,
+    /// Optional daemon lease TTL in milliseconds (`1..=86400000`); when set with `dry_run=false`, routes via `prana daemon` `lease_create` and fails `DAEMON_UNREACHABLE` if the daemon is stopped.
+    lease_ttl_ms: Option<u64> = Option.None,
+    /// Optional post-write multi-sample verification window in seconds (`0..=300`) with automatic LIFO rollback on drift or regression.
+    verify_seconds: Option<u64> = Option.None,
 }
 
 /// Supported Lenovo Dolby PipeWire speaker tuning modes.
@@ -121,8 +176,44 @@ pub struct AudioSetArgs {
     expect_previous: Option<str> = Option.None,
 }
 
+/// Arguments for `prana_lease_extend` (extend an active daemon Tier-1 lease TTL).
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct LeaseExtendArgs {
+    /// Active daemon lease ID to extend.
+    id: u64,
+    /// New lease TTL in milliseconds (`1..=86400000`).
+    ttl_ms: u64,
+}
+
+/// Arguments for `prana_lease_revert` and `prana_lease_commit` (select an active daemon lease by ID).
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct LeaseIdArgs {
+    /// Active daemon lease ID.
+    id: u64,
+}
+
+/// Arguments for `prana_bundle` (create a redacted incident bundle confined to `$XDG_STATE_HOME/prana/bundles/<slug>`).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct BundleToolArgs {
+    /// Safe slug (`1..=64` ASCII `[A-Za-z0-9._-]`, no `..`, `/`, `\`, or leading `.`/`-`).
+    slug: str,
+}
+
+/// Arguments for `prana_reboot_verify` (capture pre-reboot baseline and read-only verification prompt confined to `$XDG_STATE_HOME/prana/bundles/<slug>`).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct RebootVerifyToolArgs {
+    /// Safe slug (`1..=64` ASCII `[A-Za-z0-9._-]`, no `..`, `/`, `\`, or leading `.`/`-`).
+    slug: str,
+    /// When true, mark report as dry-run (`register` is always false over MCP).
+    dry_run: bool = false,
+}
+
 // -----------------------------------------------------------------------------
-// MCP protocol structures
+// MCP protocol structures (`2025-06-18` + backward-compatible `2024-11-05`/`2025-03-26`)
 // -----------------------------------------------------------------------------
 
 @derive(std.Eq, std.Show, std.Json)
@@ -137,8 +228,21 @@ struct ToolCaps {
 }
 
 @derive(std.Copy, std.Eq, std.Show, std.Json)
+struct ResourceCaps {
+    subscribe: bool,
+    listChanged: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+struct PromptCaps {
+    listChanged: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
 struct Capabilities {
     tools: ToolCaps,
+    resources: ResourceCaps,
+    prompts: PromptCaps,
 }
 
 /// MCP tool behavior annotations per the MCP specification.
@@ -173,6 +277,8 @@ struct ToolDef {
     name: str,
     description: str,
     inputSchema: std.json.Value,
+    @std.Json(omit_empty)
+    outputSchema: Option<std.json.Value> = Option.None,
     annotations: ToolAnnotations,
 }
 
@@ -190,7 +296,104 @@ struct TextContent {
 @derive(std.Eq, std.Show, std.Json)
 struct ToolCallResult {
     content: Vec<TextContent>,
+    @std.Json(omit_empty)
+    structuredContent: Option<std.json.Value> = Option.None,
     isError: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct ResourceDef {
+    uri: str,
+    name: str,
+    description: str,
+    mimeType: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct ResourceListResult {
+    resources: Vec<ResourceDef>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct ResourceContent {
+    uri: str,
+    mimeType: str,
+    text: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct ResourceReadResult {
+    contents: Vec<ResourceContent>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct PromptArgumentDef {
+    name: str,
+    description: str,
+    required: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct PromptDef {
+    name: str,
+    description: str,
+    arguments: Vec<PromptArgumentDef>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct PromptListResult {
+    prompts: Vec<PromptDef>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct PromptMessage {
+    role: str,
+    content: TextContent,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct PromptGetResult {
+    description: str,
+    messages: Vec<PromptMessage>,
+}
+
+// -----------------------------------------------------------------------------
+// Daemon wire RPC request payloads
+// -----------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+struct DaemonSimpleRpc {
+    cmd: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct DaemonRingRpc {
+    cmd: str,
+    limit: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct DaemonLeaseCreateRpc {
+    cmd: str,
+    knob: str,
+    value: str,
+    ttl_ms: u64,
+    @std.Json(omit_empty)
+    expect_previous: Option<str> = Option.None,
+    force: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct DaemonLeaseExtendRpc {
+    cmd: str,
+    id: u64,
+    ttl_ms: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct DaemonLeaseIdRpc {
+    cmd: str,
+    id: u64,
 }
 
 // -----------------------------------------------------------------------------
@@ -292,7 +495,7 @@ pub fn dispatch_ro_tool(
         "prana_plan_tier2" => Result.Err(mcp_err(prana.envelope.ErrorSpec {
             command: "prana_plan_tier2",
             code: "INVALID_PARAMS",
-            message: "prana_plan_tier2 requires 'action' parameter; invoke via handle_jsonrpc_line or plan_tier2_action",
+            message: "prana_plan_tier2 requires 'action' parameter; invoke via handle_jsonrpc_line_session or plan_tier2_action",
             detail: "RoToolReq does not carry Tier-2 action/target parameters",
         })),
         other => Result.Err(mcp_err(prana.envelope.ErrorSpec {
@@ -304,7 +507,7 @@ pub fn dispatch_ro_tool(
     }
 }
 
-/// Returns `true` when `tool_name` is one of the 12 strictly read-only MCP tools.
+/// Returns `true` when `tool_name` is one of the 18 strictly read-only pure-local MCP tools.
 pub fn is_ro_tool(tool_name: str) -> bool {
     match tool_name {
         "prana_status"
@@ -318,14 +521,29 @@ pub fn is_ro_tool(tool_name: str) -> bool {
         | "prana_omarchy"
         | "prana_edid"
         | "prana_tables"
-        | "prana_plan_tier2" => true,
+        | "prana_plan_tier2"
+        | "prana_probe_burst"
+        | "prana_daemon_status"
+        | "prana_daemon_ring"
+        | "prana_daemon_leases"
+        | "prana_policy_explain"
+        | "prana_diff" => true,
         _ => false,
     }
 }
 
-/// Returns `true` when `tool_name` is one of the opt-in Tier-1 write tools.
+/// Returns `true` when `tool_name` is one of the 7 opt-in `--allow-write` MCP tools.
 pub fn is_write_tool(tool_name: str) -> bool {
-    tool_name == "prana_ctl_set" || tool_name == "prana_audio_set"
+    match tool_name {
+        "prana_ctl_set"
+        | "prana_audio_set"
+        | "prana_lease_extend"
+        | "prana_lease_revert"
+        | "prana_lease_commit"
+        | "prana_bundle"
+        | "prana_reboot_verify" => true,
+        _ => false,
+    }
 }
 
 fn is_tier2_target(knob: str) -> bool {
@@ -349,6 +567,35 @@ fn is_tier2_target(knob: str) -> bool {
     }
 }
 
+priv fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn has_parent_traversal(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    path[0u64..end].clone()
+}
+
 priv fn is_safe_tier2_plan_token(s: str) -> bool {
     let i: u64 = 0u64
     while i < s.len() {
@@ -366,6 +613,81 @@ priv fn is_safe_tier2_plan_token(s: str) -> bool {
         i = i + 1u64
     }
     true
+}
+
+priv fn validate_bundle_slug(raw: str) -> Result<str, str> {
+    if raw.is_empty() {
+        return Result.Err("bundle slug must not be empty")
+    }
+    if raw.len() > 64u64 {
+        return Result.Err("bundle slug exceeds maximum length of 64 characters")
+    }
+    let first = raw.byte(0u64)
+    if first == 46u8 || first == 45u8 {
+        return Result.Err("bundle slug must not start with '.' or '-'")
+    }
+    if raw.contains("..") {
+        return Result.Err("bundle slug must not contain '..'")
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return Result.Err("bundle slug must not contain control characters")
+        }
+        if b == 47u8 || b == 92u8 {
+            return Result.Err("bundle slug must not contain path separators ('/' or '\\')")
+        }
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return Result.Err("bundle slug may contain only ASCII [A-Za-z0-9._-]")
+        }
+        i = i + 1u64
+    }
+    Result.Ok(raw.clone())
+}
+
+priv fn validate_diff_path(field: str, raw: str) -> Result<str, str> needs { std.sys.Fs } {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Result.Err("parameter '$field' must be a non-empty absolute path")
+    }
+    if has_control_chars(raw) {
+        return Result.Err("parameter '$field' must not contain control characters")
+    }
+    if raw != raw.trim() {
+        return Result.Err("parameter '$field' must not have leading or trailing whitespace")
+    }
+    if !raw.starts_with("/") {
+        return Result.Err("parameter '$field' must be an absolute path starting with '/'")
+    }
+    if has_parent_traversal(raw) {
+        return Result.Err("parameter '$field' must not contain '..' path traversal segments")
+    }
+    let clean = trim_trailing_slashes(raw)
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(clean)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => Option.None,
+            other => {
+                return Result.Err("parameter '$field' lstat failed: ${std.sys.IoKind.message(other)}")
+            }
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            return Result.Err("parameter '$field' refuses symlink target '$clean'")
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            return Result.Err("parameter '$field' target '$clean' is not a directory")
+        }
+    }
+    Result.Ok(clean)
 }
 
 /// Builds a non-executing Tier-2 human-approval plan for privileged firmware/system actions.
@@ -432,7 +754,7 @@ pub fn plan_tier2_action(action: str, target: Option<str>) -> ApprovalPlan {
 }
 
 // -----------------------------------------------------------------------------
-// Tool catalog (`@derive(std.JsonSchema)` + MCP tool annotations)
+// Tool catalog (`@derive(std.JsonSchema)` + `outputSchema` + MCP annotations)
 // -----------------------------------------------------------------------------
 
 fn ro_annotations() -> ToolAnnotations {
@@ -453,26 +775,59 @@ fn tier1_write_annotations() -> ToolAnnotations {
     }
 }
 
+fn lease_write_annotations() -> ToolAnnotations {
+    ToolAnnotations {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+    }
+}
+
+fn build_ctl_set_output_schema() -> std.json.Value {
+    let variants: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut variants, std.JsonSchema.json_schema<prana.ctl.ActionReport>())
+    std.buf.push(mut variants, std.JsonSchema.json_schema<prana.ctl.PresetActionReport>())
+    std.buf.push(mut variants, std.JsonSchema.json_schema<prana.ctl.VerifyOutcome>())
+    std.buf.push(mut variants, std.JsonSchema.json_schema<prana.ctl.PresetVerifyOutcome>())
+    std.buf.push(mut variants, std.JsonSchema.json_schema<prana.daemon.LeaseCreateResp>())
+
+    let keys: buf<str> = std.buf.new<str>()
+    std.buf.push(mut keys, "$$schema")
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut keys, "anyOf")
+
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "https://json-schema.org/draft/2020-12/schema" })
+    std.buf.push(mut values, std.json.Value.Str { value: "object" })
+    std.buf.push(mut values, std.json.Value.List { items: move variants })
+
+    std.json.Value.Object { keys: move keys, values: move values }
+}
+
 fn build_tool_list(allow_write: bool) -> ToolListResult {
     let empty_schema = std.JsonSchema.json_schema<EmptyToolArgs>()
     let ro_ann = ro_annotations()
     let tools: Vec<ToolDef> = [
         ToolDef {
             name: "prana_status",
-            description: "Inspect atomic read-only hardware status summary (power, battery, thermals, fans, preset/EPP, PPD drift, dGPU, audio, and knob writability)",
+            description: "Inspect atomic read-only hardware status summary (power, battery, thermals, fans, preset/EPP, PPD drift, dGPU, audio, daemon liveness, and knob writability)",
             inputSchema: empty_schema.clone(),
+            outputSchema: Option.Some(std.JsonSchema.json_schema<prana.status.Report>()),
             annotations: ro_ann,
         },
         ToolDef {
             name: "prana_doctor",
             description: "Run read-only hardware diagnostics across DMI, ESRT, power, GPU, audio, sleep, efivars, thermal, Omarchy, and EDID (set only_issues=true for compact IssuesReport)",
             inputSchema: std.JsonSchema.json_schema<DoctorArgs>(),
+            outputSchema: Option.Some(std.JsonSchema.json_schema<prana.doctor.IssuesReport>()),
             annotations: ro_ann,
         },
         ToolDef {
             name: "prana_explain",
             description: "Run read-only causal root-cause analysis linking thermal, power, PPD drift, dGPU, audio, and sleep signals to typed remediations",
             inputSchema: empty_schema.clone(),
+            outputSchema: Option.Some(std.JsonSchema.json_schema<prana.explain.Report>()),
             annotations: ro_ann,
         },
         ToolDef {
@@ -520,23 +875,62 @@ fn build_tool_list(allow_write: bool) -> ToolListResult {
         ToolDef {
             name: "prana_tables",
             description: "Inspect read-only SMBIOS (Type 0/1/4/17, serial/UUID omitted) and ACPI (FADT S0ix bit 21, BGRT) firmware tables",
-            inputSchema: empty_schema,
+            inputSchema: empty_schema.clone(),
             annotations: ro_ann,
         },
         ToolDef {
             name: "prana_plan_tier2",
             description: "Generate a non-executing Tier-2 human-approval plan (ApprovalPlan) for privileged firmware/system actions (fw_stage, fw_unstage, udev_rules, auto_power_rules, ctl_force_override, audio_set_full_restart, bios, efivars, esp, bootloader, kernel_params)",
             inputSchema: std.JsonSchema.json_schema<PlanTier2Args>(),
+            outputSchema: Option.Some(std.JsonSchema.json_schema<ApprovalPlan>()),
+            annotations: ro_ann,
+        },
+        ToolDef {
+            name: "prana_probe_burst",
+            description: "Run a read-only active micro-experiment burst (1..=10s) sampling power draw, dGPU duty cycle, GPU clients, and package temperature delta",
+            inputSchema: std.JsonSchema.json_schema<ProbeBurstArgs>(),
+            annotations: ro_ann,
+        },
+        ToolDef {
+            name: "prana_daemon_status",
+            description: "Query the local prana user daemon for liveness, tick count, active lease count, ring depth, and crash-recovery telemetry",
+            inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
+        },
+        ToolDef {
+            name: "prana_daemon_ring",
+            description: "Query the local prana user daemon rolling telemetry ring buffer and dGPU wake burst history",
+            inputSchema: std.JsonSchema.json_schema<DaemonRingArgs>(),
+            annotations: ro_ann,
+        },
+        ToolDef {
+            name: "prana_daemon_leases",
+            description: "List active Tier-1 hardware control leases and rollback audit history from the local prana user daemon",
+            inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
+        },
+        ToolDef {
+            name: "prana_policy_explain",
+            description: "Explain declarative automation policies against live telemetry via the running prana daemon or offline local policy evaluation",
+            inputSchema: empty_schema,
+            annotations: ro_ann,
+        },
+        ToolDef {
+            name: "prana_diff",
+            description: "Compare two absolute read-only sysroot or captured snapshot directories for firmware, power, thermal, dGPU, audio, sleep, and diagnostic issue changes",
+            inputSchema: std.JsonSchema.json_schema<DiffArgs>(),
             annotations: ro_ann,
         },
     ]
 
     if allow_write {
         let write_ann = tier1_write_annotations()
+        let lease_ann = lease_write_annotations()
         tools.push(ToolDef {
             name: "prana_ctl_set",
-            description: "Apply or dry-run a Tier-1 hardware control change (defaults to dry_run=true, supports expect_previous; use prana_plan_tier2 for Tier-2 approval plans)",
+            description: "Apply or dry-run a Tier-1 hardware control change (defaults to dry_run=true, supports expect_previous, daemon lease_ttl_ms, and multi-sample verify_seconds; use prana_plan_tier2 for Tier-2 approval plans)",
             inputSchema: std.JsonSchema.json_schema<CtlSetArgs>(),
+            outputSchema: Option.Some(build_ctl_set_output_schema()),
             annotations: write_ann,
         })
         tools.push(ToolDef {
@@ -545,14 +939,231 @@ fn build_tool_list(allow_write: bool) -> ToolListResult {
             inputSchema: std.JsonSchema.json_schema<AudioSetArgs>(),
             annotations: write_ann,
         })
+        tools.push(ToolDef {
+            name: "prana_lease_extend",
+            description: "Extend the TTL of an active Tier-1 hardware control lease managed by the local prana daemon",
+            inputSchema: std.JsonSchema.json_schema<LeaseExtendArgs>(),
+            annotations: lease_ann,
+        })
+        tools.push(ToolDef {
+            name: "prana_lease_revert",
+            description: "Immediately revert an active Tier-1 daemon lease back to its recorded baseline state",
+            inputSchema: std.JsonSchema.json_schema<LeaseIdArgs>(),
+            annotations: lease_ann,
+        })
+        tools.push(ToolDef {
+            name: "prana_lease_commit",
+            description: "Commit an active Tier-1 daemon lease so its applied state persists without automatic expiry rollback",
+            inputSchema: std.JsonSchema.json_schema<LeaseIdArgs>(),
+            annotations: lease_ann,
+        })
+        tools.push(ToolDef {
+            name: "prana_bundle",
+            description: "Create a redacted diagnostic incident bundle confined to $$XDG_STATE_HOME/prana/bundles/<slug>",
+            inputSchema: std.JsonSchema.json_schema<BundleToolArgs>(),
+            annotations: write_ann,
+        })
+        tools.push(ToolDef {
+            name: "prana_reboot_verify",
+            description: "Capture a pre-reboot sanitized baseline snapshot and read-only post-reboot verification prompt confined to $$XDG_STATE_HOME/prana/bundles/<slug> (never executes omarchy agent resume set)",
+            inputSchema: std.JsonSchema.json_schema<RebootVerifyToolArgs>(),
+            annotations: write_ann,
+        })
     }
 
     ToolListResult { tools }
 }
 
 // -----------------------------------------------------------------------------
-// Environment resolution & argument parsing helpers (Cursor-based)
+// Resources & Prompts catalogs
 // -----------------------------------------------------------------------------
+
+fn is_known_resource_uri(uri: str) -> bool {
+    match uri {
+        "prana://status"
+        | "prana://explain"
+        | "prana://daemon/ring"
+        | "prana://daemon/leases" => true,
+        _ => false,
+    }
+}
+
+fn build_resource_list() -> ResourceListResult {
+    ResourceListResult {
+        resources: [
+            ResourceDef {
+                uri: RESOURCE_URI_STATUS,
+                name: "Hardware Status",
+                description: "Live read-only atomic hardware status summary including opportunistic daemon liveness and active lease count",
+                mimeType: "application/json",
+            },
+            ResourceDef {
+                uri: RESOURCE_URI_EXPLAIN,
+                name: "Causal Hardware Explanation",
+                description: "Live read-only causal root-cause analysis linking hardware telemetry signals to typed remediations",
+                mimeType: "application/json",
+            },
+            ResourceDef {
+                uri: RESOURCE_URI_DAEMON_RING,
+                name: "Daemon Telemetry Ring",
+                description: "Rolling telemetry sample ring buffer and dGPU wake burst history from the running prana daemon",
+                mimeType: "application/json",
+            },
+            ResourceDef {
+                uri: RESOURCE_URI_DAEMON_LEASES,
+                name: "Daemon Active Leases",
+                description: "Active Tier-1 hardware control leases and rollback audit history from the running prana daemon",
+                mimeType: "application/json",
+            },
+        ],
+    }
+}
+
+/// Maps a daemon pub-sub `event_type` to the subset of currently `subscribed` MCP resource URIs
+/// that should receive `notifications/resources/updated`.
+pub fn subscribed_uris_for_daemon_event(event_type: str, subscribed: Vec<str>) -> Vec<str> {
+    let candidates: Vec<str> = match event_type {
+        "sample" => [RESOURCE_URI_DAEMON_RING],
+        "ac_changed"
+        | "dgpu_wake_burst"
+        | "thermal_clamp_changed"
+        | "ppd_drift_changed"
+        | "high_draw_alert" => [
+            RESOURCE_URI_DAEMON_RING,
+            RESOURCE_URI_STATUS,
+            RESOURCE_URI_EXPLAIN,
+        ],
+        "lease_created"
+        | "lease_extended"
+        | "lease_expired"
+        | "lease_reverted"
+        | "lease_committed" => [
+            RESOURCE_URI_DAEMON_LEASES,
+            RESOURCE_URI_STATUS,
+        ],
+        _ => [],
+    }
+    let matched: Vec<str> = []
+    for uri in candidates {
+        if subscribed.contains(uri) && !matched.contains(uri) {
+            matched.push(uri.clone())
+        }
+    }
+    matched
+}
+
+/// Formats a JSON-RPC 2.0 `notifications/resources/updated` notification line for `uri`.
+pub fn format_resource_updated_notification(uri: str) -> str {
+    let w = std.json.Writer.with_capacity(80u64 + uri.len())
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "notifications/resources/updated")
+    w.key("params")
+    w.begin_object()
+    w.field_str("uri", uri)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_prompt_list() -> PromptListResult {
+    PromptListResult {
+        prompts: [
+            PromptDef {
+                name: "diagnose_battery_drain",
+                description: "Investigate elevated battery discharge draw using live status, causal chains, probe bursts, and reversible Tier-1 controls",
+                arguments: [
+                    PromptArgumentDef {
+                        name: "focus",
+                        description: "Optional subsystem or symptom to prioritize (e.g. dgpu, profile, sleep)",
+                        required: false,
+                    },
+                ],
+            },
+            PromptDef {
+                name: "triage_dgpu_wakelock",
+                description: "Identify processes or runtime PM settings keeping the discrete GPU out of D3cold suspend",
+                arguments: [
+                    PromptArgumentDef {
+                        name: "focus",
+                        description: "Optional client process name or display context to inspect",
+                        required: false,
+                    },
+                ],
+            },
+            PromptDef {
+                name: "investigate_thermal_clamp",
+                description: "Diagnose CPU package temperature, dual-RAPL PL1 clamping, thermald state, and fan behavior",
+                arguments: [
+                    PromptArgumentDef {
+                        name: "focus",
+                        description: "Optional workload or thermal sensor focus",
+                        required: false,
+                    },
+                ],
+            },
+            PromptDef {
+                name: "safe_bios_update_plan",
+                description: "Prepare a human-gated BIOS capsule update checklist without autonomously staging firmware or mutating ESP/efivars",
+                arguments: [
+                    PromptArgumentDef {
+                        name: "capsule_path",
+                        description: "Optional local path to the inspected UEFI BIOS capsule file",
+                        required: false,
+                    },
+                ],
+            },
+            PromptDef {
+                name: "post_reboot_firmware_verify",
+                description: "Verify post-reboot BIOS/ESRT/hardware state against a captured pre-reboot snapshot strictly read-only",
+                arguments: [
+                    PromptArgumentDef {
+                        name: "bundle_slug",
+                        description: "Optional incident bundle slug under $$XDG_STATE_HOME/prana/bundles/<slug>",
+                        required: false,
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Environment & socket resolution helpers
+// -----------------------------------------------------------------------------
+
+/// Resolves the `prana daemon` Unix domain socket path for MCP queries and leased mutations.
+/// Explicit `cfg.socket_path` always wins. When `cfg.sysroot` points to a non-root isolated
+/// sysroot without an explicit `socket_path`, returns `Option.None` so tests never touch the host daemon.
+pub fn resolve_daemon_socket(config: Config) -> Option<str> needs { std.sys.Env } {
+    let explicit = config.socket_path.trim()
+    if !explicit.is_empty() {
+        return Option.Some(explicit)
+    }
+    let root_t = config.sysroot.trim()
+    if !root_t.is_empty() && root_t != "/" {
+        return Option.None
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg_rt) {
+        let rt = xdg_rt.trim()
+        if !rt.is_empty() {
+            return Option.Some(join_posix(rt, "prana.sock"))
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg_st) {
+        let st = xdg_st.trim()
+        if !st.is_empty() {
+            return Option.Some(join_posix(st, "prana/prana.sock"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(join_posix(ht, ".local/state/prana/prana.sock"))
+        }
+    }
+    Option.None
+}
 
 priv fn resolve_assets_dir(cfg: Config) -> str needs { std.sys.Env } {
     let cfg_t = cfg.assets_dir.trim()
@@ -594,6 +1205,15 @@ priv fn resolve_config_dir(cfg: Config) -> str needs { std.sys.Env } {
     ""
 }
 
+priv fn resolve_policy_file_path(cfg: Config) -> Option<str> needs { std.sys.Env } {
+    let cfg_dir = resolve_config_dir(cfg)
+    if cfg_dir.is_empty() {
+        Option.None
+    } else {
+        Option.Some(join_posix(cfg_dir, "prana/policies.json"))
+    }
+}
+
 priv fn resolve_home_dir(cfg: Config) -> Option<str> needs { std.sys.Env } {
     if cfg.home_dir is .Some(h) {
         let ht = h.trim()
@@ -609,6 +1229,193 @@ priv fn resolve_home_dir(cfg: Config) -> Option<str> needs { std.sys.Env } {
     }
     Option.None
 }
+
+priv fn resolve_bundle_base_dir(cfg: Config) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return Option.Some(join_posix(xt, "prana/bundles"))
+        }
+    }
+    if resolve_home_dir(cfg) is .Some(home) {
+        return Option.Some(join_posix(home, ".local/state/prana/bundles"))
+    }
+    Option.None
+}
+
+priv fn opt_non_empty_str(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.is_empty() { Option.None } else { Option.Some(t) }
+}
+
+// -----------------------------------------------------------------------------
+// Daemon RPC client bridge
+// -----------------------------------------------------------------------------
+
+priv fn parse_daemon_reply_ok_and_err(resp: str) -> (bool, str) {
+    let trimmed = resp.trim()
+    let cur = std.json.Cursor.new(trimmed)
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if ok {
+        return (true, "")
+    }
+    let err_msg = match (try { cur.opt_str("error")? }) {
+        .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
+        _ => {
+            let rb_err: Result<Option<str>, std.json.Bad> = try {
+                match cur.opt_field("rollback")? {
+                    .Some(rb) => rb.opt_str("error")?,
+                    .None => Option.None,
+                }
+            }
+            match rb_err {
+                .Ok(.Some(rm)) if !rm.trim().is_empty() => rm.trim(),
+                _ => "daemon returned ok=false: $trimmed",
+            }
+        }
+    }
+    (false, err_msg)
+}
+
+priv fn call_daemon_rpc_raw(
+    command: str,
+    cfg: Config,
+    req_json: str,
+    err_code_on_false: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sock = match resolve_daemon_socket(cfg) {
+        .Some(s) => s,
+        .None => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: command.clone(),
+                code: "DAEMON_UNREACHABLE",
+                message: "prana daemon is unreachable (socket path unavailable)",
+                detail: "start `prana daemon` or pass an explicit daemon socket path",
+            }))
+        }
+    }
+    let resp = try {
+        prana.daemon.send_client_request(sock, req_json)?
+    } catch {
+        e => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: command.clone(),
+                code: "DAEMON_UNREACHABLE",
+                message: "prana daemon unreachable: ${e.describe()}",
+                detail: "socket=$sock",
+            }))
+        }
+    }
+    let trimmed = resp.trim()
+    let (ok, err_msg) = parse_daemon_reply_ok_and_err(trimmed)
+    if !ok {
+        let code = if err_code_on_false == "DAEMON_ERROR" && std.text.contains(std.text.ascii_lower_str(err_msg), "state conflict") {
+            "STATE_CONFLICT"
+        } else {
+            err_code_on_false.clone()
+        }
+        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+            command: command.clone(),
+            code,
+            message: err_msg.clone(),
+            detail: "socket=$sock, daemon_error=$err_msg",
+        }))
+    }
+    Result.Ok(trimmed)
+}
+
+priv fn probe_status_payload_for_mcp(
+    config: Config,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let assets_dir = resolve_assets_dir(config)
+    let config_dir = resolve_config_dir(config)
+    let home_dir = resolve_home_dir(config)
+    let raw_res = provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        dispatch_ro_tool(RoToolReq {
+            tool_name: "prana_status",
+            sysroot: config.sysroot.clone(),
+            assets_dir,
+            config_dir,
+            home_dir,
+            only_issues: false,
+        })
+    }
+    let payload = match raw_res {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err(e),
+    }
+    if resolve_daemon_socket(config) is .Some(sock) {
+        if prana.daemon.probe_daemon_brief(sock) is .Some(brief) {
+            if (try { std.json.decode<prana.status.Report>(payload)? }) is .Ok(rep) {
+                let enriched = prana.status.with_daemon_status(
+                    move rep,
+                    true,
+                    Option.Some(brief.active_leases),
+                )
+                return Result.Ok(std.json.encode<prana.status.Report>(enriched))
+            }
+        }
+    }
+    Result.Ok(payload)
+}
+
+priv fn dispatch_policy_explain(
+    config: Config,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if resolve_daemon_socket(config) is .Some(sock) {
+        let status_req = std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "policy_status" })
+        let dry_req = std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "policy_dry_run" })
+        let st_opt: Option<prana.daemon.PolicyStatusResp> = match (try {
+            prana.daemon.send_client_request(sock, status_req)?
+        }) {
+            .Ok(raw) => match (try { std.json.decode<prana.daemon.PolicyStatusResp>(raw.trim())? }) {
+                .Ok(r) if r.ok => Option.Some(r),
+                _ => Option.None,
+            },
+            .Err(_) => Option.None,
+        }
+        if st_opt is .Some(st) {
+            let dr_opt: Option<prana.daemon.PolicyDryRunResp> = match (try {
+                prana.daemon.send_client_request(sock, dry_req)?
+            }) {
+                .Ok(raw) => match (try { std.json.decode<prana.daemon.PolicyDryRunResp>(raw.trim())? }) {
+                    .Ok(r) if r.ok => Option.Some(r),
+                    _ => Option.None,
+                },
+                .Err(_) => Option.None,
+            }
+            if dr_opt is .Some(dr) {
+                let combined = prana.daemon.PolicyExplainReport {
+                    schema_version: prana.daemon.POLICY_SCHEMA_VERSION,
+                    policy_path: st.policy_path,
+                    loaded: st.loaded,
+                    load_error: st.load_error,
+                    rule_count: st.rule_count,
+                    snapshot: dr.snapshot,
+                    rules: dr.rules,
+                }
+                return std.json.encode<prana.daemon.PolicyExplainReport>(combined)
+            }
+        }
+    }
+
+    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
+    let policy_path = resolve_policy_file_path(config)
+    provide { prana.sysfs.Read.FromFs } {
+        let rep = prana.daemon.explain_policy_file_ro(policy_path, base)
+        std.json.encode<prana.daemon.PolicyExplainReport>(rep)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Argument parsing & knob/preset helpers (Cursor-based)
+// -----------------------------------------------------------------------------
 
 fn ctl_knob_to_tier1(k: CtlKnob) -> Option<prana.ctl.Knob> {
     match k {
@@ -716,6 +1523,14 @@ fn cursor_opt_bool_strict(obj: std.json.Cursor, key: str) -> Result<Option<bool>
     }
 }
 
+fn cursor_opt_u64_strict(obj: std.json.Cursor, key: str) -> Result<Option<u64>, str> {
+    try {
+        Result.Ok(obj.opt_u64(key)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("parameter '$key' must be a non-negative integer"),
+    }
+}
+
 fn cursor_opt_preset(obj: std.json.Cursor) -> Result<Option<CtlPreset>, str> {
     try {
         match obj.opt_field("preset")? {
@@ -727,11 +1542,25 @@ fn cursor_opt_preset(obj: std.json.Cursor) -> Result<Option<CtlPreset>, str> {
     }
 }
 
-priv fn dispatch_ctl_set_cap(
+// -----------------------------------------------------------------------------
+// Write-tool dispatchers (`--allow-write` gated)
+// -----------------------------------------------------------------------------
+
+priv fn dispatch_ctl_set(
     args: std.json.Cursor,
     cfg: Config,
-) -> Result<str, str> needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe } {
-    match find_unknown_field(args, ["knob", "value", "preset", "dry_run", "expect_previous"]) {
+) -> Result<str, str> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+} {
+    match find_unknown_field(
+        args,
+        ["knob", "value", "preset", "dry_run", "expect_previous", "lease_ttl_ms", "verify_seconds"],
+    ) {
         .Ok(.Some(bad_key)) => {
             if bad_key == "tier" || bad_key == "force" {
                 return Result.Err(mcp_err(prana.envelope.ErrorSpec {
@@ -841,6 +1670,60 @@ priv fn dispatch_ctl_set_cap(
             }))
         }
     }
+    let lease_ttl_ms = match cursor_opt_u64_strict(args, "lease_ttl_ms") {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+    }
+    let verify_seconds = match cursor_opt_u64_strict(args, "verify_seconds") {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+    }
+
+    // Validate refined bounds and mutually-exclusive combinations even on dry_run=true.
+    if lease_ttl_ms is .Some(ttl) {
+        if prana.util.LeaseTtlMs.check(ttl).is_none() {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "OUT_OF_RANGE",
+                message: "invalid lease_ttl_ms=$ttl (expected ${prana.daemon.MIN_LEASE_TTL_MS}..=${prana.daemon.MAX_LEASE_TTL_MS})",
+                detail: "lease_ttl_ms=$ttl, min=${prana.daemon.MIN_LEASE_TTL_MS}, max=${prana.daemon.MAX_LEASE_TTL_MS}",
+            }))
+        }
+    }
+    if verify_seconds is .Some(vs) {
+        if prana.util.VerifySeconds.check(vs).is_none() {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "OUT_OF_RANGE",
+                message: "invalid verify_seconds=$vs (expected 0..=${prana.ctl.MAX_VERIFY_SECONDS})",
+                detail: "verify_seconds=$vs, max=${prana.ctl.MAX_VERIFY_SECONDS}",
+            }))
+        }
+    }
+    if lease_ttl_ms.is_some() {
+        if verify_seconds is .Some(vs) && vs > 0u64 {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: "cannot combine lease_ttl_ms and verify_seconds > 0",
+                detail: "choose either a daemon lease (lease_ttl_ms) or post-write verification (verify_seconds > 0)",
+            }))
+        }
+    }
 
     let value = match value_opt {
         .Some(v) => {
@@ -887,31 +1770,98 @@ priv fn dispatch_ctl_set_cap(
             }
         }
     }
-    let force = false
+
+    // 1. Daemon-leased live write (`dry_run == false` && `lease_ttl_ms is .Some(ttl_ms)`).
+    // CRITICAL INVARIANT: NEVER fall back to an un-leased permanent sysfs write if the daemon is unreachable!
+    if !dry_run {
+        if lease_ttl_ms is .Some(ttl_ms) {
+            let canonical_knob = match ctl_knob_to_tier1(knob) {
+                .Some(tk) => tk.canonical_name(),
+                .None => "preset",
+            }
+            let rpc = std.json.encode<DaemonLeaseCreateRpc>(DaemonLeaseCreateRpc {
+                cmd: "lease_create",
+                knob: canonical_knob,
+                value,
+                ttl_ms,
+                expect_previous,
+                force: false,
+            })
+            return call_daemon_rpc_raw("prana_ctl_set", cfg, rpc, "DAEMON_ERROR")
+        }
+    }
+
     let root = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
     let req = prana.ctl.StrCtlReq {
-        root,
+        root: root.clone(),
         value,
         dry_run,
-        force,
+        force: false,
         expect_previous,
     }
 
-    try {
-        match ctl_knob_to_tier1(knob) {
-            .None => {
-                let rep = prana.ctl.set_preset_checked_cap(req)?
-                Result.Ok(std.json.encode<prana.ctl.PresetActionReport>(rep))
+    // 2. Multi-sample post-write verification with automatic LIFO rollback (`dry_run == false` && `verify_seconds > 0`).
+    if !dry_run {
+        if verify_seconds is .Some(secs) && secs > 0u64 {
+            let guard = prana.ctl.VerifyGuard {
+                max_battery_power_increase_uw: Option.Some(DEFAULT_VERIFY_MAX_POWER_INC_UW),
+                forbid_dgpu_active: true,
+                forbid_ppd_drift: false,
             }
-            .Some(tier1_knob) => {
-                let action = prana.ctl.apply_knob_checked_cap(tier1_knob, req)?
-                Result.Ok(std.json.encode<prana.ctl.ActionReport>(action))
+            return provide {
+                prana.sysfs.Read.FromFs,
+                prana.sysfs.Write.FromFs,
+                prana.sysfs.AccessProbe.FromFs,
+            } {
+                try {
+                    match ctl_knob_to_tier1(knob) {
+                        .None => {
+                            let outcome = prana.ctl.apply_and_verify_preset_cap(root, req, secs, guard)?
+                            Result.Ok(std.json.encode<prana.ctl.PresetVerifyOutcome>(outcome))
+                        }
+                        .Some(tier1_knob) => {
+                            let outcome = prana.ctl.apply_and_verify_cap(
+                                root,
+                                tier1_knob.canonical_name(),
+                                req,
+                                secs,
+                                guard,
+                            )?
+                            Result.Ok(std.json.encode<prana.ctl.VerifyOutcome>(outcome))
+                        }
+                    }
+                } catch {
+                    e => {
+                        let (env, _) = prana.envelope.map_ctl_write_error("prana_ctl_set", e)
+                        Result.Err(encode_mcp_error_envelope(env))
+                    }
+                }
             }
         }
-    } catch {
-        e => {
-            let (env, _) = prana.envelope.map_ctl_write_error("prana_ctl_set", e)
-            Result.Err(encode_mcp_error_envelope(env))
+    }
+
+    // 3. Direct Tier-1 apply or dry-run preview.
+    provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        try {
+            match ctl_knob_to_tier1(knob) {
+                .None => {
+                    let rep = prana.ctl.set_preset_checked_cap(req)?
+                    Result.Ok(std.json.encode<prana.ctl.PresetActionReport>(rep))
+                }
+                .Some(tier1_knob) => {
+                    let action = prana.ctl.apply_knob_checked_cap(tier1_knob, req)?
+                    Result.Ok(std.json.encode<prana.ctl.ActionReport>(action))
+                }
+            }
+        } catch {
+            e => {
+                let (env, _) = prana.envelope.map_ctl_write_error("prana_ctl_set", e)
+                Result.Err(encode_mcp_error_envelope(env))
+            }
         }
     }
 }
@@ -1071,6 +2021,471 @@ priv fn dispatch_audio_set(
     Result.Ok(std.json.encode<prana.audio.SetReport>(rep))
 }
 
+priv fn dispatch_lease_extend(
+    args: std.json.Cursor,
+    cfg: Config,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match find_unknown_field(args, ["id", "ttl_ms"]) {
+        .Ok(.Some(bad_key)) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_lease_extend",
+                code: "INVALID_PARAMS",
+                message: "unknown parameter '$bad_key' for prana_lease_extend",
+                detail: "field '$bad_key' is not in LeaseExtendArgs schema",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_lease_extend",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+        .Ok(.None) => {}
+    }
+    let id = match cursor_opt_u64_strict(args, "id") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_lease_extend",
+                code: "INVALID_PARAMS",
+                message: "missing required integer parameter 'id'",
+                detail: "required field 'id' was omitted",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_lease_extend",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg.clone(),
+            }))
+        }
+    }
+    let ttl_ms = match cursor_opt_u64_strict(args, "ttl_ms") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_lease_extend",
+                code: "INVALID_PARAMS",
+                message: "missing required integer parameter 'ttl_ms'",
+                detail: "required field 'ttl_ms' was omitted",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_lease_extend",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg.clone(),
+            }))
+        }
+    }
+    if prana.util.LeaseTtlMs.check(ttl_ms).is_none() {
+        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+            command: "prana_lease_extend",
+            code: "OUT_OF_RANGE",
+            message: "invalid ttl_ms=$ttl_ms (expected ${prana.daemon.MIN_LEASE_TTL_MS}..=${prana.daemon.MAX_LEASE_TTL_MS})",
+            detail: "ttl_ms=$ttl_ms, min=${prana.daemon.MIN_LEASE_TTL_MS}, max=${prana.daemon.MAX_LEASE_TTL_MS}",
+        }))
+    }
+    let rpc = std.json.encode<DaemonLeaseExtendRpc>(DaemonLeaseExtendRpc {
+        cmd: "lease_extend",
+        id,
+        ttl_ms,
+    })
+    call_daemon_rpc_raw("prana_lease_extend", cfg, rpc, "DAEMON_ERROR")
+}
+
+priv fn dispatch_lease_id_cmd(
+    tool_name: str,
+    daemon_cmd: str,
+    args: std.json.Cursor,
+    cfg: Config,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match find_unknown_field(args, ["id"]) {
+        .Ok(.Some(bad_key)) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: tool_name.clone(),
+                code: "INVALID_PARAMS",
+                message: "unknown parameter '$bad_key' for $tool_name",
+                detail: "field '$bad_key' is not in LeaseIdArgs schema",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: tool_name.clone(),
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+        .Ok(.None) => {}
+    }
+    let id = match cursor_opt_u64_strict(args, "id") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: tool_name.clone(),
+                code: "INVALID_PARAMS",
+                message: "missing required integer parameter 'id'",
+                detail: "required field 'id' was omitted",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: tool_name.clone(),
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg.clone(),
+            }))
+        }
+    }
+    let rpc = std.json.encode<DaemonLeaseIdRpc>(DaemonLeaseIdRpc {
+        cmd: daemon_cmd.clone(),
+        id,
+    })
+    call_daemon_rpc_raw(tool_name, cfg, rpc, "DAEMON_ERROR")
+}
+
+priv fn dispatch_bundle(
+    args: std.json.Cursor,
+    cfg: Config,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    match find_unknown_field(args, ["slug"]) {
+        .Ok(.Some(bad_key)) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_bundle",
+                code: "INVALID_PARAMS",
+                message: "unknown parameter '$bad_key' for prana_bundle (output directory is server-confined)",
+                detail: "field '$bad_key' is not in BundleToolArgs schema",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_bundle",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+        .Ok(.None) => {}
+    }
+    let raw_slug = match cursor_opt_str_strict(args, "slug") {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_bundle",
+                code: "INVALID_PARAMS",
+                message: "missing required string parameter 'slug'",
+                detail: "required field 'slug' was omitted",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_bundle",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+    }
+    let slug = match validate_bundle_slug(raw_slug) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_bundle",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: "slug='$raw_slug': $msg",
+            }))
+        }
+    }
+    let bundle_base = match resolve_bundle_base_dir(cfg) {
+        .Some(d) => d,
+        .None => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_bundle",
+                code: "MISSING_ENV",
+                message: "neither XDG_STATE_HOME nor HOME is set for server-confined bundle output",
+                detail: "XDG_STATE_HOME and HOME are unset",
+            }))
+        }
+    }
+    let out_dir = join_posix(bundle_base, slug)
+    let base = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
+    let home_dir = resolve_home_dir(cfg)
+    let assets_dir = opt_non_empty_str(resolve_assets_dir(cfg))
+    let config_dir = opt_non_empty_str(resolve_config_dir(cfg))
+
+    provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        try {
+            let rep = prana.snapshot.create_bundle_parallel_ro(prana.snapshot.BundleReq {
+                root: base,
+                out_dir,
+                home_dir,
+                assets_dir,
+                config_dir,
+            })?
+            Result.Ok(std.json.encode<prana.snapshot.BundleReport>(rep))
+        } catch {
+            e => {
+                let (env, _) = prana.snapshot.map_snapshot_error("prana_bundle", e)
+                Result.Err(encode_mcp_error_envelope(env))
+            }
+        }
+    }
+}
+
+priv fn dispatch_reboot_verify(
+    args: std.json.Cursor,
+    cfg: Config,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    match find_unknown_field(args, ["slug", "dry_run"]) {
+        .Ok(.Some(bad_key)) => {
+            let msg = if bad_key == "register" {
+                "parameter 'register' is refused over MCP: 'omarchy agent resume set' is Tier-2 human-gated and never executes autonomously"
+            } else {
+                "unknown parameter '$bad_key' for prana_reboot_verify"
+            }
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_reboot_verify",
+                code: "INVALID_PARAMS",
+                message: msg,
+                detail: "field '$bad_key' is not in RebootVerifyToolArgs schema",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_reboot_verify",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+        .Ok(.None) => {}
+    }
+    let raw_slug = match cursor_opt_str_strict(args, "slug") {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_reboot_verify",
+                code: "INVALID_PARAMS",
+                message: "missing required string parameter 'slug'",
+                detail: "required field 'slug' was omitted",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_reboot_verify",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
+    }
+    let slug = match validate_bundle_slug(raw_slug) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_reboot_verify",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: "slug='$raw_slug': $msg",
+            }))
+        }
+    }
+    let dry_run = match cursor_opt_bool_strict(args, "dry_run") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_reboot_verify",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg.clone(),
+            }))
+        }
+    }
+    let bundle_base = match resolve_bundle_base_dir(cfg) {
+        .Some(d) => d,
+        .None => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_reboot_verify",
+                code: "MISSING_ENV",
+                message: "neither XDG_STATE_HOME nor HOME is set for server-confined bundle output",
+                detail: "XDG_STATE_HOME and HOME are unset",
+            }))
+        }
+    }
+    let bundle_dir = join_posix(bundle_base, slug)
+    let base = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
+    try {
+        // Hard invariant: register is ALWAYS false over MCP so `omarchy agent resume set` never runs.
+        let rep = prana.snapshot.run_reboot_verify(prana.snapshot.RebootVerifyReq {
+            root: base,
+            bundle_dir,
+            register: false,
+            dry_run,
+        })?
+        Result.Ok(std.json.encode<prana.snapshot.RebootVerifyReport>(rep))
+    } catch {
+        e => {
+            let (env, _) = prana.snapshot.map_snapshot_error("prana_reboot_verify", e)
+            Result.Err(encode_mcp_error_envelope(env))
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Prompts builder with live read-only status/explain summary & Tier-2 guardrails
+// -----------------------------------------------------------------------------
+
+priv fn build_live_prompt_context(
+    config: Config,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
+    let home_dir = resolve_home_dir(config)
+    let assets_dir = opt_non_empty_str(resolve_assets_dir(config))
+    let config_dir = opt_non_empty_str(resolve_config_dir(config))
+
+    let (status_rep, explain_rep) = provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        let st = prana.status.probe_with_options_parallel_ro(prana.status.ProbeOptions {
+            root: base.clone(),
+            home_dir: home_dir.clone(),
+            assets_dir,
+            config_dir,
+        })
+        let ex = prana.explain.explain_at_with_home_parallel_ro(base, home_dir)
+        (st, ex)
+    }
+
+    let final_status = match resolve_daemon_socket(config) {
+        .Some(sock) => match prana.daemon.probe_daemon_brief(sock) {
+            .Some(brief) => prana.status.with_daemon_status(
+                move status_rep,
+                true,
+                Option.Some(brief.active_leases),
+            ),
+            .None => status_rep,
+        },
+        .None => status_rep,
+    }
+
+    let b = std.text.Builder.new()
+    b.push_str("Live Hardware Summary:\n")
+    b.push_str("- Model: ${final_status.model} | BIOS: ${final_status.bios_version}\n")
+    let ac_str = match final_status.ac_online { .Some(true) => "AC", .Some(false) => "Battery", .None => "unknown" }
+    let bat_pct = match final_status.battery_pct { .Some(p) => "${p}%", .None => "n/a" }
+    let bat_st = prana.util.opt_str_or(final_status.battery_status, "n/a")
+    let draw_str = match final_status.battery_power_uw { .Some(uw) => prana.util.format_watts_uw(uw), .None => "n/a" }
+    b.push_str("- Power: $ac_str | battery=$bat_pct ($bat_st, draw=$draw_str)\n")
+    let temp_str = match final_status.pkg_temp_mc { .Some(mc) => "${mc / 1000i64}C", .None => "n/a" }
+    let preset_str = prana.util.opt_str_or(final_status.active_preset, "custom")
+    let prof_str = prana.util.opt_str_or(final_status.platform_profile, "n/a")
+    let epp_str = prana.util.opt_str_or(final_status.cpu_epp, "n/a")
+    b.push_str("- Thermal/Profile: pkg=$temp_str | clamp=${final_status.thermald_clamp} | preset=$preset_str (profile=$prof_str, epp=$epp_str) | ppd_drift=${final_status.ppd_drift}\n")
+    let dgpu_st = prana.util.opt_str_or(final_status.dgpu_status, "n/a")
+    let dgpu_ctrl = prana.util.opt_str_or(final_status.dgpu_power_control, "n/a")
+    b.push_str("- dGPU: present=${final_status.dgpu_present}, status=$dgpu_st, control=$dgpu_ctrl, clients=${final_status.dgpu_client_count}\n")
+    let daemon_str = if final_status.daemon_running == Option.Some(true) {
+        let leases_n = final_status.daemon_active_leases ?? 0u64
+        "running ($leases_n active lease(s))"
+    } else {
+        "stopped/unavailable"
+    }
+    b.push_str("- Daemon: $daemon_str\n")
+    b.push_str("- Doctor Summary: ${final_status.summary.ok} ok, ${final_status.summary.warn} warn, ${final_status.summary.fail} fail, ${final_status.summary.needs_root} needs_root\n")
+    if explain_rep.chains.is_empty() {
+        b.push_str("- Active Causal Chains: none\n")
+    } else {
+        b.push_str("- Active Causal Chains (${explain_rep.chains.len()}):\n")
+        for c in explain_rep.chains {
+            b.push_str("  - [${c.id}] (${c.confidence_pct}%): ${c.title}\n")
+        }
+    }
+    b.finish()
+}
+
+priv fn tier2_prompt_guardrails() -> str {
+    "Hard Tier-2 Safety Guardrails (NEVER auto-execute):\n- NEVER run `prana fw stage --apply` or `prana fw unstage --apply` autonomously.\n- NEVER write or modify `/etc/udev` rules autonomously.\n- NEVER pass `--force` DMI overrides autonomously.\n- NEVER run `omarchy agent resume set` autonomously.\n- For any Tier-2 action, call `prana_plan_tier2` to generate a non-executing ApprovalPlan and wait for explicit human approval."
+}
+
+priv fn build_prompt_get_result(
+    prompt_name: str,
+    arg_val: Option<str>,
+    config: Config,
+) -> PromptGetResult needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let live_ctx = build_live_prompt_context(config)
+    let guardrails = tier2_prompt_guardrails()
+    let extra = match arg_val {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => "",
+    }
+    let (description, body) = match prompt_name {
+        "diagnose_battery_drain" => (
+            "Diagnose battery drain using live telemetry, micro-experiment bursts, and safe reversible Tier-1 controls",
+            if extra.is_empty() {
+                "Diagnose elevated battery drain on this machine.\n1. Call `prana_explain`, `prana_probe_burst` (seconds=5), and `prana_daemon_ring` (if daemon is running) to separate transient spikes from sustained draw.\n2. Inspect `prana_gpu_clients` and `prana_omarchy` for dGPU wake-locks or PPD drift.\n3. Propose only reversible Tier-1 adjustments via `prana_ctl_set` (start with `dry_run: true`, then use `lease_ttl_ms` or `verify_seconds` when applying).\n\n$live_ctx\n$guardrails"
+            } else {
+                "Diagnose elevated battery drain on this machine (focus: $extra).\n1. Call `prana_explain`, `prana_probe_burst` (seconds=5), and `prana_daemon_ring` (if daemon is running) to separate transient spikes from sustained draw.\n2. Inspect `prana_gpu_clients` and `prana_omarchy` for dGPU wake-locks or PPD drift.\n3. Propose only reversible Tier-1 adjustments via `prana_ctl_set` (start with `dry_run: true`, then use `lease_ttl_ms` or `verify_seconds` when applying).\n\n$live_ctx\n$guardrails"
+            },
+        ),
+        "triage_dgpu_wakelock" => (
+            "Triage discrete GPU D3cold wake-locks and runtime PM state",
+            if extra.is_empty() {
+                "Triage why the discrete GPU is active or failing to enter D3cold suspend.\n1. Call `prana_gpu_clients`, `prana_probe_burst` (seconds=5), and `prana_daemon_ring` to distinguish persistent vs transient GPU clients.\n2. Check `prana_status` for `dgpu_power_control` and unreadable PID counts.\n3. Recommend safe user-space mitigations; if root `/proc` inspection is needed, report the exact human-gated command.\n\n$live_ctx\n$guardrails"
+            } else {
+                "Triage why the discrete GPU is active or failing to enter D3cold suspend (focus: $extra).\n1. Call `prana_gpu_clients`, `prana_probe_burst` (seconds=5), and `prana_daemon_ring` to distinguish persistent vs transient GPU clients.\n2. Check `prana_status` for `dgpu_power_control` and unreadable PID counts.\n3. Recommend safe user-space mitigations; if root `/proc` inspection is needed, report the exact human-gated command.\n\n$live_ctx\n$guardrails"
+            },
+        ),
+        "investigate_thermal_clamp" => (
+            "Investigate CPU thermal clamping, dual-RAPL PL1 throttling, and fan speeds",
+            if extra.is_empty() {
+                "Investigate CPU package temperature and RAPL/thermald power clamping.\n1. Call `prana_thermal`, `prana_explain`, and `prana_probe_burst` (seconds=5) to correlate package temperature, MSR vs MMIO PL1 limits, i915 GT throttle bits, and fan RPM.\n2. Check `prana_policy_explain` and `prana_daemon_leases` for active automation or overrides.\n3. If stepping down from performance mode, preview with `prana_ctl_set` (`dry_run: true`) before applying with `verify_seconds` or `lease_ttl_ms`.\n\n$live_ctx\n$guardrails"
+            } else {
+                "Investigate CPU package temperature and RAPL/thermald power clamping (focus: $extra).\n1. Call `prana_thermal`, `prana_explain`, and `prana_probe_burst` (seconds=5) to correlate package temperature, MSR vs MMIO PL1 limits, i915 GT throttle bits, and fan RPM.\n2. Check `prana_policy_explain` and `prana_daemon_leases` for active automation or overrides.\n3. If stepping down from performance mode, preview with `prana_ctl_set` (`dry_run: true`) before applying with `verify_seconds` or `lease_ttl_ms`.\n\n$live_ctx\n$guardrails"
+            },
+        ),
+        "safe_bios_update_plan" => (
+            "Prepare a non-executing, human-gated BIOS capsule staging and verification plan",
+            if extra.is_empty() {
+                "Prepare a safe, human-gated BIOS firmware update checklist.\n1. Inspect offline UEFI inventory with `prana_esrt` and `prana_tables` plus current health via `prana_doctor` (`only_issues: true`).\n2. Capture a pre-reboot baseline with `prana_reboot_verify` (which never runs `omarchy agent resume set`).\n3. Call `prana_plan_tier2` with `action: \"fw_stage\"` to produce an ApprovalPlan for the human operator.\n\n$live_ctx\n$guardrails"
+            } else {
+                "Prepare a safe, human-gated BIOS firmware update checklist for capsule `$extra`.\n1. Inspect offline UEFI inventory with `prana_esrt` and `prana_tables` plus current health via `prana_doctor` (`only_issues: true`).\n2. Capture a pre-reboot baseline with `prana_reboot_verify` (which never runs `omarchy agent resume set`).\n3. Call `prana_plan_tier2` with `action: \"fw_stage\"` and `target: \"$extra\"` to produce an ApprovalPlan for the human operator.\n\n$live_ctx\n$guardrails"
+            },
+        ),
+        _ => (
+            "Run strictly read-only post-reboot firmware and hardware verification",
+            if extra.is_empty() {
+                "Verify system firmware and hardware state after a reboot strictly read-only.\n1. Call `prana_esrt`, `prana_status`, and `prana_doctor` (`only_issues: true`) to confirm the updated BIOS/ESRT version and check for new warnings.\n2. Call `prana_diff` comparing the captured pre-reboot snapshot directory against `/`.\n3. If staged capsules or armed `OsIndications` remain, call `prana_plan_tier2` (`action: \"fw_unstage\"`) and ask the human operator to approve manual cleanup.\n\n$live_ctx\n$guardrails"
+            } else {
+                "Verify system firmware and hardware state after a reboot strictly read-only (bundle_slug: `$extra`).\n1. Call `prana_esrt`, `prana_status`, and `prana_doctor` (`only_issues: true`) to confirm the updated BIOS/ESRT version and check for new warnings.\n2. Call `prana_diff` comparing `$extra`'s captured `pre-reboot-snapshot` against `/`.\n3. If staged capsules or armed `OsIndications` remain, call `prana_plan_tier2` (`action: \"fw_unstage\"`) and ask the human operator to approve manual cleanup.\n\n$live_ctx\n$guardrails"
+            },
+        ),
+    }
+
+    PromptGetResult {
+        description,
+        messages: [
+            PromptMessage {
+                role: "user",
+                content: TextContent {
+                    r#type: "text",
+                    text: body,
+                },
+            },
+        ],
+    }
+}
+
 // -----------------------------------------------------------------------------
 // JSON-RPC 2.0 envelope builders (`std.json.Writer`) & version negotiation
 // -----------------------------------------------------------------------------
@@ -1128,19 +2543,89 @@ fn build_jsonrpc_err(id_raw: str, code: i64, message: str) -> str {
     w.finish()
 }
 
-priv fn make_tool_result(payload_json: str, is_error: bool) -> ToolCallResult {
+priv fn make_tool_result_for_session(
+    payload_json: str,
+    is_error: bool,
+    session: Session,
+) -> ToolCallResult {
+    let structured: Option<std.json.Value> = if !is_error && session.protocol_version == MCP_PROTOCOL_VERSION {
+        match (try { std.json.Value.parse(payload_json)? }) {
+            .Ok(val) => match val {
+                .Object { .. } => Option.Some(val),
+                _ => Option.None,
+            },
+            .Err(_) => Option.None,
+        }
+    } else {
+        Option.None
+    }
     ToolCallResult {
         content: [TextContent { r#type: "text", text: payload_json.clone() }],
+        structuredContent: structured,
         isError: is_error,
     }
 }
 
-/// Processes a single JSON-RPC 2.0 request or notification line for the MCP server.
+priv fn parse_required_params_obj(
+    root: std.json.Cursor,
+    method: str,
+) -> Result<std.json.Cursor, str> {
+    try {
+        match root.get_field("params")? {
+            .Some(p) => {
+                if p.kind()? is .Object {
+                    Result.Ok(p)
+                } else {
+                    Result.Err("$method requires object 'params'")
+                }
+            }
+            .None => Result.Err("$method requires object 'params'"),
+        }
+    } catch {
+        std.json.Bad { .. } => Result.Err("$method requires object 'params'"),
+    }
+}
+
+priv fn parse_resource_uri_param(
+    root: std.json.Cursor,
+    method: str,
+) -> Result<str, str> {
+    let params = match parse_required_params_obj(root, method) {
+        .Ok(p) => p,
+        .Err(msg) => return Result.Err(msg),
+    }
+    match find_unknown_field(params, ["uri"]) {
+        .Ok(.Some(bad_key)) => return Result.Err("unknown parameter '$bad_key' for $method"),
+        .Err(msg) => return Result.Err(msg),
+        .Ok(.None) => {}
+    }
+    let uri = match cursor_opt_str_strict(params, "uri") {
+        .Ok(.Some(u)) => u.trim(),
+        .Ok(.None) => return Result.Err("$method requires string 'params.uri'"),
+        .Err(msg) => return Result.Err(msg),
+    }
+    if !is_known_resource_uri(uri) {
+        return Result.Err("unknown resource URI '$uri'")
+    }
+    Result.Ok(uri)
+}
+
+/// Processes a single JSON-RPC 2.0 request or notification line against a mutable MCP `Session`.
 /// Returns `Option.None` for blank lines and notifications (which MUST NOT produce a reply).
-pub fn handle_jsonrpc_line(
+pub fn handle_jsonrpc_line_session(
     line: str,
     config: Config,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    mut session: Session,
+) -> Option<str> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return Option.None
@@ -1276,10 +2761,14 @@ pub fn handle_jsonrpc_line(
                     return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "invalid initialize params"))
                 }
             }
+            let negotiated = negotiate_protocol_version(requested_ver)
+            session.protocol_version = negotiated.clone()
             let init = InitializeResult {
-                protocolVersion: negotiate_protocol_version(requested_ver),
+                protocolVersion: negotiated,
                 capabilities: Capabilities {
                     tools: ToolCaps { listChanged: false },
+                    resources: ResourceCaps { subscribe: true, listChanged: false },
+                    prompts: PromptCaps { listChanged: false },
                 },
                 serverInfo: ServerInfo {
                     name: "prana",
@@ -1294,22 +2783,179 @@ pub fn handle_jsonrpc_line(
             let list = build_tool_list(config.allow_write)
             Option.Some(build_jsonrpc_ok(id_raw, list))
         }
-        "tools/call" => {
-            let params = try {
-                match root.get_field("params")? {
-                    .Some(p) => {
-                        if p.kind()? is .Object {
-                            p
-                        } else {
-                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires object 'params'"))
+        "resources/list" => Option.Some(build_jsonrpc_ok(id_raw, build_resource_list())),
+        "resources/read" => {
+            let uri = match parse_resource_uri_param(root, "resources/read") {
+                .Ok(u) => u,
+                .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+            }
+            match uri {
+                "prana://status" => match probe_status_payload_for_mcp(config) {
+                    .Ok(text) => Option.Some(build_jsonrpc_ok(id_raw, ResourceReadResult {
+                        contents: [ResourceContent { uri, mimeType: "application/json", text }],
+                    })),
+                    .Err(msg) => Option.Some(build_jsonrpc_err(id_raw, ERR_RESOURCE_UNAVAILABLE, msg)),
+                },
+                "prana://explain" => {
+                    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
+                    let home_dir = resolve_home_dir(config)
+                    let report = provide {
+                        prana.sysfs.Read.FromFs,
+                        prana.sysfs.AccessProbe.FromFs,
+                    } {
+                        prana.explain.explain_at_with_home_parallel_ro(base, home_dir)
+                    }
+                    let text = std.json.encode<prana.explain.Report>(report)
+                    Option.Some(build_jsonrpc_ok(id_raw, ResourceReadResult {
+                        contents: [ResourceContent { uri, mimeType: "application/json", text }],
+                    }))
+                }
+                "prana://daemon/ring" => {
+                    let rpc = std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "ring" })
+                    match call_daemon_rpc_raw("prana://daemon/ring", config, rpc, "DAEMON_UNREACHABLE") {
+                        .Ok(text) => Option.Some(build_jsonrpc_ok(id_raw, ResourceReadResult {
+                            contents: [ResourceContent { uri, mimeType: "application/json", text }],
+                        })),
+                        .Err(_) => Option.Some(build_jsonrpc_err(
+                            id_raw,
+                            ERR_RESOURCE_UNAVAILABLE,
+                            "resource 'prana://daemon/ring' unavailable: prana daemon is unreachable",
+                        )),
+                    }
+                }
+                _ => {
+                    let rpc = std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "leases" })
+                    match call_daemon_rpc_raw("prana://daemon/leases", config, rpc, "DAEMON_UNREACHABLE") {
+                        .Ok(text) => Option.Some(build_jsonrpc_ok(id_raw, ResourceReadResult {
+                            contents: [ResourceContent { uri, mimeType: "application/json", text }],
+                        })),
+                        .Err(_) => Option.Some(build_jsonrpc_err(
+                            id_raw,
+                            ERR_RESOURCE_UNAVAILABLE,
+                            "resource 'prana://daemon/leases' unavailable: prana daemon is unreachable",
+                        )),
+                    }
+                }
+            }
+        }
+        "resources/subscribe" => {
+            let uri = match parse_resource_uri_param(root, "resources/subscribe") {
+                .Ok(u) => u,
+                .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+            }
+            if !session.subscribed_uris.contains(uri) {
+                session.subscribed_uris.push(uri)
+            }
+            Option.Some(build_jsonrpc_empty_ok(id_raw))
+        }
+        "resources/unsubscribe" => {
+            let uri = match parse_resource_uri_param(root, "resources/unsubscribe") {
+                .Ok(u) => u,
+                .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+            }
+            let next: Vec<str> = []
+            for existing in session.subscribed_uris {
+                if existing != uri {
+                    next.push(existing.clone())
+                }
+            }
+            session.subscribed_uris = next
+            Option.Some(build_jsonrpc_empty_ok(id_raw))
+        }
+        "prompts/list" => Option.Some(build_jsonrpc_ok(id_raw, build_prompt_list())),
+        "prompts/get" => {
+            let params = match parse_required_params_obj(root, "prompts/get") {
+                .Ok(p) => p,
+                .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+            }
+            match find_unknown_field(params, ["name", "arguments"]) {
+                .Ok(.Some(bad_key)) => {
+                    return Option.Some(build_jsonrpc_err(
+                        id_raw,
+                        ERR_INVALID_PARAMS,
+                        "unknown parameter '$bad_key' for prompts/get",
+                    ))
+                }
+                .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                .Ok(.None) => {}
+            }
+            let prompt_name = match cursor_opt_str_strict(params, "name") {
+                .Ok(.Some(n)) => n.trim(),
+                .Ok(.None) => {
+                    return Option.Some(build_jsonrpc_err(
+                        id_raw,
+                        ERR_INVALID_PARAMS,
+                        "prompts/get requires string 'params.name'",
+                    ))
+                }
+                .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+            }
+            let allowed_arg_key = match prompt_name {
+                "diagnose_battery_drain" | "triage_dgpu_wakelock" | "investigate_thermal_clamp" => "focus",
+                "safe_bios_update_plan" => "capsule_path",
+                "post_reboot_firmware_verify" => "bundle_slug",
+                _ => {
+                    return Option.Some(build_jsonrpc_err(
+                        id_raw,
+                        ERR_INVALID_PARAMS,
+                        "unknown prompt '$prompt_name'",
+                    ))
+                }
+            }
+            let arg_val: Option<str> = try {
+                match params.opt_field("arguments")? {
+                    .None => Option.None,
+                    .Some(ac) => {
+                        if !(ac.kind()? is .Object) {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "prompts/get 'params.arguments' must be an object",
+                            ))
+                        }
+                        match find_unknown_field(ac, [allowed_arg_key.clone()]) {
+                            .Ok(.Some(bad_key)) => {
+                                return Option.Some(build_jsonrpc_err(
+                                    id_raw,
+                                    ERR_INVALID_PARAMS,
+                                    "unknown prompt argument '$bad_key' for prompt '$prompt_name'",
+                                ))
+                            }
+                            .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                            .Ok(.None) => {}
+                        }
+                        match cursor_opt_str_strict(ac, allowed_arg_key) {
+                            .Ok(.Some(v)) => {
+                                if has_control_chars(v) {
+                                    return Option.Some(build_jsonrpc_err(
+                                        id_raw,
+                                        ERR_INVALID_PARAMS,
+                                        "prompt argument '$allowed_arg_key' must not contain control characters",
+                                    ))
+                                }
+                                Option.Some(v)
+                            }
+                            .Ok(.None) => Option.None,
+                            .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
                         }
                     }
-                    .None => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires object 'params'")),
                 }
             } catch {
                 std.json.Bad { .. } => {
-                    return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires object 'params'"))
+                    return Option.Some(build_jsonrpc_err(
+                        id_raw,
+                        ERR_INVALID_PARAMS,
+                        "prompts/get 'params.arguments' must be an object",
+                    ))
                 }
+            }
+            let res = build_prompt_get_result(prompt_name, arg_val, config)
+            Option.Some(build_jsonrpc_ok(id_raw, res))
+        }
+        "tools/call" => {
+            let params = match parse_required_params_obj(root, "tools/call") {
+                .Ok(p) => p,
+                .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
             }
             let name = try {
                 match params.get_field("name")? {
@@ -1402,8 +3048,205 @@ pub fn handle_jsonrpc_line(
                     let plan = plan_tier2_action(action_raw, target_opt)
                     return Option.Some(build_jsonrpc_ok(
                         id_raw,
-                        make_tool_result(std.json.encode<ApprovalPlan>(plan), false),
+                        make_tool_result_for_session(std.json.encode<ApprovalPlan>(plan), false, session),
                     ))
+                }
+                if name == "prana_probe_burst" {
+                    match find_unknown_field(args, ["seconds"]) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_probe_burst'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let seconds = match cursor_opt_u64_strict(args, "seconds") {
+                        .Ok(.Some(s)) => s,
+                        .Ok(.None) => prana.explain.PROBE_BURST_DEFAULT_SECONDS,
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                    }
+                    if prana.explain.validate_probe_burst_seconds(seconds) is .Some(msg) {
+                        return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                    }
+                    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
+                    let home_dir = resolve_home_dir(config)
+                    let report = provide {
+                        prana.sysfs.Read.FromFs,
+                        prana.sysfs.AccessProbe.FromFs,
+                    } {
+                        prana.explain.probe_burst_ro(prana.explain.ProbeBurstReq {
+                            root: base,
+                            seconds,
+                            home_dir,
+                        })
+                    }
+                    return Option.Some(build_jsonrpc_ok(
+                        id_raw,
+                        make_tool_result_for_session(
+                            std.json.encode<prana.explain.ProbeBurstReport>(report),
+                            false,
+                            session,
+                        ),
+                    ))
+                }
+                if name == "prana_daemon_status" {
+                    match find_unknown_field(args, []) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_daemon_status'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let rpc = std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "status" })
+                    return match call_daemon_rpc_raw("prana_daemon_status", config, rpc, "DAEMON_UNREACHABLE") {
+                        .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                        .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
+                    }
+                }
+                if name == "prana_daemon_ring" {
+                    match find_unknown_field(args, ["limit"]) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_daemon_ring'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let limit_opt = match cursor_opt_u64_strict(args, "limit") {
+                        .Ok(v) => v,
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                    }
+                    let rpc = match limit_opt {
+                        .Some(lim) => std.json.encode<DaemonRingRpc>(DaemonRingRpc { cmd: "ring", limit: lim }),
+                        .None => std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "ring" }),
+                    }
+                    return match call_daemon_rpc_raw("prana_daemon_ring", config, rpc, "DAEMON_UNREACHABLE") {
+                        .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                        .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
+                    }
+                }
+                if name == "prana_daemon_leases" {
+                    match find_unknown_field(args, []) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_daemon_leases'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let rpc = std.json.encode<DaemonSimpleRpc>(DaemonSimpleRpc { cmd: "leases" })
+                    return match call_daemon_rpc_raw("prana_daemon_leases", config, rpc, "DAEMON_UNREACHABLE") {
+                        .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                        .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
+                    }
+                }
+                if name == "prana_policy_explain" {
+                    match find_unknown_field(args, []) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_policy_explain'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let payload = dispatch_policy_explain(config)
+                    return Option.Some(build_jsonrpc_ok(
+                        id_raw,
+                        make_tool_result_for_session(payload, false, session),
+                    ))
+                }
+                if name == "prana_diff" {
+                    match find_unknown_field(args, ["base", "cur"]) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_diff'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    let base_raw = match cursor_opt_str_strict(args, "base") {
+                        .Ok(.Some(s)) => s,
+                        .Ok(.None) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "prana_diff requires string parameter 'base'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                    }
+                    let cur_raw = match cursor_opt_str_strict(args, "cur") {
+                        .Ok(.Some(s)) => s,
+                        .Ok(.None) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "prana_diff requires string parameter 'cur'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                    }
+                    let base_path = match validate_diff_path("base", base_raw) {
+                        .Ok(p) => p,
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                    }
+                    let cur_path = match validate_diff_path("cur", cur_raw) {
+                        .Ok(p) => p,
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                    }
+                    let base_home: Option<str> = if base_path == "/" { resolve_home_dir(config) } else { Option.None }
+                    let cur_home: Option<str> = if cur_path == "/" { resolve_home_dir(config) } else { Option.None }
+                    let diff_res: Result<str, str> = provide { prana.sysfs.Read.FromFs } {
+                        try {
+                            let rep = prana.snapshot.diff_sysroots_ro(base_path, cur_path, base_home, cur_home)?
+                            Result.Ok(std.json.encode<prana.snapshot.DiffReport>(rep))
+                        } catch {
+                            e => {
+                                let (env, _) = prana.snapshot.map_snapshot_error("prana_diff", e)
+                                Result.Err(encode_mcp_error_envelope(env))
+                            }
+                        }
+                    }
+                    return match diff_res {
+                        .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                        .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
+                    }
+                }
+                if name == "prana_status" {
+                    match find_unknown_field(args, []) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_status'",
+                            ))
+                        }
+                        .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
+                        .Ok(.None) => {}
+                    }
+                    return match probe_status_payload_for_mcp(config) {
+                        .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                        .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
+                    }
                 }
                 let only_issues = if name == "prana_doctor" {
                     match find_unknown_field(args, ["only_issues"]) {
@@ -1459,8 +3302,8 @@ pub fn handle_jsonrpc_line(
                     })
                 }
                 return match ro_res {
-                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(payload, false))),
-                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(msg, true))),
+                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
                 }
             }
 
@@ -1472,20 +3315,18 @@ pub fn handle_jsonrpc_line(
                         "write tool '$name' refused: start MCP server with allow_write=true",
                     ))
                 }
-                let w_res = if name == "prana_ctl_set" {
-                    provide {
-                        prana.sysfs.Read.FromFs,
-                        prana.sysfs.Write.FromFs,
-                        prana.sysfs.AccessProbe.FromFs,
-                    } {
-                        dispatch_ctl_set_cap(args, config)
-                    }
-                } else {
-                    dispatch_audio_set(args, config)
+                let w_res = match name {
+                    "prana_ctl_set" => dispatch_ctl_set(args, config),
+                    "prana_audio_set" => dispatch_audio_set(args, config),
+                    "prana_lease_extend" => dispatch_lease_extend(args, config),
+                    "prana_lease_revert" => dispatch_lease_id_cmd("prana_lease_revert", "lease_revert", args, config),
+                    "prana_lease_commit" => dispatch_lease_id_cmd("prana_lease_commit", "lease_commit", args, config),
+                    "prana_bundle" => dispatch_bundle(args, config),
+                    _ => dispatch_reboot_verify(args, config),
                 }
                 return match w_res {
-                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(payload, false))),
-                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(msg, true))),
+                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(payload, false, session))),
+                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result_for_session(msg, true, session))),
                 }
             }
 
@@ -1496,8 +3337,247 @@ pub fn handle_jsonrpc_line(
 }
 
 // -----------------------------------------------------------------------------
-// Bounded streaming stdio framing (`StdinLineReader` + `StdoutWriter`)
+// Bounded streaming stdio framing + PoolTasks StdoutWriter & SubscriptionRelay
 // -----------------------------------------------------------------------------
+
+linear enum SubRelayCmd {
+    Attach { fd: std.os.Fd, uris: Vec<str> },
+    SetUris { uris: Vec<str> },
+    Disconnect,
+    Stop,
+}
+
+fn close_sub_relay_cmd(move cmd: SubRelayCmd) needs { std.sys.Net } {
+    match move cmd {
+        .Attach { fd, .. } => std.sys.Net.close_quiet(move fd),
+        .SetUris { .. } | .Disconnect | .Stop => {}
+    }
+}
+
+fn extract_line_up_to(buf: std.bytes.Bytes, raw_end: u64) -> str {
+    let v = buf.view_of()
+    let end = if raw_end > v.len() { v.len() } else { raw_end }
+    if end > 0u64 && v[end - 1u64] == 13u8 {
+        end = end - 1u64
+    }
+    let line_buf = std.bytes.Bytes.with_capacity(end)
+    let k: u64 = 0u64
+    while k < end {
+        line_buf.push_byte(v[k])
+        k = k + 1u64
+    }
+    line_buf.into_str_lossy()
+}
+
+fn pop_front_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let nl = match std.bytes.find_byte_opt(buf.view_of(), 10u8) {
+        .Some(idx) => idx,
+        .None => return Option.None,
+    }
+    let line = extract_line_up_to(buf, nl)
+    let rem_start = nl + 1u64
+    let v = buf.view_of()
+    let rem = std.bytes.Bytes.with_capacity(if v.len() > rem_start { v.len() - rem_start } else { 0u64 })
+    let i = rem_start
+    while i < v.len() {
+        rem.push_byte(v[i])
+        i = i + 1u64
+    }
+    buf = move rem
+    Option.Some(line)
+}
+
+fn relay_daemon_event_line(raw_line: str, uris: Vec<str>, out_sink: std.sync.Sink<str>) {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() || uris.is_empty() {
+        return
+    }
+    let event_type_opt: Option<str> = try {
+        std.json.Cursor.new(trimmed).opt_str("event_type")?
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    if event_type_opt is .Some(ev_type) {
+        let targets = subscribed_uris_for_daemon_event(ev_type, uris)
+        for uri in targets {
+            let notif = format_resource_updated_notification(uri)
+            let _ = out_sink.try_send(move notif)
+        }
+    }
+}
+
+fn drain_buffered_daemon_events(
+    fd: std.os.Fd,
+    mut read_buf: std.bytes.Bytes,
+    uris: Vec<str>,
+    out_sink: std.sync.Sink<str>,
+) needs { std.sys.Net } {
+    let iters: u64 = 0u64
+    while iters < 64u64 && read_buf.len() <= MAX_JSONRPC_LINE_BYTES {
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut read_buf, 4096u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        while pop_front_line(mut read_buf) is .Some(raw_line) {
+            relay_daemon_event_line(raw_line, uris, out_sink)
+        }
+        match got {
+            .Some(0u64) => {
+                if !read_buf.is_empty() {
+                    let tail = extract_line_up_to(read_buf, read_buf.len())
+                    relay_daemon_event_line(tail, uris, out_sink)
+                }
+                break
+            }
+            .Some(_) => iters = iters + 1u64,
+            .None => break,
+        }
+    }
+}
+
+fn run_attached_relay_loop(
+    move fd: std.os.Fd,
+    mut uris: Vec<str>,
+    sub_ch: std.sync.Channel<SubRelayCmd>,
+    out_sink: std.sync.Sink<str>,
+) -> Option<SubRelayCmd> needs { std.sys.Net, std.sys.Poll, std.Log } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = match (try { std.sys.Poll.open()? }) {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.Log.warn("prana mcp: subscription poller open failed", [
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+            return Option.None
+        }
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.warn("prana mcp: subscription fd register failed", [
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+            false
+        }
+    }
+    if !reg_ok {
+        return Option.None
+    }
+    defer {
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let read_buf = std.bytes.Bytes.new()
+    let evs: Vec<std.sys.PollEvent> = []
+
+    while true {
+        // 1. Drain control commands without blocking; flush any already-buffered socket events before Stop.
+        while true {
+            match sub_ch.try_recv() {
+                .Ok(cmd) => match move cmd {
+                    .SetUris { uris: next_uris } => uris = next_uris,
+                    .Disconnect => return Option.None,
+                    .Stop => {
+                        drain_buffered_daemon_events(fd, mut read_buf, uris, out_sink)
+                        return Option.Some(SubRelayCmd.Stop)
+                    }
+                    .Attach { fd: next_fd, uris: next_uris } => {
+                        return Option.Some(SubRelayCmd.Attach { fd: move next_fd, uris: next_uris })
+                    }
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    drain_buffered_daemon_events(fd, mut read_buf, uris, out_sink)
+                    return Option.Some(SubRelayCmd.Stop)
+                }
+            }
+        }
+
+        // 2. Non-blocking read from the subscribed daemon socket.
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut read_buf, 4096u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => Option.None,
+                other => {
+                    std.Log.warn("prana mcp: daemon subscription recv failed", [
+                        std.log.Field.Str("error", std.sys.IoKind.message(other)),
+                    ])
+                    return Option.None
+                }
+            },
+        }
+
+        while pop_front_line(mut read_buf) is .Some(raw_line) {
+            relay_daemon_event_line(raw_line, uris, out_sink)
+        }
+        if read_buf.len() > MAX_JSONRPC_LINE_BYTES {
+            std.Log.warn("prana mcp: daemon subscription event exceeded 1 MiB limit", [])
+            return Option.None
+        }
+
+        match got {
+            .Some(0u64) => {
+                if !read_buf.is_empty() {
+                    let tail = extract_line_up_to(read_buf, read_buf.len())
+                    relay_daemon_event_line(tail, uris, out_sink)
+                }
+                return Option.None
+            }
+            .Some(_) => continue,
+            .None => {
+                evs.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut evs, Option.Some(SUB_RELAY_POLL_TIMEOUT_NS))?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+fn run_subscription_relay_fiber(
+    sub_ch: std.sync.Channel<SubRelayCmd>,
+    move out_sink: std.sync.Sink<str>,
+) needs { std.sys.Net, std.sys.Poll, std.Log } {
+    loop (pending: Option<SubRelayCmd> = Option.None) {
+        let next_cmd = match move pending {
+            .Some(c) => move c,
+            .None => {
+                try {
+                    sub_ch.recv()?
+                } catch {
+                    std.sync.ChannelClosed {} => break,
+                }
+            }
+        }
+        match move next_cmd {
+            .Attach { fd, uris } => {
+                let active_uris = uris
+                let follow = run_attached_relay_loop(move fd, mut active_uris, sub_ch, out_sink)
+                continue(move follow)
+            }
+            .SetUris { .. } | .Disconnect => continue(Option.None),
+            .Stop => break,
+        }
+    }
+    std.sync.Sink.release(move out_sink)
+}
 
 fn write_response_line(
     mut out: std.io.StdoutWriter,
@@ -1533,72 +3613,204 @@ fn emit_response(
     }
 }
 
-priv fn run_mcp_logged(
-    config: Config,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.Log } {
-    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_JSONRPC_LINE_BYTES))
+fn run_stdout_writer_fiber(
+    out_ch: std.sync.Channel<str>,
+) -> u8 needs { std.sys.Stdio, std.Log } {
     let out = std.io.StdoutWriter.new()
-
+    let exit_rc: u8 = 0u8
+    let broken_pipe = false
     while true {
-        let next: Option<str> = try {
-            reader.next_line()?
+        let line = try {
+            out_ch.recv()?
         } catch {
-            std.io.TooLong { max } => {
-                // `StdinLineReader` fails closed on `TooLong` (dropping its read buffer),
-                // so emit the structured JSON-RPC error response and terminate framing cleanly.
-                std.Log.warn("prana mcp: request line exceeded limit", [std.log.Field.Uint("max_bytes", max)])
-                let err_resp = build_jsonrpc_err("null", ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
-                match emit_response(mut out, err_resp) {
-                    .Ok(_) => return 0u8,
-                    .Err(rc) => return rc,
-                }
-            }
-            std.Malformed { at } => {
-                std.Log.warn("prana mcp: invalid UTF-8 in request line", [std.log.Field.Uint("at", at)])
-                let err_resp = build_jsonrpc_err("null", ERR_PARSE, "parse error: invalid UTF-8")
-                match emit_response(mut out, err_resp) {
-                    .Ok(true) => continue,
-                    .Ok(false) => return 0u8,
-                    .Err(rc) => return rc,
-                }
-            }
-            std.sys.IoError { path, .. } => {
-                std.Log.warn("prana mcp: stdin read failed", [std.log.Field.Str("path", path)])
-                return 1u8
-            }
+            std.sync.ChannelClosed {} => break,
         }
-        let line = match next {
-            .Some(l) => l,
-            .None => break,
-        }
-        if handle_jsonrpc_line(line, config) is .Some(resp) {
-            match emit_response(mut out, resp) {
-                .Ok(true) => {}
-                .Ok(false) => return 0u8,
-                .Err(rc) => return rc,
+        match emit_response(mut out, line) {
+            .Ok(true) => {}
+            .Ok(false) => {
+                broken_pipe = true
+                break
+            }
+            .Err(rc) => {
+                exit_rc = rc
+                break
             }
         }
     }
-
+    std.sync.Channel.close(out_ch)
+    if broken_pipe || exit_rc != 0u8 {
+        return exit_rc
+    }
     try {
         out.finish()?
+        0u8
     } catch {
         std.sys.IoError { kind, path } => {
             if kind is .BrokenPipe {
-                return 0u8
+                0u8
+            } else {
+                std.Log.warn("prana mcp: stdout finish failed", [std.log.Field.Str("path", path)])
+                1u8
             }
-            std.Log.warn("prana mcp: stdout finish failed", [std.log.Field.Str("path", path)])
-            return 1u8
         }
     }
+}
 
-    0u8
+fn send_sub_cmd(sink: std.sync.Sink<SubRelayCmd>, move cmd: SubRelayCmd) -> bool needs { std.sys.Net } {
+    match sink.send(move cmd) {
+        .Ok(()) => true,
+        .Err(.Full { item }) => {
+            close_sub_relay_cmd(move item)
+            false
+        }
+        .Err(.Closed { item }) => {
+            close_sub_relay_cmd(move item)
+            false
+        }
+    }
+}
+
+priv fn run_mcp_logged(
+    config: Config,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+    std.Log,
+} {
+    let out_ch = std.sync.Channel.new<str>(128u64)
+    let sub_ch = std.sync.Channel.new<SubRelayCmd>(32u64)
+
+    let rc = scope {
+        let out_sink_main = out_ch.sink()
+        let sub_sink = sub_ch.sink()
+
+        let t_stdout = fork {
+            run_stdout_writer_fiber(out_ch)
+        }
+        let t_relay = fork {
+            let out_sink_sub = out_ch.sink()
+            run_subscription_relay_fiber(sub_ch, move out_sink_sub)
+        }
+
+        let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_JSONRPC_LINE_BYTES))
+        let session = Session.new()
+        let prev_uris: Vec<str> = []
+        let relay_attached = false
+        let main_rc: u8 = 0u8
+
+        while true {
+            let next: Option<str> = try {
+                reader.next_line()?
+            } catch {
+                std.io.TooLong { max } => {
+                    // `StdinLineReader` fails closed on `TooLong` (dropping its read buffer),
+                    // so emit the structured JSON-RPC error response and terminate framing cleanly.
+                    std.Log.warn("prana mcp: request line exceeded limit", [std.log.Field.Uint("max_bytes", max)])
+                    let err_resp = build_jsonrpc_err("null", ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
+                    let _ = out_sink_main.send(move err_resp)
+                    break
+                }
+                std.Malformed { at } => {
+                    std.Log.warn("prana mcp: invalid UTF-8 in request line", [std.log.Field.Uint("at", at)])
+                    let err_resp = build_jsonrpc_err("null", ERR_PARSE, "parse error: invalid UTF-8")
+                    if out_sink_main.send(move err_resp).is_err() {
+                        break
+                    }
+                    continue
+                }
+                std.sys.IoError { path, .. } => {
+                    std.Log.warn("prana mcp: stdin read failed", [std.log.Field.Str("path", path)])
+                    main_rc = 1u8
+                    break
+                }
+            }
+            let line = match next {
+                .Some(l) => l,
+                .None => break,
+            }
+            if handle_jsonrpc_line_session(line, config, mut session) is .Some(resp) {
+                if out_sink_main.send(move resp).is_err() {
+                    break
+                }
+            }
+
+            // Sync daemon pub-sub relay state on the main fiber (which holds `std.sys.Unix` + `std.sys.Env`).
+            if session.subscribed_uris != prev_uris {
+                if session.subscribed_uris.is_empty() {
+                    if relay_attached {
+                        let _ = send_sub_cmd(sub_sink, SubRelayCmd.Disconnect)
+                        relay_attached = false
+                    }
+                } else if !relay_attached {
+                    if resolve_daemon_socket(config) is .Some(sock) {
+                        match (try { prana.daemon.connect_subscribe_fd(sock, [])? }) {
+                            .Ok(fd) => {
+                                if send_sub_cmd(sub_sink, SubRelayCmd.Attach {
+                                    fd: move fd,
+                                    uris: session.subscribed_uris.clone(),
+                                }) {
+                                    relay_attached = true
+                                }
+                            }
+                            .Err(e) => {
+                                std.Log.warn("prana mcp: daemon subscription connect failed", [
+                                    std.log.Field.Str("socket", sock),
+                                    std.log.Field.Str("error", e.describe()),
+                                ])
+                            }
+                        }
+                    }
+                } else {
+                    if !send_sub_cmd(sub_sink, SubRelayCmd.SetUris { uris: session.subscribed_uris.clone() }) {
+                        relay_attached = false
+                    }
+                }
+                prev_uris = session.subscribed_uris.clone()
+            }
+        }
+
+        // Ordered, deadlock-free shutdown:
+        // 1. Signal SubscriptionRelay to stop, release its sink, and join it (it drops `out_sink_sub`).
+        // 2. Release `out_sink_main` so `out_ch` closes cleanly.
+        // 3. Join StdoutWriter after it flushes all pending responses and notifications.
+        let _ = send_sub_cmd(sub_sink, SubRelayCmd.Stop)
+        std.sync.Sink.release(move sub_sink)
+        std.tasks.Task.join_ok(move t_relay)
+
+        std.sync.Sink.release(move out_sink_main)
+        let writer_rc = std.tasks.Task.join_ok(move t_stdout)
+
+        if main_rc != 0u8 { main_rc } else { writer_rc }
+    }
+
+    std.sync.Channel.close_drain(move sub_ch) { move item =>
+        close_sub_relay_cmd(move item)
+    }
+    std.sync.Channel.release(move out_ch)
+    rc
 }
 
 /// Runs the pure-`std` stdio JSON-RPC 2.0 MCP server loop until clean EOF or broken pipe.
 pub fn run_mcp(
     config: Config,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
     provide { prana.util.StderrWarnLog } {
         run_mcp_logged(config)
     }
