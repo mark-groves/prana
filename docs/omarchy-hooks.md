@@ -79,12 +79,21 @@ absent and exiting `0` with a warning on offline/transient failures.
 
 ## 4. Minimal udev Rules & Auto-Power Switching
 
-- `prana ctl udev-rules`: prints `90-prana-yoga-83dn.rules` granting `wheel`
-  `0664` on only the 7 managed sysfs attributes (`charge_type` remains
-  comment-only opt-in). See [udev-rules.md](udev-rules.md).
+- `prana ctl udev-rules`: prints dynamic, device-scoped `90-prana.rules`
+  granting `wheel` `0664` strictly on the managed sysfs attributes discovered
+  on the current host (`platform_profile`, CPU EPP, discovered
+  `*:kbd_backlight`, `BAT*/charge_control_{start,end}_threshold`, and
+  `ideapad_acpi` toggles where present; `charge_types` remains comment-only
+  opt-in). See [udev-rules.md](udev-rules.md).
 - `prana ctl auto-power-rules --ac balanced --battery quiet`: prints
-  `91-prana-auto-power.rules` (requires a root-owned `0755` binary at
-  `/usr/local/bin/prana`).
+  `91-prana-auto-power.rules` matching the discovered AC mains adapter(s)
+  (requires a root-owned `0755` binary at `/usr/local/bin/prana`).
+
+> [!NOTE]
+> On non-Omarchy desktop environments, `prana notify` falls back cleanly from
+> `omarchy-notification-send` to standard Linux `notify-send --` with strict argv
+> invocation (`--` prevents option injection from title/body, zero shell
+> interpolation).
 
 ## 5. Companion Bar Widget (`omarchy-prana`)
 
