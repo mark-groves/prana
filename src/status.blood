@@ -63,6 +63,12 @@ pub struct Report {
     ctl_values: CtlValuesSummary,
     summary: prana.doctor.Summary,
     issues: Vec<prana.doctor.Finding>,
+    battery_count: u64 = 0u64,
+    battery_name: Option<str> = Option.None,
+    charge_start_threshold: Option<u64> = Option.None,
+    charge_end_threshold: Option<u64> = Option.None,
+    dgpu_present: bool = false,
+    audio_backend: str = "generic_pipewire",
 }
 
 /// Options for probing `StatusReport` (allows injecting `$HOME` and audio XDG dirs in tests/CLI).
@@ -270,6 +276,19 @@ fn format_tenths_pct(x10: u64) -> str {
     "${whole}.${frac}%"
 }
 
+fn battery_is_present(b: prana.hw.power.BatteryInfo) -> bool {
+    match b.present {
+        .Some(p) => p,
+        .None => b.status.is_some()
+            || b.capacity_pct.is_some()
+            || b.power_now_uw.is_some()
+            || b.health_pct_x10.is_some()
+            || b.charge_types.is_some()
+            || b.charge_start_threshold.is_some()
+            || b.charge_end_threshold.is_some(),
+    }
+}
+
 fn opt_str_or(o: Option<str>, fallback: str) -> str {
     match o {
         .Some(s) => s.clone(),
@@ -292,8 +311,8 @@ pub fn from_doctor_ro(doc: prana.doctor.Report, options: ProbeOptions) -> Report
         doc.gpu.dgpu.runtime_status,
     )
 
-    let (audio_mode, audio_available_modes, audio_quad_amp_ready, audio_restart_free, audio_ready):
-        (Option<str>, Vec<str>, bool, bool, bool) = match (norm.assets_dir, norm.config_dir) {
+    let (audio_mode, audio_available_modes, audio_quad_amp_ready, audio_restart_free, audio_ready, audio_backend):
+        (Option<str>, Vec<str>, bool, bool, bool, str) = match (norm.assets_dir, norm.config_dir) {
         (.Some(assets), .Some(cfg)) => {
             let aud = prana.audio.probe_status_ro(prana.audio.StatusReq {
                 assets_dir: assets.clone(),
@@ -306,15 +325,28 @@ pub fn from_doctor_ro(doc: prana.doctor.Report, options: ProbeOptions) -> Report
                 aud.quad_amp_ready,
                 aud.restart_free,
                 aud.ready,
+                aud.backend_label,
             )
         }
-        _ => (
-            Option.None,
-            [],
-            doc.audio.bypass_script_present && doc.audio.bypass_script_quad_amp,
-            false,
-            false,
-        ),
+        _ => {
+            let has_tas2781 = doc.capabilities.has_tas2781
+                || doc.audio.acpi_tas2781.present
+                || doc.audio.i2c_tas2781.present
+                || doc.discovery.has_tas2781
+            let backend = if has_tas2781 || doc.audio.bypass_script_present {
+                "lenovo_yoga_dolby"
+            } else {
+                "generic_pipewire"
+            }
+            (
+                Option.None,
+                [],
+                doc.audio.bypass_script_present && doc.audio.bypass_script_quad_amp,
+                false,
+                false,
+                backend,
+            )
+        }
     }
 
     let (scanned_epp, epp_writable) = scan_cpu_epp_once(base, doc.power.cpu_epp.epp_raw)
@@ -408,6 +440,56 @@ pub fn from_doctor_ro(doc: prana.doctor.Report, options: ProbeOptions) -> Report
         .None => Option.None,
     }
 
+    let present_bats: Vec<prana.hw.power.BatteryInfo> = []
+    if !doc.power.batteries.is_empty() {
+        for b in doc.power.batteries {
+            if battery_is_present(b) {
+                present_bats.push(b.clone())
+            }
+        }
+    } else if battery_is_present(doc.power.bat0) {
+        present_bats.push(doc.power.bat0.clone())
+    }
+    let battery_count = present_bats.len()
+    let battery_name: Option<str> = if battery_count > 0u64 {
+        if !doc.power.bat0.name.is_empty() && battery_is_present(doc.power.bat0) {
+            Option.Some(doc.power.bat0.name.clone())
+        } else if !present_bats[0u64].name.is_empty() {
+            Option.Some(present_bats[0u64].name.clone())
+        } else {
+            Option.Some("BAT0")
+        }
+    } else {
+        Option.None
+    }
+    let charge_start_threshold: Option<u64> = match doc.power.bat0.charge_start_threshold {
+        .Some(v) => Option.Some(v),
+        .None => {
+            let found: Option<u64> = Option.None
+            for b in present_bats {
+                if b.charge_start_threshold is .Some(v) {
+                    found = Option.Some(v)
+                    break
+                }
+            }
+            found
+        }
+    }
+    let charge_end_threshold: Option<u64> = match doc.power.bat0.charge_end_threshold {
+        .Some(v) => Option.Some(v),
+        .None => {
+            let found: Option<u64> = Option.None
+            for b in present_bats {
+                if b.charge_end_threshold is .Some(v) {
+                    found = Option.Some(v)
+                    break
+                }
+            }
+            found
+        }
+    }
+    let dgpu_present = doc.gpu.dgpu.present
+
     let issues = prana.doctor.extract_issues(doc)
 
     Report {
@@ -446,6 +528,12 @@ pub fn from_doctor_ro(doc: prana.doctor.Report, options: ProbeOptions) -> Report
         ctl_values,
         summary: doc.summary,
         issues,
+        battery_count,
+        battery_name,
+        charge_start_threshold,
+        charge_end_threshold,
+        dgpu_present,
+        audio_backend,
     }
 }
 
@@ -504,14 +592,40 @@ pub fn format_status_text(r: Report) -> str {
         out.push_str("Model  : ${r.model} | BIOS: ${r.bios_version}\n")
     }
 
-    let ac_txt = match r.ac_online { .Some(true) => "AC", .Some(false) => "BAT", .None => "?" }
-    let pct_txt = match r.battery_pct { .Some(v) => "$v%", .None => "?" }
-    let st_txt = opt_str_or(r.battery_status, "?")
-    let pw_txt = match r.battery_power_uw { .Some(uw) => prana.util.format_watts_uw(uw), .None => "n/a" }
-    let hlth_txt = match r.battery_health_pct_x10 { .Some(h) => format_tenths_pct(h), .None => "?" }
-    let ct_txt = opt_str_or(r.charge_type, "n/a")
-    let cons_txt = match r.conservation_mode { .Some(true) => "on", .Some(false) => "off", .None => "n/a" }
-    out.push_str("Power  : $ac_txt | BAT0 $pct_txt ($st_txt, $pw_txt, health=$hlth_txt) | charge=$ct_txt | conserve=$cons_txt\n")
+    if r.battery_count == 0u64 && r.battery_pct.is_none() && r.battery_status.is_none() {
+        if r.ac_online == Option.Some(false) {
+            out.push_str("Power  : Desktop\n")
+        } else {
+            out.push_str("Power  : Desktop (AC)\n")
+        }
+    } else {
+        let ac_txt = match r.ac_online { .Some(true) => "AC", .Some(false) => "BAT", .None => "?" }
+        let bat_label = opt_str_or(r.battery_name, "BAT0")
+        let pct_txt = match r.battery_pct { .Some(v) => "$v%", .None => "?" }
+        let st_txt = opt_str_or(r.battery_status, "?")
+        let pw_txt = match r.battery_power_uw { .Some(uw) => prana.util.format_watts_uw(uw), .None => "n/a" }
+        let hlth_txt = match r.battery_health_pct_x10 { .Some(h) => format_tenths_pct(h), .None => "?" }
+        if r.battery_count > 1u64 {
+            out.push_str("Power  : $ac_txt | ${r.battery_count} batteries ($bat_label $pct_txt, $st_txt, $pw_txt, health=$hlth_txt)")
+        } else {
+            out.push_str("Power  : $ac_txt | $bat_label $pct_txt ($st_txt, $pw_txt, health=$hlth_txt)")
+        }
+        match (r.charge_start_threshold, r.charge_end_threshold) {
+            (.Some(start), .Some(end)) => out.push_str(" | thresholds=${start}-${end}%"),
+            (.Some(start), .None) => out.push_str(" | thresholds=start=${start}%"),
+            (.None, .Some(end)) => out.push_str(" | thresholds=end=${end}%"),
+            (.None, .None) => {}
+        }
+        if r.charge_type is .Some(ct) {
+            out.push_str(" | charge=$ct")
+        }
+        match r.conservation_mode {
+            .Some(true) => out.push_str(" | conserve=on"),
+            .Some(false) => out.push_str(" | conserve=off"),
+            .None => {}
+        }
+        out.push_str("\n")
+    }
 
     let temp_txt = match r.pkg_temp_mc { .Some(mc) => "${mc / 1000i64}C", .None => "n/a" }
     let pl1_txt = match r.effective_pl1_uw { .Some(uw) => prana.util.format_watts_uw(uw), .None => "n/a" }
@@ -531,21 +645,47 @@ pub fn format_status_text(r: Report) -> str {
     let drift_txt = if r.ppd_drift { " (DRIFT)" } else { "" }
     out.push_str("Profile: preset=$preset_txt (profile=$prof_txt, epp=$epp_txt) | ppd=$ppd_txt$drift_txt\n")
 
-    let dgpu_txt = opt_str_or(r.dgpu_status, "?")
-    let ctrl_txt = opt_str_or(r.dgpu_power_control, "?")
-    out.push_str("dGPU   : $dgpu_txt (control=$ctrl_txt) | clients=${r.dgpu_client_count} (unreadable=${r.dgpu_unreadable_pids})\n")
+    if r.dgpu_present || r.dgpu_status.is_some() || r.dgpu_power_control.is_some() {
+        let dgpu_txt = opt_str_or(r.dgpu_status, "?")
+        let ctrl_txt = opt_str_or(r.dgpu_power_control, "?")
+        out.push_str("dGPU   : $dgpu_txt (control=$ctrl_txt) | clients=${r.dgpu_client_count} (unreadable=${r.dgpu_unreadable_pids})\n")
+    }
 
-    let aud_mode = opt_str_or(r.audio_mode, "none")
-    let rf_txt = if r.audio_restart_free { "restart-free" } else { "full-restart" }
-    let qa_txt = if r.audio_quad_amp_ready { "4-amp" } else { "2-amp/unverified" }
-    out.push_str("Audio  : mode=$aud_mode | $qa_txt | $rf_txt | ready=${r.audio_ready}\n")
+    if r.audio_backend == "lenovo_yoga_dolby" || r.audio_mode.is_some() || r.audio_quad_amp_ready {
+        let aud_mode = opt_str_or(r.audio_mode, "none")
+        let rf_txt = if r.audio_restart_free { "restart-free" } else { "full-restart" }
+        let qa_txt = if r.audio_quad_amp_ready { "4-amp" } else { "2-amp/unverified" }
+        out.push_str("Audio  : mode=$aud_mode | $qa_txt | $rf_txt | ready=${r.audio_ready}\n")
+    } else {
+        out.push_str("Audio  : PipeWire (generic) | ready=${r.audio_ready}\n")
+    }
 
     out.push_str("Summary: ${r.summary.ok} ok, ${r.summary.warn} warn, ${r.summary.fail} fail, ${r.summary.needs_root} needs_root\n")
-    if !r.issues.is_empty() {
+    let real_issues: Vec<prana.doctor.Finding> = []
+    let root_issues: Vec<prana.doctor.Finding> = []
+    for f in r.issues {
+        if f.severity == "needs_root" {
+            root_issues.push(f.clone())
+        } else {
+            real_issues.push(f.clone())
+        }
+    }
+    if !real_issues.is_empty() {
         out.push_str("\nIssues:\n")
-        for f in r.issues {
+        for f in real_issues {
             out.push_str("  [${f.severity}] ${f.id}: ${f.title} — ${f.detail}\n")
         }
+    }
+    if !root_issues.is_empty() {
+        let root_cats: Vec<str> = []
+        for f in root_issues {
+            let cat = if f.category.is_empty() { f.id.clone() } else { f.category.clone() }
+            if !root_cats.contains(cat) {
+                root_cats.push(cat)
+            }
+        }
+        let cats_joined = std.text.join(root_cats, ", ")
+        out.push_str("Privileged sensors (${root_issues.len()}): run 'sudo prana status' for $cats_joined\n")
     }
     out.finish()
 }

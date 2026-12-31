@@ -445,3 +445,123 @@ test "explain handles dual-battery BAT1 discharge, quiet preset, xe GPU throttli
         assert r_from_doc == r
     }
 }
+
+test "explain parameterizes AMD thermal clamp evidence with scaling_driver instead of intel_pstate" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_amd_clamp"
+        write_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("$root/sys/class/dmi/id/product_name", "21K3CTO1WW\n")?
+        write_mem("$root/sys/class/dmi/id/chassis_type", "10\n")?
+        write_mem("$root/proc/cpuinfo", "vendor_id\t: AuthenticAMD\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "amd-pstate-epp\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "3000000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "5000000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpufreq/boost", "0\n")?
+        write_mem("$root/sys/class/hwmon/hwmon1/name", "k10temp\n")?
+        write_mem("$root/sys/class/hwmon/hwmon1/temp1_label", "Tctl\n")?
+        write_mem("$root/sys/class/hwmon/hwmon1/temp1_input", "78000\n")?
+
+        let r = explain_at_with_home(root, Option.None)
+        let tc = match find_chain(r.chains, "THERMAL_PL1_CLAMP") {
+            .Some(c) => c,
+            .None => { assert false; return }
+        }
+        let joined = std.text.join(tc.evidence, "\n")
+        assert joined.contains("amd-pstate-epp max_perf_pct=60%")
+        assert joined.contains("cpufreq/boost=0 (amd-pstate-epp)")
+        assert !joined.contains("intel_pstate")
+    }
+}
+
+layer DynamicRaplBurstFs(
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    root: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == "$root/sys/class/powercap/intel-rapl:0/energy_uj" {
+            let n = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| {
+                c = c + 1u64
+                c
+            })
+            if n == 1u64 {
+                return "10000000\n"
+            } else if n == 2u64 {
+                return "16000000\n"
+            } else {
+                return "24000000\n"
+            }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "probe_burst excludes Charging battery from mean_power_uw, computes RAPL fallback watts, and enriches existing GPU_WAKE_LOCK" {
+    provide { std.sys.MemFs } {
+        // 1. Charging battery excluded from battery mean_power_uw; RAPL energy_uj deltas provide fallback watts.
+        let chg = "/burst_chg_rapl"
+        write_mem("$chg/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("$chg/sys/class/dmi/id/product_name", "21KC\n")?
+        write_mem("$chg/sys/class/dmi/id/chassis_type", "10\n")?
+        write_mem("$chg/proc/cpuinfo", "vendor_id\t: GenuineIntel\n")?
+        write_mem("$chg/sys/class/power_supply/AC/type", "Mains\n")?
+        write_mem("$chg/sys/class/power_supply/AC/online", "1\n")?
+        write_mem("$chg/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_mem("$chg/sys/class/power_supply/BAT0/present", "1\n")?
+        write_mem("$chg/sys/class/power_supply/BAT0/status", "Charging\n")?
+        write_mem("$chg/sys/class/power_supply/BAT0/power_now", "45000000\n")?
+        write_mem("$chg/sys/class/powercap/intel-rapl:0/name", "package-0\n")?
+        write_mem("$chg/sys/class/powercap/intel-rapl:0/max_energy_range_uj", "262143328850\n")?
+        write_mem("$chg/sys/class/powercap/intel-rapl:0/energy_uj", "10000000\n")?
+
+        let rapl_calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move rapl_calls)
+
+        let r_chg = provide { std.sys.Clock.Test, DynamicRaplBurstFs(rapl_calls, chg.clone()) } {
+            probe_burst(ProbeBurstReq {
+                root: chg.clone(),
+                seconds: 1u64,
+                home_dir: Option.None,
+            })
+        }
+        assert r_chg.mean_power_uw == Option.None
+        assert r_chg.p95_power_uw == Option.None
+        // Intervals: (6J / 0.5s = 12W) and (8J / 0.5s = 16W) -> mean = 14W (14_000_000 uW).
+        assert r_chg.rapl_mean_power_uw == Option.Some(14000000u64)
+        let txt_chg = format_probe_burst_text(r_chg)
+        assert txt_chg.contains("Power : mean=n/a, p95=n/a, rapl_pkg=14.00 W")
+
+        // 2. Existing GPU_WAKE_LOCK chain is enriched with burst duty and client evidence (never dropped or duplicated).
+        seed_all_issues_sysfs("/burst_enrich")?
+        std.sys.Fs.make_dir_all("/burst_enrich/proc/888/fd")?
+        write_mem("/burst_enrich/proc/888/comm", "vkcube\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "/burst_enrich/proc/888/fd/4")?
+
+        let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+
+        let r_enr = provide { std.sys.Clock.Test, DynamicBurstFs(calls, "/burst_enrich") } {
+            probe_burst(ProbeBurstReq {
+                root: "/burst_enrich",
+                seconds: 1u64,
+                home_dir: Option.Some("/home/exp"),
+            })
+        }
+        let gpu_chain_count: u64 = 0u64
+        for c in r_enr.chains {
+            if c.id == "GPU_WAKE_LOCK" {
+                gpu_chain_count = gpu_chain_count + 1u64
+            }
+        }
+        assert gpu_chain_count == 1u64
+        let gpu_chain = match find_chain(r_enr.chains, "GPU_WAKE_LOCK") {
+            .Some(c) => c,
+            .None => { assert false; return }
+        }
+        let ev_text = std.text.join(gpu_chain.evidence, "\n")
+        assert ev_text.contains("dGPU 0000:01:00.0 runtime_status=active")
+        assert ev_text.contains("burst dGPU active duty=80% across 3 samples (1s)")
+        assert ev_text.contains("burst clients: persistent=1, new=1")
+    }
+}

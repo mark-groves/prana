@@ -8,6 +8,7 @@ pub const TRACE_HEADER_LEN: u64 = 12u64
 pub const TRACE_VERSION: u32 = 1u32
 pub const MAX_UNCOMPRESSED_TRACE_BYTES: u64 = 16777216u64 // 16 MiB
 pub const MAX_COMPRESSED_TRACE_BYTES: u64 = 16777216u64 // 16 MiB
+pub const TRACE_HOME_PLACEHOLDER: str = "/home/<redacted>"
 
 /// Typed error for flight-recorder encoding, zstd framing, file I/O, and decode validation.
 @derive(std.Eq, std.Show)
@@ -124,12 +125,12 @@ fn trace_to_dir_entries(entries: Vec<TraceDirEntry>) -> Vec<std.sys.DirEntry> {
     out
 }
 
-fn sysfs_err_to_trace(err: prana.sysfs.Error) -> TraceError {
+fn sysfs_err_to_trace(err: prana.sysfs.Error, home_dir: Option<str>) -> TraceError {
     match err {
-        .Missing { path } => TraceError.Missing { path: redact_recorded_path(path) },
-        .NeedsRoot { path } => TraceError.NeedsRoot { path: redact_recorded_path(path) },
-        .Malformed { path, detail } => TraceError.Malformed { path: redact_recorded_path(path), detail: detail.clone() },
-        .Io { path, detail } => TraceError.Io { path: redact_recorded_path(path), detail: detail.clone() },
+        .Missing { path } => TraceError.Missing { path: normalize_trace_path(path, home_dir) },
+        .NeedsRoot { path } => TraceError.NeedsRoot { path: normalize_trace_path(path, home_dir) },
+        .Malformed { path, detail } => TraceError.Malformed { path: normalize_trace_path(path, home_dir), detail: detail.clone() },
+        .Io { path, detail } => TraceError.Io { path: normalize_trace_path(path, home_dir), detail: detail.clone() },
     }
 }
 
@@ -146,18 +147,31 @@ fn trace_err_to_sysfs(err: TraceError) -> prana.sysfs.Error {
 // Recording & Replay middleware layers over `prana.sysfs.SysfsRead`
 // -----------------------------------------------------------------------------
 
+struct RecordState {
+    events: Vec<TraceEvent>,
+    home_dir: Option<str>,
+}
+
+priv fn empty_record_state() -> RecordState {
+    RecordState {
+        events: [],
+        home_dir: Option.None,
+    }
+}
+
 /// Control service paired with `prana.sysfs.SysfsRead.Record`.
 pub service prana.sysfs.Read.RecordControl {
     fn count() -> u64;
     fn bundle(model: str) -> TraceBundle;
+    fn set_home(home: Option<str>);
 }
 
 /// Forwarding middleware layer over `prana.sysfs.SysfsRead` that records every
 /// `read_text`, `read_bytes`, `read_link`, `list_dir`, and `exists` call and its
 /// redacted outcome.
 pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordControl needs { prana.sysfs.Read } {
-    let state: std.sync.Shared<std.sync.Mutex<Vec<TraceEvent>>> =
-        std.sync.Shared.new_mutex<Vec<TraceEvent>>([])
+    let state: std.sync.Shared<std.sync.Mutex<RecordState>> =
+        std.sync.Shared.new_mutex<RecordState>(empty_record_state())
 
     fn read_text(path: str) -> str fails { prana.sysfs.Error } {
         let res: Result<str, prana.sysfs.Error> = try {
@@ -165,13 +179,16 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
         } catch {
             e => Result.Err(e),
         }
+        let home_dir = std.sync.Shared.with_mutex<RecordState, Option<str>>(state, |mut st: RecordState| {
+            st.home_dir.clone()
+        })
         let outcome = match res {
             .Ok(v) => TraceOutcome.Text { value: redact_recorded_text(path, v) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
+            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e, home_dir) },
         }
-        let ev = TraceEvent { op: "read_text", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
+        let ev = TraceEvent { op: "read_text", path: normalize_trace_path(path, home_dir), outcome }
+        std.sync.Shared.with_mutex<RecordState, ()>(state, |mut st: RecordState| {
+            st.events.push(move ev)
         })
         match res {
             .Ok(v) => v,
@@ -185,13 +202,16 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
         } catch {
             e => Result.Err(e),
         }
+        let home_dir = std.sync.Shared.with_mutex<RecordState, Option<str>>(state, |mut st: RecordState| {
+            st.home_dir.clone()
+        })
         let outcome = match res {
             .Ok(v) => TraceOutcome.Bytes { value: redact_recorded_bytes(path, v) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
+            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e, home_dir) },
         }
-        let ev = TraceEvent { op: "read_bytes", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
+        let ev = TraceEvent { op: "read_bytes", path: normalize_trace_path(path, home_dir), outcome }
+        std.sync.Shared.with_mutex<RecordState, ()>(state, |mut st: RecordState| {
+            st.events.push(move ev)
         })
         match res {
             .Ok(v) => v,
@@ -205,13 +225,16 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
         } catch {
             e => Result.Err(e),
         }
+        let home_dir = std.sync.Shared.with_mutex<RecordState, Option<str>>(state, |mut st: RecordState| {
+            st.home_dir.clone()
+        })
         let outcome = match res {
-            .Ok(v) => TraceOutcome.Link { target: redact_recorded_path(v) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
+            .Ok(v) => TraceOutcome.Link { target: normalize_trace_path(v, home_dir) },
+            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e, home_dir) },
         }
-        let ev = TraceEvent { op: "read_link", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
+        let ev = TraceEvent { op: "read_link", path: normalize_trace_path(path, home_dir), outcome }
+        std.sync.Shared.with_mutex<RecordState, ()>(state, |mut st: RecordState| {
+            st.events.push(move ev)
         })
         match res {
             .Ok(v) => v,
@@ -225,13 +248,16 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
         } catch {
             e => Result.Err(e),
         }
+        let home_dir = std.sync.Shared.with_mutex<RecordState, Option<str>>(state, |mut st: RecordState| {
+            st.home_dir.clone()
+        })
         let outcome = match res {
             .Ok(entries) => TraceOutcome.Dir { entries: dir_entries_to_trace(entries) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
+            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e, home_dir) },
         }
-        let ev = TraceEvent { op: "list_dir", path: redact_recorded_path(dir), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
+        let ev = TraceEvent { op: "list_dir", path: normalize_trace_path(dir, home_dir), outcome }
+        std.sync.Shared.with_mutex<RecordState, ()>(state, |mut st: RecordState| {
+            st.events.push(move ev)
         })
         match res {
             .Ok(v) => v,
@@ -245,13 +271,16 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
         } catch {
             e => Result.Err(e),
         }
+        let home_dir = std.sync.Shared.with_mutex<RecordState, Option<str>>(state, |mut st: RecordState| {
+            st.home_dir.clone()
+        })
         let outcome = match res {
             .Ok(v) => TraceOutcome.Exists { value: v },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
+            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e, home_dir) },
         }
-        let ev = TraceEvent { op: "exists", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
+        let ev = TraceEvent { op: "exists", path: normalize_trace_path(path, home_dir), outcome }
+        std.sync.Shared.with_mutex<RecordState, ()>(state, |mut st: RecordState| {
+            st.events.push(move ev)
         })
         match res {
             .Ok(v) => v,
@@ -260,20 +289,26 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
     }
 
     fn count() -> u64 {
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, u64>(state, |mut log: Vec<TraceEvent>| {
-            log.len()
+        std.sync.Shared.with_mutex<RecordState, u64>(state, |mut st: RecordState| {
+            st.events.len()
         })
     }
 
     fn bundle(model: str) -> TraceBundle {
-        let evs = std.sync.Shared.with_mutex<Vec<TraceEvent>, Vec<TraceEvent>>(state, |mut log: Vec<TraceEvent>| {
-            log.clone()
+        let evs = std.sync.Shared.with_mutex<RecordState, Vec<TraceEvent>>(state, |mut st: RecordState| {
+            st.events.clone()
         })
         TraceBundle {
             version: TRACE_VERSION,
             model: model.clone(),
             events: evs,
         }
+    }
+
+    fn set_home(home: Option<str>) {
+        std.sync.Shared.with_mutex<RecordState, ()>(state, |mut st: RecordState| {
+            st.home_dir = home.clone()
+        })
     }
 }
 
@@ -287,6 +322,11 @@ pub fn prana.sysfs.Read.Record.bundle(model: str) -> TraceBundle needs { prana.s
     prana.sysfs.Read.RecordControl.bundle(model)
 }
 
+/// Configures the `$HOME` prefix normalized to `TRACE_HOME_PLACEHOLDER` by the active `SysfsRead.Record` layer.
+pub fn prana.sysfs.Read.Record.set_home(home: Option<str>) needs { prana.sysfs.Read.RecordControl } {
+    prana.sysfs.Read.RecordControl.set_home(home)
+}
+
 @derive(std.Eq, std.Hash)
 struct ReplayKey {
     op: str,
@@ -298,6 +338,7 @@ struct ReplayState {
     queues: std.Map<ReplayKey, std.VecDeque<u64>>,
     last_idx: std.Map<ReplayKey, u64>,
     remaining: u64,
+    home_dir: Option<str>,
 }
 
 fn empty_replay_state() -> ReplayState {
@@ -306,6 +347,7 @@ fn empty_replay_state() -> ReplayState {
         queues: std.Map.new(),
         last_idx: std.Map.new(),
         remaining: 0u64,
+        home_dir: Option.None,
     }
 }
 
@@ -329,7 +371,7 @@ fn rebuild_replay_index(mut st: ReplayState) {
         }
         let idx = i
         st.remaining = st.remaining + 1u64
-        let norm_path = redact_recorded_path(st.events[i].path)
+        let norm_path = normalize_trace_path(st.events[i].path, st.home_dir)
         let key = ReplayKey {
             op: ev_op.clone(),
             path: norm_path.clone(),
@@ -363,6 +405,13 @@ fn reset_replay_state(mut st: ReplayState) {
     rebuild_replay_index(mut st)
 }
 
+priv fn set_replay_home(mut st: ReplayState, home: Option<str>) {
+    st.home_dir = home.clone()
+    if !st.events.is_empty() {
+        rebuild_replay_index(mut st)
+    }
+}
+
 fn remaining_replay_events(st: ReplayState) -> u64 {
     st.remaining
 }
@@ -370,7 +419,7 @@ fn remaining_replay_events(st: ReplayState) -> u64 {
 fn take_replay_outcome(mut st: ReplayState, op: str, raw_path: str) -> Option<TraceOutcome> {
     let key = ReplayKey {
         op: op.clone(),
-        path: redact_recorded_path(raw_path),
+        path: normalize_trace_path(raw_path, st.home_dir),
     }
     let popped: Option<u64> = Option.None
     let _ = st.queues.modify(key, |mut q: std.VecDeque<u64>| {
@@ -394,6 +443,7 @@ pub service prana.sysfs.Read.ReplayControl {
     fn load(bundle: TraceBundle);
     fn reset();
     fn remaining() -> u64;
+    fn set_home(home: Option<str>);
 }
 
 /// Deterministic offline replay layer for `prana.sysfs.SysfsRead`.
@@ -418,6 +468,12 @@ pub layer prana.sysfs.Read.Replay: prana.sysfs.Read, prana.sysfs.Read.ReplayCont
     fn remaining() -> u64 {
         std.sync.Shared.with_mutex<ReplayState, u64>(state, |mut st: ReplayState| {
             remaining_replay_events(st)
+        })
+    }
+
+    fn set_home(home: Option<str>) {
+        std.sync.Shared.with_mutex<ReplayState, ()>(state, |mut st: ReplayState| {
+            set_replay_home(mut st, home)
         })
     }
 
@@ -492,6 +548,45 @@ pub fn prana.sysfs.Read.Replay.remaining() -> u64 needs { prana.sysfs.Read.Repla
     prana.sysfs.Read.ReplayControl.remaining()
 }
 
+/// Configures the `$HOME` prefix normalized to `TRACE_HOME_PLACEHOLDER` by the active `SysfsRead.Replay` layer.
+pub fn prana.sysfs.Read.Replay.set_home(home: Option<str>) needs { prana.sysfs.Read.ReplayControl } {
+    prana.sysfs.Read.ReplayControl.set_home(home)
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Normalizes user-specific `$HOME`, `/root`, and `/home/<user>` path prefixes into
+/// `TRACE_HOME_PLACEHOLDER` (`"/home/<redacted>"`) so recordings replay deterministically
+/// across hosts and CI environments.
+pub fn normalize_trace_path(path: str, home_dir: Option<str>) -> str {
+    if home_dir is .Some(raw_h) {
+        let h = trim_trailing_slashes(raw_h)
+        if !h.is_empty() {
+            if path == h {
+                return TRACE_HOME_PLACEHOLDER
+            }
+            if path.starts_with("$h/") {
+                let tail = path[h.len()..path.len()]
+                return redact_recorded_path("${TRACE_HOME_PLACEHOLDER}${tail}")
+            }
+        }
+    }
+    if path == "/root" {
+        return TRACE_HOME_PLACEHOLDER
+    }
+    if path.starts_with("/root/") {
+        let tail = path[5u64..path.len()]
+        return redact_recorded_path("${TRACE_HOME_PLACEHOLDER}${tail}")
+    }
+    redact_recorded_path(path)
+}
+
 fn redact_recorded_path(path: str) -> str {
     let first = try {
         std.text.find(path, "/home/")?
@@ -553,6 +648,7 @@ fn is_sensitive_dmi_path(path: str) -> bool {
     std.text.contains(base, "serial")
         || std.text.contains(base, "uuid")
         || std.text.contains(base, "asset_tag")
+        || std.text.contains(base, "sku")
 }
 
 fn is_battery_serial_path(path: str) -> bool {
@@ -564,12 +660,16 @@ fn is_proc_cmdline_path(path: str) -> bool {
     std.text.contains(path, "/proc/") && path.ends_with("/cmdline")
 }
 
+fn is_proc_cpuinfo_path(path: str) -> bool {
+    path == "/proc/cpuinfo" || path.ends_with("/proc/cpuinfo")
+}
+
 fn is_smbios_dmi_table_path(path: str) -> bool {
     path == "/sys/firmware/dmi/tables/DMI" || path.ends_with("/sys/firmware/dmi/tables/DMI")
 }
 
-fn is_nvidia_info_path(path: str) -> bool {
-    std.text.contains(path, "/proc/driver/nvidia/gpus/") && path.ends_with("/information")
+fn is_nvidia_proc_path(path: str) -> bool {
+    std.text.contains(path, "/proc/driver/nvidia/")
 }
 
 fn redact_smbios_str_idx(mut copy: Vec<u8>, str_start: u64, str_end: u64, target_idx: u8) {
@@ -814,16 +914,11 @@ fn redact_recorded_text(path: str, text: str) -> str {
     if is_sensitive_dmi_path(path) || is_battery_serial_path(path) || is_proc_cmdline_path(path) {
         return "[REDACTED]\n"
     }
-    if is_nvidia_info_path(path) {
-        let out = std.text.Builder.new()
-        for line in text.lines() {
-            let lower = std.text.ascii_lower_str(line.trim())
-            if std.text.contains(lower, "uuid") || std.text.contains(lower, "serial") {
-                continue
-            }
-            out.push_line(line)
-        }
-        return out.finish()
+    if is_proc_cpuinfo_path(path) {
+        return prana.snapshot.sanitize_cpuinfo_text(text)
+    }
+    if is_nvidia_proc_path(path) {
+        return prana.snapshot.sanitize_nvidia_text(text)
     }
     text.clone()
 }
@@ -838,7 +933,7 @@ fn redact_recorded_bytes(path: str, bytes: Vec<u8>) -> Vec<u8> {
     if path.ends_with("/edid") && bytes.len() >= 128u64 {
         return redact_edid_bytes(bytes)
     }
-    if is_nvidia_info_path(path) {
+    if is_proc_cpuinfo_path(path) || is_nvidia_proc_path(path) {
         let txt = try {
             std.text.from_utf8(bytes)?
         } catch {

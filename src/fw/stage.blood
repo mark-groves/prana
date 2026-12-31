@@ -49,6 +49,7 @@ pub struct Request {
     sysroot: str,
     esp_dir: str,
     apply: bool,
+    expected_sha256: Option<str> = Option.None,
 }
 
 /// Outcome of a dry-run or applied firmware staging operation.
@@ -632,6 +633,7 @@ struct PermitCandidate {
     os_ind_before: Option<u64>,
     os_ind_after: Option<u64>,
     is_insyde_fd: bool,
+    require_expected_sha256: bool = false,
 }
 
 fn gate_passed(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> bool {
@@ -663,6 +665,7 @@ fn verify_and_mint_stage_permit(
         && gate_passed(checks, "esrt_match")
         && gate_passed(checks, "version")
         && (!cand.is_insyde_fd || gate_passed(checks, "esrt_version"))
+        && (!cand.require_expected_sha256 || gate_passed(checks, "expected_sha256"))
         && gate_passed(checks, "capsule_on_disk")
         && gate_passed(checks, "ac_power")
         && gate_passed(checks, "battery")
@@ -819,6 +822,22 @@ fn apply_with_permit(move permit: Permit) -> ArmedOutcome needs {
 
     try {
         std.sys.Fs.make_dir_all(cap_dir)?
+        let efi_dir_opt: Option<str> = try {
+            Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, cap_dir)?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if efi_dir_opt is .Some(efi_dir) {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(efi_dir))?
+            let esp_root_opt: Option<str> = try {
+                Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, efi_dir)?)
+            } catch {
+                std.NotFound {} => Option.None,
+            }
+            if esp_root_opt is .Some(esp_root) {
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(esp_root))?
+            }
+        }
     } catch {
         e => fail map_sysfs_err(prana.sysfs.map_io_error(e)),
     }
@@ -1089,6 +1108,43 @@ pub fn stage_firmware(req: Request) -> Report needs {
 
     let checks = harden_inspect_checks(loaded.report.preflight)
     let notes: Vec<str> = []
+
+    let require_expected_sha256 = false
+    if req.expected_sha256 is .Some(raw_exp) {
+        require_expected_sha256 = true
+        let trimmed_exp = raw_exp.trim()
+        let norm_res: Result<str, prana.fw.transport.Error> = try {
+            Result.Ok(prana.fw.transport.normalize_sha256_hex(trimmed_exp)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match norm_res {
+            .Ok(norm) => {
+                if loaded.report.sha256 == norm {
+                    push_gate(mut checks, GateSpec {
+                        severity: "ok",
+                        name: "expected_sha256",
+                        detail: "Source SHA-256 matches expected digest $norm",
+                    })
+                } else {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "expected_sha256",
+                        detail: "Source SHA-256 mismatch (expected $norm, got ${loaded.report.sha256})",
+                        hint: "Verify the firmware image checksum against the official vendor catalog before staging",
+                    })
+                }
+            }
+            .Err(err) => {
+                push_gate(mut checks, GateSpec {
+                    severity: "fail",
+                    name: "expected_sha256",
+                    detail: "Invalid expected_sha256 '$trimmed_exp': ${err.describe()}",
+                    hint: "Provide a valid 64-character hex SHA-256 digest",
+                })
+            }
+        }
+    }
 
     if find_check_sev(checks, "model").is_none() {
         push_gate(mut checks, GateSpec {
@@ -1469,6 +1525,7 @@ pub fn stage_firmware(req: Request) -> Report needs {
             os_ind_before,
             os_ind_after,
             is_insyde_fd,
+            require_expected_sha256,
         },
     )
 
