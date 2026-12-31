@@ -799,3 +799,85 @@ test "revert_all_leases rolls back multiple active leases in LIFO order and rest
         }
     }
 }
+
+layer KernelChargeTypesWrite(): prana.sysfs.SysfsWrite needs { prana.sysfs.SysfsWrite } {
+    fn write_sysfs(path: str, value: str) fails { prana.sysfs.SysfsError } {
+        if path.ends_with("/charge_types") {
+            let token = value.trim()
+            let formatted = match token {
+                "Fast" => "[Fast] Standard Long_Life\n",
+                "Standard" => "Fast [Standard] Long_Life\n",
+                "Long_Life" => "Fast Standard [Long_Life]\n",
+                _ => fail prana.sysfs.SysfsError.Io {
+                    path: path.clone(),
+                    detail: "EINVAL: kernel charge_types rejects non-selector '$token'",
+                },
+            }
+            prana.sysfs.SysfsWrite.write_sysfs(path, formatted)?
+        } else {
+            prana.sysfs.SysfsWrite.write_sysfs(path, value)?
+        }
+    }
+}
+
+test "charge_type lease restores parsed active selector on expiry, revert, and shutdown" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_ct")?
+        write_text_mem("/d_ct/sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsWrite.FromFs,
+            KernelChargeTypesWrite(),
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-ct.sock",
+                sysroot: "/d_ct",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            // 1. Expiry path
+            let l1 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_type",
+                value: "Fast",
+                ttl_ms: 5000u64,
+            })?
+            assert l1.previous == "Long_Life"
+            assert l1.applied == "Fast"
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "[Fast] Standard Long_Life"
+
+            std.sim.ClockCtrl.advance(6000000000u64)
+            let expired = expire_due_leases_cap(mut core)
+            assert expired.len() == 1u64
+            assert expired[0].succeeded
+            assert expired[0].restored_to == "Long_Life"
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+
+            // 2. Manual revert path
+            let l2 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_type",
+                value: "Standard",
+                ttl_ms: 10000u64,
+            })?
+            assert l2.previous == "Long_Life"
+            let rev = revert_lease_cap(mut core, l2.id)?
+            assert rev.succeeded
+            assert rev.restored_to == "Long_Life"
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+
+            // 3. Shutdown revert_all_leases_cap path
+            let _ = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_type",
+                value: "Fast",
+                ttl_ms: 10000u64,
+            })?
+            let shut = revert_all_leases_cap(mut core)
+            assert shut.len() == 1u64
+            assert shut[0].succeeded
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+        }
+    }
+}
