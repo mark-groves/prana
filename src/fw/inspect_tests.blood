@@ -506,21 +506,32 @@ test "inspect_file uses mmap_ro_os and falls back cleanly to read_bytes on non-r
 }
 
 shareable service MockBsdtarLog {
-    fn record(args: Vec<str>);
+    fn record(args: Vec<str>, env: Option<Vec<str>>);
     fn calls() -> Vec<Vec<str>>;
+    fn envs() -> Vec<Option<Vec<str>>>;
 }
 
 layer MockBsdtarLogLayer: MockBsdtarLog {
     let log: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>> =
         std.sync.Shared.new_mutex<Vec<Vec<str>>>([])
+    let env_log: std.sync.Shared<std.sync.Mutex<Vec<Option<Vec<str>>>>> =
+        std.sync.Shared.new_mutex<Vec<Option<Vec<str>>>>([])
 
-    fn record(args: Vec<str>) {
+    fn record(args: Vec<str>, env: Option<Vec<str>>) {
         std.sync.Shared.with_mutex<Vec<Vec<str>>, ()>(log, |mut v: Vec<Vec<str>>| {
             v.push(args.clone())
+        })
+        std.sync.Shared.with_mutex<Vec<Option<Vec<str>>>, ()>(env_log, |mut v: Vec<Option<Vec<str>>>| {
+            v.push(env.clone())
         })
     }
     fn calls() -> Vec<Vec<str>> {
         std.sync.Shared.with_mutex<Vec<Vec<str>>, Vec<Vec<str>>>(log, |mut v: Vec<Vec<str>>| {
+            v.clone()
+        })
+    }
+    fn envs() -> Vec<Option<Vec<str>>> {
+        std.sync.Shared.with_mutex<Vec<Option<Vec<str>>>, Vec<Option<Vec<str>>>>(env_log, |mut v: Vec<Option<Vec<str>>>| {
             v.clone()
         })
     }
@@ -529,7 +540,7 @@ layer MockBsdtarLogLayer: MockBsdtarLog {
 layer MockBsdtarProcess(tv_stdout: str, extract_file_name: str, extract_bytes: Vec<u8>): std.sys.Process needs { std.sys.Process, std.sys.Fs, MockBsdtarLog } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let args = cmd.args.clone()
-        MockBsdtarLog.record(args)
+        MockBsdtarLog.record(args, cmd.env)
         let is_tv = args.len() >= 1u64 && args[0] == "-tvf"
         let is_xf = args.len() >= 4u64 && args[0] == "-xf" && args[2] == "-C"
         if is_tv {
@@ -562,6 +573,7 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
     provide {
         std.sys.MemFs,
         std.sys.SystemProcess,
+        std.sys.SystemEnv,
         MockBsdtarLogLayer,
         MockBsdtarProcess(
             "-rw-r--r--  0 0      0           4 Dec 24 16:00 WinNKCN35WW.fd\n",
@@ -577,9 +589,11 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
         assert members[0].bytes == payload
 
         let calls = MockBsdtarLog.calls()
+        let envs = MockBsdtarLog.envs()
         assert calls.len() == 2u64
         assert calls[0][0] == "-tvf"
         assert calls[0][2] == "--numeric-owner"
+        assert envs[0] is .Some(ev) && ev.contains("LC_ALL=C")
         assert calls[1][0] == "-xf"
         assert calls[1].len() >= 6u64
         assert calls[1][4] == "--no-same-owner"
@@ -590,6 +604,7 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
     provide {
         std.sys.MemFs,
         std.sys.SystemProcess,
+        std.sys.SystemEnv,
         MockBsdtarLogLayer,
         MockBsdtarProcess(
             "-rw-r--r--  0 0      0           4 Dec 24 16:00 ../escape.fd\n",
@@ -614,6 +629,7 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
     provide {
         std.sys.MemFs,
         std.sys.SystemProcess,
+        std.sys.SystemEnv,
         MockBsdtarLogLayer,
         MockBsdtarProcess(
             "lrwxrwxrwx  0 0      0          10 Dec 24 16:00 link.fd -> /etc/passwd\n",
@@ -638,6 +654,7 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
     provide {
         std.sys.MemFs,
         std.sys.SystemProcess,
+        std.sys.SystemEnv,
         MockBsdtarLogLayer,
         MockBsdtarProcess(
             "-rw-r--r--  0 0      0    99999999 Dec 24 16:00 huge.fd\n",
@@ -662,6 +679,7 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
     provide {
         std.sys.MemFs,
         std.sys.SystemProcess,
+        std.sys.SystemEnv,
         MockBsdtarLogLayer,
         MockBsdtarProcess(
             "hrw-r--r--  0 0      0           0 Dec 24 16:00 a.fd link to b.fd\n",
@@ -686,6 +704,7 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
     provide {
         std.sys.MemFs,
         std.sys.SystemProcess,
+        std.sys.SystemEnv,
         MockBsdtarLogLayer,
         MockBsdtarProcess(
             "-rw-r--r--  0 0      0          12 Dec 24 16:00 readme.txt\n",
@@ -698,5 +717,20 @@ test "BsdtarExtractor merges -tf and -tvf into one -tvf pass (2 forks) and block
         let members = ArchiveExtractor.extract_archive_bytes([0x37u8, 0x7au8], "7z")?
         assert members.is_empty()
         assert MockBsdtarLog.calls().len() == 1u64
+    }
+}
+
+test "inspect_file_ro probes sysfs via injected SysfsRead capability" {
+    provide { std.sys.MemFs, MockTransport, MockExtractor([]) } {
+        seed_sysroot("/sys", "NKCN32WW", "1", "80", "32", "30")?
+        std.sys.Fs.make_dir_all("/dl")?
+        let up = make_fmp_cap("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+        std.sys.Fs.write("/dl/up.cap", up)?
+
+        let r_ro = provide { prana.sysfs.SysfsRead.FromFs } {
+            inspect_file_ro("/dl/up.cap", "/sys")?
+        }
+        assert r_ro.detected_format == "uefi_capsule"
+        assert r_ro.verdict == "ok"
     }
 }

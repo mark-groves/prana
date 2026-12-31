@@ -274,3 +274,278 @@ test "validate_verify_seconds and error envelope emitters return normalized exit
         assert out.contains("INVALID_ARG")
     }
 }
+
+test "detect_ac_online_for_auto_power uses SysfsRead for ADP0/online and BAT0/status fallback" {
+    provide { std.sys.MemFs } {
+        write_main_test_mem("/m1/sys/class/power_supply/ADP0/online", "1\n")?
+        assert detect_ac_online_for_auto_power("/m1")?
+
+        write_main_test_mem("/m2/sys/class/power_supply/ADP0/online", "0\n")?
+        assert !detect_ac_online_for_auto_power("/m2")?
+
+        // Fallback to BAT0/status when ADP0/online is absent
+        write_main_test_mem("/m3/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        assert !detect_ac_online_for_auto_power("/m3")?
+
+        write_main_test_mem("/m4/sys/class/power_supply/BAT0/status", "Charging\n")?
+        assert detect_ac_online_for_auto_power("/m4")?
+
+        // Missing both fails with CtlError.Missing
+        let missing_err = try {
+            let _ = detect_ac_online_for_auto_power("/empty")?
+            false
+        } catch {
+            prana.ctl.CtlError.Missing { .. } => true,
+            _ => ?,
+        }
+        assert missing_err
+    }
+}
+
+test "dispatch_trace record and replay capture Omarchy PPD drift when live HOME is set" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        provide { MapEnv([("HOME", "/home/dev")]) } {
+            write_main_test_mem("/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+            write_main_test_mem("/sys/class/dmi/id/product_name", "83DN\n")?
+            write_main_test_mem("/sys/firmware/acpi/platform_profile", "low-power\n")?
+            write_main_test_mem("/sys/class/power_supply/ADP0/online", "1\n")?
+            write_main_test_mem("/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=power-saver\n")?
+            write_main_test_mem("/home/dev/.local/state/omarchy/powerprofiles/ac", "performance\n")?
+            std.sys.Fs.make_dir_all("/tmp")?
+
+            let rc_rec = dispatch_trace(prana.cli.TraceCommand.Record {
+                path: "/tmp/home-drift.prana-trace",
+                json: true,
+                sysroot: "/",
+            })
+            assert rc_rec == prana.envelope.EXIT_OK
+
+            let rc_rep = dispatch_trace(prana.cli.TraceCommand.Replay {
+                path: "/tmp/home-drift.prana-trace",
+                json: true,
+                sysroot: "/",
+            })
+            assert rc_rep == prana.envelope.EXIT_OK
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"omarchy_ac_profile\": \"performance\"")
+            assert out.contains("\"expected_omarchy_profile\": \"performance\"")
+            assert out.contains("\"drift_detected\": true")
+        }
+    }
+}
+
+test "format_daemon_client_text formats ping, status, shutdown, and daemon errors cleanly" {
+    let (ping_txt, ping_ok) = format_daemon_client_text(
+        "ping",
+        "{\"ok\":true,\"cmd\":\"ping\",\"pong\":true,\"tick_count\":7,\"now_ns\":123456}",
+    )
+    assert ping_ok
+    assert ping_txt.contains("pong")
+    assert ping_txt.contains("ticks=7")
+
+    let (st_txt, st_ok) = format_daemon_client_text(
+        "status",
+        "{\"ok\":true,\"cmd\":\"status\",\"tick_count\":3,\"active_leases\":1,\"expired_rollbacks\":2,\"ring_len\":3,\"wake_bursts_count\":1}",
+    )
+    assert st_ok
+    assert st_txt.contains("Ticks  : 3")
+    assert st_txt.contains("Leases : 1 active")
+
+    let (sh_txt, sh_ok) = format_daemon_client_text(
+        "shutdown",
+        "{\"ok\":true,\"cmd\":\"shutdown\",\"shutting_down\":true,\"reverted_leases\":2,\"rollbacks\":[]}",
+    )
+    assert sh_ok
+    assert sh_txt.contains("reverted 2 active lease(s)")
+
+    let (err_txt, err_ok) = format_daemon_client_text(
+        "lease create",
+        "{\"ok\":false,\"cmd\":\"lease_create\",\"error\":\"force DMI override refused\"}",
+    )
+    assert !err_ok
+    assert err_txt.contains("force DMI override refused")
+}
+
+test "daemon client formatting and emit_daemon_client_response propagate rollback failures and route human errors to stderr" {
+    provide { std.sys.Stdio.Capture } {
+        // 1. lease_revert success -> stdout + exit 0
+        let rev_ok_json = "{\"ok\":true,\"cmd\":\"lease_revert\",\"rollback\":{\"id\":3,\"knob\":\"platform_profile\",\"restored_to\":\"balanced\",\"succeeded\":true,\"error\":null,\"reason\":\"manual_revert\"}}"
+        let rc1 = emit_daemon_client_response("lease revert", rev_ok_json, false)
+        assert rc1 == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("reverted lease #3")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // 2. lease_revert rollback failure (human mode) -> stderr (stdout empty!) + exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rev_fail_json = "{\"ok\":false,\"cmd\":\"lease_revert\",\"rollback\":{\"id\":3,\"knob\":\"platform_profile\",\"restored_to\":\"balanced\",\"succeeded\":false,\"error\":\"permission denied\",\"reason\":\"manual_revert\"}}"
+        let rc2 = emit_daemon_client_response("lease revert", rev_fail_json, false)
+        assert rc2 == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err2 = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("rollback FAILED")
+        assert err2.contains("permission denied")
+
+        // 3. lease_revert rollback failure (--json mode) -> pretty JSON on stdout + exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = emit_daemon_client_response("lease revert", rev_fail_json, true)
+        assert rc3 == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"succeeded\": false")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // 4. Even if ok:true were sent alongside rollback.succeeded:false, still returns EXIT_FAIL!
+        let rev_inconsistent = "{\"ok\":true,\"cmd\":\"lease_revert\",\"rollback\":{\"id\":3,\"knob\":\"platform_profile\",\"restored_to\":\"balanced\",\"succeeded\":false,\"error\":\"verify mismatch\",\"reason\":\"manual_revert\"}}"
+        assert !daemon_response_succeeded("lease revert", rev_inconsistent)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = emit_daemon_client_response("lease revert", rev_inconsistent, false)
+        assert rc4 == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("verify mismatch")
+
+        // 5. shutdown with failed rollback -> human mode to stderr + exit 1; --json to stdout + exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let shut_fail_json = "{\"ok\":false,\"cmd\":\"shutdown\",\"shutting_down\":true,\"reverted_leases\":2,\"rollbacks\":[{\"id\":2,\"knob\":\"conservation_mode\",\"restored_to\":\"0\",\"succeeded\":true,\"error\":null,\"reason\":\"shutdown\"},{\"id\":1,\"knob\":\"platform_profile\",\"restored_to\":\"balanced\",\"succeeded\":false,\"error\":\"EACCES\",\"reason\":\"shutdown\"}]}"
+        let rc5 = emit_daemon_client_response("shutdown", shut_fail_json, false)
+        assert rc5 == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err5 = std.sys.Stdio.Capture.stderr_text()?
+        assert err5.contains("1 rollback failure")
+        assert err5.contains("lease #1")
+        assert err5.contains("EACCES")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc6 = emit_daemon_client_response("shutdown", shut_fail_json, true)
+        assert rc6 == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"EACCES\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // 6. Generic daemon RPC error in human mode routes to stderr, not stdout.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let generic_err = "{\"ok\":false,\"cmd\":\"lease_create\",\"error\":\"force DMI override refused\"}"
+        let rc7 = emit_daemon_client_response("lease create", generic_err, false)
+        assert rc7 == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("force DMI override refused")
+    }
+}
+
+test "dispatch_daemon Run honors --json on daemon startup errors" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Capture,
+        std.sys.SystemProcess,
+        std.sys.Env.Empty,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-daemon-json-err")
+        let reg_file = "/tmp/prana-daemon-json-err-$pid-$nonce.txt"
+        std.sys.Fs.write(reg_file, std.bytes.of_str("not a socket"))?
+
+        // --json: emits structured ErrorEnvelope on stdout and leaves stderr empty.
+        let rc_json = dispatch_daemon(prana.cli.DaemonCommand.Run {
+            socket: reg_file.clone(),
+            interval_ms: 1000u64,
+            ring: 10u64,
+            max_ticks: 1u64,
+            sysroot: "/",
+            json: true,
+        })
+        assert rc_json == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env.schema_version == prana.envelope.SCHEMA_VERSION
+        assert !env.ok
+        assert env.command == "prana daemon"
+        assert env.error.code == "DAEMON_STARTUP_FAILED"
+        assert env.error.message.contains("already active or unsafe")
+
+        // human mode: emits error on stderr and leaves stdout empty.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_human = dispatch_daemon(prana.cli.DaemonCommand.Run {
+            socket: reg_file.clone(),
+            interval_ms: 1000u64,
+            ring: 10u64,
+            max_ticks: 1u64,
+            sysroot: "/",
+            json: false,
+        })
+        assert rc_human == prana.envelope.EXIT_FAIL
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("already active or unsafe")
+
+        let _ = try { std.sys.Fs.remove(reg_file)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "report_cli_usage normalizes --json CLI parse errors onto stdout with ErrorEnvelope schema" {
+    provide { std.sys.Stdio.Capture } {
+        // 1. Unknown flag under --json -> stdout ErrorEnvelope with INVALID_ARGUMENTS, stderr empty, exit 2.
+        let rc1: u8 = try {
+            let _ = prana.cli.parse_args(["doctor", "--json", "--no-such-flag"])?
+            0u8
+        } catch {
+            u => report_cli_usage(move u, true),
+        }
+        assert rc1 == prana.envelope.EXIT_INVALID
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let env1 = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env1.schema_version == prana.envelope.SCHEMA_VERSION
+        assert !env1.ok
+        assert env1.command == "prana"
+        assert env1.error.code == "INVALID_ARGUMENTS"
+        assert env1.error.message.contains("--no-such-flag")
+
+        // 2. Conflicting flags under --json -> stdout ErrorEnvelope with INVALID_ARGUMENTS, stderr empty, exit 2.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2: u8 = try {
+            let _ = prana.cli.parse_args(["fw", "stage", "/tmp/bios.cap", "--apply", "--dry-run", "--json"])?
+            0u8
+        } catch {
+            u => report_cli_usage(move u, true),
+        }
+        assert rc2 == prana.envelope.EXIT_INVALID
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let env2 = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env2.schema_version == prana.envelope.SCHEMA_VERSION
+        assert !env2.ok
+        assert env2.error.code == "INVALID_ARGUMENTS"
+        assert env2.error.message.contains("--apply")
+        assert env2.error.message.contains("--dry-run")
+
+        // 3. Human mode (no --json) -> stderr error text, stdout empty, exit 2.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3: u8 = try {
+            let _ = prana.cli.parse_args(["doctor", "--no-such-flag"])?
+            0u8
+        } catch {
+            u => report_cli_usage(move u, false),
+        }
+        assert rc3 == prana.envelope.EXIT_INVALID
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("error:")
+
+        // 4. --version stays exit 0 on stdout even when json flag passed.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4: u8 = try {
+            let _ = prana.cli.parse_args(["--version"])?
+            1u8
+        } catch {
+            u => report_cli_usage(move u, true),
+        }
+        assert rc4 == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(prana.cli.PRANA_VERSION)
+    }
+}

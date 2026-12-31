@@ -103,7 +103,7 @@ test "SysfsRead.Record -> zstd compress -> decompress -> deterministic SysfsRead
     }
 }
 
-test "FsRecord -> zstd -> FsReplay replays full DMI probe deterministically on Fs.Empty" {
+test "SysfsRead.Record -> zstd -> SysfsRead.Replay replays full DMI probe deterministically on Fs.Empty" {
     let live_dmi = prana.hw.dmi.DmiReport {
         sys_vendor: "",
         product_name: "",
@@ -123,22 +123,21 @@ test "FsRecord -> zstd -> FsReplay replays full DMI probe deterministically on F
 
     provide { std.sys.MemFs } {
         populate_sample_sysfs("/m")?
-        let rec = FsRecorder.new()
-        provide { FsRecord(rec) } {
-            live_dmi = prana.hw.dmi.probe_at("/m")
+        let bundle = provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Record } {
+            live_dmi = prana.hw.dmi.probe_at_ro("/m")
+            prana.sysfs.SysfsRead.Record.bundle("LENOVO 83DN")
         }
-        let bundle = FsRecorder.into_bundle(move rec, "LENOVO 83DN")
         assert live_dmi.is_target_model
         assert bundle.events.len() == 7u64
         encoded = encode_trace_zstd(bundle)?
     }
 
     let decoded = decode_trace_zstd(encoded.view_of())?
-    let rep = FsReplayer.from_bundle(decoded)
-    defer FsReplayer.close(move rep)
-    provide { std.sys.Fs.Empty, FsReplay(rep) } {
-        let replay_dmi = prana.hw.dmi.probe_at("/m")
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+        prana.sysfs.SysfsRead.Replay.load(decoded)
+        let replay_dmi = prana.hw.dmi.probe_at_ro("/m")
         assert replay_dmi == live_dmi
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
     }
 }
 
@@ -198,12 +197,11 @@ test "decode_trace_zstd rejects truncated, bad magic, bad version, oversized, an
     // 7. Valid zstd frame wrapping malformed bind.Pack payload
     let junk: Vec<u8> = [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
     let z_junk = std.compress.zstd.compress(junk.view_of())
-    let bad_pack: Vec<u8> = [TRACE_MAGIC_0, TRACE_MAGIC_1, TRACE_MAGIC_2, TRACE_MAGIC_3]
-    push_u32_le(mut bad_pack, TRACE_VERSION)
-    push_u32_le(mut bad_pack, junk.len().to_u32())
-    for b in z_junk {
-        bad_pack.push(b)
-    }
+    let bad_pack: Vec<u8> = []
+    bad_pack.push_bytes("PRNT")
+    bad_pack.push_u32_le(TRACE_VERSION)
+    bad_pack.push_u32_le(junk.len().to_u32())
+    bad_pack.push_bytes(z_junk.view_of())
     let e_pack = try { let _ = decode_trace_zstd(bad_pack.view_of())?; FlightError.Truncated } catch { e => e }
     assert e_pack is FlightError.MalformedPayload { .. }
 }
@@ -321,6 +319,10 @@ test "decode_trace_zstd and load_trace_file enforce MAX_COMPRESSED_TRACE_BYTES i
         std.sys.Fs.write("/traces/oversized.prnt.zst", buf)?
         let e_file = try { let _ = load_trace_file("/traces/oversized.prnt.zst")?; FlightError.Truncated } catch { e => e }
         assert e_file == FlightError.TooLarge { size: over_cap, max: MAX_COMPRESSED_TRACE_BYTES }
+
+        // Directory path is rejected cleanly by read_regular_bounded.
+        let e_dir = try { let _ = load_trace_file("/traces")?; FlightError.Truncated } catch { e => e }
+        assert e_dir == FlightError.Io { path: "/traces", detail: "trace input must be a regular file" }
     }
 }
 
@@ -481,7 +483,7 @@ fn build_test_edid_with_cta_and_displayid_serials() -> Vec<u8> {
     raw
 }
 
-test "both SysfsRead.Record and FsRecord redact DMI, BAT serial, SMBIOS, cmdline, EDID/CTA/DisplayID, and /home username" {
+test "SysfsRead.Record redacts DMI, BAT serial, SMBIOS, cmdline, EDID/CTA/DisplayID, and /home username" {
     let smbios_raw = build_test_smbios_with_secrets()
     let edid_raw = build_test_edid_with_cta_and_displayid_serials()
 
@@ -502,7 +504,6 @@ test "both SysfsRead.Record and FsRecord redact DMI, BAT serial, SMBIOS, cmdline
         std.sys.Fs.make_dir_all("/home/alice/.local/state/omarchy/powerprofiles")?
         write_text_mem("/home/alice/.local/state/omarchy/powerprofiles/ac", "balanced\n")?
 
-        // 1. Verify SysfsRead.Record redacts everything.
         let ro_bundle = provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Record } {
             let _ = prana.sysfs.SysfsRead.read_text("/m/sys/class/dmi/id/product_serial")?
             let _ = prana.sysfs.SysfsRead.read_text("/m/sys/class/dmi/id/product_uuid")?
@@ -515,28 +516,7 @@ test "both SysfsRead.Record and FsRecord redact DMI, BAT serial, SMBIOS, cmdline
             prana.sysfs.SysfsRead.Record.bundle("83DN")
         }
 
-        // 2. Verify FsRecord redacts identically.
-        let rec = FsRecorder.new()
-        let fs_read_ok = provide { FsRecord(rec) } {
-            try {
-                let _ = std.sys.Fs.read_text("/m/sys/class/dmi/id/product_serial")?
-                let _ = std.sys.Fs.read_text("/m/sys/class/dmi/id/product_uuid")?
-                let _ = std.sys.Fs.read_text("/m/sys/class/power_supply/BAT0/serial_number")?
-                let _ = std.sys.Fs.read("/m/sys/firmware/dmi/tables/DMI")?
-                let _ = std.sys.Fs.read("/m/proc/4242/cmdline")?
-                let _ = std.sys.Fs.read("/m/sys/class/drm/card1-eDP-1/edid")?
-                let _ = std.sys.Fs.read_text("/m/proc/driver/nvidia/gpus/0000:01:00.0/information")?
-                let _ = std.sys.Fs.read_text("/home/alice/.local/state/omarchy/powerprofiles/ac")?
-                true
-            } catch {
-                std.sys.IoError { .. } | std.Malformed { .. } => false,
-            }
-        }
-        let fs_bundle = FsRecorder.into_bundle(move rec, "83DN")
-        assert fs_read_ok
-
-        assert ro_bundle == fs_bundle
-        let evs = fs_bundle.events
+        let evs = ro_bundle.events
         assert evs.len() == 8u64
 
         // DMI serial, UUID, BAT serial, cmdline redacted.
@@ -623,25 +603,24 @@ test "both SysfsRead.Record and FsRecord redact DMI, BAT serial, SMBIOS, cmdline
         // /home/alice/ redacted to /home/<redacted>/ in TraceEvent.path!
         assert evs[7].path == "/home/<redacted>/.local/state/omarchy/powerprofiles/ac"
         assert !evs[7].path.contains("alice")
-        // Multiple /home/<user> segments in one path are all redacted.
+        // Multiple /home/<user> segments in one path are all redacted; non-/home paths fast-path unchanged.
+        assert redact_recorded_path("/sys/class/dmi/id/product_name") == "/sys/class/dmi/id/product_name"
         assert redact_recorded_path("/home/alice/snap/home/bob/.local/state") == "/home/<redacted>/snap/home/<redacted>/.local/state"
 
         // Replaying with any username (/home/bob/...) matches seamlessly on Fs.Empty!
-        let rep = FsReplayer.from_bundle(fs_bundle)
-        defer FsReplayer.close(move rep)
-        provide { std.sys.Fs.Empty, FsReplay(rep) } {
-            assert std.sys.Fs.read_text("/home/bob/.local/state/omarchy/powerprofiles/ac")? == "balanced\n"
+        provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+            prana.sysfs.SysfsRead.Replay.load(ro_bundle)
+            assert prana.sysfs.SysfsRead.read_text("/home/bob/.local/state/omarchy/powerprofiles/ac")? == "balanced\n"
         }
     }
 }
 
-test "FsRecord and FsReplay support stat, lstat, open, and full status/explain replay on Fs.Empty" {
+test "SysfsRead.Record + AccessProbe.Record replay full status and explain offline on Fs.Empty" {
     let encoded: Vec<u8> = []
+    let access_recs: Vec<prana.sysfs.AccessProbeRecord> = []
     let live_status_ok = false
     let live_status_model = ""
     let live_explain_chains: u64 = 0u64
-    let live_stat_len: u64 = 0u64
-    let live_lstat_kind = std.sys.FileKind.Other
 
     provide { std.sys.MemFs } {
         populate_sample_sysfs("/m")?
@@ -653,50 +632,87 @@ test "FsRecord and FsReplay support stat, lstat, open, and full status/explain r
         std.sys.Fs.make_dir_all("/m/sys/class/power_supply/BAT0")?
         write_text_mem("/m/sys/class/power_supply/BAT0/charge_types", "[Fast] Standard Long_Life\n")?
 
-        let rec = FsRecorder.new()
-        let stat_ok = provide { FsRecord(rec) } {
-            let ok = try {
-                let st = std.sys.Fs.stat("/m/sys/firmware/acpi/platform_profile")?
-                live_stat_len = st.len
-                let lst = std.sys.Fs.lstat("/m/sys/bus/pci/devices/0000:01:00.0/driver")?
-                live_lstat_kind = lst.kind
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-
-            let s_rep = prana.status.probe_with_opts(prana.status.StatusProbeOpts { root: "/m" })
+        let bundle = provide {
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsRead.Record,
+            prana.sysfs.AccessProbe.FromFs,
+            prana.sysfs.AccessProbe.Record,
+        } {
+            let s_rep = prana.status.probe_with_opts_ro(prana.status.StatusProbeOpts { root: "/m" })
             live_status_ok = s_rep.ok
             live_status_model = s_rep.model.clone()
-            let writable_ok = s_rep.ctl_writable.profile && s_rep.ctl_writable.epp
+            assert s_rep.ctl_writable.profile && s_rep.ctl_writable.epp
 
-            let e_rep = prana.explain.explain_at_with_home("/m", Option.None)
+            let e_rep = prana.explain.explain_at_with_home_ro("/m", Option.None)
             live_explain_chains = e_rep.chains.len()
-            ok && writable_ok
+
+            access_recs = prana.sysfs.AccessProbe.Record.records()
+            prana.sysfs.SysfsRead.Record.bundle("LENOVO 83DN")
         }
-        let bundle = FsRecorder.into_bundle(move rec, "LENOVO 83DN")
-        assert stat_ok
+        assert !access_recs.is_empty()
         encoded = encode_trace_zstd(bundle)?
     }
 
     let decoded = decode_trace_zstd(encoded.view_of())?
-    let rep = FsReplayer.from_bundle(decoded)
-    defer FsReplayer.close(move rep)
-    provide { std.sys.Fs.Empty, FsReplay(rep) } {
-        let rst = std.sys.Fs.stat("/m/sys/firmware/acpi/platform_profile")?
-        assert rst.kind == std.sys.FileKind.File
-        assert rst.len == live_stat_len
-        let rlst = std.sys.Fs.lstat("/m/sys/bus/pci/devices/0000:01:00.0/driver")?
-        assert rlst.kind == live_lstat_kind
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay, prana.sysfs.AccessProbe.Replay } {
+        prana.sysfs.SysfsRead.Replay.load(decoded)
+        prana.sysfs.AccessProbe.Replay.load(access_recs)
 
-        let rs = prana.status.probe_with_opts(prana.status.StatusProbeOpts { root: "/m" })
+        let rs = prana.status.probe_with_opts_ro(prana.status.StatusProbeOpts { root: "/m" })
         assert rs.ok == live_status_ok
         assert rs.model == live_status_model
         assert rs.ctl_writable.profile
         assert rs.ctl_writable.epp
 
-        let re = prana.explain.explain_at_with_home("/m", Option.None)
+        let re = prana.explain.explain_at_with_home_ro("/m", Option.None)
         assert re.chains.len() == live_explain_chains
+    }
+}
+
+test "SysfsRead.Replay Map index serves out-of-order reads, FIFO repeats, fallback, and reset" {
+    let bundle = TraceBundle {
+        version: TRACE_VERSION,
+        model: "83DN",
+        events: [
+            TraceEvent {
+                op: "read_text",
+                path: "/sys/a",
+                outcome: TraceOutcome.Text { value: "a1\n" },
+            },
+            TraceEvent {
+                op: "read_text",
+                path: "/sys/b",
+                outcome: TraceOutcome.Text { value: "b1\n" },
+            },
+            TraceEvent {
+                op: "read_text",
+                path: "/sys/a",
+                outcome: TraceOutcome.Text { value: "a2\n" },
+            },
+        ],
+    }
+
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+        prana.sysfs.SysfsRead.Replay.load(bundle)
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 3u64
+
+        // Out-of-order: read /sys/b before /sys/a.
+        assert prana.sysfs.read_trimmed_ro("/sys/b")? == "b1"
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 2u64
+
+        // FIFO order for repeated reads on /sys/a.
+        assert prana.sysfs.read_trimmed_ro("/sys/a")? == "a1"
+        assert prana.sysfs.read_trimmed_ro("/sys/a")? == "a2"
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
+
+        // Fallback on extra repeated read returns most recent recorded outcome.
+        assert prana.sysfs.read_trimmed_ro("/sys/a")? == "a2"
+        assert prana.sysfs.read_trimmed_ro("/sys/b")? == "b1"
+
+        // Reset restores FIFO queues and remaining count cleanly.
+        prana.sysfs.SysfsRead.Replay.reset()
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 3u64
+        assert prana.sysfs.read_trimmed_ro("/sys/a")? == "a1"
     }
 }
 
@@ -782,5 +798,155 @@ test "SysfsRead.Record redacts NVIDIA UUID and EDID serial and replays full doct
         prana.sysfs.SysfsRead.Replay.load(decoded)
         let replay_doc = prana.doctor.probe_at_ro("/m")
         assert std.json.encode<prana.doctor.DoctorReport>(replay_doc) == live_doc_json
+    }
+}
+
+test "redact_recorded_path handles repeated slashes and /./ segments after /home/ without leaking username" {
+    assert redact_recorded_path("/home//alice/foo") == "/home/<redacted>/foo"
+    assert redact_recorded_path("/home///alice/.config") == "/home/<redacted>/.config"
+    assert redact_recorded_path("/home////alice") == "/home/<redacted>"
+    assert redact_recorded_path("/home///") == "/home///"
+    assert redact_recorded_path("/home/") == "/home/"
+    assert redact_recorded_path("/home/./alice/foo") == "/home/<redacted>/foo"
+    assert redact_recorded_path("/home//./alice/.config") == "/home/<redacted>/.config"
+    assert redact_recorded_path("/home//alice/snap/home///bob/.config") == "/home/<redacted>/snap/home/<redacted>/.config"
+    assert redact_recorded_path("/home/<redacted>/.local/state") == "/home/<redacted>/.local/state"
+    assert !redact_recorded_path("/home//alice/foo").contains("alice")
+    assert !redact_recorded_path("/home///alice/.config").contains("alice")
+
+    // Verify end-to-end Record -> Replay matches across repeated-slash /home/ paths
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/alice/.config")?
+        write_text_mem("/home/alice/.config/test.conf", "ok\n")?
+
+        let bundle = provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.SysfsRead.Record } {
+            let _ = prana.sysfs.SysfsRead.read_text("/home//alice/.config/test.conf")?
+            prana.sysfs.SysfsRead.Record.bundle("83DN")
+        }
+        assert bundle.events.len() == 1u64
+        assert bundle.events[0].path == "/home/<redacted>/.config/test.conf"
+        assert !bundle.events[0].path.contains("alice")
+
+        provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+            prana.sysfs.SysfsRead.Replay.load(bundle)
+            assert prana.sysfs.SysfsRead.read_text("/home/bob/.config/test.conf")? == "ok\n"
+            assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
+        }
+    }
+}
+
+test "load_trace_file follows valid symlinks to regular traces while rejecting directories, loops, and oversized targets" {
+    let sample = TraceBundle {
+        version: TRACE_VERSION,
+        model: "LENOVO 83DN",
+        events: [
+            TraceEvent {
+                op: "read_text",
+                path: "/sys/class/dmi/id/product_name",
+                outcome: TraceOutcome.Text { value: "83DN\n" },
+            },
+        ],
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/traces/real")?
+        let _ = save_trace_file("/traces/real/capture.prnt.zst", sample)?
+
+        // Absolute and relative symlinks to a valid regular trace file succeed
+        std.sys.Fs.symlink("/traces/real/capture.prnt.zst", "/traces/abs_link.prnt.zst")?
+        std.sys.Fs.symlink("real/capture.prnt.zst", "/traces/rel_link.prnt.zst")?
+        assert load_trace_file("/traces/abs_link.prnt.zst")? == sample
+        assert load_trace_file("/traces/rel_link.prnt.zst")? == sample
+
+        // Symlink to a directory is rejected as non-regular
+        std.sys.Fs.symlink("/traces/real", "/traces/dir_link")?
+        let e_dir_link = try { let _ = load_trace_file("/traces/dir_link")?; FlightError.Truncated } catch { e => e }
+        assert e_dir_link == FlightError.Io { path: "/traces/dir_link", detail: "trace input must be a regular file" }
+
+        // Symlink to an oversized regular file (> MAX_COMPRESSED_TRACE_BYTES) reports TooLarge (not non-regular!)
+        let oversized = std.Vec.zeroed_u8(MAX_COMPRESSED_TRACE_BYTES + 1u64)
+        std.sys.Fs.write("/traces/real/big.prnt.zst", oversized)?
+        std.sys.Fs.symlink("/traces/real/big.prnt.zst", "/traces/big_link.prnt.zst")?
+        let e_big_link = try { let _ = load_trace_file("/traces/big_link.prnt.zst")?; FlightError.Truncated } catch { e => e }
+        assert e_big_link == FlightError.TooLarge {
+            size: MAX_COMPRESSED_TRACE_BYTES + 1u64,
+            max: MAX_COMPRESSED_TRACE_BYTES,
+        }
+
+        // Broken symlink fails with Io
+        std.sys.Fs.symlink("/traces/real/missing.prnt.zst", "/traces/broken.prnt.zst")?
+        let e_broken = try { let _ = load_trace_file("/traces/broken.prnt.zst")?; FlightError.Truncated } catch { e => e }
+        assert e_broken is FlightError.Io { .. }
+
+        // Symlink loop fails with Io (not TooLarge)
+        std.sys.Fs.symlink("/traces/loop_b", "/traces/loop_a")?
+        std.sys.Fs.symlink("/traces/loop_a", "/traces/loop_b")?
+        let e_loop = try { let _ = load_trace_file("/traces/loop_a")?; FlightError.Truncated } catch { e => e }
+        assert e_loop is FlightError.Io { .. }
+    }
+}
+
+test "SysfsRead.Replay remaining() ignores legacy v0.0.26 stat and open_* events" {
+    let legacy_bundle = TraceBundle {
+        version: TRACE_VERSION,
+        model: "LENOVO 83DN",
+        events: [
+            TraceEvent {
+                op: "stat",
+                path: "/m/sys/class/dmi/id/sys_vendor",
+                outcome: TraceOutcome.Stat { kind: 0u8, len: 7u64, mode: 420u16 },
+            },
+            TraceEvent {
+                op: "open_read",
+                path: "/m/sys/class/dmi/id/sys_vendor",
+                outcome: TraceOutcome.OpenOk,
+            },
+            TraceEvent {
+                op: "read_text",
+                path: "/m/sys/class/dmi/id/sys_vendor",
+                outcome: TraceOutcome.Text { value: "LENOVO\n" },
+            },
+            TraceEvent {
+                op: "open_nonblock",
+                path: "/m/sys/class/dmi/id/product_name",
+                outcome: TraceOutcome.OpenOk,
+            },
+            TraceEvent {
+                op: "exists",
+                path: "/m/sys/class/dmi/id/product_name",
+                outcome: TraceOutcome.Exists { value: true },
+            },
+            TraceEvent {
+                op: "stat",
+                path: "/m/sys/class/dmi/id/absent",
+                outcome: TraceOutcome.Err {
+                    error: TraceError.Missing { path: "/m/sys/class/dmi/id/absent" },
+                },
+            },
+        ],
+    }
+
+    // Roundtrip through PRNT v1 zstd framing to ensure legacy events remain wire-compatible
+    let encoded = encode_trace_zstd(legacy_bundle)?
+    let decoded = decode_trace_zstd(encoded.view_of())?
+    assert decoded == legacy_bundle
+    assert decoded.events.len() == 6u64
+
+    provide { std.sys.Fs.Empty, prana.sysfs.SysfsRead.Replay } {
+        prana.sysfs.SysfsRead.Replay.load(decoded)
+        // Only the 2 SysfsRead ops (`read_text`, `exists`) count toward remaining()!
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 2u64
+
+        assert prana.sysfs.read_trimmed_ro("/m/sys/class/dmi/id/sys_vendor")? == "LENOVO"
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 1u64
+        assert prana.sysfs.exists_ro("/m/sys/class/dmi/id/product_name")? == true
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
+
+        // Reset restores the exact SysfsRead-only remaining count and reaches 0 cleanly again
+        prana.sysfs.SysfsRead.Replay.reset()
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 2u64
+        assert prana.sysfs.read_trimmed_ro("/m/sys/class/dmi/id/sys_vendor")? == "LENOVO"
+        assert prana.sysfs.exists_ro("/m/sys/class/dmi/id/product_name")? == true
+        assert prana.sysfs.SysfsRead.Replay.remaining() == 0u64
     }
 }

@@ -142,15 +142,6 @@ fn trace_err_to_sysfs(err: TraceError) -> prana.sysfs.SysfsError {
     }
 }
 
-fn trace_err_to_io(err: TraceError) -> std.sys.IoError {
-    match err {
-        .Missing { path } => std.sys.io(std.sys.IoKind.NotFound, path),
-        .NeedsRoot { path } => std.sys.io(std.sys.IoKind.Denied, path),
-        .Malformed { path, .. } => std.sys.io(std.sys.IoKind.Invalid, path),
-        .Io { path, .. } => std.sys.io(std.sys.IoKind.Other { code: 5i32 }, path),
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Recording & Replay middleware layers over `prana.sysfs.SysfsRead`
 // -----------------------------------------------------------------------------
@@ -296,105 +287,104 @@ pub fn prana.sysfs.SysfsRead.Record.bundle(model: str) -> TraceBundle needs { pr
     prana.sysfs.SysfsRead.RecordControl.bundle(model)
 }
 
+@derive(std.Eq, std.Hash)
+struct ReplayKey {
+    op: str,
+    path: str,
+}
+
 struct ReplayState {
     events: Vec<TraceEvent>,
-    consumed: Vec<bool>,
-    cursor: u64,
+    queues: std.Map<ReplayKey, std.VecDeque<u64>>,
+    last_idx: std.Map<ReplayKey, u64>,
+    remaining: u64,
 }
 
 fn empty_replay_state() -> ReplayState {
     ReplayState {
         events: [],
-        consumed: [],
-        cursor: 0u64,
+        queues: std.Map.new(),
+        last_idx: std.Map.new(),
+        remaining: 0u64,
+    }
+}
+
+fn is_sysfs_replay_op(op: str) -> bool {
+    match op {
+        "read_text" | "read_bytes" | "read_link" | "list_dir" | "exists" => true,
+        _ => false,
+    }
+}
+
+fn rebuild_replay_index(mut st: ReplayState) {
+    st.queues.clear()
+    st.last_idx.clear()
+    st.remaining = 0u64
+    let i: u64 = 0u64
+    while i < st.events.len() {
+        let ev_op = st.events[i].op
+        if !is_sysfs_replay_op(ev_op) {
+            i = i + 1u64
+            continue
+        }
+        let idx = i
+        st.remaining = st.remaining + 1u64
+        let norm_path = redact_recorded_path(st.events[i].path)
+        let key = ReplayKey {
+            op: ev_op.clone(),
+            path: norm_path.clone(),
+        }
+        let _ = st.queues.update_or_insert(
+            move key,
+            || {
+                let q = std.VecDeque.new<u64>()
+                q.push_back(idx)
+                q
+            },
+            |mut q: std.VecDeque<u64>| {
+                q.push_back(idx)
+            },
+        )
+        let last_key = ReplayKey {
+            op: ev_op.clone(),
+            path: norm_path,
+        }
+        st.last_idx.insert(move last_key, idx)
+        i = i + 1u64
     }
 }
 
 fn load_replay_state(mut st: ReplayState, bundle: TraceBundle) {
     st.events = bundle.events.clone()
-    st.consumed = []
-    let i: u64 = 0u64
-    while i < st.events.len() {
-        st.consumed.push(false)
-        i = i + 1u64
-    }
-    st.cursor = 0u64
+    rebuild_replay_index(mut st)
 }
 
 fn reset_replay_state(mut st: ReplayState) {
-    let i: u64 = 0u64
-    while i < st.consumed.len() {
-        st.consumed[i] = false
-        i = i + 1u64
-    }
-    st.cursor = 0u64
+    rebuild_replay_index(mut st)
 }
 
 fn remaining_replay_events(st: ReplayState) -> u64 {
-    let rem: u64 = 0u64
-    let i: u64 = 0u64
-    while i < st.consumed.len() {
-        if !st.consumed[i] {
-            rem = rem + 1u64
-        }
-        i = i + 1u64
-    }
-    rem
-}
-
-fn advance_replay_cursor(mut st: ReplayState) {
-    while st.cursor < st.consumed.len() && st.consumed[st.cursor] {
-        st.cursor = st.cursor + 1u64
-    }
+    st.remaining
 }
 
 fn take_replay_outcome(mut st: ReplayState, op: str, raw_path: str) -> Option<TraceOutcome> {
-    let path = redact_recorded_path(raw_path)
-    let n = st.events.len()
-    if st.cursor < n && !st.consumed[st.cursor] {
-        let ev = st.events[st.cursor]
-        if ev.op == op && ev.path == path {
-            st.consumed[st.cursor] = true
-            let out = ev.outcome.clone()
-            advance_replay_cursor(mut st)
-            return Option.Some(out)
-        }
+    let key = ReplayKey {
+        op: op.clone(),
+        path: redact_recorded_path(raw_path),
     }
-
-    let i = st.cursor
-    while i < n {
-        if !st.consumed[i] {
-            let ev = st.events[i]
-            if ev.op == op && ev.path == path {
-                st.consumed[i] = true
-                let out = ev.outcome.clone()
-                advance_replay_cursor(mut st)
-                return Option.Some(out)
-            }
+    let popped: Option<u64> = Option.None
+    let _ = st.queues.modify(key, |mut q: std.VecDeque<u64>| {
+        popped = q.pop_front()
+    })
+    if popped is .Some(idx) {
+        if st.remaining > 0u64 {
+            st.remaining = st.remaining - 1u64
         }
-        i = i + 1u64
+        return Option.Some(st.events[idx].outcome.clone())
     }
-
-    let j: u64 = 0u64
-    while j < st.cursor && j < n {
-        if !st.consumed[j] {
-            let ev = st.events[j]
-            if ev.op == op && ev.path == path {
-                st.consumed[j] = true
-                return Option.Some(ev.outcome.clone())
-            }
-        }
-        j = j + 1u64
-    }
-
     // Fallback for repeated static reads: return the most recent matching event.
-    let k = n
-    while k > 0u64 {
-        k = k - 1u64
-        let ev = st.events[k]
-        if ev.op == op && ev.path == path {
-            return Option.Some(ev.outcome.clone())
-        }
+    if st.last_idx.lookup(key) is .Some(idx) {
+        return Option.Some(st.events[idx].outcome.clone())
     }
     Option.None
 }
@@ -507,79 +497,56 @@ pub fn prana.sysfs.SysfsRead.Replay.remaining() -> u64 needs { prana.sysfs.Sysfs
     prana.sysfs.SysfsRead.ReplayControl.remaining()
 }
 
-// -----------------------------------------------------------------------------
-// Shareable `std.sys.Fs` Flight Recorder / Replay layers (for `needs { std.sys.Fs }` probes)
-// -----------------------------------------------------------------------------
-
-/// Handle holding recorded events for `FsRecord`.
-pub struct FsRecorder {
-    priv state: std.sync.Shared<std.sync.Mutex<Vec<TraceEvent>>>,
-}
-
-/// Creates a fresh `FsRecorder` handle for use with `provide { FsRecord(rec) }`.
-pub fn FsRecorder.new() -> FsRecorder {
-    FsRecorder {
-        state: std.sync.Shared.new_mutex<Vec<TraceEvent>>([]),
-    }
-}
-
-/// Consumes `rec`, releases its internal mutex handle, and returns the versioned `TraceBundle`.
-pub fn FsRecorder.into_bundle(move rec: FsRecorder, model: str) -> TraceBundle {
-    let evs = std.sync.Shared.with_mutex<Vec<TraceEvent>, Vec<TraceEvent>>(rec.state, |mut log: Vec<TraceEvent>| {
-        log.clone()
-    })
-    std.sync.Shared.release_mutex<Vec<TraceEvent>>(move rec.state)
-    TraceBundle {
-        version: TRACE_VERSION,
-        model: model.clone(),
-        events: evs,
-    }
-}
-
 fn redact_recorded_path(path: str) -> str {
-    let out = ""
+    let first = try {
+        std.text.find(path, "/home/")?
+    } catch {
+        std.NotFound {} => return path.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16u64)
     let rest = path
-    while true {
-        let idx = try {
-            std.text.find(rest, "/home/")?
-        } catch {
-            NotFound {} => {
-                out = "$out$rest"
-                break
+    let idx = first
+    loop {
+        let slash_end = idx + 6u64
+        let user_start = slash_end
+        loop {
+            while user_start < rest.len() && rest.byte(user_start) == 47u8 {
+                user_start = user_start + 1u64
             }
+            if user_start < rest.len() && rest.byte(user_start) == 46u8 {
+                let after_dot = user_start + 1u64
+                if after_dot < rest.len() && rest.byte(after_dot) == 47u8 {
+                    user_start = after_dot + 1u64
+                    continue
+                }
+            }
+            break
         }
-        let user_start = idx + 6u64
         if user_start >= rest.len() {
-            out = "$out$rest"
+            out.push_str(rest)
             break
         }
         let user_end = user_start
         while user_end < rest.len() && rest.byte(user_end) != 47u8 {
             user_end = user_end + 1u64
         }
-        if user_end <= user_start {
-            let prefix = rest[0u64..user_start]
-            out = "$out$prefix"
-            rest = rest[user_start..rest.len()]
-        } else {
-            let prefix = rest[0u64..user_start]
-            out = "$out$prefix<redacted>"
-            rest = rest[user_end..rest.len()]
+        out.push_str(rest[0u64..slash_end])
+        out.push_str("<redacted>")
+        rest = rest[user_end..rest.len()]
+        idx = try {
+            std.text.find(rest, "/home/")?
+        } catch {
+            std.NotFound {} => {
+                out.push_str(rest)
+                break
+            }
         }
     }
-    out
+    out.into_str_lossy()
 }
 
 fn path_basename_lower(path: str) -> str {
-    let end = path.len()
-    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
-        end = end - 1u64
-    }
-    let start = end
-    while start > 0u64 && path.byte(start - 1u64) != 47u8 {
-        start = start - 1u64
-    }
-    let base_name = path[start..end].clone()
+    let base_name = std.path.file_name_in(std.path.PathFlavor.Posix, path) ?? ""
     std.text.ascii_lower_str(base_name)
 }
 
@@ -888,331 +855,9 @@ fn redact_recorded_bytes(path: str, bytes: Vec<u8>) -> Vec<u8> {
     bytes.clone()
 }
 
-fn open_op_name(how: std.sys.OpenHow) -> str {
-    match how {
-        .WriteOnly | .WriteOnlyNoFollow => "open_wo",
-        .Read | .ReadNonBlock | .ReadNonBlockNoFollow => "open_ro",
-        _ => "open_rw",
-    }
-}
-
-/// Forwarding `std.sys.Fs` middleware that records every read/probe (`read`, `read_text`,
-/// `read_link`, `list`, `exists`, `stat`/`lstat`, `open`) into `rec` as a redacted
-/// `TraceBundle` compatible with `SysfsRead.Replay` and `FsReplay`.
-pub layer FsRecord(rec: FsRecorder): std.sys.Fs needs { std.sys.Fs } {
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
-        let res: Result<str, prana.sysfs.SysfsError> = try {
-            Result.Ok(std.sys.Fs.read_text(path)?)
-        } catch {
-            std.sys.IoError { kind, path: ep } => Result.Err(prana.sysfs.map_io_error(std.sys.IoError { kind, path: ep })),
-            std.Malformed { at } => Result.Err(prana.sysfs.SysfsError.Malformed { path: path.clone(), detail: "invalid utf-8 at byte $at" }),
-        }
-        let outcome = match res {
-            .Ok(v) => TraceOutcome.Text { value: redact_recorded_text(path, v) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
-        }
-        let ev = TraceEvent { op: "read_text", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
-        })
-        match res {
-            .Ok(v) => v.clone(),
-            .Err(.Malformed { .. }) => fail std.Malformed { at: 0u64 },
-            .Err(e) => fail trace_err_to_io(sysfs_err_to_trace(e)),
-        }
-    }
-
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        let res: Result<Vec<u8>, prana.sysfs.SysfsError> = try {
-            Result.Ok(std.sys.Fs.read(path)?)
-        } catch {
-            e => Result.Err(prana.sysfs.map_io_error(e)),
-        }
-        let outcome = match res {
-            .Ok(v) => TraceOutcome.Bytes { value: redact_recorded_bytes(path, v) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
-        }
-        let ev = TraceEvent { op: "read_bytes", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
-        })
-        match res {
-            .Ok(v) => v.clone(),
-            .Err(e) => fail trace_err_to_io(sysfs_err_to_trace(e)),
-        }
-    }
-
-    fn read_link(path: str) -> str fails { std.sys.IoError } {
-        let res: Result<str, prana.sysfs.SysfsError> = try {
-            Result.Ok(std.sys.Fs.read_link(path)?)
-        } catch {
-            e => Result.Err(prana.sysfs.map_io_error(e)),
-        }
-        let outcome = match res {
-            .Ok(v) => TraceOutcome.Link { target: redact_recorded_path(v) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
-        }
-        let ev = TraceEvent { op: "read_link", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
-        })
-        match res {
-            .Ok(v) => v.clone(),
-            .Err(e) => fail trace_err_to_io(sysfs_err_to_trace(e)),
-        }
-    }
-
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
-        let res: Result<Vec<std.sys.DirEntry>, prana.sysfs.SysfsError> = try {
-            Result.Ok(std.sys.Fs.list(dir)?)
-        } catch {
-            e => Result.Err(prana.sysfs.map_io_error(e)),
-        }
-        let outcome = match res {
-            .Ok(entries) => TraceOutcome.Dir { entries: dir_entries_to_trace(entries) },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
-        }
-        let ev = TraceEvent { op: "list_dir", path: redact_recorded_path(dir), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
-        })
-        match res {
-            .Ok(v) => v.clone(),
-            .Err(e) => fail trace_err_to_io(sysfs_err_to_trace(e)),
-        }
-    }
-
-    fn exists(path: str) -> bool fails { std.sys.IoError } {
-        let res: Result<bool, prana.sysfs.SysfsError> = try {
-            Result.Ok(std.sys.Fs.exists(path)?)
-        } catch {
-            e => Result.Err(prana.sysfs.map_io_error(e)),
-        }
-        let outcome = match res {
-            .Ok(v) => TraceOutcome.Exists { value: v },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
-        }
-        let ev = TraceEvent { op: "exists", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
-        })
-        match res {
-            .Ok(v) => v,
-            .Err(e) => fail trace_err_to_io(sysfs_err_to_trace(e)),
-        }
-    }
-
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let res: Result<std.sys.Stat, prana.sysfs.SysfsError> = try {
-            Result.Ok(std.sys.Fs.stat(path)?)
-        } catch {
-            e => Result.Err(prana.sysfs.map_io_error(e)),
-        }
-        let outcome = match res {
-            .Ok(st) => TraceOutcome.Stat {
-                kind: file_kind_to_u8(st.kind),
-                len: st.len,
-                mode: st.mode,
-            },
-            .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e) },
-        }
-        let ev = TraceEvent { op: "stat", path: redact_recorded_path(path), outcome }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
-        })
-        match res {
-            .Ok(st) => st,
-            .Err(e) => fail trace_err_to_io(sysfs_err_to_trace(e)),
-        }
-    }
-
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        let op = open_op_name(how)
-        let red_path = redact_recorded_path(path)
-        let fd = try {
-            std.sys.Fs.open(path, how)?
-        } catch {
-            e => {
-                let ev = TraceEvent {
-                    op,
-                    path: red_path,
-                    outcome: TraceOutcome.Err { error: sysfs_err_to_trace(prana.sysfs.map_io_error(e)) },
-                }
-                std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-                    log.push(move ev)
-                })
-                fail e
-            }
-        }
-        let ev = TraceEvent { op, path: red_path, outcome: TraceOutcome.OpenOk }
-        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(rec.state, |mut log: Vec<TraceEvent>| {
-            log.push(move ev)
-        })
-        fd
-    }
-
-    ..
-}
-
-/// Handle holding replay state for `FsReplay`.
-pub struct FsReplayer {
-    priv state: std.sync.Shared<std.sync.Mutex<ReplayState>>,
-}
-
-/// Creates an `FsReplayer` preloaded with `bundle` for use with `provide { std.sys.Fs.Empty, FsReplay(rep) }`.
-pub fn FsReplayer.from_bundle(bundle: TraceBundle) -> FsReplayer {
-    let st = empty_replay_state()
-    load_replay_state(mut st, bundle)
-    FsReplayer {
-        state: std.sync.Shared.new_mutex<ReplayState>(st),
-    }
-}
-
-/// Releases the linear mutex handle owned by `rep`.
-pub fn FsReplayer.close(move rep: FsReplayer) {
-    std.sync.Shared.release_mutex<ReplayState>(move rep.state)
-}
-
-/// Read-only `std.sys.Fs` replay layer over `std.sys.Fs.Empty` that serves any `TraceBundle`
-/// deterministically to existing `needs { std.sys.Fs }` probes (`doctor`, `dmi`, `thermal`, etc.).
-pub layer FsReplay(rep: FsReplayer): std.sys.Fs needs { std.sys.Fs } {
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, "read_text", path)
-        })
-        match opt {
-            .Some(.Text { value }) => value,
-            .Some(.Err { error }) => match error {
-                .Malformed { .. } => fail std.Malformed { at: 0u64 },
-                other => fail trace_err_to_io(other),
-            },
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, path),
-            .None => fail std.sys.io(std.sys.IoKind.NotFound, path),
-        }
-    }
-
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, "read_bytes", path)
-        })
-        match opt {
-            .Some(.Bytes { value }) => value,
-            .Some(.Err { error }) => fail trace_err_to_io(error),
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, path),
-            .None => fail std.sys.io(std.sys.IoKind.NotFound, path),
-        }
-    }
-
-    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, "read_bytes", path)
-        })
-        match opt {
-            .Some(.Bytes { value }) => {
-                let i: u64 = 0u64
-                while i < value.len() {
-                    into.push_byte(value[i])
-                    i = i + 1u64
-                }
-            }
-            .Some(.Err { error }) => fail trace_err_to_io(error),
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, path),
-            .None => fail std.sys.io(std.sys.IoKind.NotFound, path),
-        }
-    }
-
-    fn read_link(path: str) -> str fails { std.sys.IoError } {
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, "read_link", path)
-        })
-        match opt {
-            .Some(.Link { target }) => target,
-            .Some(.Err { error }) => fail trace_err_to_io(error),
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, path),
-            .None => fail std.sys.io(std.sys.IoKind.NotFound, path),
-        }
-    }
-
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, "list_dir", dir)
-        })
-        match opt {
-            .Some(.Dir { entries }) => trace_to_dir_entries(entries),
-            .Some(.Err { error }) => fail trace_err_to_io(error),
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, dir),
-            .None => fail std.sys.io(std.sys.IoKind.NotFound, dir),
-        }
-    }
-
-    fn exists(path: str) -> bool fails { std.sys.IoError } {
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, "exists", path)
-        })
-        match opt {
-            .Some(.Exists { value }) => value,
-            .Some(.Err { error }) => fail trace_err_to_io(error),
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, path),
-            .None => false,
-        }
-    }
-
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, "stat", path)
-        })
-        match opt {
-            .Some(.Stat { kind, len, mode }) => std.sys.Stat {
-                kind: u8_to_file_kind(kind),
-                len,
-                modified: std.time.Timestamp { ns: 0i64 },
-                inode: 0u64,
-                mode,
-            },
-            .Some(.Err { error }) => fail trace_err_to_io(error),
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, path),
-            .None => fail std.sys.io(std.sys.IoKind.NotFound, path),
-        }
-    }
-
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        let op = open_op_name(how)
-        let opt = std.sync.Shared.with_mutex<ReplayState, Option<TraceOutcome>>(rep.state, |mut st: ReplayState| {
-            take_replay_outcome(mut st, op, path)
-        })
-        match opt {
-            .Some(.OpenOk) => std.os.from_raw(-1000i32),
-            .Some(.Err { error }) => fail trace_err_to_io(error),
-            .Some(_) => fail std.sys.io(std.sys.IoKind.Invalid, path),
-            .None => fail std.sys.io(std.sys.IoKind.NotFound, path),
-        }
-    }
-
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        let raw = std.os.into_raw(move fd)
-        let _ = raw
-    }
-
-    ..
-}
-
 // -----------------------------------------------------------------------------
 // Zstd + bind.Pack framing (`PRNT` magic + version + bounds validation)
 // -----------------------------------------------------------------------------
-
-fn push_u32_le(mut out: Vec<u8>, v: u32) {
-    out.push((v & 0xffu32).to_u8())
-    out.push(((v >> 8u32) & 0xffu32).to_u8())
-    out.push(((v >> 16u32) & 0xffu32).to_u8())
-    out.push(((v >> 24u32) & 0xffu32).to_u8())
-}
-
-fn read_u32_le(bytes: [u8], off: u64) -> u32 {
-    bytes[off].to_u32()
-        | (bytes[off + 1u64].to_u32() << 8u32)
-        | (bytes[off + 2u64].to_u32() << 16u32)
-        | (bytes[off + 3u64].to_u32() << 24u32)
-}
 
 fn zstd_err_label(err: std.compress.zstd.Error) -> str {
     match err {
@@ -1227,26 +872,30 @@ fn zstd_err_label(err: std.compress.zstd.Error) -> str {
     }
 }
 
-/// Encodes a `TraceBundle` via `bind.Pack` + `std.compress.zstd.compress_into` wrapped in a
+/// Encodes a `TraceBundle` via `bind.Pack` + `std.compress.zstd.compress_with_scratch_into` wrapped in a
 /// 12-byte `PRNT` frame header (`magic[4] || version_le[4] || uncompressed_len_le[4] || zstd`).
 pub fn encode_trace_zstd(bundle: TraceBundle) -> Vec<u8> fails { FlightError } {
     if bundle.version != TRACE_VERSION {
         fail FlightError.UnsupportedVersion { version: bundle.version }
     }
-    let packed: Vec<u8> = []
+    let est_packed = 32u64 + bundle.events.len() * 64u64
+    let packed_cap = if est_packed > MAX_UNCOMPRESSED_TRACE_BYTES {
+        MAX_UNCOMPRESSED_TRACE_BYTES
+    } else {
+        est_packed
+    }
+    let packed = std.Vec.with_capacity<u8>(packed_cap)
     bind.Pack.pack(bundle, mut packed.items)
     let raw_len = packed.len()
     if raw_len > MAX_UNCOMPRESSED_TRACE_BYTES {
         fail FlightError.TooLarge { size: raw_len, max: MAX_UNCOMPRESSED_TRACE_BYTES }
     }
-    let frame: Vec<u8> = []
-    frame.push(TRACE_MAGIC_0)
-    frame.push(TRACE_MAGIC_1)
-    frame.push(TRACE_MAGIC_2)
-    frame.push(TRACE_MAGIC_3)
-    push_u32_le(mut frame, bundle.version)
-    push_u32_le(mut frame, raw_len.to_u32())
-    let _ = std.compress.zstd.compress_into(packed.view_of(), mut frame)
+    let frame = std.Vec.with_capacity<u8>(TRACE_HEADER_LEN + (raw_len / 2u64) + 64u64)
+    frame.push_bytes("PRNT")
+    frame.push_u32_le(bundle.version)
+    frame.push_u32_le(raw_len.to_u32())
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let _ = std.compress.zstd.compress_with_scratch_into(packed.view_of(), mut scratch, mut frame)
     if frame.len() > MAX_COMPRESSED_TRACE_BYTES {
         fail FlightError.TooLarge { size: frame.len(), max: MAX_COMPRESSED_TRACE_BYTES }
     }
@@ -1262,18 +911,29 @@ pub fn decode_trace_zstd(raw: [u8]) -> TraceBundle fails { FlightError } {
     if raw.len() > MAX_COMPRESSED_TRACE_BYTES {
         fail FlightError.TooLarge { size: raw.len(), max: MAX_COMPRESSED_TRACE_BYTES }
     }
-    if raw[0] != TRACE_MAGIC_0
-        || raw[1] != TRACE_MAGIC_1
-        || raw[2] != TRACE_MAGIC_2
-        || raw[3] != TRACE_MAGIC_3
+    let hdr = std.bytes.Reader.new(raw)
+    let magic = match hdr.take(4u64) {
+        .Some(m) => m,
+        .None => fail FlightError.Truncated,
+    }
+    if magic[0] != TRACE_MAGIC_0
+        || magic[1] != TRACE_MAGIC_1
+        || magic[2] != TRACE_MAGIC_2
+        || magic[3] != TRACE_MAGIC_3
     {
         fail FlightError.BadMagic
     }
-    let version = read_u32_le(raw, 4u64)
+    let version = match hdr.u32_le() {
+        .Some(v) => v,
+        .None => fail FlightError.Truncated,
+    }
     if version != TRACE_VERSION {
         fail FlightError.UnsupportedVersion { version }
     }
-    let expected_uncompressed = read_u32_le(raw, 8u64).to_u64()
+    let expected_uncompressed = match hdr.u32_le() {
+        .Some(v) => v.to_u64(),
+        .None => fail FlightError.Truncated,
+    }
     if expected_uncompressed > MAX_UNCOMPRESSED_TRACE_BYTES {
         fail FlightError.TooLarge { size: expected_uncompressed, max: MAX_UNCOMPRESSED_TRACE_BYTES }
     }
@@ -1329,23 +989,33 @@ pub fn save_trace_file(path: str, bundle: TraceBundle) -> u64 needs { std.sys.Fs
     n
 }
 
-/// Reads and validates a `PRNT` zstd-compressed flight trace file from `path`.
+/// Reads and validates a `PRNT` zstd-compressed flight trace file from `path`,
+/// following valid symlinks to regular files while rejecting directories and oversized files.
 pub fn load_trace_file(path: str) -> TraceBundle needs { std.sys.Fs } fails { FlightError } {
-    let st = try {
-        std.sys.Fs.stat(path)?
-    } catch {
-        std.sys.IoError { path: ep, .. } => fail FlightError.Io { path: ep, detail: "failed to stat trace file" },
-    }
-    if st.kind != std.sys.FileKind.File {
-        fail FlightError.Io { path: path.clone(), detail: "trace input must be a regular file" }
-    }
-    if st.len > MAX_COMPRESSED_TRACE_BYTES {
-        fail FlightError.TooLarge { size: st.len, max: MAX_COMPRESSED_TRACE_BYTES }
-    }
     let raw = try {
-        std.sys.Fs.read(path)?
+        std.sys.Fs.read_regular_bounded(path, MAX_COMPRESSED_TRACE_BYTES)?
     } catch {
-        std.sys.IoError { path: ep, .. } => fail FlightError.Io { path: ep, detail: "failed to read trace file" },
+        std.sys.IoError { kind, path: ep } => match kind {
+            .IsDir => fail FlightError.Io { path: ep, detail: "trace input must be a regular file" },
+            .Invalid => {
+                // `read_regular_bounded` returns `Invalid` for non-regular entries, symlink loops,
+                // invalid paths, and files exceeding `MAX_COMPRESSED_TRACE_BYTES`. Follow symlinks
+                // via `stat_follow_os` so symlinked trace files classify identically to their targets.
+                let st = try {
+                    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+                } catch {
+                    std.sys.IoError { .. } => fail FlightError.Io { path: ep, detail: "failed to read trace file" },
+                }
+                if st.kind != std.sys.FileKind.File {
+                    fail FlightError.Io { path: ep, detail: "trace input must be a regular file" }
+                }
+                if st.len > MAX_COMPRESSED_TRACE_BYTES {
+                    fail FlightError.TooLarge { size: st.len, max: MAX_COMPRESSED_TRACE_BYTES }
+                }
+                fail FlightError.TooLarge { size: MAX_COMPRESSED_TRACE_BYTES + 1u64, max: MAX_COMPRESSED_TRACE_BYTES }
+            }
+            _ => fail FlightError.Io { path: ep, detail: "failed to read trace file" },
+        },
     }
     decode_trace_zstd(raw.view_of())?
 }

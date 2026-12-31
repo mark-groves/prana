@@ -107,7 +107,10 @@ fn is_cpu_dir_name(name: str) -> bool {
     true
 }
 
-fn scan_cpu_epp_once(base: str) -> (Option<str>, bool) needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
+fn scan_cpu_epp_once(
+    base: str,
+    cpu0_epp: Option<str>,
+) -> (Option<str>, bool) needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let cpu_dir = std.path.join_in(std.path.PathFlavor.Posix, base, "sys/devices/system/cpu")
     let entries = try {
         prana.sysfs.list_dir_ro(cpu_dir)?
@@ -130,24 +133,32 @@ fn scan_cpu_epp_once(base: str) -> (Option<str>, bool) needs { prana.sysfs.Sysfs
             std.path.join_in(std.path.PathFlavor.Posix, cpu_dir, e.name),
             "cpufreq/energy_performance_preference",
         )
-        let val_opt: Option<str> = try {
-            Option.Some(prana.sysfs.read_trimmed_ro(path)?)
-        } catch {
-            prana.sysfs.SysfsError.Missing { .. } => continue,
-            prana.sysfs.SysfsError.NeedsRoot { .. }
-            | prana.sysfs.SysfsError.Malformed { .. }
-            | prana.sysfs.SysfsError.Io { .. } => Option.None,
+        let val_opt: Option<str> = if e.name == "cpu0" && cpu0_epp.is_some() {
+            // Reuse cpu0 EPP already read by `doctor` to avoid a redundant sysfs read.
+            cpu0_epp.clone()
+        } else {
+            try {
+                Option.Some(prana.sysfs.read_trimmed_ro(path)?)
+            } catch {
+                prana.sysfs.SysfsError.Missing { .. } => continue,
+                prana.sysfs.SysfsError.NeedsRoot { .. }
+                | prana.sysfs.SysfsError.Malformed { .. }
+                | prana.sysfs.SysfsError.Io { .. } => Option.None,
+            }
         }
         found_any = true
-        if !check_path_writable(path) {
+        if all_writable && !check_path_writable(path) {
             all_writable = false
         }
-        if val_opt is .Some(v) {
+        if !mixed && val_opt is .Some(v) {
             match first_val {
                 .None => first_val = Option.Some(v),
                 .Some(fv) if fv != v => mixed = true,
                 _ => {}
             }
+        }
+        if mixed && !all_writable {
+            break
         }
     }
     if !found_any {
@@ -197,7 +208,8 @@ fn opt_str_or(o: Option<str>, fallback: str) -> str {
 /// Builds an atomic `StatusReport` from an already-probed `DoctorReport` via `SysfsRead` and
 /// `AccessProbe`, avoiding redundant sysfs walks (e.g. `bundle`).
 pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> StatusReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
-    let base = if opts.root.is_empty() { "/" } else { opts.root.clone() }
+    let norm = canonicalize_status_opts(opts)
+    let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
     let gpu_clients = prana.hw.gpu_clients.probe_at_opts_ro(
         base,
         false,
@@ -206,7 +218,7 @@ pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> 
     )
 
     let (audio_mode, audio_available_modes, audio_quad_amp_ready, audio_restart_free, audio_ready):
-        (Option<str>, Vec<str>, bool, bool, bool) = match (opts.assets_dir, opts.config_dir) {
+        (Option<str>, Vec<str>, bool, bool, bool) = match (norm.assets_dir, norm.config_dir) {
         (.Some(assets), .Some(cfg)) => {
             let aud = prana.audio.probe_status_ro(prana.audio.AudioStatusReq {
                 assets_dir: assets.clone(),
@@ -246,7 +258,7 @@ pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> 
         base,
         "sys/class/power_supply/BAT0/charge_types",
     )
-    let (scanned_epp, epp_writable) = scan_cpu_epp_once(base)
+    let (scanned_epp, epp_writable) = scan_cpu_epp_once(base, doc.power.cpu_epp.epp_raw)
     let cpu_epp: Option<str> = match scanned_epp {
         .Some(v) => Option.Some(v),
         .None => doc.power.cpu_epp.epp_raw.clone(),
@@ -326,13 +338,32 @@ pub fn from_doctor_ro(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> 
     }
 }
 
-fn canonicalize_status_opts(opts: StatusProbeOpts) -> StatusProbeOpts needs { std.sys.Fs } {
+fn canonicalize_status_opts(opts: StatusProbeOpts) -> StatusProbeOpts {
     let resolved_assets: Option<str> = match opts.assets_dir {
-        .Some(a) => Option.Some(prana.audio.resolve_assets_dir_opt(a)),
+        .Some(a) => {
+            let t = a.trim()
+            if t.is_empty() {
+                Option.Some("")
+            } else {
+                Option.Some(std.path.normalize_in(std.path.PathFlavor.Posix, t))
+            }
+        }
+        .None => Option.None,
+    }
+    let resolved_cfg: Option<str> = match opts.config_dir {
+        .Some(c) => {
+            let t = c.trim()
+            if t.is_empty() {
+                Option.Some("")
+            } else {
+                Option.Some(std.path.normalize_in(std.path.PathFlavor.Posix, t))
+            }
+        }
         .None => Option.None,
     }
     StatusProbeOpts {
         assets_dir: resolved_assets,
+        config_dir: resolved_cfg,
         ..opts.clone()
     }
 }
@@ -340,24 +371,23 @@ fn canonicalize_status_opts(opts: StatusProbeOpts) -> StatusProbeOpts needs { st
 /// Builds an atomic `StatusReport` from an already-probed `DoctorReport`, avoiding redundant
 /// sysfs walks when `doctor`, `status`, and `explain` share one point-in-time probe (e.g. `bundle`).
 pub fn from_doctor(doc: prana.doctor.DoctorReport, opts: StatusProbeOpts) -> StatusReport needs { std.sys.Fs } {
-    let norm = canonicalize_status_opts(opts)
     provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.AccessProbe.FromFs } {
-        from_doctor_ro(doc, norm)
+        from_doctor_ro(doc, opts)
     }
 }
 
 /// Probes complete atomic hardware status under `opts.root` via `SysfsRead` and `AccessProbe`.
 pub fn probe_with_opts_ro(opts: StatusProbeOpts) -> StatusReport needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
-    let base = if opts.root.is_empty() { "/" } else { opts.root.clone() }
-    let doc = prana.doctor.probe_at_with_home_ro(base, opts.home_dir)
-    from_doctor_ro(doc, opts)
+    let norm = canonicalize_status_opts(opts)
+    let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
+    let doc = prana.doctor.probe_at_with_home_ro(base, norm.home_dir)
+    from_doctor_ro(doc, norm)
 }
 
 /// Probes complete atomic hardware status under `opts.root`.
 pub fn probe_with_opts(opts: StatusProbeOpts) -> StatusReport needs { std.sys.Fs } {
-    let norm = canonicalize_status_opts(opts)
     provide { prana.sysfs.SysfsRead.FromFs, prana.sysfs.AccessProbe.FromFs } {
-        probe_with_opts_ro(norm)
+        probe_with_opts_ro(opts)
     }
 }
 

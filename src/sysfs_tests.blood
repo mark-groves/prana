@@ -14,11 +14,15 @@ test "map_io_error distinguishes missing, needs_root, and io" {
     assert denied.describe() == "needs root: /sys/secret"
 
     let busy = map_io_error(std.sys.io(std.sys.IoKind.WouldBlock, "/sys/busy"))
-    assert busy == SysfsError.Io { path: "/sys/busy", detail: "would block" }
-    assert busy.describe() == "io error /sys/busy: would block"
+    let busy_msg = std.sys.IoKind.message(std.sys.IoKind.WouldBlock)
+    assert !busy_msg.is_empty()
+    assert busy == SysfsError.Io { path: "/sys/busy", detail: busy_msg.clone() }
+    assert busy.describe() == "io error /sys/busy: $busy_msg"
 
     let other = map_io_error(std.sys.io(std.sys.IoKind.Other { code: 5 }, "/sys/eio"))
-    assert other == SysfsError.Io { path: "/sys/eio", detail: "os error 5" }
+    let eio_msg = std.sys.IoKind.message(std.sys.IoKind.Other { code: 5 })
+    assert !eio_msg.is_empty()
+    assert other == SysfsError.Io { path: "/sys/eio", detail: eio_msg }
 }
 
 test "read_trimmed reads and trims whitespace and maps missing" {
@@ -257,18 +261,11 @@ test "AccessProbe.FromFs distinguishes writable, denied, and missing paths" {
     }
 }
 
-test "SysfsWrite.DryRun intercepts writes without mutating underlying sysfs" {
-    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.FromFs, SysfsWrite.DryRun } {
-        std.sys.Fs.make_dir_all("/sys/ec")?
-        write_mem("/sys/ec/conservation_mode", "0")?
-        write_mem("/sys/ec/fn_lock", "0")?
-
+test "SysfsWrite.DryRun intercepts writes with zero live SysfsWrite capability in scope" {
+    // Standalone DryRun requires neither `SysfsWrite.FromFs` nor `std.sys.Fs`.
+    provide { SysfsWrite.DryRun } {
         write_sysfs_cap("/sys/ec/conservation_mode", "1")?
         write_sysfs_cap("/sys/ec/fn_lock", "1")?
-
-        // Underlying files remain untouched.
-        assert read_trimmed_ro("/sys/ec/conservation_mode")? == "0"
-        assert read_trimmed_ro("/sys/ec/fn_lock")? == "0"
 
         let planned = SysfsWrite.DryRun.planned()
         assert planned.len() == 2u64
@@ -277,6 +274,17 @@ test "SysfsWrite.DryRun intercepts writes without mutating underlying sysfs" {
 
         SysfsWrite.DryRun.clear()
         assert SysfsWrite.DryRun.planned().is_empty()
+    }
+
+    // DryRun alongside MemFs + SysfsRead.FromFs (still without SysfsWrite.FromFs) leaves files untouched.
+    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsWrite.DryRun } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/conservation_mode", "0")?
+        write_sysfs_cap("/sys/ec/conservation_mode", "1")?
+        assert read_trimmed_ro("/sys/ec/conservation_mode")? == "0"
+        assert SysfsWrite.DryRun.planned() == [
+            PlannedWrite { path: "/sys/ec/conservation_mode", value: "1" },
+        ]
     }
 }
 
@@ -359,13 +367,13 @@ test "SysfsRead.Audit records successful and failing reads transparently" {
 }
 
 test "middleware stacking composes Audit, DryRun, and Journal in predictable order" {
-    // Stack 1: Journal over DryRun over FromFs -> Journal snapshots via Audit+FromFs, writes go to DryRun (not disk),
+    // Stack 1: Journal over standalone DryRun (zero SysfsWrite.FromFs in scope!) ->
+    // Journal snapshots via Audit+FromFs, writes go to DryRun (not disk),
     // and Journal.rollback() replays restores into DryRun too!
     provide {
         std.sys.MemFs,
         SysfsRead.FromFs,
         SysfsRead.Audit,
-        SysfsWrite.FromFs,
         SysfsWrite.DryRun,
         SysfsWrite.Journal,
     } {
@@ -392,20 +400,21 @@ test "middleware stacking composes Audit, DryRun, and Journal in predictable ord
         ]
     }
 
-    // Stack 2: DryRun over Journal over FromFs -> DryRun intercepts closest to body; Journal sees 0 writes.
+    // Stack 2: Inner DryRun shadows outer Journal over FromFs -> Journal sees 0 writes.
     provide {
         std.sys.MemFs,
         SysfsRead.FromFs,
         SysfsWrite.FromFs,
         SysfsWrite.Journal,
-        SysfsWrite.DryRun,
     } {
         std.sys.Fs.make_dir_all("/sys/stack")?
         write_mem("/sys/stack/knob", "0")?
 
-        write_sysfs_cap("/sys/stack/knob", "1")?
+        provide { SysfsWrite.DryRun } {
+            write_sysfs_cap("/sys/stack/knob", "1")?
+            assert SysfsWrite.DryRun.planned().len() == 1u64
+        }
         assert read_trimmed_ro("/sys/stack/knob")? == "0"
-        assert SysfsWrite.DryRun.planned().len() == 1u64
         assert SysfsWrite.Journal.entries().is_empty()
     }
 }
@@ -420,7 +429,7 @@ layer DenyReadPathFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-test "SysfsWrite.Journal handles write-only attributes with previous=None gracefully" {
+test "SysfsWrite.Journal.rollback fails on previous=None while restoring earlier entries" {
     provide {
         std.sys.MemFs,
         DenyReadPathFs("/sys/ec/write_only"),
@@ -440,11 +449,80 @@ test "SysfsWrite.Journal handles write-only attributes with previous=None gracef
         assert entries[0].previous == .Some("0")
         assert entries[1].previous == .None
 
-        // Rollback restores readable entry and skips write-only entry cleanly.
-        let restored = SysfsWrite.Journal.rollback()?
-        assert restored == 1u64
+        // Rollback restores readable entry, drains journal, and surfaces an error for write_only.
+        let err = try {
+            let _ = SysfsWrite.Journal.rollback()?
+            SysfsError.Missing { path: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert err is SysfsError.Io { .. }
+        let desc = err.describe()
+        assert desc.contains("/sys/ec/write_only")
+        assert desc.contains("no previous value")
         assert SysfsWrite.Journal.entries().is_empty()
         assert read_trimmed_ro("/sys/ec/normal")? == "0"
+    }
+}
+
+layer FailWriteAfterCountFs(target: str, fail_on_call: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target && how == std.sys.OpenHow.WriteOnly {
+            let n = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| {
+                c += 1u64
+                c
+            })
+            if n >= fail_on_call {
+                fail std.sys.io(std.sys.IoKind.Denied, path)
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "SysfsWrite.Journal.rollback aggregates multiple rollback errors across all failed entries" {
+    provide {
+        std.sys.MemFs,
+        DenyReadPathFs("/sys/ec/write_only"),
+        FailWriteAfterCountFs("/sys/ec/c", 2u64),
+        SysfsRead.FromFs,
+        SysfsWrite.FromFs,
+        SysfsWrite.Journal,
+    } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        write_mem("/sys/ec/a", "0")?
+        write_mem("/sys/ec/b", "0")?
+        write_mem("/sys/ec/write_only", "0")?
+        write_mem("/sys/ec/c", "0")?
+
+        write_sysfs_cap("/sys/ec/a", "1")?
+        write_sysfs_cap("/sys/ec/b", "1")?
+        write_sysfs_cap("/sys/ec/write_only", "1")?
+        write_sysfs_cap("/sys/ec/c", "1")?
+
+        // Remove /sys/ec/b so its rollback fails Missing, /sys/ec/write_only has previous=None,
+        // and /sys/ec/c fails NeedsRoot on its 2nd WriteOnly open (during rollback).
+        std.sys.Fs.remove("/sys/ec/b")?
+
+        let err = try {
+            let _ = SysfsWrite.Journal.rollback()?
+            SysfsError.Missing { path: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert err is SysfsError.Io { .. }
+        let desc = err.describe()
+        assert desc.contains("3 rollback errors")
+        assert desc.contains("/sys/ec/c")
+        assert desc.contains("/sys/ec/write_only")
+        assert desc.contains("no previous value")
+        assert desc.contains("/sys/ec/b")
+        // Earliest entry /sys/ec/a was STILL restored and the journal was drained.
+        assert read_trimmed_ro("/sys/ec/a")? == "0"
+        assert SysfsWrite.Journal.entries().is_empty()
     }
 }
 
@@ -528,5 +606,133 @@ test "centralized opt_*_ro, list_sorted_names_ro, and parse_bracketed_list helpe
         assert read_u64_with_status_ro("/sys/h/u") == (Option.Some(42u64), "ok")
         assert read_u64_with_status_ro("/sys/h/missing") == (Option.None, "missing")
         assert read_words_ro("/sys/h/words") == ["a", "b", "c"]
+    }
+}
+
+layer CustomBatchSysfs(tag: str): SysfsRead needs { SysfsRead } {
+    fn read_text_batch(paths: [str]) -> Vec<Result<str, SysfsError>> {
+        let out = std.Vec.with_capacity<Result<str, SysfsError>>(paths.len())
+        for p in paths {
+            out.push(Result.Ok("$tag:$p"))
+        }
+        out
+    }
+    ..
+}
+
+test "SysfsRead.read_text_batch default body and custom layer override" {
+    provide { std.sys.MemFs, SysfsRead.FromFs, SysfsRead.Audit } {
+        std.sys.Fs.make_dir_all("/sys/batch")?
+        write_mem("/sys/batch/a", "alpha\n")?
+        write_mem("/sys/batch/b", "beta\n")?
+        std.sys.Fs.write("/sys/batch/bad", [0xffu8, 0xfeu8])?
+
+        let paths: Vec<str> = [
+            "/sys/batch/a",
+            "/sys/batch/missing",
+            "/sys/batch/b",
+            "/sys/batch/bad",
+        ]
+        let results = read_text_batch_ro(paths.view_of())
+        assert results.len() == 4u64
+        assert results[0] == Result.Ok("alpha\n")
+        assert results[1] == Result.Err(SysfsError.Missing { path: "/sys/batch/missing" })
+        assert results[2] == Result.Ok("beta\n")
+        assert results[3] == Result.Err(SysfsError.Malformed {
+            path: "/sys/batch/bad",
+            detail: "invalid utf-8 at byte 0",
+        })
+        // Default body dispatches through active SysfsRead, so Audit observed all 4 reads.
+        assert SysfsRead.Audit.count() == 4u64
+
+        // Layer override replaces read_text_batch without calling underlying read_text.
+        SysfsRead.Audit.clear()
+        provide { CustomBatchSysfs("fast") } {
+            let custom = read_text_batch_ro(paths.view_of())
+            assert custom.len() == 4u64
+            assert custom[0] == Result.Ok("fast:/sys/batch/a")
+            assert custom[1] == Result.Ok("fast:/sys/batch/missing")
+            assert custom[2] == Result.Ok("fast:/sys/batch/b")
+            assert custom[3] == Result.Ok("fast:/sys/batch/bad")
+        }
+        assert SysfsRead.Audit.count() == 0u64
+    }
+}
+
+test "shareable SysfsRead works across concurrent std.tasks forks" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, SysfsRead.FromFs, SysfsRead.Audit } {
+        std.sys.Fs.make_dir_all("/sys/par")?
+        write_mem("/sys/par/one", "11\n")?
+        write_mem("/sys/par/two", "22\n")?
+
+        let (a, b) = scope {
+            let t1 = fork { opt_u64_ro("/sys/par/one") }
+            let t2 = fork { opt_u64_ro("/sys/par/two") }
+            (std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+        }
+        assert a == Option.Some(11u64)
+        assert b == Option.Some(22u64)
+        assert SysfsRead.Audit.count() == 2u64
+    }
+}
+
+test "AccessProbe.Record and AccessProbe.Replay capture and replay writability offline" {
+    let captured: Vec<AccessProbeRecord> = []
+    provide { std.sys.MemFs, DenyWritePrefixFs("/sys/locked"), AccessProbe.FromFs, AccessProbe.Record } {
+        std.sys.Fs.make_dir_all("/sys/ec")?
+        std.sys.Fs.make_dir_all("/sys/locked")?
+        write_mem("/sys/ec/profile", "balanced\n")?
+        write_mem("/sys/locked/epp", "balance_performance\n")?
+
+        assert can_write_sysfs_cap("/sys/ec/profile")?
+        assert !can_write_sysfs_cap("/sys/locked/epp")?
+        let missing_err = try {
+            let _ = can_write_sysfs_cap("/sys/ec/absent")?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert missing_err == SysfsError.Missing { path: "/sys/ec/absent" }
+        assert AccessProbe.Record.count() == 3u64
+
+        captured = AccessProbe.Record.records()
+        AccessProbe.Record.clear()
+        assert AccessProbe.Record.count() == 0u64
+    }
+
+    // Replay completely offline (no std.sys.Fs in scope!) and out of recorded order.
+    provide { AccessProbe.Replay } {
+        AccessProbe.Replay.load(captured)
+        assert AccessProbe.Replay.remaining() == 3u64
+
+        assert !can_write_sysfs_cap("/sys/locked/epp")?
+        assert can_write_sysfs_cap("/sys/ec/profile")?
+        let replay_missing = try {
+            let _ = can_write_sysfs_cap("/sys/ec/absent")?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert replay_missing == SysfsError.Missing { path: "/sys/ec/absent" }
+        assert AccessProbe.Replay.remaining() == 0u64
+
+        // Fallback for repeated static probe of an already-consumed path.
+        assert can_write_sysfs_cap("/sys/ec/profile")?
+        assert !can_write_sysfs_cap("/sys/locked/epp")?
+
+        // Unrecorded path fails Missing cleanly.
+        let unrecorded = try {
+            let _ = can_write_sysfs_cap("/sys/never/probed")?
+            SysfsError.Io { path: "", detail: "unexpected ok" }
+        } catch {
+            e => e,
+        }
+        assert unrecorded == SysfsError.Missing { path: "/sys/never/probed" }
+
+        // Reset replays from the start cleanly.
+        AccessProbe.Replay.reset()
+        assert AccessProbe.Replay.remaining() == 3u64
+        assert can_write_sysfs_cap("/sys/ec/profile")?
+        assert AccessProbe.Replay.remaining() == 2u64
     }
 }

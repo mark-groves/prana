@@ -1,6 +1,6 @@
 namespace prana.mcp
 
-pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const MCP_PROTOCOL_VERSION: str = "2025-06-18"
 pub const MAX_JSONRPC_LINE_BYTES: u64 = 1048576u64 // 1 MiB
 pub const ERR_PARSE: i64 = -32700i64
 pub const ERR_INVALID_REQUEST: i64 = -32600i64
@@ -30,11 +30,80 @@ pub struct ApprovalPlan {
     reason: str,
 }
 
-@derive(std.Eq, std.Show, std.Json)
-struct JsonRpcErrorObj {
-    code: i64,
-    message: str,
+// -----------------------------------------------------------------------------
+// Typed MCP tool argument schemas (derived via `@derive(std.Json, std.JsonSchema)`)
+// -----------------------------------------------------------------------------
+
+/// Empty input object for strictly read-only Prana diagnostic tools.
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct EmptyToolArgs {}
+
+/// Supported Tier-1 hardware control knobs for `prana_ctl_set`.
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum CtlKnob {
+    ConservationMode,
+    CameraPower,
+    FnLock,
+    UsbCharging,
+    PlatformProfile,
+    CpuEpp,
+    ChargeType,
+    KbdBacklight,
+    Preset,
 }
+
+/// Supported coordinated power/performance presets (`knob: "preset"`).
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum CtlPreset {
+    Quiet,
+    Balanced,
+    Performance,
+}
+
+/// Arguments for `prana_ctl_set` (Tier-1 hardware control mutation with dry-run default and CAS).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct CtlSetArgs {
+    /// Hardware control knob to update (`preset` updates platform_profile and cpu_epp atomically).
+    knob: CtlKnob,
+    /// Target value for the knob (e.g. `on`/`off`, `balanced`, `0`..`2`, or preset name). Required for non-preset knobs.
+    value: Option<str> = Option.None,
+    /// Optional typed preset selector when `knob` is `"preset"` (`quiet`, `balanced`, `performance`).
+    preset: Option<CtlPreset> = Option.None,
+    /// When true (default), validate and report intended changes without writing sysfs.
+    dry_run: bool = true,
+    /// Compare-and-swap precondition: fail with a conflict if the current value differs.
+    expect_previous: Option<str> = Option.None,
+}
+
+/// Supported Lenovo Dolby PipeWire speaker tuning modes.
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum AudioMode {
+    Music,
+    Dynamic,
+}
+
+/// Arguments for `prana_audio_set` (Tier-1 Dolby speaker profile switch with dry-run default and CAS).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct AudioSetArgs {
+    /// Target speaker tuning profile (`music` or `dynamic`).
+    mode: AudioMode,
+    /// When true (default), validate and report intended changes without mutating audio config.
+    dry_run: bool = true,
+    /// Skip restarting PipeWire/WirePlumber or the dedicated speaker-tuning filter unit.
+    no_restart: bool = false,
+    /// Compare-and-swap precondition: fail with a conflict if the active mode differs.
+    expect_previous: Option<str> = Option.None,
+}
+
+// -----------------------------------------------------------------------------
+// MCP protocol structures
+// -----------------------------------------------------------------------------
 
 @derive(std.Eq, std.Show, std.Json)
 struct McpServerInfo {
@@ -50,6 +119,15 @@ struct McpToolCaps {
 @derive(std.Copy, std.Eq, std.Show, std.Json)
 struct McpCapabilities {
     tools: McpToolCaps,
+}
+
+/// MCP tool behavior annotations per the MCP specification.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub struct McpToolAnnotations {
+    readOnlyHint: bool,
+    destructiveHint: bool,
+    idempotentHint: bool,
+    openWorldHint: bool,
 }
 
 /// Request payload for statically capability-isolated read-only MCP tool dispatch.
@@ -74,6 +152,7 @@ struct McpToolDef {
     name: str,
     description: str,
     inputSchema: std.json.Value,
+    annotations: McpToolAnnotations,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -104,10 +183,40 @@ fn join_posix(a: str, b: str) -> str {
 /// Statically capability-isolated read-only MCP tool dispatcher.
 /// Because this function requires ONLY `prana.sysfs.SysfsRead` + `prana.sysfs.AccessProbe`
 /// (never `std.sys.Fs`, `prana.sysfs.SysfsWrite`, `std.sys.Process`, or `std.sys.Env`),
-/// it is compile-time impossible for any read-only MCP tool to mutate `/sys` or `/boot`.
+/// it is compile-time impossible for any read-only MCP tool to mutate `/sys` or `/boot`,
+/// spawn subprocesses, or perform network I/O. Offline firmware inventory is exposed via
+/// `prana_esrt`; online Lenovo catalog checks (`prana fw check`) require network/`Process`
+/// and are intentionally excluded from pure-RO MCP tools.
 pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.SysfsRead, prana.sysfs.AccessProbe } {
     let base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
     match req.tool_name {
+        "prana_status" => {
+            let assets_opt: Option<str> = if req.assets_dir.is_empty() {
+                Option.None
+            } else {
+                Option.Some(req.assets_dir.clone())
+            }
+            let config_opt: Option<str> = if req.config_dir.is_empty() {
+                Option.None
+            } else {
+                Option.Some(req.config_dir.clone())
+            }
+            let report = prana.status.probe_with_opts_ro(prana.status.StatusProbeOpts {
+                root: base,
+                home_dir: req.home_dir.clone(),
+                assets_dir: assets_opt,
+                config_dir: config_opt,
+            })
+            Result.Ok(std.json.encode<prana.status.StatusReport>(report))
+        }
+        "prana_explain" => {
+            let report = prana.explain.explain_at_with_home_ro(base, req.home_dir)
+            Result.Ok(std.json.encode<prana.explain.ExplainReport>(report))
+        }
+        "prana_esrt" => {
+            let report = prana.hw.esrt.probe_at_ro(base)
+            Result.Ok(std.json.encode<prana.hw.esrt.EsrtReport>(report))
+        }
         "prana_tables" => {
             let report = prana.hw.tables.probe_at_ro(base)
             Result.Ok(std.json.encode<prana.hw.tables.TablesReport>(report))
@@ -148,10 +257,13 @@ pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.
     }
 }
 
-/// Returns `true` when `tool_name` is one of the 8 strictly read-only MCP tools.
+/// Returns `true` when `tool_name` is one of the 11 strictly read-only MCP tools.
 pub fn is_ro_tool(tool_name: str) -> bool {
     match tool_name {
-        "prana_doctor"
+        "prana_status"
+        | "prana_doctor"
+        | "prana_explain"
+        | "prana_esrt"
         | "prana_ctl_status"
         | "prana_audio_status"
         | "prana_gpu_clients"
@@ -189,11 +301,19 @@ fn is_tier2_target(knob: str) -> bool {
 
 fn build_tier2_plan(knob: str, value: str) -> ApprovalPlan {
     let cmd = match knob {
-        "fw_stage" => "sudo prana fw stage $value --apply",
+        "fw_stage" => if value.is_empty() {
+            "sudo prana fw stage <capsule.cap> --apply"
+        } else {
+            "sudo prana fw stage $value --apply"
+        },
         "fw_unstage" => "sudo prana fw unstage --apply",
         "udev_rules" => "prana ctl udev-rules | sudo tee /etc/udev/rules.d/90-prana-yoga-83dn.rules",
         "auto_power_rules" => "prana ctl auto-power-rules | sudo tee /etc/udev/rules.d/91-prana-auto-power.rules",
-        other => "human review required before mutating Tier-2 target '$other' (value='$value')",
+        other => if value.is_empty() {
+            "human review required before mutating Tier-2 target '$other'"
+        } else {
+            "human review required before mutating Tier-2 target '$other' (value='$value')"
+        },
     }
     ApprovalPlan {
         tier: 2u8,
@@ -207,123 +327,121 @@ fn build_tier2_plan(knob: str, value: str) -> ApprovalPlan {
 }
 
 // -----------------------------------------------------------------------------
-// JSON helpers & tool catalog
+// Tool catalog (`@derive(std.JsonSchema)` + MCP tool annotations)
 // -----------------------------------------------------------------------------
 
-fn parse_schema(raw: str) -> std.json.Value {
-    try {
-        std.json.Value.parse(raw)?
-    } catch {
-        std.json.Bad { .. } => std.json.Value.Null,
+fn ro_annotations() -> McpToolAnnotations {
+    McpToolAnnotations {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+    }
+}
+
+fn tier1_write_annotations() -> McpToolAnnotations {
+    McpToolAnnotations {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
     }
 }
 
 fn build_tool_list(allow_write: bool) -> McpToolListResult {
-    let empty_schema = parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")
+    let empty_schema = std.JsonSchema.json_schema<EmptyToolArgs>()
+    let ro_ann = ro_annotations()
     let tools: Vec<McpToolDef> = [
+        McpToolDef {
+            name: "prana_status",
+            description: "Inspect atomic read-only hardware status summary (power, battery, thermals, fans, preset/EPP, PPD drift, dGPU, audio, and knob writability)",
+            inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
+        },
         McpToolDef {
             name: "prana_doctor",
             description: "Run read-only hardware diagnostics across DMI, ESRT, power, GPU, audio, sleep, efivars, thermal, Omarchy, and EDID",
             inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
+        },
+        McpToolDef {
+            name: "prana_explain",
+            description: "Run read-only causal root-cause analysis linking thermal, power, PPD drift, dGPU, audio, and sleep signals to typed remediations",
+            inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
+        },
+        McpToolDef {
+            name: "prana_esrt",
+            description: "Inspect offline read-only UEFI ESRT firmware inventory from /sys/firmware/efi/esrt (zero network or subprocess access)",
+            inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
         },
         McpToolDef {
             name: "prana_ctl_status",
             description: "Inspect read-only hardware control values (conservation_mode, charge_type, camera_power, fn_lock, usb_charging, platform_profile, cpu_epp, kbd_backlight)",
             inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
         },
         McpToolDef {
             name: "prana_audio_status",
             description: "Inspect read-only Lenovo Dolby PipeWire speaker profile status and quad-amp readiness",
             inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
         },
         McpToolDef {
             name: "prana_gpu_clients",
             description: "List read-only processes holding open file descriptors on discrete GPU DRM or NVIDIA nodes",
             inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
         },
         McpToolDef {
             name: "prana_thermal",
             description: "Inspect read-only CPU/skin/NVMe temperatures, dual-RAPL limits, thermald clamp state, i915 GT throttling, and hybrid CPU topology",
             inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
         },
         McpToolDef {
             name: "prana_omarchy",
             description: "Inspect read-only Omarchy sleep history, power-profiles-daemon drift, PCIe ASPM, NVMe PM, zram0, and USB autosuspend",
             inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
         },
         McpToolDef {
             name: "prana_edid",
             description: "Inspect read-only connected DRM connector EDID/CEA-861 display metadata",
             inputSchema: empty_schema.clone(),
+            annotations: ro_ann,
         },
         McpToolDef {
             name: "prana_tables",
             description: "Inspect read-only SMBIOS (Type 0/1/4/17, serial/UUID omitted) and ACPI (FADT S0ix bit 21, BGRT) firmware tables",
             inputSchema: empty_schema,
+            annotations: ro_ann,
         },
     ]
 
     if allow_write {
-        let ctl_set_schema = parse_schema(
-            "{\"type\":\"object\",\"properties\":{\"knob\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\",\"default\":true},\"expect_previous\":{\"type\":\"string\"}},\"required\":[\"knob\",\"value\"]}"
-        )
-        let audio_set_schema = parse_schema(
-            "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"music\",\"dynamic\"]},\"dry_run\":{\"type\":\"boolean\",\"default\":true},\"no_restart\":{\"type\":\"boolean\",\"default\":false},\"expect_previous\":{\"type\":\"string\"}},\"required\":[\"mode\"]}"
-        )
+        let write_ann = tier1_write_annotations()
         tools.push(McpToolDef {
             name: "prana_ctl_set",
             description: "Apply or dry-run a Tier-1 hardware control change (defaults to dry_run=true, supports expect_previous; Tier-2 targets return an ApprovalPlan without executing)",
-            inputSchema: ctl_set_schema,
+            inputSchema: std.JsonSchema.json_schema<CtlSetArgs>(),
+            annotations: write_ann,
         })
         tools.push(McpToolDef {
             name: "prana_audio_set",
             description: "Switch or dry-run the active Lenovo Dolby PipeWire speaker profile (defaults to dry_run=true, supports expect_previous)",
-            inputSchema: audio_set_schema,
+            inputSchema: std.JsonSchema.json_schema<AudioSetArgs>(),
+            annotations: write_ann,
         })
     }
 
     McpToolListResult { tools }
 }
 
-fn json_str_field(obj: std.json.Value, key: str) -> Option<str> {
-    match obj.get_view(key) {
-        .Some(v) => match v.as_str_view() {
-            .Some(s) => Option.Some(s.to_owned()),
-            .None => Option.None,
-        },
-        .None => Option.None,
-    }
-}
-
-fn json_bool_field(obj: std.json.Value, key: str) -> Option<bool> {
-    match obj.get_view(key) {
-        .Some(v) => v.as_bool(),
-        .None => Option.None,
-    }
-}
-
-fn json_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
-    match obj.get_view(key) {
-        .Some(v) => v.as_u64(),
-        .None => Option.None,
-    }
-}
-
-fn json_opt_str_strict(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
-    match obj.get_view(key) {
-        .None => Result.Ok(Option.None),
-        .Some(v) => {
-            if v.is_null() {
-                Result.Ok(Option.None)
-            } else {
-                match v.as_str_view() {
-                    .Some(s) => Result.Ok(Option.Some(s.to_owned())),
-                    .None => Result.Err("parameter '$key' must be a string"),
-                }
-            }
-        }
-    }
-}
+// -----------------------------------------------------------------------------
+// Environment resolution & argument parsing helpers (Cursor-based)
+// -----------------------------------------------------------------------------
 
 fn resolve_assets_dir(cfg: McpConfig) -> str needs { std.sys.Env } {
     let cfg_t = cfg.assets_dir.trim()
@@ -381,12 +499,6 @@ fn resolve_home_dir(cfg: McpConfig) -> Option<str> needs { std.sys.Env } {
     Option.None
 }
 
-fn finish_ro_audit() -> u64 needs { prana.sysfs.SysfsRead.AuditControl } {
-    let count = prana.sysfs.SysfsRead.Audit.count()
-    prana.sysfs.SysfsRead.Audit.clear()
-    count
-}
-
 fn parse_bool_val(raw: str) -> Option<bool> {
     match std.text.ascii_lower_str(raw.trim()) {
         "on" | "1" | "true" => Option.Some(true),
@@ -395,51 +507,229 @@ fn parse_bool_val(raw: str) -> Option<bool> {
     }
 }
 
-fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> needs { std.sys.Fs } {
-    let knob = match json_str_field(args, "knob") {
-        .Some(k) => k.trim(),
-        .None => return Result.Err("missing required string parameter 'knob'"),
+fn parse_ctl_knob(raw: str) -> Option<CtlKnob> {
+    match raw {
+        "conservation_mode" | "conservation" => Option.Some(CtlKnob.ConservationMode),
+        "camera_power" | "camera" => Option.Some(CtlKnob.CameraPower),
+        "fn_lock" | "fn-lock" => Option.Some(CtlKnob.FnLock),
+        "usb_charging" | "usb-charging" => Option.Some(CtlKnob.UsbCharging),
+        "platform_profile" | "profile" => Option.Some(CtlKnob.PlatformProfile),
+        "cpu_epp" | "epp" => Option.Some(CtlKnob.CpuEpp),
+        "charge_type" | "charge-type" => Option.Some(CtlKnob.ChargeType),
+        "kbd_backlight" | "kbd" => Option.Some(CtlKnob.KbdBacklight),
+        "preset" => Option.Some(CtlKnob.Preset),
+        _ => Option.None,
     }
-    let value = match json_str_field(args, "value") {
-        .Some(v) => v.trim(),
-        .None => return Result.Err("missing required string parameter 'value'"),
+}
+
+fn preset_wire_name(p: CtlPreset) -> str {
+    match p {
+        .Quiet => "quiet",
+        .Balanced => "balanced",
+        .Performance => "performance",
     }
-    let tier_arg = json_u64_field(args, "tier")
-    if is_tier2_target(knob) || tier_arg == Option.Some(2u64) {
-        let plan = build_tier2_plan(knob, value)
-        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
+}
+
+fn audio_mode_name(m: AudioMode) -> str {
+    match m {
+        .Music => "music",
+        .Dynamic => "dynamic",
+    }
+}
+
+fn find_unknown_field(obj: std.json.Cursor, allowed: [str]) -> Result<Option<str>, str> {
+    let cur = obj
+    try {
+        while true {
+            let f = match cur.next_field()? {
+                .Some(field) => field,
+                .None => break,
+            }
+            let ok = for name in allowed {
+                if f.key_eq(name) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !ok {
+                let bad_key = f.key_str()?
+                return Result.Ok(Option.Some(bad_key))
+            }
+        }
+        Result.Ok(Option.None)
+    } catch {
+        std.json.Bad { .. } => Result.Err("malformed JSON object in tool arguments"),
+    }
+}
+
+fn cursor_has_field(obj: std.json.Cursor, key: str) -> bool {
+    try {
+        obj.get_field(key)?.is_some()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+fn cursor_opt_str_strict(obj: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    try {
+        Result.Ok(obj.opt_str(key)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("parameter '$key' must be a string"),
+    }
+}
+
+fn cursor_opt_bool_strict(obj: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    try {
+        Result.Ok(obj.opt_bool(key)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("parameter '$key' must be a boolean"),
+    }
+}
+
+fn cursor_opt_u64_strict(obj: std.json.Cursor, key: str) -> Result<Option<u64>, str> {
+    try {
+        Result.Ok(obj.opt_u64(key)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("parameter '$key' must be an unsigned integer"),
+    }
+}
+
+fn cursor_opt_preset(obj: std.json.Cursor) -> Result<Option<CtlPreset>, str> {
+    try {
+        match obj.opt_field("preset")? {
+            .None => Result.Ok(Option.None),
+            .Some(pc) => Result.Ok(Option.Some(pc.decode<CtlPreset>()?)),
+        }
+    } catch {
+        std.json.Bad { .. } => Result.Err("parameter 'preset' must be one of 'quiet', 'balanced', or 'performance'"),
+    }
+}
+
+fn dispatch_ctl_set_cap(
+    args: std.json.Cursor,
+    cfg: McpConfig,
+) -> Result<str, str> needs { prana.sysfs.SysfsRead, prana.sysfs.SysfsWrite, prana.sysfs.AccessProbe } {
+    match find_unknown_field(args, ["knob", "value", "preset", "dry_run", "expect_previous", "tier", "force"]) {
+        .Ok(.Some(bad_key)) => return Result.Err("unknown parameter '$bad_key' for prana_ctl_set"),
+        .Err(msg) => return Result.Err(msg),
+        .Ok(.None) => {}
     }
 
-    let dry_run = match json_bool_field(args, "dry_run") {
-        .Some(b) => b,
-        .None => true,
+    let knob_raw = match cursor_opt_str_strict(args, "knob") {
+        .Ok(.Some(k)) => k.trim(),
+        .Ok(.None) => return Result.Err("missing required string parameter 'knob'"),
+        .Err(_) => return Result.Err("missing required string parameter 'knob'"),
     }
-    let force_req = match json_bool_field(args, "force") {
-        .Some(b) => b,
-        .None => false,
+    let preset_opt = match cursor_opt_preset(args) {
+        .Ok(p) => p,
+        .Err(msg) => return Result.Err(msg),
+    }
+    let value_opt = match cursor_opt_str_strict(args, "value") {
+        .Ok(v) => v,
+        .Err(msg) => return Result.Err(msg),
+    }
+    let tier_arg = match cursor_opt_u64_strict(args, "tier") {
+        .Ok(v) => v,
+        .Err(msg) => return Result.Err(msg),
+    }
+
+    let dry_run = match cursor_opt_bool_strict(args, "dry_run") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(msg) => return Result.Err(msg.clone()),
+    }
+    let force_req = match cursor_opt_bool_strict(args, "force") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(msg) => return Result.Err(msg.clone()),
+    }
+
+    // Check Tier-2 targets BEFORE requiring `value` so requesting a Tier-2 target without
+    // `value` (e.g. `fw_unstage`, `udev_rules`, `bios`) still returns a structured `ApprovalPlan`.
+    if is_tier2_target(knob_raw) || tier_arg == Option.Some(2u64) {
+        let target_val = match value_opt {
+            .Some(v) => v.trim(),
+            .None => match preset_opt {
+                .Some(p) => preset_wire_name(p),
+                .None => "",
+            },
+        }
+        let plan = build_tier2_plan(knob_raw, target_val)
+        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
+    }
+    if tier_arg is .Some(other_tier) {
+        return Result.Err("unknown parameter 'tier' ($other_tier): only tier=2 is accepted for Tier-2 approval plans")
     }
     if force_req {
+        let target_val = match value_opt {
+            .Some(v) => v.trim(),
+            .None => match preset_opt {
+                .Some(p) => preset_wire_name(p),
+                .None => "",
+            },
+        }
+        let target_str = if target_val.is_empty() { knob_raw.clone() } else { "$knob_raw=$target_val" }
+        let cmd_str = if target_val.is_empty() {
+            "prana ctl $knob_raw <value> --force"
+        } else {
+            "prana ctl $knob_raw $target_val --force"
+        }
         let plan = ApprovalPlan {
             tier: 2u8,
             action: "ctl_force_override",
-            target: "$knob=$value",
-            command: "prana ctl $knob $value --force",
+            target: target_str,
+            command: cmd_str,
             requires_human_approval: true,
             executed: false,
             reason: "--force DMI overrides are Tier-2 human-gated and never execute autonomously over MCP",
         }
         return Result.Ok(std.json.encode<ApprovalPlan>(plan))
     }
+
+    let value = match value_opt {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if knob_raw == "preset" {
+                if preset_opt is .Some(p) {
+                    let pname = preset_wire_name(p)
+                    if !trimmed.is_empty() && std.text.ascii_lower_str(trimmed) != pname {
+                        return Result.Err("conflicting preset values: value='$trimmed' vs preset='$pname'")
+                    }
+                    pname
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
+        }
+        .None => {
+            if knob_raw == "preset" {
+                match preset_opt {
+                    .Some(p) => preset_wire_name(p),
+                    .None => return Result.Err("missing required string parameter 'value'"),
+                }
+            } else {
+                return Result.Err("missing required string parameter 'value'")
+            }
+        }
+    }
     let force = false
-    let expect_previous = match json_opt_str_strict(args, "expect_previous") {
+    let expect_previous = match cursor_opt_str_strict(args, "expect_previous") {
         .Ok(v) => v,
         .Err(msg) => return Result.Err(msg),
     }
     let root = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
 
-    if knob == "preset" {
+    let knob = match parse_ctl_knob(knob_raw) {
+        .Some(k) => k,
+        .None => return Result.Err("unsupported knob '$knob_raw'"),
+    }
+
+    if knob is .Preset {
         let rep = try {
-            prana.ctl.set_preset_checked(prana.ctl.StrCtlReq {
+            prana.ctl.set_preset_checked_cap(prana.ctl.StrCtlReq {
                 root,
                 value,
                 dry_run,
@@ -454,12 +744,12 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
 
     let action = try {
         match knob {
-            "conservation_mode" | "conservation" => {
+            .ConservationMode => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
                 }
-                prana.ctl.set_conservation_checked(prana.ctl.BoolCtlReq {
+                prana.ctl.set_conservation_checked_cap(prana.ctl.BoolCtlReq {
                     root,
                     value: b,
                     dry_run,
@@ -467,12 +757,12 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            "camera_power" | "camera" => {
+            .CameraPower => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
                 }
-                prana.ctl.set_camera_checked(prana.ctl.BoolCtlReq {
+                prana.ctl.set_camera_checked_cap(prana.ctl.BoolCtlReq {
                     root,
                     value: b,
                     dry_run,
@@ -480,12 +770,12 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            "fn_lock" | "fn-lock" => {
+            .FnLock => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
                 }
-                prana.ctl.set_fn_lock_checked(prana.ctl.BoolCtlReq {
+                prana.ctl.set_fn_lock_checked_cap(prana.ctl.BoolCtlReq {
                     root,
                     value: b,
                     dry_run,
@@ -493,12 +783,12 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            "usb_charging" | "usb-charging" => {
+            .UsbCharging => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob"),
+                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
                 }
-                prana.ctl.set_usb_charging_checked(prana.ctl.BoolCtlReq {
+                prana.ctl.set_usb_charging_checked_cap(prana.ctl.BoolCtlReq {
                     root,
                     value: b,
                     dry_run,
@@ -506,8 +796,8 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            "platform_profile" | "profile" => {
-                prana.ctl.set_profile_checked(prana.ctl.StrCtlReq {
+            .PlatformProfile => {
+                prana.ctl.set_profile_checked_cap(prana.ctl.StrCtlReq {
                     root,
                     value,
                     dry_run,
@@ -515,8 +805,8 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            "cpu_epp" | "epp" => {
-                prana.ctl.set_epp_checked(prana.ctl.StrCtlReq {
+            .CpuEpp => {
+                prana.ctl.set_epp_checked_cap(prana.ctl.StrCtlReq {
                     root,
                     value,
                     dry_run,
@@ -524,8 +814,8 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            "charge_type" | "charge-type" => {
-                prana.ctl.set_charge_type_checked(prana.ctl.StrCtlReq {
+            .ChargeType => {
+                prana.ctl.set_charge_type_checked_cap(prana.ctl.StrCtlReq {
                     root,
                     value,
                     dry_run,
@@ -533,7 +823,7 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            "kbd_backlight" | "kbd" => {
+            .KbdBacklight => {
                 let level = try {
                     std.num.parse_u64(value)?
                 } catch {
@@ -541,7 +831,7 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                         return Result.Err("invalid integer '$value' for kbd_backlight")
                     }
                 }
-                prana.ctl.set_kbd_backlight_checked(prana.ctl.U64CtlReq {
+                prana.ctl.set_kbd_backlight_checked_cap(prana.ctl.U64CtlReq {
                     root,
                     value: level,
                     dry_run,
@@ -549,7 +839,7 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
                     expect_previous,
                 })?
             }
-            other => return Result.Err("unsupported knob '$other'"),
+            .Preset => return Result.Err("unreachable preset dispatch"),
         }
     } catch {
         e => return Result.Err(e.describe()),
@@ -557,23 +847,40 @@ fn dispatch_ctl_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> ne
     Result.Ok(std.json.encode<prana.ctl.CtlActionReport>(action))
 }
 
-fn dispatch_audio_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if args.get_view("assets_dir").is_some() || args.get_view("config_dir").is_some() {
+fn dispatch_audio_set(
+    args: std.json.Cursor,
+    cfg: McpConfig,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if cursor_has_field(args, "assets_dir") || cursor_has_field(args, "config_dir") {
         return Result.Err("client-supplied assets_dir/config_dir overrides are refused for security")
     }
-    let mode = match json_str_field(args, "mode") {
-        .Some(m) => m.trim(),
-        .None => return Result.Err("missing required string parameter 'mode'"),
+    match find_unknown_field(args, ["mode", "dry_run", "no_restart", "expect_previous"]) {
+        .Ok(.Some(bad_key)) => return Result.Err("unknown parameter '$bad_key' for prana_audio_set"),
+        .Err(msg) => return Result.Err(msg),
+        .Ok(.None) => {}
     }
-    let dry_run = match json_bool_field(args, "dry_run") {
-        .Some(b) => b,
-        .None => true,
+    let mode_raw = match cursor_opt_str_strict(args, "mode") {
+        .Ok(.Some(m)) => m.trim(),
+        .Ok(.None) => return Result.Err("missing required string parameter 'mode'"),
+        .Err(_) => return Result.Err("missing required string parameter 'mode'"),
     }
-    let no_restart = match json_bool_field(args, "no_restart") {
-        .Some(b) => b,
-        .None => false,
+    let mode_enum = match std.text.ascii_lower_str(mode_raw) {
+        "music" => AudioMode.Music,
+        "dynamic" => AudioMode.Dynamic,
+        _ => return Result.Err("unsupported audio mode '$mode_raw' (expected 'music' or 'dynamic')"),
     }
-    let expect_previous = match json_opt_str_strict(args, "expect_previous") {
+    let mode = audio_mode_name(mode_enum)
+    let dry_run = match cursor_opt_bool_strict(args, "dry_run") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(msg) => return Result.Err(msg.clone()),
+    }
+    let no_restart = match cursor_opt_bool_strict(args, "no_restart") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(msg) => return Result.Err(msg.clone()),
+    }
+    let expect_previous = match cursor_opt_str_strict(args, "expect_previous") {
         .Ok(v) => v,
         .Err(msg) => return Result.Err(msg),
     }
@@ -629,23 +936,68 @@ fn dispatch_audio_set(args: std.json.Value, cfg: McpConfig) -> Result<str, str> 
     Result.Ok(std.json.encode<prana.audio.AudioSetReport>(rep))
 }
 
-fn build_jsonrpc_ok(id_val: std.json.Value, result_json: str) -> str {
-    let id_json = id_val.encode()
-    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+// -----------------------------------------------------------------------------
+// JSON-RPC 2.0 envelope builders (`std.json.Writer`) & version negotiation
+// -----------------------------------------------------------------------------
+
+fn negotiate_protocol_version(requested: Option<str>) -> str {
+    match requested {
+        .Some("2024-11-05") => "2024-11-05",
+        .Some("2025-03-26") => "2025-03-26",
+        .Some("2025-06-18") => "2025-06-18",
+        _ => MCP_PROTOCOL_VERSION,
+    }
 }
 
-fn build_jsonrpc_err(id_val: std.json.Value, code: i64, message: str) -> str {
-    let id_json = id_val.encode()
-    let err_json = std.json.encode<JsonRpcErrorObj>(JsonRpcErrorObj { code, message: message.clone() })
-    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":$err_json}"
+fn write_jsonrpc_id(mut w: std.json.Writer, id_raw: str) {
+    let _ = try {
+        w.field_raw("id", id_raw)?
+    } catch {
+        std.json.Bad { .. } => w.field_null("id"),
+    }
 }
 
-fn wrap_tool_result(payload_json: str, is_error: bool) -> str {
-    let res = McpToolCallResult {
+fn build_jsonrpc_ok<T: std.Json>(id_raw: str, result: T) -> str {
+    let w = std.json.Writer.with_capacity(128u64 + id_raw.len())
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_jsonrpc_id(mut w, id_raw)
+    w.field("result", result)
+    w.end_object()
+    w.finish()
+}
+
+fn build_jsonrpc_empty_ok(id_raw: str) -> str {
+    let w = std.json.Writer.with_capacity(48u64 + id_raw.len())
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_jsonrpc_id(mut w, id_raw)
+    w.key("result")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_jsonrpc_err(id_raw: str, code: i64, message: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64 + id_raw.len() + message.len())
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_jsonrpc_id(mut w, id_raw)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn make_tool_result(payload_json: str, is_error: bool) -> McpToolCallResult {
+    McpToolCallResult {
         content: [McpTextContent { r#type: "text", text: payload_json.clone() }],
         isError: is_error,
     }
-    std.json.encode<McpToolCallResult>(res)
 }
 
 /// Processes a single JSON-RPC 2.0 request or notification line for the MCP server.
@@ -658,50 +1010,139 @@ pub fn handle_jsonrpc_line(
     if trimmed.is_empty() {
         return Option.None
     }
-    let req = try {
-        std.json.Value.parse(trimmed)?
+
+    let root = std.json.Cursor.new(trimmed)
+    let raw_len = try {
+        root.raw()?.len
     } catch {
         std.json.Bad { .. } => {
-            return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_PARSE, "parse error: invalid JSON"))
+            return Option.Some(build_jsonrpc_err("null", ERR_PARSE, "parse error: invalid JSON"))
         }
     }
-    if !req.is_object() {
-        return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "invalid request: expected JSON object"))
+    if raw_len != trimmed.len() {
+        return Option.Some(build_jsonrpc_err("null", ERR_PARSE, "parse error: trailing characters after JSON value"))
     }
-    if json_str_field(req, "jsonrpc") != Option.Some("2.0") {
-        return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "invalid request: 'jsonrpc' must be \"2.0\""))
+    let root_kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => {
+            return Option.Some(build_jsonrpc_err("null", ERR_PARSE, "parse error: invalid JSON"))
+        }
+    }
+    if !(root_kind is .Object) {
+        return Option.Some(build_jsonrpc_err("null", ERR_INVALID_REQUEST, "invalid request: expected JSON object"))
     }
 
-    let id_opt: Option<std.json.Value> = match req.get_view("id") {
-        .Some(iv) => {
-            if iv.is_object() || iv.is_bool() || iv.is_array() {
-                return Option.Some(build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "invalid request: 'id' must be string, number, or null"))
+    // Parse and validate `id` first so errors (such as wrong `jsonrpc` version) preserve and echo it.
+    let id_opt: Option<str> = try {
+        match root.get_field("id")? {
+            .None => Option.None,
+            .Some(iv) => {
+                match iv.kind()? {
+                    .Str | .Number | .Null => Option.Some(std.text.from_utf8_lossy(iv.raw()?)),
+                    .Object | .Array | .Bool => {
+                        return Option.Some(build_jsonrpc_err(
+                            "null",
+                            ERR_INVALID_REQUEST,
+                            "invalid request: 'id' must be string, number, or null",
+                        ))
+                    }
+                }
             }
-            Option.Some(iv.to_owned())
         }
-        .None => Option.None,
+    } catch {
+        std.json.Bad { .. } => {
+            return Option.Some(build_jsonrpc_err("null", ERR_PARSE, "parse error: invalid JSON"))
+        }
     }
-    let method = match json_str_field(req, "method") {
-        .Some(m) => m,
-        .None => {
-            let id_val = match id_opt { .Some(v) => v, .None => std.json.Value.Null }
-            return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_REQUEST, "invalid request: missing string 'method'"))
+    let err_id = match id_opt {
+        .Some(v) => v.clone(),
+        .None => "null",
+    }
+
+    let jsonrpc_ok = try {
+        match root.get_field("jsonrpc")? {
+            .Some(jv) => {
+                if jv.kind()? is .Str {
+                    jv.as_str()? == "2.0"
+                } else {
+                    false
+                }
+            }
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !jsonrpc_ok {
+        return Option.Some(build_jsonrpc_err(err_id, ERR_INVALID_REQUEST, "invalid request: 'jsonrpc' must be \"2.0\""))
+    }
+
+    let method = try {
+        match root.get_field("method")? {
+            .Some(mv) => {
+                if mv.kind()? is .Str {
+                    mv.as_str()?
+                } else {
+                    return Option.Some(build_jsonrpc_err(err_id, ERR_INVALID_REQUEST, "invalid request: missing string 'method'"))
+                }
+            }
+            .None => {
+                return Option.Some(build_jsonrpc_err(err_id, ERR_INVALID_REQUEST, "invalid request: missing string 'method'"))
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            return Option.Some(build_jsonrpc_err(err_id, ERR_INVALID_REQUEST, "invalid request: missing string 'method'"))
         }
     }
 
-    // Notifications (no `id`, or explicit `notifications/*`) never receive a response.
-    if method == "notifications/initialized" || id_opt.is_none() {
-        return Option.None
-    }
-    let id_val = match id_opt {
+    // Per JSON-RPC 2.0, notifications (requests without `id`) never receive a response.
+    // If a client sends an `id` (even on `notifications/initialized`), respond cleanly.
+    let id_raw = match id_opt {
         .Some(v) => v,
         .None => return Option.None,
     }
 
     match method {
         "initialize" => {
+            let requested_ver: Option<str> = try {
+                match root.get_field("params")? {
+                    .None => Option.None,
+                    .Some(pv) => {
+                        match pv.kind()? {
+                            .Null => Option.None,
+                            .Object => match pv.opt_field("protocolVersion")? {
+                                .None => Option.None,
+                                .Some(vv) => {
+                                    if vv.kind()? is .Str {
+                                        Option.Some(vv.as_str()?)
+                                    } else {
+                                        return Option.Some(build_jsonrpc_err(
+                                            id_raw,
+                                            ERR_INVALID_PARAMS,
+                                            "initialize 'params.protocolVersion' must be a string",
+                                        ))
+                                    }
+                                }
+                            },
+                            _ => {
+                                return Option.Some(build_jsonrpc_err(
+                                    id_raw,
+                                    ERR_INVALID_PARAMS,
+                                    "initialize 'params' must be an object",
+                                ))
+                            }
+                        }
+                    }
+                }
+            } catch {
+                std.json.Bad { .. } => {
+                    return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "invalid initialize params"))
+                }
+            }
             let init = McpInitializeResult {
-                protocolVersion: MCP_PROTOCOL_VERSION,
+                protocolVersion: negotiate_protocol_version(requested_ver),
                 capabilities: McpCapabilities {
                     tools: McpToolCaps { listChanged: false },
                 },
@@ -710,219 +1151,317 @@ pub fn handle_jsonrpc_line(
                     version: prana.cli.PRANA_VERSION,
                 },
             }
-            Option.Some(build_jsonrpc_ok(id_val, std.json.encode<McpInitializeResult>(init)))
+            Option.Some(build_jsonrpc_ok(id_raw, init))
         }
-        "ping" => Option.Some(build_jsonrpc_ok(id_val, "{}")),
+        "notifications/initialized" => Option.Some(build_jsonrpc_empty_ok(id_raw)),
+        "ping" => Option.Some(build_jsonrpc_empty_ok(id_raw)),
         "tools/list" => {
             let list = build_tool_list(cfg.allow_write)
-            Option.Some(build_jsonrpc_ok(id_val, std.json.encode<McpToolListResult>(list)))
+            Option.Some(build_jsonrpc_ok(id_raw, list))
         }
         "tools/call" => {
-            let params = match req.get_view("params") {
-                .Some(p) if p.is_object() => p.to_owned(),
-                _ => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call requires object 'params'")),
+            let params = try {
+                match root.get_field("params")? {
+                    .Some(p) => {
+                        if p.kind()? is .Object {
+                            p
+                        } else {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires object 'params'"))
+                        }
+                    }
+                    .None => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires object 'params'")),
+                }
+            } catch {
+                std.json.Bad { .. } => {
+                    return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires object 'params'"))
+                }
             }
-            let name = match json_str_field(params, "name") {
-                .Some(n) => n,
-                .None => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call requires string 'params.name'")),
+            let name = try {
+                match params.get_field("name")? {
+                    .Some(n) => {
+                        if n.kind()? is .Str {
+                            n.as_str()?
+                        } else {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires string 'params.name'"))
+                        }
+                    }
+                    .None => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires string 'params.name'")),
+                }
+            } catch {
+                std.json.Bad { .. } => {
+                    return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call requires string 'params.name'"))
+                }
             }
-            let args = match params.get_view("arguments") {
-                .Some(a) if a.is_object() => a.to_owned(),
-                .None => parse_schema("{}"),
-                _ => return Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "tools/call 'params.arguments' must be an object")),
+            let args = try {
+                match params.get_field("arguments")? {
+                    .Some(a) => {
+                        if a.kind()? is .Object {
+                            a
+                        } else {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call 'params.arguments' must be an object"))
+                        }
+                    }
+                    .None => std.json.Cursor.new("{}"),
+                }
+            } catch {
+                std.json.Bad { .. } => {
+                    return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "tools/call 'params.arguments' must be an object"))
+                }
             }
 
             if is_ro_tool(name) {
-                if args.get_view("assets_dir").is_some() || args.get_view("config_dir").is_some() {
+                if cursor_has_field(args, "assets_dir") || cursor_has_field(args, "config_dir") {
                     return Option.Some(build_jsonrpc_err(
-                        id_val,
+                        id_raw,
                         ERR_INVALID_PARAMS,
                         "client-supplied assets_dir/config_dir overrides are refused for security",
                     ))
+                }
+                match find_unknown_field(args, []) {
+                    .Ok(.Some(bad_key)) => {
+                        return Option.Some(build_jsonrpc_err(
+                            id_raw,
+                            ERR_INVALID_PARAMS,
+                            "unknown parameter '$bad_key' for read-only tool '$name'",
+                        ))
+                    }
+                    .Err(msg) => {
+                        return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                    }
+                    .Ok(.None) => {}
                 }
                 let assets_dir = resolve_assets_dir(cfg)
                 let config_dir = resolve_config_dir(cfg)
                 let home_dir = resolve_home_dir(cfg)
                 let ro_res = provide {
                     prana.sysfs.SysfsRead.FromFs,
-                    prana.sysfs.SysfsRead.Audit,
                     prana.sysfs.AccessProbe.FromFs,
                 } {
-                    let out = dispatch_ro_tool(RoToolReq {
+                    dispatch_ro_tool(RoToolReq {
                         tool_name: name.clone(),
                         sysroot: cfg.sysroot.clone(),
                         assets_dir,
                         config_dir,
                         home_dir,
                     })
-                    let _ = finish_ro_audit()
-                    out
                 }
                 return match ro_res {
-                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(payload, false))),
-                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(msg, true))),
+                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(payload, false))),
+                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(msg, true))),
                 }
             }
 
             if is_write_tool(name) {
                 if !cfg.allow_write {
                     return Option.Some(build_jsonrpc_err(
-                        id_val,
+                        id_raw,
                         ERR_WRITE_DISABLED,
                         "write tool '$name' refused: start MCP server with allow_write=true",
                     ))
                 }
                 let w_res = if name == "prana_ctl_set" {
-                    dispatch_ctl_set(args, cfg)
+                    provide {
+                        prana.sysfs.SysfsRead.FromFs,
+                        prana.sysfs.SysfsWrite.FromFs,
+                        prana.sysfs.AccessProbe.FromFs,
+                    } {
+                        dispatch_ctl_set_cap(args, cfg)
+                    }
                 } else {
                     dispatch_audio_set(args, cfg)
                 }
                 return match w_res {
-                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(payload, false))),
-                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_val, wrap_tool_result(msg, true))),
+                    .Ok(payload) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(payload, false))),
+                    .Err(msg) => Option.Some(build_jsonrpc_ok(id_raw, make_tool_result(msg, true))),
                 }
             }
 
-            Option.Some(build_jsonrpc_err(id_val, ERR_INVALID_PARAMS, "unknown tool '$name'"))
+            Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, "unknown tool '$name'"))
         }
-        other => Option.Some(build_jsonrpc_err(id_val, ERR_METHOD_NOT_FOUND, "method not found: '$other'")),
+        other => Option.Some(build_jsonrpc_err(id_raw, ERR_METHOD_NOT_FOUND, "method not found: '$other'")),
     }
 }
 
-fn write_response_line(resp: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let line = "$resp\n"
-    let bytes = std.text.into_bytes(move line)
-    std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())?
+// -----------------------------------------------------------------------------
+// Bounded streaming stdio framing (`StdinLineReader` + `StdoutWriter`)
+// -----------------------------------------------------------------------------
+
+fn write_response_line(
+    mut out: std.io.StdoutWriter,
+    resp: str,
+) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        out.write_str(resp)?
+        out.write_str("\n")?
+        out.flush()?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .BrokenPipe {
+                false
+            } else {
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
 }
 
-fn emit_mcp_line(line: str, cfg: McpConfig) -> Result<bool, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
-    if line.len() > MAX_JSONRPC_LINE_BYTES {
-        let err_resp = build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
-        let ok = try {
-            write_response_line(err_resp)?
+fn emit_response(
+    mut out: std.io.StdoutWriter,
+    resp: str,
+) -> Result<bool, u8> needs { std.sys.Stdio, std.Log } {
+    try {
+        Result.Ok(write_response_line(mut out, resp)?)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.Log.warn("prana mcp: stdout write failed", [std.log.Field.Str("path", path)])
+            Result.Err(1u8)
+        }
+    }
+}
+
+fn run_mcp_logged(
+    cfg: McpConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.Log } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_JSONRPC_LINE_BYTES))
+    let out = std.io.StdoutWriter.new()
+
+    while true {
+        let next: Option<str> = try {
+            reader.next_line()?
         } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("prana mcp: stdout write failed on $path")
-                return Result.Err(1u8)
-            }
-        }
-        return Result.Ok(ok)
-    }
-    match handle_jsonrpc_line(line, cfg) {
-        .None => Result.Ok(true),
-        .Some(resp) => {
-            let ok = try {
-                write_response_line(resp)?
-            } catch {
-                std.sys.IoError { path, .. } => {
-                    std.sys.Stdio.eprintln("prana mcp: stdout write failed on $path")
-                    return Result.Err(1u8)
+            std.io.TooLong { max } => {
+                // `StdinLineReader` fails closed on `TooLong` (dropping its read buffer),
+                // so emit the structured JSON-RPC error response and terminate framing cleanly.
+                std.Log.warn("prana mcp: request line exceeded limit", [std.log.Field.Uint("max_bytes", max)])
+                let err_resp = build_jsonrpc_err("null", ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
+                match emit_response(mut out, err_resp) {
+                    .Ok(_) => return 0u8,
+                    .Err(rc) => return rc,
                 }
             }
-            Result.Ok(ok)
+            std.Malformed { at } => {
+                std.Log.warn("prana mcp: invalid UTF-8 in request line", [std.log.Field.Uint("at", at)])
+                let err_resp = build_jsonrpc_err("null", ERR_PARSE, "parse error: invalid UTF-8")
+                match emit_response(mut out, err_resp) {
+                    .Ok(true) => continue,
+                    .Ok(false) => return 0u8,
+                    .Err(rc) => return rc,
+                }
+            }
+            std.sys.IoError { path, .. } => {
+                std.Log.warn("prana mcp: stdin read failed", [std.log.Field.Str("path", path)])
+                return 1u8
+            }
         }
+        let line = match next {
+            .Some(l) => l,
+            .None => break,
+        }
+        if handle_jsonrpc_line(line, cfg) is .Some(resp) {
+            match emit_response(mut out, resp) {
+                .Ok(true) => {}
+                .Ok(false) => return 0u8,
+                .Err(rc) => return rc,
+            }
+        }
+    }
+
+    try {
+        out.finish()?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .BrokenPipe {
+                return 0u8
+            }
+            std.Log.warn("prana mcp: stdout finish failed", [std.log.Field.Str("path", path)])
+            return 1u8
+        }
+    }
+
+    0u8
+}
+
+/// Private `std.Log` sink for the stdio MCP server: writes only `Warn` and `Error`
+/// events to `stderr`, keeping `stdout` strictly reserved for JSON-RPC 2.0 frames.
+layer StderrWarnLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        match level {
+            .Warn | .Error => true,
+            _ => false,
+        }
+    }
+
+    fn emit(
+        level: std.log.Level,
+        target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let tag = match level {
+            .Warn => "WARN",
+            .Error => "ERROR",
+            _ => return,
+        }
+        let line = std.bytes.Bytes.with_capacity(64u64 + msg.len())
+        line.push_str("[$tag]")
+        if !target.is_empty() {
+            line.push_str(" ")
+            line.push_str(target)
+            line.push_str(":")
+        }
+        line.push_str(" ")
+        line.push_str(msg)
+        for f in fields {
+            line.push_str(" ")
+            match f {
+                .Str(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=")
+                    line.push_str(v)
+                }
+                .Int(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+                .Uint(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+                .Float(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+                .Bool(k, v) => {
+                    line.push_str(k)
+                    line.push_str("=$v")
+                }
+            }
+        }
+        std.sys.Stdio.eprintln(line.into_str_lossy())
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        Option.None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
     }
 }
 
 /// Runs the pure-`std` stdio JSON-RPC 2.0 MCP server loop until clean EOF or broken pipe.
 pub fn run_mcp(
     cfg: McpConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let _ = std.sys.Clock.now()
-    let pending = std.bytes.Bytes.new()
-    let discard_oversized = false
-
-    while true {
-        let chunk = std.bytes.Bytes.new()
-        let n = try {
-            std.sys.Stdio.read_in(mut chunk)?
-        } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("prana mcp: stdin read failed on $path")
-                return 1u8
-            }
-        }
-        if n == 0u64 {
-            break
-        }
-        let raw_chunk = chunk.view_of()
-        let ci: u64 = 0u64
-        while ci < raw_chunk.len() {
-            let b = raw_chunk[ci]
-            ci = ci + 1u64
-            if discard_oversized {
-                if b == 10u8 {
-                    discard_oversized = false
-                    let err_resp = build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
-                    let ok = try {
-                        write_response_line(err_resp)?
-                    } catch {
-                        std.sys.IoError { path, .. } => {
-                            std.sys.Stdio.eprintln("prana mcp: stdout write failed on $path")
-                            return 1u8
-                        }
-                    }
-                    if !ok {
-                        return 0u8
-                    }
-                }
-                continue
-            }
-            if b == 10u8 {
-                let view_buf = pending.view_of()
-                let end = if view_buf.len() > 0u64 && view_buf[view_buf.len() - 1u64] == 13u8 {
-                    view_buf.len() - 1u64
-                } else {
-                    view_buf.len()
-                }
-                let line_buf = std.bytes.Bytes.with_capacity(end)
-                let k: u64 = 0u64
-                while k < end {
-                    line_buf.push_byte(view_buf[k])
-                    k = k + 1u64
-                }
-                pending.clear()
-                let line = line_buf.into_str_lossy()
-                match emit_mcp_line(line, cfg) {
-                    .Ok(true) => {}
-                    .Ok(false) => return 0u8,
-                    .Err(rc) => return rc,
-                }
-            } else if pending.len() >= MAX_JSONRPC_LINE_BYTES {
-                pending.clear()
-                discard_oversized = true
-            } else {
-                pending.push_byte(b)
-            }
-        }
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    provide { StderrWarnLog } {
+        run_mcp_logged(cfg)
     }
-
-    if discard_oversized {
-        let err_resp = build_jsonrpc_err(std.json.Value.Null, ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
-        let _ = try {
-            write_response_line(err_resp)?
-        } catch {
-            std.sys.IoError { .. } => return 1u8,
-        }
-        return 0u8
-    }
-
-    // Handle trailing request line without terminating newline before EOF.
-    let tail = pending.view_of()
-    if !tail.is_empty() {
-        let end = if tail[tail.len() - 1u64] == 13u8 { tail.len() - 1u64 } else { tail.len() }
-        let line_buf = std.bytes.Bytes.with_capacity(end)
-        let k: u64 = 0u64
-        while k < end {
-            line_buf.push_byte(tail[k])
-            k = k + 1u64
-        }
-        let line = line_buf.into_str_lossy()
-        match emit_mcp_line(line, cfg) {
-            .Ok(_) => {}
-            .Err(rc) => return rc,
-        }
-    }
-
-    0u8
 }

@@ -75,12 +75,20 @@ test "DaemonCore maintains telemetry ring buffer and records dGPU wake bursts un
         assert recent.len() == 2u64
         assert recent[0].sample_index == 2u64
         assert recent[1].sample_index == 3u64
+        assert DaemonCore.ring_len(core) == 2u64
 
         // Verify JSON line-protocol ring & status responses
+        let status_resp = handle_request_line(mut core, "{\"cmd\":\"status\"}")
+        assert status_resp.contains("\"ok\":true")
+        assert status_resp.contains("\"ring_len\":2")
+
         let ring_resp = handle_request_line(mut core, "{\"cmd\":\"ring\",\"limit\":1}")
-        assert ring_resp.contains("\"ok\":true")
-        assert ring_resp.contains("\"sample_index\":3")
-        assert ring_resp.contains("blender(777)")
+        let ring_dec = std.json.decode<RingResp>(ring_resp)?
+        assert ring_dec.ok
+        assert ring_dec.samples.len() == 1u64
+        assert ring_dec.samples[0].sample_index == 3u64
+        assert ring_dec.wake_bursts.len() == 1u64
+        assert ring_dec.wake_bursts[0].clients == ["blender(777)"]
     }
 }
 
@@ -92,67 +100,87 @@ layer SysfsWriteSemantics(): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-test "DaemonCore creates Tier-1 leases and automatically rolls back on SimClock expiry or manual revert" {
+test "DaemonCore creates Tier-1 leases, extends TTL, and rolls back on SimClock expiry or manual revert" {
     provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
         populate_daemon_sysfs("/d")?
         provide { SysfsWriteSemantics() } {
-        let cfg = DaemonConfig {
-            socket_path: "/tmp/unused.sock",
-            sysroot: "/d",
-            interval_ms: 1000u64,
-            ring_size: 8u64,
-        }
-        let core = DaemonCore.new(cfg)
+            let cfg = DaemonConfig {
+                socket_path: "/tmp/unused.sock",
+                sysroot: "/d",
+                interval_ms: 1000u64,
+                ring_size: 8u64,
+            }
+            let core = DaemonCore.new(cfg)
 
-        std.sim.ClockCtrl.advance(1000000000u64) // t = 1s
+            std.sim.ClockCtrl.advance(1000000000u64) // t = 1s
 
-        // Create lease #1: platform_profile balanced -> performance for 5000 ms (expires at t=6s)
-        let create_resp = handle_request_line(
-            mut core,
-            "{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":5000,\"expect_previous\":\"balanced\"}",
-        )
-        assert create_resp.contains("\"ok\":true")
-        assert create_resp.contains("\"previous\":\"balanced\"")
-        assert create_resp.contains("\"applied\":\"performance\"")
-        assert prana.sysfs.read_trimmed("/d/sys/firmware/acpi/platform_profile")? == "performance"
-        assert core.leases.len() == 1u64
+            // Create lease #1: platform_profile balanced -> performance for 5000 ms (expires at t=6s)
+            let create_resp = handle_request_line(
+                mut core,
+                "{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":5000,\"expect_previous\":\"balanced\"}",
+            )
+            assert create_resp.contains("\"ok\":true")
+            assert create_resp.contains("\"previous\":\"balanced\"")
+            assert create_resp.contains("\"applied\":\"performance\"")
+            assert prana.sysfs.read_trimmed("/d/sys/firmware/acpi/platform_profile")? == "performance"
+            assert core.leases.len() == 1u64
 
-        // Create lease #2: conservation_mode 0 -> 1 for 10000 ms (expires at t=11s)
-        let l2 = create_lease(mut core, LeaseCreateReq {
-            knob: "conservation_mode",
-            value: "on",
-            ttl_ms: 10000u64,
-        })?
-        assert l2.id == 2u64
-        assert prana.sysfs.read_trimmed("/d/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+            // Create lease #2: conservation_mode 0 -> 1 for 10000 ms (expires at t=11s)
+            let l2 = create_lease(mut core, LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 10000u64,
+            })?
+            assert l2.id == 2u64
+            assert prana.sysfs.read_trimmed("/d/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
 
-        // Manual revert of lease #2 via JSON protocol restores conservation_mode to 0 immediately.
-        let rev_resp = handle_request_line(mut core, "{\"cmd\":\"lease_revert\",\"id\":2}")
-        assert rev_resp.contains("\"ok\":true")
-        assert rev_resp.contains("\"restored_to\":\"0\"")
-        assert prana.sysfs.read_trimmed("/d/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
-        assert core.leases.len() == 1u64
+            // Manual revert of lease #2 via JSON protocol restores conservation_mode to 0 immediately.
+            let rev_resp = handle_request_line(mut core, "{\"cmd\":\"lease_revert\",\"id\":2}")
+            assert rev_resp.contains("\"ok\":true")
+            assert rev_resp.contains("\"restored_to\":\"0\"")
+            assert prana.sysfs.read_trimmed("/d/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+            assert core.leases.len() == 1u64
 
-        // Advance SimClock by 4s (t=5s): lease #1 still active (expires at 6s).
-        std.sim.ClockCtrl.advance(4000000000u64)
-        let due_early = expire_due_leases(mut core)
-        assert due_early.is_empty()
-        assert prana.sysfs.read_trimmed("/d/sys/firmware/acpi/platform_profile")? == "performance"
+            // Advance SimClock by 4s (t=5s): lease #1 still active (expires at 6s).
+            std.sim.ClockCtrl.advance(4000000000u64)
+            // Extend lease #1 directly via extend_lease and via JSON protocol.
+            let ext_direct = extend_lease(mut core, 1u64, 4000u64)?
+            assert ext_direct.expires_at_ns == 9000000000u64
+            let ext_resp = handle_request_line(mut core, "{\"cmd\":\"lease_extend\",\"id\":1,\"ttl_ms\":5000}")
+            assert ext_resp.contains("\"ok\":true")
+            assert ext_resp.contains("\"cmd\":\"lease_extend\"")
+            assert ext_resp.contains("\"expires_at_ns\":10000000000")
 
-        // Advance SimClock by 1s (t=6s): lease #1 expires and automatically rolls back to balanced!
-        std.sim.ClockCtrl.advance(1000000000u64)
-        let due_now = expire_due_leases(mut core)
-        assert due_now.len() == 1u64
-        assert due_now[0].id == 1u64
-        assert due_now[0].succeeded
-        assert due_now[0].restored_to == "balanced"
-        assert core.leases.is_empty()
-        assert core.expired_rollbacks == 1u64
-        assert prana.sysfs.read_trimmed("/d/sys/firmware/acpi/platform_profile")? == "balanced"
+            // Invalid TTL or unknown lease ID on lease_extend is rejected cleanly.
+            let ext_bad_ttl = handle_request_line(mut core, "{\"cmd\":\"lease_extend\",\"id\":1,\"ttl_ms\":0}")
+            assert ext_bad_ttl.contains("\"ok\":false")
+            let ext_missing = handle_request_line(mut core, "{\"cmd\":\"lease_extend\",\"id\":999,\"ttl_ms\":5000}")
+            assert ext_missing.contains("\"ok\":false")
 
-        let leases_resp = handle_request_line(mut core, "{\"cmd\":\"leases\"}")
-        assert leases_resp.contains("\"expired_rollbacks\":1")
-        assert leases_resp.contains("\"leases\":[]")
+            // Advance SimClock by 2s (t=7s): past original 6s expiry, but still active because of extension!
+            std.sim.ClockCtrl.advance(2000000000u64)
+            let due_early = expire_due_leases(mut core)
+            assert due_early.is_empty()
+            assert prana.sysfs.read_trimmed("/d/sys/firmware/acpi/platform_profile")? == "performance"
+
+            // Advance SimClock by 3s (t=10s): lease #1 expires and automatically rolls back to balanced!
+            std.sim.ClockCtrl.advance(3000000000u64)
+            let due_now = expire_due_leases(mut core)
+            assert due_now.len() == 1u64
+            assert due_now[0].id == 1u64
+            assert due_now[0].succeeded
+            assert due_now[0].restored_to == "balanced"
+            assert core.leases.is_empty()
+            assert core.expired_rollbacks == 1u64
+            assert prana.sysfs.read_trimmed("/d/sys/firmware/acpi/platform_profile")? == "balanced"
+
+            // Extending an already-expired lease fails with LeaseNotFound.
+            let ext_expired = handle_request_line(mut core, "{\"cmd\":\"lease_extend\",\"id\":1,\"ttl_ms\":5000}")
+            assert ext_expired.contains("\"ok\":false")
+
+            let leases_resp = handle_request_line(mut core, "{\"cmd\":\"leases\"}")
+            assert leases_resp.contains("\"expired_rollbacks\":1")
+            assert leases_resp.contains("\"leases\":[]")
         }
     }
 }
@@ -171,13 +199,13 @@ fn recv_all_str(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoEr
 fn run_socket_roundtrip_test(
     move listener: std.os.Fd,
     sock_path: str,
-) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Unix, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Unix, std.sys.Poll, std.sys.Net, std.Log } fails { std.sys.IoError } {
     let mode_ok = try {
         let st = std.sys.Fs.stat(sock_path)?
         (st.mode & 0o777u16) == 0o600u16
     } catch {
         e => {
-            close_net_fd_quiet(move listener)
+            std.sys.Net.close_quiet(move listener)
             remove_socket_quiet(sock_path)
             fail e
         }
@@ -188,23 +216,23 @@ fn run_socket_roundtrip_test(
         std.sys.Unix.connect(sock_path)?
     } catch {
         e => {
-            close_net_fd_quiet(move listener)
+            std.sys.Net.close_quiet(move listener)
             remove_socket_quiet(sock_path)
             fail e
         }
     }
-    defer close_net_fd_quiet(move c1)
+    defer std.sys.Net.close_quiet(move c1)
 
     let c2 = try {
         std.sys.Unix.connect(sock_path)?
     } catch {
         e => {
-            close_net_fd_quiet(move listener)
+            std.sys.Net.close_quiet(move listener)
             remove_socket_quiet(sock_path)
             fail e
         }
     }
-    defer close_net_fd_quiet(move c2)
+    defer std.sys.Net.close_quiet(move c2)
 
     let send_err: Option<std.sys.IoError> = try {
         std.sys.Net.send(c1, std.bytes.of_str("{\"cmd\":\"ping\"}\n").view_of())?
@@ -214,7 +242,7 @@ fn run_socket_roundtrip_test(
         e => Option.Some(e),
     }
     if send_err is .Some(e) {
-        close_net_fd_quiet(move listener)
+        std.sys.Net.close_quiet(move listener)
         remove_socket_quiet(sock_path)
         fail e
     }
@@ -244,7 +272,7 @@ fn run_socket_roundtrip_test(
 }
 
 test "real Unix-socket round-trip binds 0600, serves ping/status over Poll.wait_timers, and deletes socket on exit" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
         let (pid, nonce) = std.sys.Fs.temp_seed("prana-daemon-test")
         let sock_path = "/tmp/prana-daemon-test-$pid-$nonce.sock"
         let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
@@ -263,7 +291,7 @@ layer ImmediateSigTerm(): std.sys.Signals needs { std.sys.Signals } {
 }
 
 test "run_daemon_with binds 0600 socket, exits cleanly on SIGTERM and max_ticks, and removes socket" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Capture, std.Log.Null } {
         // Validation rejects empty socket path and out-of-range interval.
         assert validate_daemon_config(DaemonConfig { socket_path: "", sysroot: "/" }).is_some()
         assert validate_daemon_config(DaemonConfig { socket_path: "/tmp/x.sock", sysroot: "/", interval_ms: 0u64 }).is_some()
@@ -301,7 +329,7 @@ test "run_daemon_with binds 0600 socket, exits cleanly on SIGTERM and max_ticks,
     }
 }
 
-test "create_lease rejects mixed per-CPU EPP without mutating sysfs" {
+test "create_lease handles mixed per-CPU EPP via SysfsWrite.Journal and restores each CPU exactly" {
     provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
         std.sim.ClockCtrl.advance(1000000000u64)
         populate_daemon_sysfs("/d_mix")?
@@ -315,17 +343,23 @@ test "create_lease rejects mixed per-CPU EPP without mutating sysfs" {
                 interval_ms: 1000u64,
                 ring_size: 4u64,
             })
-            let err = try {
-                let _ = create_lease(mut core, LeaseCreateReq {
-                    knob: "cpu_epp",
-                    value: "balance_power",
-                    ttl_ms: 5000u64,
-                })?
-                DaemonError.LeaseNotFound { id: 0u64 }
-            } catch {
-                e => e,
-            }
-            assert err is .CtlFailed { .. }
+            let rec = create_lease(mut core, LeaseCreateReq {
+                knob: "cpu_epp",
+                value: "balance_power",
+                ttl_ms: 5000u64,
+            })?
+            assert rec.previous == "mixed"
+            assert rec.applied == "balance_power"
+            assert core.leases.len() == 1u64
+            assert std.sys.Fs.read_text("/d_mix/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "balance_power"
+            assert std.sys.Fs.read_text("/d_mix/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")?.trim() == "balance_power"
+
+            // On expiry, SysfsWrite.Journal restores cpu0 -> performance and cpu1 -> power!
+            std.sim.ClockCtrl.advance(5000000000u64)
+            let rollbacks = expire_due_leases(mut core)
+            assert rollbacks.len() == 1u64
+            assert rollbacks[0].succeeded
+            assert rollbacks[0].error.is_none()
             assert core.leases.is_empty()
             assert std.sys.Fs.read_text("/d_mix/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "performance"
             assert std.sys.Fs.read_text("/d_mix/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")?.trim() == "power"
@@ -381,6 +415,1335 @@ test "create_lease rejects overlapping leases on normalized knob and restores or
 
             let _ = revert_lease(mut core, l2.id)?
             assert std.sys.Fs.read_text("/d_ovl/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+        }
+    }
+}
+
+test "cleanup_stale_socket_if_dead removes stale socket, preserves live socket, and refuses regular file" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-stale")
+        let live_sock = "/tmp/prana-live-$pid-$nonce.sock"
+        let stale_sock = "/tmp/prana-stale-$pid-$nonce.sock"
+        let reg_file = "/tmp/prana-reg-$pid-$nonce.txt"
+        let _ = try { std.sys.Fs.remove(live_sock)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(stale_sock)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(reg_file)?; true } catch { std.sys.IoError { .. } => false }
+
+        // 1. Live socket: must return false and leave the socket untouched.
+        {
+            let listener = std.sys.Unix.listen_with_mode(live_sock, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+            defer std.sys.Net.close_quiet(move listener)
+            let live_ok = cleanup_stale_socket_if_dead(live_sock)
+            assert !live_ok
+            assert std.sys.Fs.exists(live_sock)?
+        }
+        let _ = try { std.sys.Fs.remove(live_sock)?; true } catch { std.sys.IoError { .. } => false }
+
+        // 2. Stale socket (bound then listener closed without unlink): must unlink and return true.
+        let stale_l = std.sys.Unix.listen_with_mode(stale_sock, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        std.sys.Net.close_quiet(move stale_l)
+        assert std.sys.Fs.exists(stale_sock)?
+        assert cleanup_stale_socket_if_dead(stale_sock)
+        assert !std.sys.Fs.exists(stale_sock)?
+
+        // 3. Regular file: must return false and NEVER unlink it.
+        std.sys.Fs.write(reg_file, std.bytes.of_str("do not delete"))?
+        assert !cleanup_stale_socket_if_dead(reg_file)
+        assert std.sys.Fs.exists(reg_file)?
+        let _ = try { std.sys.Fs.remove(reg_file)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "socket refuses oversized (>64 KiB) request and force=true lease_create over Unix socket" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-oversized")
+        let sock_path = "/tmp/prana-oversized-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+
+        let c_big = try {
+            std.sys.Unix.connect(sock_path)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c_big)
+
+        let c_force = try {
+            std.sys.Unix.connect(sock_path)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c_force)
+
+        // Build >64 KiB payload without newline (66000 'a' bytes).
+        let big_buf = std.bytes.Bytes.with_capacity(66000u64)
+        let i: u64 = 0u64
+        while i < 66000u64 {
+            big_buf.push_byte(97u8)
+            i = i + 1u64
+        }
+        let send_err: Option<std.sys.IoError> = try {
+            let sent: u64 = 0u64
+            let total = big_buf.len()
+            while sent < total {
+                let n = std.sys.Net.send_from(c_big, big_buf, sent)?
+                if n == 0u64 {
+                    break
+                }
+                sent = sent + n
+            }
+            let force_req = "{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":5000,\"force\":true}\n"
+            std.sys.Net.send(c_force, std.bytes.of_str(force_req).view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if send_err is .Some(e) {
+            std.sys.Net.close_quiet(move listener)
+            remove_socket_quiet(sock_path)
+            fail e
+        }
+
+        let cfg = DaemonConfig {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 15u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+        }
+        let core = DaemonCore.new(cfg)
+        let rc = serve_daemon_listener(move listener, cfg, mut core)
+        assert rc == 0u8
+
+        let big_resp = recv_all_str(c_big)?
+        assert big_resp.contains("\"ok\":false")
+        assert big_resp.contains("64 KiB")
+
+        let force_resp = recv_all_str(c_force)?
+        assert force_resp.contains("\"ok\":false")
+        assert force_resp.contains("force DMI override")
+    }
+}
+
+test "SIGTERM reverts active leases on sysfs and exits cleanly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-sigterm-rb")
+        let root = "/tmp/prana-sigterm-root-$pid-$nonce"
+        let sock_path = "/tmp/prana-sigterm-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        populate_daemon_sysfs(root)?
+        provide { SysfsWriteSemantics() } {
+            let cfg = DaemonConfig {
+                socket_path: sock_path.clone(),
+                sysroot: root.clone(),
+                interval_ms: 50u64,
+                ring_size: 4u64,
+                max_ticks: 0u64,
+            }
+            let core = DaemonCore.new(cfg)
+            let _ = create_lease(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 60000u64,
+            })?
+            assert prana.sysfs.read_trimmed("$root/sys/firmware/acpi/platform_profile")? == "performance"
+
+            let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+            let rc = provide { ImmediateSigTerm() } {
+                serve_daemon_listener(move listener, cfg, mut core)
+            }
+            assert rc == 0u8
+            assert core.leases.is_empty()
+            assert prana.sysfs.read_trimmed("$root/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert !std.sys.Fs.exists(sock_path)?
+        }
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "shutdown verb over live Unix socket reverts active leases, replies ok, and exits cleanly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-shutdown")
+        let root = "/tmp/prana-shutdown-root-$pid-$nonce"
+        let sock_path = "/tmp/prana-shutdown-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        populate_daemon_sysfs(root)?
+        provide { SysfsWriteSemantics() } {
+            let cfg = DaemonConfig {
+                socket_path: sock_path.clone(),
+                sysroot: root.clone(),
+                interval_ms: 5000u64,
+                ring_size: 4u64,
+                max_ticks: 0u64,
+            }
+            let core = DaemonCore.new(cfg)
+            let _ = create_lease(mut core, LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 60000u64,
+            })?
+            assert prana.sysfs.read_trimmed("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+
+            let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+            let client = try {
+                std.sys.Unix.connect(sock_path)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    remove_socket_quiet(sock_path)
+                    fail e
+                }
+            }
+            defer std.sys.Net.close_quiet(move client)
+
+            let send_err: Option<std.sys.IoError> = try {
+                std.sys.Net.send(client, std.bytes.of_str("{\"cmd\":\"shutdown\"}\n").view_of())?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+            if send_err is .Some(e) {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+
+            let rc = serve_daemon_listener(move listener, cfg, mut core)
+            assert rc == 0u8
+            assert core.leases.is_empty()
+            assert prana.sysfs.read_trimmed("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+            assert !std.sys.Fs.exists(sock_path)?
+
+            let resp = recv_all_str(client)?
+            assert resp.contains("\"ok\":true")
+            assert resp.contains("\"cmd\":\"shutdown\"")
+            assert resp.contains("\"shutting_down\":true")
+            assert resp.contains("\"reverted_leases\":1")
+        }
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "stalled client does not block other clients or telemetry ticks and receives JSON read-timeout error" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-stalled")
+        let sock_path = "/tmp/prana-stalled-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+
+        // Stalled client connects first and sends an incomplete JSON line with NO newline.
+        let c_stalled = try {
+            std.sys.Unix.connect(sock_path)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c_stalled)
+
+        // Fast client connects second and sends a complete ping.
+        let c_fast = try {
+            std.sys.Unix.connect(sock_path)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c_fast)
+
+        let send_err1: Option<std.sys.IoError> = try {
+            std.sys.Net.send(c_stalled, std.bytes.of_str("{\"cmd\":\"pin").view_of())?
+            std.sys.Net.send(c_fast, std.bytes.of_str("{\"cmd\":\"ping\"}\n").view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if send_err1 is .Some(e) {
+            std.sys.Net.close_quiet(move listener)
+            remove_socket_quiet(sock_path)
+            fail e
+        }
+
+        // Part A: With max_ticks=1 at 20ms interval, fast client + tick complete well under 250ms
+        // WITHOUT being head-of-line blocked by the stalled client!
+        let t0 = std.sys.Clock.now()
+        let cfg = DaemonConfig {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 20u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+        }
+        let core = DaemonCore.new(cfg)
+        let rc = serve_daemon_listener(move listener, cfg, mut core)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert rc == 0u8
+        assert core.tick_count == 1u64
+        assert elapsed_ms < 200u64
+
+        let fast_resp = recv_all_str(c_fast)?
+        assert fast_resp.contains("\"ok\":true")
+        assert fast_resp.contains("\"pong\":true")
+
+        // Part B: Verify that when daemon runs past 250ms, a stalled client receives a structured
+        // JSON timeout error before the daemon closes its connection.
+        let sock_path2 = "/tmp/prana-stalled2-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path2)?; true } catch { std.sys.IoError { .. } => false }
+        let listener2 = std.sys.Unix.listen_with_mode(sock_path2, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        let c_slow = try {
+            std.sys.Unix.connect(sock_path2)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener2)
+                remove_socket_quiet(sock_path2)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c_slow)
+        let send_err2: Option<std.sys.IoError> = try {
+            std.sys.Net.send(c_slow, std.bytes.of_str("{\"cmd\":").view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if send_err2 is .Some(e) {
+            std.sys.Net.close_quiet(move listener2)
+            remove_socket_quiet(sock_path2)
+            fail e
+        }
+
+        let cfg2 = DaemonConfig {
+            socket_path: sock_path2.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 100u64,
+            ring_size: 4u64,
+            max_ticks: 3u64, // ~300ms > 250ms read timeout
+        }
+        let core2 = DaemonCore.new(cfg2)
+        let rc2 = serve_daemon_listener(move listener2, cfg2, mut core2)
+        assert rc2 == 0u8
+        let slow_resp = recv_all_str(c_slow)?
+        assert slow_resp.contains("\"ok\":false")
+        assert slow_resp.contains("timed out")
+    }
+}
+
+test "peer_uid_allowed is fail-closed on None peer or None expected UID and rejects mismatched non-root UID" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        defer std.sys.Net.close_quiet(move a)
+        let self_peer = std.sys.Unix.peer(a)?
+        let my_uid = self_peer.uid()
+
+        assert peer_uid_allowed(Option.Some(self_peer), Option.Some(my_uid))
+        // Fail-closed: None on either or both sides MUST be rejected.
+        assert !peer_uid_allowed(Option.Some(self_peer), Option.None)
+        assert !peer_uid_allowed(Option.None, Option.Some(my_uid))
+        assert !peer_uid_allowed(Option.None, Option.Some(0u32))
+        assert !peer_uid_allowed(Option.None, Option.None)
+        if my_uid != 0u32 {
+            // If expected UID differs from a non-root peer UID, it is rejected.
+            let other_uid = if my_uid == 1000u32 { 2000u32 } else { 1000u32 }
+            assert !peer_uid_allowed(Option.Some(self_peer), Option.Some(other_uid))
+        }
+    }
+}
+
+test "revert_all_leases rolls back multiple active leases in LIFO order and restores mixed EPP" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_revall")?
+        std.sys.Fs.make_dir_all("/d_revall/sys/devices/system/cpu/cpu1/cpufreq")?
+        write_text_mem("/d_revall/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_text_mem("/d_revall/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+        provide { SysfsWriteSemantics() } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-revall.sock",
+                sysroot: "/d_revall",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let l1 = create_lease(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 30000u64,
+            })?
+            let l2 = create_lease(mut core, LeaseCreateReq {
+                knob: "cpu_epp",
+                value: "balance_power",
+                ttl_ms: 30000u64,
+            })?
+            assert core.leases.len() == 2u64
+
+            let events = revert_all_leases(mut core)
+            assert events.len() == 2u64
+            assert events[0].id == l2.id && events[0].succeeded
+            assert events[1].id == l1.id && events[1].succeeded
+            assert core.leases.is_empty()
+            assert prana.sysfs.read_trimmed("/d_revall/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed("/d_revall/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+            assert prana.sysfs.read_trimmed("/d_revall/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "power"
+        }
+    }
+}
+
+layer KernelChargeTypesWrite(): prana.sysfs.SysfsWrite needs { prana.sysfs.SysfsWrite } {
+    fn write_sysfs(path: str, value: str) fails { prana.sysfs.SysfsError } {
+        if path.ends_with("/charge_types") {
+            let token = value.trim()
+            let formatted = match token {
+                "Fast" => "[Fast] Standard Long_Life\n",
+                "Standard" => "Fast [Standard] Long_Life\n",
+                "Long_Life" => "Fast Standard [Long_Life]\n",
+                _ => fail prana.sysfs.SysfsError.Io {
+                    path: path.clone(),
+                    detail: "EINVAL: kernel charge_types rejects non-selector '$token'",
+                },
+            }
+            prana.sysfs.SysfsWrite.write_sysfs(path, formatted)?
+        } else {
+            prana.sysfs.SysfsWrite.write_sysfs(path, value)?
+        }
+    }
+}
+
+test "charge_type lease restores parsed active selector on expiry, revert, and shutdown" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_ct")?
+        write_text_mem("/d_ct/sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsWrite.FromFs,
+            KernelChargeTypesWrite(),
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-ct.sock",
+                sysroot: "/d_ct",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            // 1. Expiry path
+            let l1 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_type",
+                value: "Fast",
+                ttl_ms: 5000u64,
+            })?
+            assert l1.previous == "Long_Life"
+            assert l1.applied == "Fast"
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "[Fast] Standard Long_Life"
+
+            std.sim.ClockCtrl.advance(6000000000u64)
+            let expired = expire_due_leases_cap(mut core)
+            assert expired.len() == 1u64
+            assert expired[0].succeeded
+            assert expired[0].restored_to == "Long_Life"
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+
+            // 2. Manual revert path
+            let l2 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_type",
+                value: "Standard",
+                ttl_ms: 10000u64,
+            })?
+            assert l2.previous == "Long_Life"
+            let rev = revert_lease_cap(mut core, l2.id)?
+            assert rev.succeeded
+            assert rev.restored_to == "Long_Life"
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+
+            // 3. Shutdown revert_all_leases_cap path
+            let _ = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_type",
+                value: "Fast",
+                ttl_ms: 10000u64,
+            })?
+            let shut = revert_all_leases_cap(mut core)
+            assert shut.len() == 1u64
+            assert shut[0].succeeded
+            assert prana.sysfs.read_trimmed_ro("/d_ct/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+        }
+    }
+}
+
+layer FailingUnixPeer(): std.sys.Unix needs { std.sys.Unix } {
+    fn peer(fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } {
+        let _ = fd
+        fail std.sys.IoError { kind: std.sys.IoKind.NotPermitted, path: "" }
+    }
+    ..
+}
+
+layer FailSecondUnixPeer(): std.sys.Unix needs { std.sys.Unix } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = make_u64_mutex(0u64)
+    fn peer(fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } {
+        let n = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| {
+            c = c + 1u64
+            c
+        })
+        if n > 1u64 {
+            fail std.sys.IoError { kind: std.sys.IoKind.NotPermitted, path: "" }
+        }
+        std.sys.Unix.peer(fd)?
+    }
+    ..
+}
+
+test "daemon startup fails closed when probe_self_uid returns None and rejects client when peer() fails" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-nouid")
+        let sock_path = "/tmp/prana-nouid-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        // 1. run_daemon_with refuses to start and does not create the socket when peer() fails.
+        let rc_run = provide { FailingUnixPeer() } {
+            run_daemon_with(DaemonConfig {
+                socket_path: sock_path.clone(),
+                sysroot: "/nonexistent-prana-test-root",
+                interval_ms: 50u64,
+                ring_size: 4u64,
+                max_ticks: 1u64,
+            })
+        }
+        assert rc_run == 1u8
+        assert !std.sys.Fs.exists(sock_path)?
+        let err_txt = std.sys.Stdio.Capture.stderr_text()?
+        assert err_txt.contains("Unix.peer")
+
+        // 2. serve_daemon_listener also refuses to start cleanly and unlinks the listener socket.
+        let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        let cfg = DaemonConfig {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 50u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+        }
+        let core = DaemonCore.new(cfg)
+        let rc_serve = provide { FailingUnixPeer() } {
+            serve_daemon_listener(move listener, cfg, mut core)
+        }
+        assert rc_serve == 1u8
+        assert !std.sys.Fs.exists(sock_path)?
+
+        // 3. When probe_self_uid succeeds (call 1) but accepted client peer() fails (call 2),
+        // daemon rejects the client fail-closed with peer credentials unavailable.
+        let sock_path2 = "/tmp/prana-nouid2-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path2)?; true } catch { std.sys.IoError { .. } => false }
+        let listener2 = std.sys.Unix.listen_with_mode(sock_path2, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        let c = try {
+            std.sys.Unix.connect(sock_path2)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener2)
+                remove_socket_quiet(sock_path2)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c)
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(c, std.bytes.of_str("{\"cmd\":\"ping\"}\n").view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if send_err is .Some(e) {
+            std.sys.Net.close_quiet(move listener2)
+            remove_socket_quiet(sock_path2)
+            fail e
+        }
+        let cfg2 = DaemonConfig {
+            socket_path: sock_path2.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 15u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+        }
+        let core2 = DaemonCore.new(cfg2)
+        let rc2 = provide { FailSecondUnixPeer() } {
+            serve_daemon_listener(move listener2, cfg2, mut core2)
+        }
+        assert rc2 == 0u8
+        let reject_resp = recv_all_str(c)?
+        assert reject_resp.contains("\"ok\":false")
+        assert reject_resp.contains("peer credentials unavailable")
+    }
+}
+
+layer FakeModeStatFs(target_path: str, fake_kind: std.sys.FileKind, fake_mode: u16): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == target_path {
+            std.sys.Stat { kind: fake_kind, mode: fake_mode, ..st }
+        } else {
+            st
+        }
+    }
+    ..
+}
+
+layer FailUnixConnectWith(err_kind: std.sys.IoKind): std.sys.Unix needs { std.sys.Unix } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: err_kind, path: path.clone() }
+    }
+    ..
+}
+
+test "cleanup_stale_socket_if_dead requires S_IFSOCK and unlinks ONLY on ECONNREFUSED" {
+    // Pure unit checks for S_IFSOCK mode bit check.
+    let base_st = std.sys.Stat {
+        kind: std.sys.FileKind.Other,
+        len: 0u64,
+        modified: std.time.Timestamp { ns: 0i64 },
+        inode: 42u64,
+        mode: 0o140600u16,
+    }
+    assert is_unix_socket_stat(base_st)
+    assert !is_unix_socket_stat(std.sys.Stat { mode: 0o010600u16, ..base_st }) // FIFO
+    assert !is_unix_socket_stat(std.sys.Stat { mode: 0o020666u16, ..base_st }) // char device
+    assert !is_unix_socket_stat(std.sys.Stat { mode: 0o060660u16, ..base_st }) // block device
+    assert !is_unix_socket_stat(std.sys.Stat { mode: 0o100600u16, ..base_st }) // regular file
+    assert !is_unix_socket_stat(std.sys.Stat { mode: 0u16, ..base_st })        // virtual/zero mode
+
+    assert is_conn_refused(std.sys.IoKind.Other { code: std.os.ECONNREFUSED })
+    assert !is_conn_refused(std.sys.IoKind.WouldBlock)
+    assert !is_conn_refused(std.sys.IoKind.Denied)
+    assert !is_conn_refused(std.sys.IoKind.TimedOut)
+    assert !is_conn_refused(std.sys.IoKind.Other { code: 0i32 })
+
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-stale-strict")
+        let fifo_mock = "/tmp/prana-fifo-mock-$pid-$nonce"
+        let stale_sock = "/tmp/prana-stale-strict-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(fifo_mock)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(stale_sock)?; true } catch { std.sys.IoError { .. } => false }
+
+        // 1. Non-socket FileKind.Other (FIFO 0o010600) MUST NOT be unlinked.
+        std.sys.Fs.write(fifo_mock, std.bytes.of_str("fifo"))?
+        let fifo_res = provide { FakeModeStatFs(fifo_mock, std.sys.FileKind.Other, 0o010600u16) } {
+            cleanup_stale_socket_if_dead(fifo_mock)
+        }
+        assert !fifo_res
+        assert std.sys.Fs.exists(fifo_mock)?
+        let _ = try { std.sys.Fs.remove(fifo_mock)?; true } catch { std.sys.IoError { .. } => false }
+
+        // 2. Real stale socket: WouldBlock, Denied, TimedOut, and non-ECONNREFUSED MUST NOT unlink.
+        let l = std.sys.Unix.listen_with_mode(stale_sock, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        std.sys.Net.close_quiet(move l)
+        assert std.sys.Fs.exists(stale_sock)?
+
+        assert !(provide { FailUnixConnectWith(std.sys.IoKind.WouldBlock) } {
+            cleanup_stale_socket_if_dead(stale_sock)
+        })
+        assert std.sys.Fs.exists(stale_sock)?
+
+        assert !(provide { FailUnixConnectWith(std.sys.IoKind.Denied) } {
+            cleanup_stale_socket_if_dead(stale_sock)
+        })
+        assert std.sys.Fs.exists(stale_sock)?
+
+        assert !(provide { FailUnixConnectWith(std.sys.IoKind.TimedOut) } {
+            cleanup_stale_socket_if_dead(stale_sock)
+        })
+        assert std.sys.Fs.exists(stale_sock)?
+
+        assert !(provide { FailUnixConnectWith(std.sys.IoKind.Other { code: 0i32 }) } {
+            cleanup_stale_socket_if_dead(stale_sock)
+        })
+        assert std.sys.Fs.exists(stale_sock)?
+
+        // 3. Real ECONNREFUSED DOES unlink the stale socket.
+        assert cleanup_stale_socket_if_dead(stale_sock)
+        assert !std.sys.Fs.exists(stale_sock)?
+    }
+}
+
+shareable service TestOrderLog {
+    fn push(ev: str)
+    fn snapshot() -> Vec<str>
+}
+
+layer TestOrderLogMem: TestOrderLog {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>([])
+    fn push(ev: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state, |mut log: Vec<str>| {
+            log.push(ev.clone())
+        })
+    }
+    fn snapshot() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(state, |mut log: Vec<str>| {
+            log.clone()
+        })
+    }
+}
+
+layer RecordRemoveFs(target: str): std.sys.Fs needs { std.sys.Fs, TestOrderLog } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == target {
+            TestOrderLog.push("remove")
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+layer RecordCloseNet(listener_raw: i32): std.sys.Net needs { std.sys.Net, TestOrderLog } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() == listener_raw {
+            TestOrderLog.push("close_listener")
+        }
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+test "serve_daemon_listener unlinks socket BEFORE closing listener fd" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null, TestOrderLogMem } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-defer-order")
+        let sock_path = "/tmp/prana-defer-order-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        let listener_raw = listener.borrow().raw_fd()
+
+        let cfg = DaemonConfig {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 15u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+        }
+        let core = DaemonCore.new(cfg)
+        let rc = provide {
+            RecordRemoveFs(sock_path),
+            RecordCloseNet(listener_raw),
+        } {
+            serve_daemon_listener(move listener, cfg, mut core)
+        }
+        assert rc == 0u8
+        assert !std.sys.Fs.exists(sock_path)?
+        let recorded = TestOrderLog.snapshot()
+        assert recorded == ["remove", "close_listener"]
+    }
+}
+
+shareable service ReplacedSockCtrl {
+    fn set_file_id(id: Option<std.sys.FileId>)
+    fn replaced_file_id() -> Option<std.sys.FileId>
+}
+
+layer ReplacedSockCtrlMem: ReplacedSockCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<Option<std.sys.FileId>>> =
+        std.sync.Shared.new_mutex<Option<std.sys.FileId>>(Option.None)
+    fn set_file_id(id: Option<std.sys.FileId>) {
+        std.sync.Shared.with_mutex<Option<std.sys.FileId>, ()>(state, |mut cur: Option<std.sys.FileId>| {
+            cur = id
+        })
+    }
+    fn replaced_file_id() -> Option<std.sys.FileId> {
+        std.sync.Shared.with_mutex<Option<std.sys.FileId>, Option<std.sys.FileId>>(state, |mut cur: Option<std.sys.FileId>| {
+            cur
+        })
+    }
+}
+
+layer ReplaceSocketOnSigTerm(
+    sock_path: str,
+): std.sys.Signals needs { std.sys.Signals, std.sys.Fs, std.sys.Unix, std.sys.Net, ReplacedSockCtrl } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let _ = w
+        // Simulate a newly started daemon replacing sock_path with a fresh socket inode.
+        std.sys.Fs.remove(sock_path)?
+        let l2 = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        defer std.sys.Net.close_quiet(move l2)
+        let st2 = std.sys.Fs.lstat(sock_path)?
+        ReplacedSockCtrl.set_file_id(st2.file_id())
+        Option.Some(std.sys.Signal.Term)
+    }
+    ..
+}
+
+test "serve_daemon_listener skips unlinking socket when path inode changed to a newer daemon" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null, ReplacedSockCtrlMem } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-inode-guard")
+        let sock_path = "/tmp/prana-inode-guard-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        let listener1 = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        let id1 = try {
+            std.sys.Fs.lstat(sock_path)?.file_id()
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener1)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+        }
+        assert id1.is_some()
+
+        let cfg = DaemonConfig {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 50u64,
+            ring_size: 4u64,
+            max_ticks: 0u64,
+        }
+        let core = DaemonCore.new(cfg)
+        let rc = provide { ReplaceSocketOnSigTerm(sock_path) } {
+            serve_daemon_listener(move listener1, cfg, mut core)
+        }
+        assert rc == 0u8
+
+        // Replacement socket with a different inode MUST NOT have been unlinked!
+        assert std.sys.Fs.exists(sock_path)?
+        let id_after = std.sys.Fs.lstat(sock_path)?.file_id()
+        let expected_id2 = ReplacedSockCtrl.replaced_file_id()
+        assert expected_id2.is_some()
+        assert id_after == expected_id2
+        assert id_after != id1
+
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+layer DelayFirstSendOnce: std.sys.Net needs { std.sys.Net } {
+    let delayed: std.sync.Shared<std.sync.Mutex<bool>> =
+        std.sync.Shared.new_mutex<bool>(false)
+    fn send_from(fd: std.os.Fd, buf: std.bytes.Bytes, off: u64) -> u64 fails { std.sys.IoError } {
+        let should_block = std.sync.Shared.with_mutex<bool, bool>(delayed, |mut d: bool| {
+            if !d {
+                d = true
+                true
+            } else {
+                false
+            }
+        })
+        if should_block {
+            fail std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" }
+        }
+        std.sys.Net.send_from(fd, buf, off)?
+    }
+    ..
+}
+
+@derive(Copy)
+struct PollTrackState {
+    deregistered: bool,
+    waits: u64,
+}
+
+fn empty_poll_track_state() -> PollTrackState {
+    PollTrackState { deregistered: false, waits: 0u64 }
+}
+
+shareable service PollTrackCtrl {
+    fn mark_deregistered()
+    fn inc_wait()
+    fn snapshot() -> (bool, u64)
+}
+
+layer PollTrackCtrlMem: PollTrackCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<PollTrackState>> =
+        std.sync.Shared.new_mutex<PollTrackState>(empty_poll_track_state())
+    fn mark_deregistered() {
+        std.sync.Shared.with_mutex<PollTrackState, ()>(state, |mut st: PollTrackState| {
+            st.deregistered = true
+        })
+    }
+    fn inc_wait() {
+        std.sync.Shared.with_mutex<PollTrackState, ()>(state, |mut st: PollTrackState| {
+            st.waits = st.waits + 1u64
+        })
+    }
+    fn snapshot() -> (bool, u64) {
+        std.sync.Shared.with_mutex<PollTrackState, (bool, u64)>(state, |mut st: PollTrackState| {
+            (st.deregistered, st.waits)
+        })
+    }
+}
+
+layer TrackListenerDeregPoll(
+    listener_raw: i32,
+): std.sys.Poll needs { std.sys.Poll, PollTrackCtrl } {
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        if fd == listener_raw {
+            PollTrackCtrl.mark_deregistered()
+        }
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        PollTrackCtrl.inc_wait()
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "shutdown_requested immediately deregisters listener from poller while flushing response" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null, PollTrackCtrlMem } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-dereg-shut")
+        let sock_path = "/tmp/prana-dereg-shut-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        let listener_raw = listener.borrow().raw_fd()
+
+        // Client 1 requests shutdown; Client 2 stays queued on the listen backlog so listener
+        // would stay level-triggered Readable if NOT deregistered!
+        let c_shut = try {
+            std.sys.Unix.connect(sock_path)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c_shut)
+        let c_pending = try {
+            std.sys.Unix.connect(sock_path)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move c_pending)
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(c_shut, std.bytes.of_str("{\"cmd\":\"shutdown\"}\n").view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if send_err is .Some(e) {
+            std.sys.Net.close_quiet(move listener)
+            remove_socket_quiet(sock_path)
+            fail e
+        }
+
+        let cfg = DaemonConfig {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 5000u64,
+            ring_size: 4u64,
+            max_ticks: 0u64,
+        }
+        let core = DaemonCore.new(cfg)
+        let rc = provide {
+            DelayFirstSendOnce,
+            TrackListenerDeregPoll(listener_raw),
+        } {
+            serve_daemon_listener(move listener, cfg, mut core)
+        }
+        assert rc == 0u8
+        let (deregistered, wait_calls) = PollTrackCtrl.snapshot()
+        assert deregistered
+        assert wait_calls >= 1u64 && wait_calls <= 4u64
+        let resp = recv_all_str(c_shut)?
+        assert resp.contains("\"ok\":true")
+        assert resp.contains("\"shutting_down\":true")
+    }
+}
+
+fn make_u64_mutex(v: u64) -> std.sync.Shared<std.sync.Mutex<u64>> {
+    std.sync.Shared.new_mutex<u64>(v)
+}
+
+layer DeferInitialRecvs(skip_count: u64): std.sys.Net needs { std.sys.Net } {
+    let remaining: std.sync.Shared<std.sync.Mutex<u64>> = make_u64_mutex(skip_count)
+    fn recv_upto(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let should_defer = std.sync.Shared.with_mutex<u64, bool>(remaining, |mut n: u64| {
+            if n > 0u64 {
+                n = n - 1u64
+                true
+            } else {
+                false
+            }
+        })
+        if should_defer {
+            fail std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" }
+        }
+        std.sys.Net.recv_upto(fd, mut buf, max_bytes)?
+    }
+    ..
+}
+
+layer AppendSignalEventOnWait: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let _ = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        // Append SIGNAL_TOKEN_RAW AFTER any client readable event in the same poll batch.
+        out.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: SIGNAL_TOKEN_RAW },
+            readable: true,
+            writable: false,
+            hangup: false,
+            error: false,
+        })
+        out.len()
+    }
+    ..
+}
+
+test "daemon stops accepting and dispatching mutations once shutdown_requested or stop_signal is set" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-postshut")
+        let root = "/tmp/prana-postshut-root-$pid-$nonce"
+        let sock_path = "/tmp/prana-postshut-$pid-$nonce.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+        populate_daemon_sysfs(root)?
+
+        provide { SysfsWriteSemantics() } {
+            // Part A: Client 1 sends shutdown, Client 2 queued behind it in accept_pending_clients
+            // sends lease_create -> Client 2 MUST NOT be accepted or mutate sysfs!
+            let listener = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+            let c_shut = try {
+                std.sys.Unix.connect(sock_path)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    remove_socket_quiet(sock_path)
+                    fail e
+                }
+            }
+            defer std.sys.Net.close_quiet(move c_shut)
+            let c_mut = try {
+                std.sys.Unix.connect(sock_path)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    remove_socket_quiet(sock_path)
+                    fail e
+                }
+            }
+            defer std.sys.Net.close_quiet(move c_mut)
+
+            let send_err: Option<std.sys.IoError> = try {
+                std.sys.Net.send(c_shut, std.bytes.of_str("{\"cmd\":\"shutdown\"}\n").view_of())?
+                std.sys.Net.send(c_mut, std.bytes.of_str("{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":60000}\n").view_of())?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+            if send_err is .Some(e) {
+                std.sys.Net.close_quiet(move listener)
+                remove_socket_quiet(sock_path)
+                fail e
+            }
+
+            let cfg = DaemonConfig {
+                socket_path: sock_path.clone(),
+                sysroot: root.clone(),
+                interval_ms: 5000u64,
+                ring_size: 4u64,
+                max_ticks: 0u64,
+            }
+            let core = DaemonCore.new(cfg)
+            let rc = serve_daemon_listener(move listener, cfg, mut core)
+            assert rc == 0u8
+            assert core.leases.is_empty()
+            assert core.rollback_history.is_empty()
+            assert prana.sysfs.read_trimmed("$root/sys/firmware/acpi/platform_profile")? == "balanced"
+            let shut_resp = recv_all_str(c_shut)?
+            assert shut_resp.contains("\"ok\":true")
+            assert shut_resp.contains("\"shutting_down\":true")
+            let mut_res: Result<str, std.sys.IoError> = try { recv_all_str(c_mut)? }
+            if mut_res is .Ok(mut_resp) {
+                assert !mut_resp.contains("\"ok\":true")
+            }
+
+            // Part B: Direct handle_request_line after shutdown_requested rejects mutations.
+            let post_resp = handle_request_line(
+                mut core,
+                "{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":60000}",
+            )
+            assert post_resp.contains("\"ok\":false")
+            assert post_resp.contains("shutting down")
+            assert prana.sysfs.read_trimmed("$root/sys/firmware/acpi/platform_profile")? == "balanced"
+
+            // Part C: Two already-accepted Reading clients wake in the SAME Poll.wait batch:
+            // DeferInitialRecvs(2) defers the initial inline recv during accept_pending_clients
+            // so BOTH c1 (shutdown) and c2 (lease_create) are registered on poller and wake
+            // together in one Poll.wait_timers batch. c2's lease_create MUST NOT run!
+            let sock_path2 = "/tmp/prana-postshut2-$pid-$nonce.sock"
+            let _ = try { std.sys.Fs.remove(sock_path2)?; true } catch { std.sys.IoError { .. } => false }
+            let listener2 = std.sys.Unix.listen_with_mode(sock_path2, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+            let c1 = try {
+                std.sys.Unix.connect(sock_path2)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener2)
+                    remove_socket_quiet(sock_path2)
+                    fail e
+                }
+            }
+            defer std.sys.Net.close_quiet(move c1)
+            let c2 = try {
+                std.sys.Unix.connect(sock_path2)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener2)
+                    remove_socket_quiet(sock_path2)
+                    fail e
+                }
+            }
+            defer std.sys.Net.close_quiet(move c2)
+
+            let send_err2: Option<std.sys.IoError> = try {
+                std.sys.Net.send(c1, std.bytes.of_str("{\"cmd\":\"shutdown\"}\n").view_of())?
+                std.sys.Net.send(c2, std.bytes.of_str("{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":60000}\n").view_of())?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+            if send_err2 is .Some(e) {
+                std.sys.Net.close_quiet(move listener2)
+                remove_socket_quiet(sock_path2)
+                fail e
+            }
+
+            let cfg2 = DaemonConfig {
+                socket_path: sock_path2.clone(),
+                sysroot: root.clone(),
+                interval_ms: 5000u64,
+                ring_size: 4u64,
+                max_ticks: 0u64,
+            }
+            let core2 = DaemonCore.new(cfg2)
+            let rc2 = provide { DeferInitialRecvs(2u64) } {
+                serve_daemon_listener(move listener2, cfg2, mut core2)
+            }
+            assert rc2 == 0u8
+            assert core2.leases.is_empty()
+            assert core2.rollback_history.is_empty()
+            assert prana.sysfs.read_trimmed("$root/sys/firmware/acpi/platform_profile")? == "balanced"
+            let r1 = recv_all_str(c1)?
+            assert r1.contains("\"shutting_down\":true")
+            let r2_res: Result<str, std.sys.IoError> = try { recv_all_str(c2)? }
+            if r2_res is .Ok(r2) {
+                assert !r2.contains("\"ok\":true")
+            }
+
+            // Part D: Client mutation event and SIGNAL_TOKEN_RAW arrive in the SAME Poll.wait
+            // batch (with SIGNAL_TOKEN_RAW AFTER the client event) -> stop_signal MUST prevent
+            // the client's lease_create from executing!
+            let sock_path3 = "/tmp/prana-postshut3-$pid-$nonce.sock"
+            let _ = try { std.sys.Fs.remove(sock_path3)?; true } catch { std.sys.IoError { .. } => false }
+            let listener3 = std.sys.Unix.listen_with_mode(sock_path3, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+            let c_sig = try {
+                std.sys.Unix.connect(sock_path3)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener3)
+                    remove_socket_quiet(sock_path3)
+                    fail e
+                }
+            }
+            defer std.sys.Net.close_quiet(move c_sig)
+            let send_err3: Option<std.sys.IoError> = try {
+                std.sys.Net.send(c_sig, std.bytes.of_str("{\"cmd\":\"lease_create\",\"knob\":\"platform_profile\",\"value\":\"performance\",\"ttl_ms\":60000}\n").view_of())?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+            if send_err3 is .Some(e) {
+                std.sys.Net.close_quiet(move listener3)
+                remove_socket_quiet(sock_path3)
+                fail e
+            }
+            let cfg3 = DaemonConfig {
+                socket_path: sock_path3.clone(),
+                sysroot: root.clone(),
+                interval_ms: 5000u64,
+                ring_size: 4u64,
+                max_ticks: 0u64,
+            }
+            let core3 = DaemonCore.new(cfg3)
+            let rc3 = provide { DeferInitialRecvs(1u64), AppendSignalEventOnWait } {
+                serve_daemon_listener(move listener3, cfg3, mut core3)
+            }
+            assert rc3 == 0u8
+            assert core3.leases.is_empty()
+            assert core3.rollback_history.is_empty()
+            assert prana.sysfs.read_trimmed("$root/sys/firmware/acpi/platform_profile")? == "balanced"
+            let r3_res: Result<str, std.sys.IoError> = try { recv_all_str(c_sig)? }
+            if r3_res is .Ok(r3) {
+                assert !r3.contains("\"ok\":true")
+            }
+        }
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+layer DenyAllSysfsWrites(): prana.sysfs.SysfsWrite {
+    fn write_sysfs(path: str, value: str) fails { prana.sysfs.SysfsError } {
+        let _ = value
+        fail prana.sysfs.SysfsError.NeedsRoot { path: path.clone() }
+    }
+}
+
+test "lease_revert and shutdown propagate rollback failures with ok=false" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_rbfail")?
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsWrite.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-rbfail.sock",
+                sysroot: "/d_rbfail",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let l1 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 60000u64,
+            })?
+            let l2 = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 60000u64,
+            })?
+            assert l1.id == 1u64 && l2.id == 2u64
+
+            // Fail all rollback sysfs writes: lease_revert MUST report ok: false!
+            let rev_raw = provide { DenyAllSysfsWrites() } {
+                handle_request_line_cap(mut core, "{\"cmd\":\"lease_revert\",\"id\":1}", Option.None)
+            }
+            let rev_dec = std.json.decode<LeaseRevertResp>(rev_raw)?
+            assert !rev_dec.ok
+            assert !rev_dec.rollback.succeeded
+            assert rev_dec.rollback.error.is_some()
+
+            // Shutdown with remaining active lease failing rollback MUST report ok: false!
+            let shut_raw = provide { DenyAllSysfsWrites() } {
+                handle_request_line_cap(mut core, "{\"cmd\":\"shutdown\"}", Option.None)
+            }
+            let shut_dec = std.json.decode<ShutdownResp>(shut_raw)?
+            assert !shut_dec.ok
+            assert shut_dec.shutting_down
+            assert shut_dec.reverted_leases == 1u64
+            assert shut_dec.rollbacks.len() == 1u64
+            assert !shut_dec.rollbacks[0].succeeded
+            assert shut_dec.rollbacks[0].error.is_some()
+        }
+    }
+}
+
+layer EndlessResponseNet(): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, buf: std.bytes.Bytes, off: u64) -> u64 fails { std.sys.IoError } {
+        let _ = fd
+        if off >= buf.len() { 0u64 } else { buf.len() - off }
+    }
+    fn recv_upto(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let _ = fd
+        let i: u64 = 0u64
+        while i < max_bytes {
+            buf.push_byte(120u8) // 'x' (no newline)
+            i = i + 1u64
+        }
+        max_bytes
+    }
+    ..
+}
+
+layer PairConnectUnix(): std.sys.Unix needs { std.sys.Unix, std.sys.Net } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = path
+        let (a, b) = std.sys.Unix.pair()?
+        std.sys.Net.close_quiet(move b)
+        a
+    }
+    ..
+}
+
+test "send_client_request returns explicit error when response exceeds 4 MiB cap" {
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live } {
+        provide { PairConnectUnix(), EndlessResponseNet() } {
+            let err_detail = try {
+                let _ = send_client_request("/tmp/mock-oversized-resp.sock", "{\"cmd\":\"ring\"}")?
+                ""
+            } catch {
+                DaemonError.Io { detail, .. } => detail,
+                other => other.describe(),
+            }
+            assert err_detail.contains("4 MiB")
+        }
+    }
+}
+
+test "StderrWarnLog emits Warn/Error to stderr, silences Info/Debug, and captures Core.tick_cap rollback warnings" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, std.sys.Stdio.Capture, StderrWarnLog } {
+        std.Log.debug("hidden debug", [std.log.Field.Str("k", "v")])
+        std.Log.info("hidden info", [std.log.Field.Uint("n", 1u64)])
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.Log.warn("daemon warning", [std.log.Field.Uint("lease_id", 7u64)])
+        std.Log.error("daemon error", [std.log.Field.Str("detail", "boom")])
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out.contains("[WARN]")
+        assert err_out.contains("daemon warning")
+        assert err_out.contains("lease_id=7")
+        assert err_out.contains("[ERROR]")
+        assert err_out.contains("daemon error")
+        assert err_out.contains("detail=boom")
+
+        // Verify DaemonCore.tick_cap routes expired lease rollback warnings through StderrWarnLog!
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_daemon_sysfs("/d_log")?
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.SysfsRead.FromFs,
+            prana.sysfs.SysfsWrite.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            let core = DaemonCore.new(DaemonConfig {
+                socket_path: "/tmp/unused-log.sock",
+                sysroot: "/d_log",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let _ = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 1000u64,
+            })?
+            std.sim.ClockCtrl.advance(2000000000u64)
+            provide { DenyAllSysfsWrites() } {
+                let _ = DaemonCore.tick_cap(mut core)
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let tick_err = std.sys.Stdio.Capture.stderr_text()?
+            assert tick_err.contains("[WARN]")
+            assert tick_err.contains("rollback failed")
         }
     }
 }
