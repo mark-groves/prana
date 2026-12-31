@@ -1,0 +1,1518 @@
+namespace prana.fw.lvfs
+
+fn test_fnv_digest(bytes: [u8]) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_hex(h, 16u64, std.enc.Case.Lower)
+    out.push_hex(bytes.len(), 16u64, std.enc.Case.Lower)
+    out.push_hex(h ^ 0x55aa55aa55aa55aau64, 16u64, std.enc.Case.Lower)
+    out.push_hex(h + bytes.len(), 16u64, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+fn test_zstd_compress(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    let out = std.Vec.with_capacity<u8>(raw.len() + 64u64)
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let _ = std.compress.zstd.compress_with_scratch_into(raw.view_of(), mut scratch, mut out)
+    out
+}
+
+fn test_gzip_compress(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    std.compress.gzip.compress(raw.view_of())
+}
+
+fn sample_pkcs7_pem(tag: str) -> str {
+    "-----BEGIN PKCS7-----\n$tag\n-----END PKCS7-----\n"
+}
+
+fn sample_jcat_json(sha256: str, sigs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"AliasIds\":[\"firmware.xml.gz\"],\"Blobs\":[")
+    let first = true
+    if !sha256.is_empty() {
+        b.push_str("{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$sha256\"}")
+        first = false
+    }
+    for sig in sigs {
+        if !first {
+            b.push_str(",")
+        }
+        let escaped = sig.replace("\n", "\\n")
+        b.push_str("{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"$escaped\"}")
+        first = false
+    }
+    b.push_str("]}]}")
+    b.finish()
+}
+
+fn make_esrt_entry(
+    name: str,
+    fw_class: str,
+    fw_version: u64,
+    lsv: Option<u64>,
+) -> prana.hw.esrt.Entry {
+    prana.hw.esrt.Entry {
+        name: name.clone(),
+        status: "ok",
+        fw_class: .Some(fw_class.clone()),
+        fw_type: .Some(1u64),
+        fw_type_label: .Some("SystemFirmware"),
+        fw_version: .Some(fw_version),
+        lowest_supported_fw_version: lsv,
+        capsule_flags: .Some(0u64),
+        last_attempt_version: .Some(fw_version),
+        last_attempt_status: .Some(0u64),
+        last_attempt_status_label: .Some("Success"),
+        error_detail: .None,
+    }
+}
+
+fn make_esrt_report(status: str, entries: Vec<prana.hw.esrt.Entry>) -> prana.hw.esrt.Report {
+    let readable: u64 = 0u64
+    let needs_root: u64 = 0u64
+    for e in entries {
+        if e.status == "ok" {
+            readable += 1u64
+        } else if e.status == "needs_root" {
+            needs_root += 1u64
+        }
+    }
+    prana.hw.esrt.Report {
+        status: status.clone(),
+        entry_count: entries.len(),
+        readable_count: readable,
+        needs_root_count: needs_root,
+        error_count: 0u64,
+        fw_resource_count: .Some(entries.len()),
+        fw_resource_count_max: .Some(entries.len()),
+        fw_resource_version: .Some(1u64),
+        entries: entries.clone(),
+        detail: "test esrt ($status)",
+    }
+}
+
+struct MockLvfsState {
+    fetch_urls: Vec<str>,
+    cms_calls: u64,
+    gunzip_calls: u64,
+    sha_calls: u64,
+}
+
+shareable service MockLvfsLog {
+    fn record_fetch(url: str);
+    fn record_cms();
+    fn record_gunzip();
+    fn record_sha();
+    fn snapshot() -> MockLvfsState;
+}
+
+layer MockLvfsLogLayer: MockLvfsLog {
+    let state: std.sync.Shared<std.sync.Mutex<MockLvfsState>> = std.sync.Shared.new_mutex<MockLvfsState>(MockLvfsState {
+        fetch_urls: [],
+        cms_calls: 0u64,
+        gunzip_calls: 0u64,
+        sha_calls: 0u64,
+    })
+
+    fn record_fetch(url: str) {
+        std.sync.Shared.with_mutex<MockLvfsState, ()>(state, |mut st: MockLvfsState| {
+            st.fetch_urls.push(url.clone())
+        })
+    }
+    fn record_cms() {
+        std.sync.Shared.with_mutex<MockLvfsState, ()>(state, |mut st: MockLvfsState| {
+            st.cms_calls += 1u64
+        })
+    }
+    fn record_gunzip() {
+        std.sync.Shared.with_mutex<MockLvfsState, ()>(state, |mut st: MockLvfsState| {
+            st.gunzip_calls += 1u64
+        })
+    }
+    fn record_sha() {
+        std.sync.Shared.with_mutex<MockLvfsState, ()>(state, |mut st: MockLvfsState| {
+            st.sha_calls += 1u64
+        })
+    }
+    fn snapshot() -> MockLvfsState {
+        std.sync.Shared.with_mutex<MockLvfsState, MockLvfsState>(state, |mut st: MockLvfsState| {
+            MockLvfsState {
+                fetch_urls: st.fetch_urls.clone(),
+                cms_calls: st.cms_calls,
+                gunzip_calls: st.gunzip_calls,
+                sha_calls: st.sha_calls,
+            }
+        })
+    }
+}
+
+layer MockLvfsTransport(zst_payload: Vec<u8>, jcat_payload: Vec<u8>): prana.fw.transport.Transport needs { std.sys.Fs, MockLvfsLog } {
+    fn fetch_text(_url: str) -> str fails { prana.fw.transport.Error } {
+        fail prana.fw.transport.Error.Io { detail: "unused fetch_text in LVFS test" }
+    }
+
+    fn fetch_bytes(req: prana.fw.transport.BoundedFetch) -> Vec<u8> fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_url_for_policy(req.url, prana.fw.transport.lvfs_url_policy())?
+        MockLvfsLog.record_fetch(req.url)
+        if req.url == LVFS_METADATA_URL {
+            if zst_payload.len() > req.max_bytes {
+                fail prana.fw.transport.Error.Io { detail: "zst exceeds max_bytes" }
+            }
+            return zst_payload.clone()
+        }
+        if req.url == LVFS_JCAT_URL {
+            if jcat_payload.len() > req.max_bytes {
+                fail prana.fw.transport.Error.Io { detail: "jcat exceeds max_bytes" }
+            }
+            return jcat_payload.clone()
+        }
+        fail prana.fw.transport.Error.CommandFailed { program: "curl", detail: "404 for ${req.url}" }
+    }
+
+    fn fetch_verified_text(_req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
+        fail prana.fw.transport.Error.Io { detail: "unused fetch_verified_text in LVFS test" }
+    }
+
+    fn download_verified_file(_req: prana.fw.transport.VerifiedDownload) -> u64 fails { prana.fw.transport.Error } {
+        fail prana.fw.transport.Error.Io { detail: "unused download_verified_file in LVFS test" }
+    }
+
+    fn sha256_file(path: str) -> str fails { prana.fw.transport.Error } {
+        MockLvfsLog.record_sha()
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => fail prana.fw.transport.Error.Io { detail: "read ${e.path}" },
+        }
+        test_fnv_digest(data.view_of())
+    }
+}
+
+layer MockLvfsVerifier(accepted_sig_marker: str): Verifier needs { MockLvfsLog } {
+    fn gunzip_bytes(gzip_bytes: [u8], max_bytes: u64) -> Vec<u8> fails { Error } {
+        MockLvfsLog.record_gunzip()
+        let text = gunzip_jcat_bytes_pure(gzip_bytes, max_bytes)?
+        std.bytes.of_str(text)
+    }
+
+    fn verify_cms_detached(content_bytes: [u8], pkcs7_pem: str, ca_pem: str) -> () fails { Error } {
+        MockLvfsLog.record_cms()
+        if content_bytes.is_empty() {
+            fail Error.VerificationFailed { detail: "empty content" }
+        }
+        if ca_pem != LVFS_CA_PEM {
+            fail Error.VerificationFailed { detail: "unexpected CA PEM (must be pinned LVFS_CA_PEM)" }
+        }
+        if !accepted_sig_marker.is_empty() && pkcs7_pem.contains(accepted_sig_marker) {
+            return ()
+        }
+        fail Error.VerificationFailed { detail: "signature did not match expected test marker" }
+    }
+}
+
+test "LVFS constants, pinned CA PEM, and Error.describe cover all variants" {
+    assert LVFS_METADATA_URL == "https://cdn.fwupd.org/downloads/firmware.xml.zst"
+    assert LVFS_JCAT_URL == "https://cdn.fwupd.org/downloads/firmware.xml.zst.jcat"
+    assert LVFS_DOWNLOAD_BASE == "https://cdn.fwupd.org/downloads/"
+    assert LVFS_DEFAULT_TTL_SECS == 14400u64
+    assert MAX_LVFS_JCAT_BYTES == 1048576u64
+    assert MAX_LVFS_XML_BYTES == 67108864u64
+    assert LVFS_VERIFY_TIMEOUT_NS == 30000000000u64
+    assert JCAT_KIND_SHA256 == 1u64
+    assert JCAT_KIND_GPG == 2u64
+    assert JCAT_KIND_PKCS7 == 3u64
+    assert JCAT_KIND_SHA1 == 4u64
+    assert JCAT_KIND_SHA512 == 5u64
+    assert LVFS_CA_PEM.starts_with("-----BEGIN CERTIFICATE-----\nMIIEqjCCAxKgAwIBAgIBATAN")
+    assert LVFS_CA_PEM.ends_with("-----END CERTIFICATE-----\n")
+
+    assert Error.Transport { detail: "net" }.describe().contains("transport")
+    assert Error.VerificationFailed { detail: "sig" }.describe().contains("verification")
+    assert Error.DecompressFailed { detail: "zst" }.describe().contains("decompression")
+    assert Error.Parse { detail: "xml" }.describe().contains("parse")
+    assert Error.CacheIo { detail: "disk" }.describe().contains("cache")
+    assert Error.UnsupportedProtocol { protocol: "foo", detail: "bar" }.describe().contains("foo")
+    assert Error.NotFound { detail: "none" }.describe().contains("lookup")
+}
+
+test "parse_jcat_json, find_jcat_item, jcat_item_sha256, and jcat_item_pkcs7_pems parse real JCAT structure and reject malformed inputs" {
+    let upper_sha = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let lower_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let jcat_json = "{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"AliasIds\":[\"firmware.xml.gz\"],\"Blobs\":[{\"Kind\":4,\"Flags\":0,\"Timestamp\":100,\"Data\":\"deadbeef\"},{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"not-a-valid-sha\"},{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$upper_sha\"},{\"Kind\":2,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"-----BEGIN PGP SIGNATURE-----\\nabc\\n-----END PGP SIGNATURE-----\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nSIG1\\n-----END PKCS7-----\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000002,\"Data\":\"-----BEGIN CMS-----\\nSIG2\\n-----END CMS-----\"}]}]}"
+
+    let parsed = parse_jcat_json(jcat_json)?
+    assert parsed.version_major == 0u64
+    assert parsed.version_minor == 1u64
+    assert parsed.items.len() == 1u64
+
+    let by_id = find_jcat_item(parsed, "firmware.xml.zst")
+    assert by_id.is_some()
+    let by_alias = find_jcat_item(parsed, "firmware.xml.gz")
+    assert by_alias == by_id
+    assert find_jcat_item(parsed, "missing.bin").is_none()
+
+    let item = match by_id {
+        .Some(it) => it,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert jcat_item_sha256(item) == .Some(lower_sha)
+    let pems = jcat_item_pkcs7_pems(item)
+    assert pems.len() == 2u64
+    assert pems[0u64].contains("SIG1")
+    assert pems[1u64].contains("SIG2")
+
+    // Reject empty, non-object, trailing garbage, missing Items, empty Id.
+    let bad_inputs: Vec<str> = [
+        "",
+        "[]",
+        "{\"JcatVersionMajor\":0,\"Items\":[]} trailing",
+        "{\"JcatVersionMajor\":0}",
+        "{\"JcatVersionMajor\":0,\"Items\":[{\"Id\":\"\",\"Blobs\":[]}]}",
+    ]
+    for bad in bad_inputs {
+        let err = try {
+            let _ = parse_jcat_json(bad)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.Parse { .. }
+    }
+}
+
+test "gunzip_jcat_bytes_pure decodes clean, zero-padded, and trailing-garbage gzip while enforcing magic, CRC, and max_bytes" {
+    let payload = "{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[]}"
+    let gz = test_gzip_compress(payload)
+
+    // Clean gzip
+    assert gunzip_jcat_bytes_pure(gz.view_of(), 4096u64)? == payload
+
+    // Zero-padded trailing bytes
+    let gz_zero = gz.clone()
+    gz_zero.push(0u8)
+    gz_zero.push(0u8)
+    gz_zero.push(0u8)
+    assert gunzip_jcat_bytes_pure(gz_zero.view_of(), 4096u64)? == payload
+
+    // Non-zero trailing garbage after first complete gzip member (as seen in real LVFS .jcat files)
+    let gz_trail = gz.clone()
+    gz_trail.push(0x4au8)
+    gz_trail.push(0x43u8)
+    gz_trail.push(0x41u8)
+    gz_trail.push(0x54u8)
+    assert gunzip_jcat_bytes_pure(gz_trail.view_of(), 4096u64)? == payload
+
+    // Reject exceeding max_bytes
+    let err_cap = try {
+        let _ = gunzip_jcat_bytes_pure(gz.view_of(), 10u64)?
+        Error.NotFound { detail: "unexpected" }
+    } catch {
+        e => e,
+    }
+    assert err_cap is Error.DecompressFailed { .. }
+
+    // Reject plain JSON (missing gzip magic)
+    let plain = std.bytes.of_str(payload)
+    let err_magic = try {
+        let _ = gunzip_jcat_bytes_pure(plain.view_of(), 4096u64)?
+        Error.NotFound { detail: "unexpected" }
+    } catch {
+        e => e,
+    }
+    assert err_magic is Error.DecompressFailed { .. }
+
+    // Reject corrupted CRC32 byte in trailer
+    let gz_bad_crc = gz.clone()
+    let crc_idx = gz_bad_crc.len() - 6u64
+    gz_bad_crc[crc_idx] = gz_bad_crc[crc_idx] ^ 0xffu8
+    let err_crc = try {
+        let _ = gunzip_jcat_bytes_pure(gz_bad_crc.view_of(), 4096u64)?
+        Error.NotFound { detail: "unexpected" }
+    } catch {
+        e => e,
+    }
+    assert err_crc is Error.DecompressFailed { .. }
+}
+
+struct MockHostProcConfig {
+    openssl_exit: u8,
+    openssl_stderr: str,
+    openssl_timeout: bool,
+}
+
+shareable service HostProcSpy {
+    fn record_call(program: str, args: Vec<str>, env: Option<Vec<str>>, sig_body: str);
+    fn call_count() -> u64;
+    fn last_program() -> str;
+    fn last_args() -> Vec<str>;
+    fn last_env() -> Option<Vec<str>>;
+    fn last_sig_body() -> str;
+}
+
+struct HostSpyState {
+    calls: u64,
+    program: str,
+    args: Vec<str>,
+    env: Option<Vec<str>>,
+    sig_body: str,
+}
+
+layer HostProcSpyLayer: HostProcSpy {
+    let st: std.sync.Shared<std.sync.Mutex<HostSpyState>> = std.sync.Shared.new_mutex<HostSpyState>(HostSpyState {
+        calls: 0u64,
+        program: "",
+        args: [],
+        env: .None,
+        sig_body: "",
+    })
+
+    fn record_call(program: str, args: Vec<str>, env: Option<Vec<str>>, sig_body: str) {
+        std.sync.Shared.with_mutex<HostSpyState, ()>(st, |mut s: HostSpyState| {
+            s.calls += 1u64
+            s.program = program.clone()
+            s.args = args.clone()
+            s.env = env.clone()
+            s.sig_body = sig_body.clone()
+        })
+    }
+    fn call_count() -> u64 {
+        std.sync.Shared.with_mutex<HostSpyState, u64>(st, |mut s: HostSpyState| { s.calls })
+    }
+    fn last_program() -> str {
+        std.sync.Shared.with_mutex<HostSpyState, str>(st, |mut s: HostSpyState| { s.program.clone() })
+    }
+    fn last_args() -> Vec<str> {
+        std.sync.Shared.with_mutex<HostSpyState, Vec<str>>(st, |mut s: HostSpyState| { s.args.clone() })
+    }
+    fn last_env() -> Option<Vec<str>> {
+        std.sync.Shared.with_mutex<HostSpyState, Option<Vec<str>>>(st, |mut s: HostSpyState| { s.env.clone() })
+    }
+    fn last_sig_body() -> str {
+        std.sync.Shared.with_mutex<HostSpyState, str>(st, |mut s: HostSpyState| { s.sig_body.clone() })
+    }
+}
+
+fn find_flag_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+layer MockHostVerifyProcess(cfg: MockHostProcConfig): std.sys.Process needs { std.sys.Process, std.sys.Fs, HostProcSpy } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "openssl" {
+            let sig_txt = match find_flag_val(cmd.args, "-in") {
+                .Some(p) => try {
+                    std.sys.Fs.read_text(p)?
+                } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => "(unreadable)",
+                },
+                .None => "(missing-in)",
+            }
+            HostProcSpy.record_call("openssl", cmd.args, cmd.env, sig_txt)
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: cfg.openssl_exit },
+                stdout: "",
+                stderr: cfg.openssl_stderr.clone(),
+                timed_out: cfg.openssl_timeout,
+            }
+        }
+        HostProcSpy.record_call(cmd.program, cmd.args, cmd.env, "")
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    ..
+}
+
+fn make_zero_gzip_bomb(uncompressed_len: u64) -> Vec<u8> {
+    let raw = std.Vec.with_capacity<u8>(uncompressed_len)
+    let i: u64 = 0u64
+    while i < uncompressed_len {
+        raw.push(0u8)
+        i += 1u64
+    }
+    std.compress.gzip.compress(raw.view_of())
+}
+
+test "HostLvfsVerifier uses bounded pure-Blood gzip decompression (rejecting bombs, tolerating trailing garbage) and strict LC_ALL=C openssl cms -verify" {
+    let gz = test_gzip_compress("{\"ok\":true}")
+    let gz_trail = gz.clone()
+    gz_trail.push(0x4au8)
+    gz_trail.push(0x43u8)
+    gz_trail.push(0x41u8)
+    gz_trail.push(0x54u8)
+
+    // 256 KiB of zeroes compresses to < 400 bytes; must be rejected when max_bytes == 4096.
+    let bomb = make_zero_gzip_bomb(262144u64)
+    assert bomb.len() < 2048u64
+    let bomb_trail = bomb.clone()
+    bomb_trail.push(0xdeu8)
+    bomb_trail.push(0xadu8)
+
+    // 1. Pure-Blood gunzip_bytes succeeds with 0 subprocess calls (clean + trailing garbage) and rejects bombs;
+    //    openssl cms -verify runs with LC_ALL=C + custom PATH and cleans up temp dirs.
+    let ok_cfg = MockHostProcConfig {
+        openssl_exit: 0u8,
+        openssl_stderr: "",
+        openssl_timeout: false,
+    }
+    let custom_env = std.sys.EnvMap.from([("PATH", "/opt/openssl/bin:/usr/bin")])?
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Fixed(move custom_env),
+        HostProcSpyLayer,
+        MockHostVerifyProcess(ok_cfg),
+        HostLvfsVerifier,
+    } {
+        let out = Verifier.gunzip_bytes(gz.view_of(), 1024u64)?
+        assert out == std.bytes.of_str("{\"ok\":true}")
+        assert HostProcSpy.call_count() == 0u64
+
+        let out_trail = Verifier.gunzip_bytes(gz_trail.view_of(), 1024u64)?
+        assert out_trail == std.bytes.of_str("{\"ok\":true}")
+        assert HostProcSpy.call_count() == 0u64
+
+        let err_bomb = try {
+            let _ = Verifier.gunzip_bytes(bomb.view_of(), 4096u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_bomb is Error.DecompressFailed { .. }
+
+        let err_bomb_trail = try {
+            let _ = Verifier.gunzip_bytes(bomb_trail.view_of(), 4096u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_bomb_trail is Error.DecompressFailed { .. }
+        assert HostProcSpy.call_count() == 0u64
+
+        let content: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        Verifier.verify_cms_detached(content.view_of(), sample_pkcs7_pem("AAA="), LVFS_CA_PEM)?
+        assert HostProcSpy.call_count() == 1u64
+        assert HostProcSpy.last_program() == "openssl"
+        let args = HostProcSpy.last_args()
+        assert args[0u64] == "cms"
+        assert args.contains("-verify")
+        assert args.contains("-binary")
+        assert args.contains("-inform")
+        assert args.contains("PEM")
+        assert args.contains("-no-CApath")
+        assert args.contains("-no-CAstore")
+        assert args.contains("-purpose")
+        assert args.contains("any")
+        assert args.contains("-out")
+        assert args.contains("/dev/null")
+        assert HostProcSpy.last_env() is .Some(ev)
+            && ev.contains("LC_ALL=C")
+            && ev.contains("PATH=/opt/openssl/bin:/usr/bin")
+        assert HostProcSpy.last_sig_body().contains("-----BEGIN CMS-----")
+        assert HostProcSpy.last_sig_body().contains("-----END CMS-----")
+        assert !HostProcSpy.last_sig_body().contains("PKCS7")
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+
+    // 2. Empty env falls back to safe default PATH + LC_ALL=C; non-zero openssl fails closed; invalid gzip fails closed.
+    let fail_cfg = MockHostProcConfig {
+        openssl_exit: 4u8,
+        openssl_stderr: "CMS Verification failure",
+        openssl_timeout: false,
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Empty,
+        HostProcSpyLayer,
+        MockHostVerifyProcess(fail_cfg),
+        HostLvfsVerifier,
+    } {
+        let e_gz = try {
+            let _ = Verifier.gunzip_bytes(std.bytes.of_str("not-gzip").view_of(), 1024u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_gz is Error.DecompressFailed { .. }
+
+        let content: Vec<u8> = [1u8, 2u8]
+        let e_cms = try {
+            Verifier.verify_cms_detached(content.view_of(), sample_pkcs7_pem("BAD="), LVFS_CA_PEM)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_cms is Error.VerificationFailed { .. }
+        assert HostProcSpy.last_env() is .Some(ev)
+            && ev.contains("LC_ALL=C")
+            && ev.contains("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "LVFS::VersionFormat decoders, encoders, and ESRT comparators match upstream fwupd across all formats" {
+    // number / plain
+    assert format_esrt_version(42u32, "number") == "42"
+    assert format_esrt_version(42u32, "PLAIN") == "42"
+    assert parse_lvfs_version_u32("42", "number") == .Some(42u32)
+    assert parse_lvfs_version_u32("4294967296", "number").is_none()
+
+    // hex
+    assert format_esrt_version(0x0001001au32, "hex") == "0x0001001a"
+    assert parse_lvfs_version_u32("0x0001001A", "hex") == .Some(0x0001001au32)
+    assert parse_lvfs_version_u32("0001001a", "hex") == .Some(0x0001001au32)
+    assert parse_lvfs_version_u32("0x100000000", "hex").is_none()
+
+    // triplet
+    assert format_esrt_version(0x01020003u32, "triplet") == "1.2.3"
+    assert parse_lvfs_version_u32("1.2.3", "triplet") == .Some(0x01020003u32)
+    assert parse_lvfs_version_u32("256.0.0", "triplet").is_none()
+
+    // quad
+    assert format_esrt_version(0x01020304u32, "quad") == "1.2.3.4"
+    assert parse_lvfs_version_u32("1.2.3.4", "quad") == .Some(0x01020304u32)
+    assert parse_lvfs_version_u32("1.2.3.256", "quad").is_none()
+
+    // pair
+    assert format_esrt_version(0x0001001au32, "pair") == "1.26"
+    assert parse_lvfs_version_u32("1.26", "pair") == .Some(0x0001001au32)
+
+    // dell-bios & dell-bios-msb
+    assert format_esrt_version(0x00010c05u32, "dell-bios") == "1.12.5"
+    assert parse_lvfs_version_u32("1.12.5", "dell-bios") == .Some(0x00010c05u32)
+    assert format_esrt_version(0x010c0500u32, "dell-bios-msb") == "1.12.5"
+    assert parse_lvfs_version_u32("1.12.5", "dell-bios-msb") == .Some(0x010c0500u32)
+
+    // lenovo-thinkpad (accepts both triplet A.B.C and pair A.B; formats as triplet)
+    assert format_esrt_version(0x0001001au32, "lenovo-thinkpad") == "0.1.26"
+    assert parse_lvfs_version_u32("0.1.26", "lenovo-thinkpad") == .Some(0x0001001au32)
+    assert parse_lvfs_version_u32("1.26", "lenovo-thinkpad") == .Some(0x0001001au32)
+
+    // surface & surface-legacy
+    assert format_esrt_version(0x05001234u32, "surface") == "5.18.52"
+    assert parse_lvfs_version_u32("5.18.52", "surface") == .Some(0x05001234u32)
+    let surf_leg = ((12u32 << 22u32) | (345u32 << 10u32) | 67u32)
+    assert format_esrt_version(surf_leg, "surface-legacy") == "12.345.67"
+    assert parse_lvfs_version_u32("12.345.67", "surface-legacy") == .Some(surf_leg)
+
+    // bcd (including strict invalid BCD nibble rejection!)
+    assert format_esrt_version(0x12345678u32, "bcd") == "12.34.56.78"
+    assert format_esrt_version(0x1a345678u32, "bcd") == "0x1a345678"
+    assert format_esrt_version(0xffffffffu32, "bcd") == "0xffffffff"
+    assert parse_lvfs_version_u32("12.34.56.78", "bcd") == .Some(0x12345678u32)
+    assert parse_lvfs_version_u32("100.0.0.0", "bcd").is_none()
+    assert parse_lvfs_version_u32("1a.0.0.0", "bcd").is_none()
+    assert parse_lvfs_version_u32("0x1a345678", "bcd").is_none()
+    assert compare_version_to_esrt(0x1a345678u32, "12.34.56.78", "bcd").is_none()
+    assert compare_version_to_esrt(0x12345677u32, "12.34.56.78", "bcd") == .Some(std.Ordering.Greater)
+
+    // intel-me, intel-me2, intel-csme19
+    let me_v = (((16u32 - 11u32) << 29u32) | (1u32 << 24u32) | (30u32 << 16u32) | 2269u32)
+    assert format_esrt_version(me_v, "intel-me") == "16.1.30.2269"
+    assert parse_lvfs_version_u32("16.1.30.2269", "intel-me") == .Some(me_v)
+    assert parse_lvfs_version_u32("10.0.0.0", "intel-me").is_none()
+
+    let me2_v = ((15u32 << 28u32) | (2u32 << 24u32) | (40u32 << 16u32) | 1000u32)
+    assert format_esrt_version(me2_v, "intel-me2") == "15.2.40.1000"
+    assert parse_lvfs_version_u32("15.2.40.1000", "intel-me2") == .Some(me2_v)
+
+    let csme19_v = (((20u32 - 19u32) << 29u32) | (0u32 << 24u32) | (5u32 << 16u32) | 1234u32)
+    assert format_esrt_version(csme19_v, "intel-csme19") == "20.0.5.1234"
+    assert parse_lvfs_version_u32("20.0.5.1234", "intel-csme19") == .Some(csme19_v)
+    assert parse_lvfs_version_u32("18.0.5.1234", "intel-csme19").is_none()
+
+    // Empty format inference (1-dot pair, 2-dot triplet, 3-dot quad, hex, number) & compare direction
+    assert parse_lvfs_version_u32("1.2", "") == .Some(0x00010002u32)
+    assert parse_lvfs_version_u32("1.26", "") == .Some(0x0001001au32)
+    assert parse_lvfs_version_u32("1.2.3", "") == .Some(0x01020003u32)
+    assert parse_lvfs_version_u32("1.2.3.4", "") == .Some(0x01020304u32)
+    assert parse_lvfs_version_u32("0x0001001a", "") == .Some(0x0001001au32)
+    assert parse_lvfs_version_u32("500", "") == .Some(500u32)
+    assert parse_lvfs_version_u32("1.2.3", "unknown-format").is_none()
+
+    assert compare_version_to_esrt(0x00010019u32, "0.1.26", "triplet") == .Some(std.Ordering.Greater)
+    assert compare_version_to_esrt(0x0001001au32, "0.1.26", "triplet") == .Some(std.Ordering.Equal)
+    assert compare_version_to_esrt(0x0001001bu32, "0.1.26", "triplet") == .Some(std.Ordering.Less)
+}
+
+test "extract_matching_components, decompress_lvfs_xml_zst, and parse_cab_metainfo_xml parse AppStream XML accurately and filter unsafe URLs" {
+    let guid_sys = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let guid_other = "11111111-2222-3333-4444-555555555555"
+    let cab_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let content_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<components version=\"0.9\" origin=\"lvfs\">\n  <component type=\"desktop\">\n    <id>org.example.Ignored</id>\n    <provides><firmware type=\"flashed\">$guid_sys</firmware></provides>\n  </component>\n  <component type=\"firmware\">\n    <id>com.other.Unmatched.firmware</id>\n    <provides><firmware type=\"flashed\">$guid_other</firmware></provides>\n  </component>\n  <component type=\"firmware\">\n    <!-- comment with <id>fake</id> -->\n    <requires>\n      <id compare=\"ge\" version=\"1.8.0\">org.freedesktop.fwupd</id>\n      <firmware compare=\"ge\" version=\"0.1.20\">bootloader</firmware>\n    </requires>\n    <id>com.lenovo.ThinkPadN3NET.firmware</id>\n    <name xml:lang=\"de\">System-Firmware</name>\n    <name>ThinkPad System Firmware</name>\n    <summary>BIOS &amp;amp; UEFI update</summary>\n    <provides>\n      <firmware type=\"flashed\">2082B5E0-7A64-478A-B1B2-E3404FAB6DAD</firmware>\n    </provides>\n    <custom>\n      <value key=\"LVFS::VersionFormat\">lenovo-thinkpad</value>\n      <value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value>\n    </custom>\n    <releases>\n      <release urgency=\"high\" version=\"0.1.26\" timestamp=\"1710000000\">\n        <location>relative-fallback.cab</location>\n        <checksum filename=\"firmware.bin\" target=\"content\" type=\"sha256\">$content_sha</checksum>\n        <description><p>Fixes security issue &lt;CVE-1&gt; — Intel® BIOS.</p></description>\n        <artifacts>\n          <artifact type=\"binary\">\n            <location>abc123-thinkpad.cab</location>\n            <checksum type=\"sha256\">$cab_sha</checksum>\n            <size type=\"download\">1234567</size>\n          </artifact>\n        </artifacts>\n        <requires>\n          <firmware compare=\"lt\" version=\"0.2.0\"/>\n        </requires>\n      </release>\n      <release urgency=\"low\" version=\"0.1.27\" timestamp=\"1720000000\">\n        <location>https://evil.example.com/malicious.cab</location>\n        <checksum type=\"sha256\">$cab_sha</checksum>\n      </release>\n    </releases>\n  </component>\n</components>\n"
+
+    let zst = test_zstd_compress(xml)
+    let decompressed = decompress_lvfs_xml_zst(zst.view_of())?
+    assert decompressed == xml
+
+    let comps = extract_matching_components(decompressed, [guid_sys.clone()])
+    assert comps.len() == 1u64
+    let c = comps[0u64]
+    assert c.id == "com.lenovo.ThinkPadN3NET.firmware"
+    assert c.name == "ThinkPad System Firmware"
+    assert c.summary == "BIOS &amp; UEFI update"
+    assert c.guid == guid_sys
+    assert c.version_format == "lenovo-thinkpad"
+    assert c.update_protocol == "org.uefi.capsule"
+    assert is_supported_uefi_capsule_protocol(c.update_protocol)
+    assert !is_supported_uefi_capsule_protocol("com.intel.thunderbolt")
+    assert c.r#requires.len() == 2u64
+    assert c.r#requires[1u64].kind == "firmware"
+    assert c.r#requires[1u64].value == "bootloader"
+    assert c.r#requires[1u64].compare == .Some("ge")
+    assert c.r#requires[1u64].version == .Some("0.1.20")
+
+    // Evil off-policy release 0.1.27 must be dropped; valid relative release 0.1.26 kept & prefixed.
+    assert c.releases.len() == 1u64
+    let r = c.releases[0u64]
+    assert r.version == "0.1.26"
+    assert r.urgency == "high"
+    assert r.timestamp == .Some(1710000000u64)
+    assert r.summary == "Fixes security issue <CVE-1> — Intel® BIOS."
+    assert r.cab_url == "${LVFS_DOWNLOAD_BASE}abc123-thinkpad.cab"
+    assert r.cab_filename == "abc123-thinkpad.cab"
+    assert r.cab_sha256 == cab_sha
+    assert r.cab_size_bytes == 1234567u64
+    assert r.content_filename == .Some("firmware.bin")
+    assert r.content_sha256 == .Some(content_sha.clone())
+    assert r.r#requires.len() == 1u64
+    assert r.r#requires[0u64].compare == .Some("lt")
+
+    // Test parse_cab_metainfo_xml on inner .cab metainfo.
+    let cab_meta_xml = "<component type=\"firmware\"><id>com.lenovo.ThinkPadN3NET.firmware</id><provides><firmware type=\"flashed\">2082B5E0-7A64-478A-B1B2-E3404FAB6DAD</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.26\"><checksum filename=\"firmware.cap\" target=\"content\" type=\"sha256\">$content_sha</checksum></release></releases></component>"
+    let meta = parse_cab_metainfo_xml(cab_meta_xml)?
+    assert meta.component_id == "com.lenovo.ThinkPadN3NET.firmware"
+    assert meta.guid == guid_sys
+    assert meta.version == "0.1.26"
+    assert meta.version_format == "triplet"
+    assert meta.update_protocol == "org.uefi.capsule"
+    assert meta.content_filename == .Some("firmware.cap")
+    assert meta.content_sha256 == .Some(content_sha)
+
+    let bad_meta = try {
+        let _ = parse_cab_metainfo_xml("<component><id>x</id></component>")?
+        Error.NotFound { detail: "unexpected" }
+    } catch {
+        e => e,
+    }
+    assert bad_meta is Error.Parse { .. }
+}
+
+test "check_lvfs_for_esrt handles needs_root gracefully, verifies fresh & cached metadata, detects tampered cache, and refuses symlinks" {
+    let guid_bios = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let guid_tbt = "33333333-4444-5555-6666-777777777777"
+    let guid_blocked = "44444444-5555-6666-7777-888888888888"
+    let cab_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+    let xml = "<components version=\"0.9\"><component type=\"firmware\"><id>com.vendor.bios</id><name>System BIOS</name><summary>BIOS</summary><provides><firmware type=\"flashed\">$guid_bios</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.26\" urgency=\"high\" timestamp=\"1710000000\"><artifacts><artifact type=\"binary\"><location>bios-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><size type=\"download\">4096</size></artifact></artifacts><requires><firmware compare=\"ge\" version=\"0.1.20\">bootloader</firmware></requires></release></releases></component><component type=\"firmware\"><id>com.vendor.tbt</id><name>Thunderbolt</name><summary>TBT</summary><provides><firmware type=\"flashed\">$guid_tbt</firmware></provides><custom><value key=\"LVFS::VersionFormat\">quad</value><value key=\"LVFS::UpdateProtocol\">com.intel.thunderbolt</value></custom><releases><release version=\"1.2.3.4\" urgency=\"medium\"><location>tbt.cab</location><checksum type=\"sha256\">$cab_sha</checksum></release></releases></component><component type=\"firmware\"><id>com.vendor.blocked</id><name>Blocked FW</name><summary>Blocked</summary><provides><firmware type=\"flashed\">$guid_blocked</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.2.0\" urgency=\"medium\"><location>blk.cab</location><checksum type=\"sha256\">$cab_sha</checksum><requires><firmware compare=\"ge\" version=\"0.1.99\"/></requires></release></releases></component></components>"
+
+    let zst_bytes = test_zstd_compress(xml)
+    let zst_sha = test_fnv_digest(zst_bytes.view_of())
+    // Include one bad sig followed by one good sig to verify multi-blob fallback.
+    let jcat_json = sample_jcat_json(zst_sha, [sample_pkcs7_pem("WRONG_KEY"), sample_pkcs7_pem("GOOD_LVFS_KEY")])
+    let jcat_gz = test_gzip_compress(jcat_json)
+
+    // 1. needs_root ESRT returns cleanly with root hint and zero network calls.
+    let needs_root_esrt = prana.hw.esrt.Report {
+        status: "needs_root",
+        entry_count: 1u64,
+        readable_count: 0u64,
+        needs_root_count: 1u64,
+        error_count: 0u64,
+        fw_resource_count: .None,
+        fw_resource_count_max: .None,
+        fw_resource_version: .None,
+        entries: [],
+        detail: "needs root",
+    }
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes.clone(), jcat_gz.clone()),
+        MockLvfsVerifier("GOOD_LVFS_KEY"),
+    } {
+        let nr = check_lvfs_for_esrt(needs_root_esrt, .Some("/cache/lvfs"), 100000u64)?
+        assert !nr.signature_verified
+        assert !nr.cached
+        assert nr.components.is_empty()
+        assert nr.esrt_status == "needs_root"
+        assert !nr.notes.is_empty()
+        assert nr.notes[0u64].contains("sudo prana fw check")
+        assert MockLvfsLog.snapshot().fetch_urls.is_empty()
+    }
+
+    // 2. Fresh fetch -> verified -> cached -> fresh cache hit re-verifies -> tampered cache triggers re-fetch -> stale cache re-fetches!
+    let live_esrt = make_esrt_report("ok", [
+        make_esrt_entry("entry0", guid_bios, 0x00010018u64, .Some(0x00010010u64)),
+        make_esrt_entry("entry1", guid_tbt, 0x01020300u64, .None),
+        make_esrt_entry("entry2", guid_blocked, 0x00010010u64, .None),
+    ])
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes.clone(), jcat_gz.clone()),
+        MockLvfsVerifier("GOOD_LVFS_KEY"),
+    } {
+        // Fresh fetch at t = 100000
+        let r1 = check_lvfs_for_esrt(live_esrt, .Some("/cache/lvfs"), 100000u64)?
+        assert r1.signature_verified
+        assert !r1.cached
+        assert r1.metadata_sha256 == zst_sha
+        assert r1.components.len() == 3u64
+        assert r1.components[0u64].update_status == "update_available"
+        assert r1.components[0u64].current_version == "0.1.24"
+        assert r1.components[0u64].latest_version == "0.1.26"
+        assert r1.components[1u64].update_status == "unsupported_protocol"
+        assert r1.components[2u64].update_status == "requirements_not_met"
+        let s1 = MockLvfsLog.snapshot()
+        assert s1.fetch_urls.len() == 2u64
+        assert s1.cms_calls == 2u64
+
+        // Fresh cache hit at t = 100100 (within 14400s TTL): zero new fetches, STILL re-verifies SHA-256 + CMS!
+        let r2 = check_lvfs_for_esrt(live_esrt, .Some("/cache/lvfs"), 100100u64)?
+        assert r2.signature_verified
+        assert r2.cached
+        assert r2.components == r1.components
+        let s2 = MockLvfsLog.snapshot()
+        assert s2.fetch_urls.len() == 2u64
+        assert s2.sha_calls == s1.sha_calls + 1u64
+        assert s2.cms_calls == s1.cms_calls + 2u64
+
+        // Tamper cached firmware.xml.zst -> re-verification detects mismatch and transparently re-fetches!
+        std.sys.Fs.write("/cache/lvfs/firmware.xml.zst", [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8])?
+        let r3 = check_lvfs_for_esrt(live_esrt, .Some("/cache/lvfs"), 100200u64)?
+        assert r3.signature_verified
+        assert !r3.cached
+        assert !r3.notes.is_empty()
+        let s3 = MockLvfsLog.snapshot()
+        assert s3.fetch_urls.len() == 4u64
+
+        // Stale cache (delta == LVFS_DEFAULT_TTL_SECS) triggers fresh fetch
+        let r4 = check_lvfs_for_esrt(live_esrt, .Some("/cache/lvfs"), 100200u64 + LVFS_DEFAULT_TTL_SECS)?
+        assert r4.signature_verified
+        assert !r4.cached
+        assert MockLvfsLog.snapshot().fetch_urls.len() == 6u64
+
+        // Symlink planted in cache directory must be refused with Error.CacheIo!
+        std.sys.Fs.remove("/cache/lvfs/firmware.xml.zst")?
+        std.sys.Fs.symlink("/etc/passwd", "/cache/lvfs/firmware.xml.zst")?
+        let err_sym = try {
+            let _ = check_lvfs_for_esrt(live_esrt, .Some("/cache/lvfs"), 100300u64 + LVFS_DEFAULT_TTL_SECS)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_sym is Error.CacheIo { .. }
+        assert err_sym.describe().contains("symlink")
+    }
+}
+
+test "check_lvfs_for_esrt fails closed on SHA-256 mismatch, missing PKCS7 blob, or signature verification failure" {
+    let guid_bios = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let xml = "<components><component type=\"firmware\"><id>com.v.b</id><provides><firmware type=\"flashed\">$guid_bios</firmware></provides></component></components>"
+    let zst_bytes = test_zstd_compress(xml)
+    let zst_sha = test_fnv_digest(zst_bytes.view_of())
+    let live_esrt = make_esrt_report("ok", [make_esrt_entry("entry0", guid_bios, 1u64, .None)])
+
+    // 1. SHA-256 mismatch
+    let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+    let jcat_bad_sha = test_gzip_compress(sample_jcat_json(bad_sha, [sample_pkcs7_pem("GOOD")]))
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes.clone(), jcat_bad_sha),
+        MockLvfsVerifier("GOOD"),
+    } {
+        let err = try {
+            let _ = check_lvfs_for_esrt(live_esrt, .None, 1000u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.VerificationFailed { .. }
+        assert err.describe().contains("SHA-256 mismatch")
+    }
+
+    // 2. Missing PKCS#7 signature blob (SHA-256 only must fail closed!)
+    let jcat_no_sig = test_gzip_compress(sample_jcat_json(zst_sha, []))
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes.clone(), jcat_no_sig),
+        MockLvfsVerifier("GOOD"),
+    } {
+        let err = try {
+            let _ = check_lvfs_for_esrt(live_esrt, .None, 1000u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.VerificationFailed { .. }
+    }
+
+    // 3. Invalid PKCS#7 signature fails closed
+    let jcat_bad_sig = test_gzip_compress(sample_jcat_json(zst_sha, [sample_pkcs7_pem("FORGED")]))
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes, jcat_bad_sig),
+        MockLvfsVerifier("GOOD"),
+    } {
+        let err = try {
+            let _ = check_lvfs_for_esrt(live_esrt, .None, 1000u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.VerificationFailed { .. }
+    }
+}
+
+fn make_component_update(
+    guid: str,
+    id: str,
+    proto: str,
+    status: str,
+) -> ComponentUpdate {
+    ComponentUpdate {
+        fw_class: guid.clone(),
+        esrt_entry: "entry0",
+        component_id: id.clone(),
+        name: "Test",
+        summary: "Test",
+        update_protocol: proto.clone(),
+        version_format: "triplet",
+        current_version_raw: 1u64,
+        current_version: "0.0.1",
+        lowest_supported_version: .None,
+        latest_version: "0.0.2",
+        urgency: "medium",
+        update_status: status.clone(),
+        cab_url: "${LVFS_DOWNLOAD_BASE}test.cab",
+        cab_filename: "test.cab",
+        cab_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        cab_size_bytes: 1024u64,
+        content_filename: .None,
+        content_sha256: .None,
+        notes: [],
+    }
+}
+
+test "select_component_for_download selects explicit GUIDs, prefers upgradeable UEFI capsule components, and rejects unsupported protocols" {
+    let g_tbt = "11111111-1111-1111-1111-111111111111"
+    let g_cur = "22222222-2222-2222-2222-222222222222"
+    let g_upg = "33333333-3333-3333-3333-333333333333"
+
+    let res = CheckResult {
+        metadata_url: LVFS_METADATA_URL,
+        jcat_url: LVFS_JCAT_URL,
+        metadata_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        signature_verified: true,
+        cached: false,
+        esrt_status: "ok",
+        components: [
+            make_component_update(g_tbt, "com.tbt", "com.intel.thunderbolt", "unsupported_protocol"),
+            make_component_update(g_cur, "com.cur", "org.uefi.capsule", "up_to_date"),
+            make_component_update(g_upg, "com.upg", "org.uefi.capsule", "update_available"),
+        ],
+        notes: [],
+    }
+
+    // None prefers upgradeable org.uefi.capsule over up_to_date and unsupported_protocol
+    let auto_sel = select_component_for_download(res, .None)?
+    assert auto_sel.fw_class == g_upg
+
+    // Explicit uppercase GUID matches case-insensitively
+    let by_guid = select_component_for_download(res, .Some("22222222-2222-2222-2222-222222222222"))?
+    assert by_guid.fw_class == g_cur
+
+    // Explicit GUID with unsupported protocol fails UnsupportedProtocol
+    let err_proto = try {
+        let _ = select_component_for_download(res, .Some(g_tbt.clone()))?
+        make_component_update("", "", "", "")
+    } catch {
+        e => {
+            assert e is Error.UnsupportedProtocol { .. }
+            make_component_update("err", "", "", "")
+        }
+    }
+    assert err_proto.fw_class == "err"
+
+    // Explicit missing GUID fails NotFound
+    let err_nf = try {
+        let _ = select_component_for_download(res, .Some("99999999-9999-9999-9999-999999999999"))?
+        make_component_update("", "", "", "")
+    } catch {
+        e => {
+            assert e is Error.NotFound { .. }
+            make_component_update("nf", "", "", "")
+        }
+    }
+    assert err_nf.fw_class == "nf"
+
+    // None with only up_to_date org.uefi.capsule falls back to it
+    let res_up_to_date = CheckResult {
+        metadata_url: LVFS_METADATA_URL,
+        jcat_url: LVFS_JCAT_URL,
+        metadata_sha256: "",
+        signature_verified: true,
+        cached: false,
+        esrt_status: "ok",
+        components: [
+            make_component_update(g_tbt, "com.tbt", "com.intel.thunderbolt", "unsupported_protocol"),
+            make_component_update(g_cur, "com.cur", "org.uefi.capsule", "up_to_date"),
+        ],
+        notes: [],
+    }
+    assert select_component_for_download(res_up_to_date, .None)?.fw_class == g_cur
+
+    // None with only non-capsule components fails UnsupportedProtocol
+    let res_only_tbt = CheckResult {
+        metadata_url: LVFS_METADATA_URL,
+        jcat_url: LVFS_JCAT_URL,
+        metadata_sha256: "",
+        signature_verified: true,
+        cached: false,
+        esrt_status: "ok",
+        components: [make_component_update(g_tbt, "com.tbt", "com.intel.thunderbolt", "unsupported_protocol")],
+        notes: [],
+    }
+    let e_only_tbt = try {
+        let _ = select_component_for_download(res_only_tbt, .None)?
+        make_component_update("", "", "", "")
+    } catch {
+        e => {
+            assert e is Error.UnsupportedProtocol { .. }
+            make_component_update("proto", "", "", "")
+        }
+    }
+    assert e_only_tbt.fw_class == "proto"
+
+    // None with empty components fails NotFound
+    let res_empty = CheckResult {
+        metadata_url: LVFS_METADATA_URL,
+        jcat_url: LVFS_JCAT_URL,
+        metadata_sha256: "",
+        signature_verified: true,
+        cached: false,
+        esrt_status: "ok",
+        components: [],
+        notes: [],
+    }
+    let e_empty = try {
+        let _ = select_component_for_download(res_empty, .None)?
+        make_component_update("", "", "", "")
+    } catch {
+        e => {
+            assert e is Error.NotFound { .. }
+            make_component_update("empty", "", "", "")
+        }
+    }
+    assert e_empty.fw_class == "empty"
+}
+
+test "requires evaluation enforces all 6 comparators, staged multi-release eligibility, anti-rollback LSV, and JSON serialization uses 'requires'" {
+    let guid_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    let guid_b = "bbbbbbbb-1111-2222-3333-444444444444"
+    let cab_sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+    // Component A has two releases:
+    // - 0.2.0 requires current >= 0.1.30 (unmet when current is 0.1.24)
+    // - 0.1.26 requires eq/ne/lt/le/gt/ge all satisfied by current 0.1.24!
+    // Component B has a release 0.1.5 that is below ESRT lowest_supported_fw_version (0.1.10).
+    let xml = "<components><component type=\"firmware\"><id>com.test.staged</id><name>Staged</name><summary>Staged BIOS</summary><provides><firmware type=\"flashed\">$guid_a</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.2.0\" urgency=\"high\" timestamp=\"1720000000\"><location>staged-020.cab</location><checksum type=\"sha256\">$cab_sha</checksum><requires><firmware compare=\"ge\" version=\"0.1.30\">bootloader</firmware></requires></release><release version=\"0.1.26\" urgency=\"medium\" timestamp=\"1710000000\"><location>staged-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><requires><firmware compare=\"eq\" version=\"0.1.24\"/><firmware compare=\"ne\" version=\"0.1.25\"/><firmware compare=\"lt\" version=\"0.1.25\"/><firmware compare=\"le\" version=\"0.1.24\"/><firmware compare=\"gt\" version=\"0.1.23\"/><firmware compare=\"ge\" version=\"0.1.24\"/></requires></release></releases></component><component type=\"firmware\"><id>com.test.lsv</id><name>LSV</name><summary>Anti-rollback</summary><provides><firmware type=\"flashed\">$guid_b</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.5\" urgency=\"low\"><location>old-015.cab</location><checksum type=\"sha256\">$cab_sha</checksum></release></releases></component></components>"
+
+    // Verify JSON serialization of parsed LvfsComponent emits "requires" (not "r#requires") and round-trips.
+    let parsed = extract_matching_components(xml, [guid_a.clone()])
+    assert parsed.len() == 1u64
+    let encoded_comp = std.json.encode<Component>(parsed[0u64])
+    assert encoded_comp.contains("\"requires\":")
+    assert !encoded_comp.contains("r#requires")
+    let decoded_comp = std.json.decode<Component>(encoded_comp)?
+    assert decoded_comp == parsed[0u64]
+
+    let zst_bytes = test_zstd_compress(xml)
+    let zst_sha = test_fnv_digest(zst_bytes.view_of())
+    let jcat_gz = test_gzip_compress(sample_jcat_json(zst_sha, [sample_pkcs7_pem("OK")]))
+    let esrt = make_esrt_report("ok", [
+        make_esrt_entry("entry0", guid_a, 0x00010018u64, .Some(0x00010010u64)),
+        make_esrt_entry("entry1", guid_b, 0x00010010u64, .Some(0x0001000au64)),
+    ])
+
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes, jcat_gz),
+        MockLvfsVerifier("OK"),
+    } {
+        let res = check_lvfs_for_esrt(esrt, .Some("/cache/lvfs"), 50000u64)?
+        assert res.components.len() == 2u64
+        // Component A picks staged intermediate release 0.1.26 (skipping ineligible 0.2.0)
+        assert res.components[0u64].latest_version == "0.1.26"
+        assert res.components[0u64].update_status == "update_available"
+        // Component B release 0.1.5 blocked by lowest_supported_fw_version 0.1.10
+        assert res.components[1u64].update_status == "requirements_not_met"
+
+        // Clock skew (now_secs < fetched_at) must safely miss cache and re-fetch without underflow.
+        let res_skew = check_lvfs_for_esrt(esrt, .Some("/cache/lvfs"), 1000u64)?
+        assert !res_skew.cached
+        assert res_skew.signature_verified
+
+        // Symlinked cache directory itself must be refused with Error.CacheIo.
+        std.sys.Fs.symlink("/cache/lvfs", "/cache/lvfs-link")?
+        let err_dir_sym = try {
+            let _ = check_lvfs_for_esrt(esrt, .Some("/cache/lvfs-link"), 50001u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_dir_sym is Error.CacheIo { .. }
+        assert err_dir_sym.describe().contains("symlink")
+    }
+}
+
+test "gunzip_jcat_bytes_pure handles multi-kilobyte payloads with trailing garbage while still enforcing max_bytes" {
+    let b = std.text.Builder.with_capacity(8192u64)
+    b.push_str("{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Data\":\"")
+    let i: u64 = 0u64
+    while i < 8000u64 {
+        b.push_byte(97u8)
+        i += 1u64
+    }
+    b.push_str("\"}]}]}")
+    let big_json = b.finish()
+    let gz = test_gzip_compress(big_json)
+    gz.push(0xdeu8)
+    gz.push(0xadu8)
+    gz.push(0xbeu8)
+    gz.push(0xefu8)
+
+    assert gunzip_jcat_bytes_pure(gz.view_of(), 16384u64)? == big_json
+
+    // Even with trailing garbage, max_bytes limit must still fail closed!
+    let err_big = try {
+        let _ = gunzip_jcat_bytes_pure(gz.view_of(), 4096u64)?
+        Error.NotFound { detail: "unexpected" }
+    } catch {
+        e => e,
+    }
+    assert err_big is Error.DecompressFailed { .. }
+}
+
+test "verify_jcat_item_cms enforces PKCS#7 presence, tries multiple blobs, and reports all errors when none verifies" {
+    let payload = std.bytes.of_str("capsule-bytes")
+    let sha_only_item = JcatItem {
+        id: "firmware.bin",
+        alias_ids: [],
+        blobs: [
+            JcatBlob {
+                kind: JCAT_KIND_SHA256,
+                flags: 1u64,
+                timestamp: 1700000000u64,
+                data: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            },
+        ],
+    }
+    let multi_sig_item = JcatItem {
+        id: "firmware.bin",
+        alias_ids: [],
+        blobs: [
+            JcatBlob {
+                kind: JCAT_KIND_PKCS7,
+                flags: 1u64,
+                timestamp: 1700000001u64,
+                data: sample_pkcs7_pem("FIRST_BAD"),
+            },
+            JcatBlob {
+                kind: JCAT_KIND_PKCS7,
+                flags: 1u64,
+                timestamp: 1700000002u64,
+                data: sample_pkcs7_pem("SECOND_GOOD"),
+            },
+        ],
+    }
+
+    provide {
+        MockLvfsLogLayer,
+        MockLvfsVerifier("SECOND_GOOD"),
+    } {
+        // Missing PKCS#7 blob fails closed with item id
+        let err_empty = try {
+            verify_jcat_item_cms(sha_only_item, payload.view_of())?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_empty is Error.VerificationFailed { .. }
+        assert err_empty.describe().contains("firmware.bin")
+        assert err_empty.describe().contains("no PKCS#7/CMS signature blob")
+
+        // Second valid signature succeeds after first fails
+        verify_jcat_item_cms(multi_sig_item, payload.view_of())?
+        assert MockLvfsLog.snapshot().cms_calls == 2u64
+    }
+
+    // When all signatures fail, error collects every failure
+    provide {
+        MockLvfsLogLayer,
+        MockLvfsVerifier("UNMATCHED_MARKER"),
+    } {
+        let err_all = try {
+            verify_jcat_item_cms(multi_sig_item, payload.view_of())?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_all is Error.VerificationFailed { .. }
+        assert err_all.describe().contains("firmware.bin")
+        assert err_all.describe().contains("; ")
+        assert MockLvfsLog.snapshot().cms_calls == 2u64
+    }
+}
+
+test "requirements evaluation fails closed on hardware CHID, unknown IDs/kinds, and evaluates CabMetainfo requires + cross-GUID pair versions" {
+    let guid_sys = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let guid_ec = "55555555-6666-7777-8888-999999999999"
+    let cab_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+    let esrt = make_esrt_report("ok", [
+        make_esrt_entry("entry0", guid_sys, 0x00010c05u64, .Some(0x00010000u64)),
+        make_esrt_entry("entry1", guid_ec, 0x00010005u64, .None),
+    ])
+
+    // 1. Hardware CHID requirement fails closed in evaluate_cab_requirements
+    let chid_reqs: Vec<Requirement> = [
+        Requirement {
+            kind: "hardware",
+            value: "12345678-1234-1234-1234-1234567890ab",
+            compare: .None,
+            version: .None,
+        },
+    ]
+    let chid_fails = evaluate_cab_requirements(chid_reqs, "dell-bios", guid_sys, esrt)
+    assert chid_fails.len() == 1u64
+    assert chid_fails[0u64].contains("unverifiable hardware CHID requirement")
+    assert chid_fails[0u64].contains("12345678-1234-1234-1234-1234567890ab")
+
+    // 2. org.freedesktop.fwupd allowed; unknown <id> and unhandled requirement kinds fail closed
+    let id_ok = evaluate_cab_requirements([
+        Requirement {
+            kind: "id",
+            value: "org.freedesktop.fwupd",
+            compare: .Some("ge"),
+            version: .Some("1.9.0"),
+        },
+    ], "dell-bios", guid_sys, esrt)
+    assert id_ok.is_empty()
+
+    let id_bad = evaluate_cab_requirements([
+        Requirement {
+            kind: "id",
+            value: "org.kernel.linux",
+            compare: .Some("ge"),
+            version: .Some("6.1"),
+        },
+        Requirement {
+            kind: "client",
+            value: "detach-action",
+            compare: .None,
+            version: .None,
+        },
+    ], "dell-bios", guid_sys, esrt)
+    assert id_bad.len() == 2u64
+    assert id_bad[0u64].contains("unverifiable required ID")
+    assert id_bad[1u64].contains("unverifiable <client> requirement")
+
+    // 3. Cross-GUID <firmware> with 1-dot "pair" version infers pair safely even when comp_fmt is dell-bios!
+    let cross_ok = evaluate_cab_requirements([
+        Requirement {
+            kind: "firmware",
+            value: guid_ec.clone(),
+            compare: .Some("ge"),
+            version: .Some("1.2"),
+        },
+    ], "dell-bios", guid_sys, esrt)
+    assert cross_ok.is_empty()
+
+    let cross_fail = evaluate_cab_requirements([
+        Requirement {
+            kind: "firmware",
+            value: guid_ec.clone(),
+            compare: .Some("ge"),
+            version: .Some("1.9"),
+        },
+    ], "dell-bios", guid_sys, esrt)
+    assert cross_fail.len() == 1u64
+    assert cross_fail[0u64].contains("does not satisfy")
+
+    // 4. Target GUID absent from live ESRT fails closed for self/bootloader <firmware> requirement
+    let missing_target = evaluate_cab_requirements([
+        Requirement {
+            kind: "firmware",
+            value: "bootloader",
+            compare: .Some("ge"),
+            version: .Some("1.0.0"),
+        },
+    ], "triplet", "99999999-8888-7777-6666-555555555555", esrt)
+    assert missing_target.len() == 1u64
+    assert missing_target[0u64].contains("not present in live ESRT")
+
+    // 5. End-to-end check_lvfs_for_esrt marks component with <hardware> CHID as requirements_not_met
+    let xml = "<components><component type=\"firmware\"><id>com.vendor.chid</id><name>CHID BIOS</name><summary>BIOS</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">dell-bios</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><requires><hardware>aabbccdd-1122-3344-5566-77889900aabb</hardware></requires><releases><release version=\"1.13.0\" urgency=\"high\"><location>chid.cab</location><checksum type=\"sha256\">$cab_sha</checksum></release></releases></component></components>"
+    let zst_bytes = test_zstd_compress(xml)
+    let zst_sha = test_fnv_digest(zst_bytes.view_of())
+    let jcat_gz = test_gzip_compress(sample_jcat_json(zst_sha, [sample_pkcs7_pem("CHID_OK")]))
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes, jcat_gz),
+        MockLvfsVerifier("CHID_OK"),
+    } {
+        let chk = check_lvfs_for_esrt(esrt, .None, 1000u64)?
+        assert chk.components.len() == 1u64
+        assert chk.components[0u64].update_status == "requirements_not_met"
+        assert std.text.join(chk.components[0u64].notes, "; ").contains("unverifiable hardware CHID requirement")
+
+        // select_component_for_download must refuse this requirements_not_met component!
+        let err_sel = try {
+            let _ = select_component_for_download(chk, .None)?
+            Error.Transport { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_sel is Error.NotFound { .. }
+        assert err_sel.describe().contains("requirements_not_met")
+    }
+}
+
+test "select_component_for_download refuses requirements_not_met, no_releases, and empty cab_url in explicit and auto modes" {
+    let g_req = "11111111-aaaa-bbbb-cccc-111111111111"
+    let g_norel = "22222222-aaaa-bbbb-cccc-222222222222"
+    let g_empty_url = "33333333-aaaa-bbbb-cccc-333333333333"
+    let g_newer = "44444444-aaaa-bbbb-cccc-444444444444"
+
+    let c_req = make_component_update(g_req, "com.req", "org.uefi.capsule", "requirements_not_met")
+    let c_norel = make_component_update(g_norel, "com.norel", "org.uefi.capsule", "no_releases")
+    let c_empty_url = ComponentUpdate {
+        fw_class: g_empty_url.clone(),
+        esrt_entry: "entry0",
+        component_id: "com.nourl",
+        name: "NoUrl",
+        summary: "NoUrl",
+        update_protocol: "org.uefi.capsule",
+        version_format: "triplet",
+        current_version_raw: 1u64,
+        current_version: "0.0.1",
+        lowest_supported_version: .None,
+        latest_version: "0.0.2",
+        urgency: "medium",
+        update_status: "update_available",
+        cab_url: "   ",
+        cab_filename: "",
+        cab_sha256: "",
+        cab_size_bytes: 0u64,
+        content_filename: .None,
+        content_sha256: .None,
+        notes: [],
+    }
+    let c_newer = make_component_update(g_newer, "com.newer", "org.uefi.capsule", "newer_than_catalog")
+
+    let res_mixed = CheckResult {
+        metadata_url: LVFS_METADATA_URL,
+        jcat_url: LVFS_JCAT_URL,
+        metadata_sha256: "",
+        signature_verified: true,
+        cached: false,
+        esrt_status: "ok",
+        components: [c_req.clone(), c_norel.clone(), c_empty_url.clone(), c_newer.clone()],
+        notes: [],
+    }
+
+    // Explicit GUID for requirements_not_met, no_releases, and empty cab_url all fail Error.NotFound
+    for bad_g in [g_req.clone(), g_norel.clone(), g_empty_url.clone()] {
+        let err = try {
+            let _ = select_component_for_download(res_mixed, .Some(bad_g.clone()))?
+            Error.Transport { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.NotFound { .. }
+    }
+
+    // Auto-select skips requirements_not_met, no_releases, and empty cab_url -> selects newer_than_catalog
+    let picked = select_component_for_download(res_mixed, .None)?
+    assert picked.fw_class == g_newer
+
+    // Auto-select with ONLY ineligible capsule components fails closed with Error.NotFound
+    let res_all_inelig = CheckResult {
+        metadata_url: LVFS_METADATA_URL,
+        jcat_url: LVFS_JCAT_URL,
+        metadata_sha256: "",
+        signature_verified: true,
+        cached: false,
+        esrt_status: "ok",
+        components: [c_req, c_norel, c_empty_url],
+        notes: [],
+    }
+    let err_none = try {
+        let _ = select_component_for_download(res_all_inelig, .None)?
+        Error.Transport { detail: "unexpected" }
+    } catch {
+        e => e,
+    }
+    assert err_none is Error.NotFound { .. }
+}
+
+test "XML scanner ignores comments and CDATA, checks provides tag delimiters across multiple provides blocks, keeps first complete binary artifact without cross-mixing, and populates multi-GUID CabMetainfo" {
+    let guid_1 = "11111111-1111-1111-1111-111111111111"
+    let guid_2 = "22222222-2222-2222-2222-222222222222"
+    let guid_fake = "99999999-9999-9999-9999-999999999999"
+    let sha_first = "1111111111111111111111111111111111111111111111111111111111111111"
+    let sha_second = "2222222222222222222222222222222222222222222222222222222222222222"
+    let sha_direct = "3333333333333333333333333333333333333333333333333333333333333333"
+
+    let xml = "<components><!-- <component type=\"firmware\"><id>commented.fake</id><provides><firmware type=\"flashed\">$guid_fake</firmware></provides></component> --><component type=\"firmware\"><id>com.vendor.hardened</id><name>Hardened FW</name><summary>Test</summary><provides_extra><firmware type=\"flashed\">$guid_fake</firmware></provides_extra><provides><!-- <firmware type=\"flashed\">$guid_fake</firmware> --><firmware type=\"flashed\">$guid_1</firmware></provides><provides><firmware type=\"flashed\">$guid_2</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"1.0.0\" timestamp=\"1700000000\"><description><![CDATA[Contains </component> and <provides><firmware type=\"flashed\">$guid_fake</firmware></provides>]]></description><location>direct-fallback.cab</location><checksum type=\"sha256\">$sha_direct</checksum><artifacts><artifact type=\"binary\"><location>incomplete-no-sha.cab</location></artifact><artifact type=\"binary\"><location>first-complete.cab</location><checksum type=\"sha256\">$sha_first</checksum><size type=\"download\">4096</size></artifact><artifact type=\"binary\"><location>second-overwrite.cab</location><checksum type=\"sha256\">$sha_second</checksum><size type=\"download\">8192</size></artifact></artifacts></release><release version=\"1.0.1\" timestamp=\"1700000001\"><location>direct-only.cab</location><artifacts><artifact type=\"binary\"><checksum type=\"sha256\">$sha_second</checksum></artifact></artifacts></release></releases></component></components>"
+
+    // Commented-out, CDATA-embedded, and <provides_extra> fake GUID must never match
+    let matched = extract_matching_components(xml, [guid_fake.clone(), guid_2.clone()])
+    assert matched.len() == 1u64
+    let c = matched[0u64]
+    assert c.id == "com.vendor.hardened"
+    assert c.guid == guid_2
+    assert c.releases.len() == 2u64
+
+    // Release 1.0.0 must keep FIRST complete binary artifact (not overwritten by second-overwrite.cab)
+    let r0 = c.releases[0u64]
+    assert r0.version == "1.0.0"
+    assert r0.cab_filename == "first-complete.cab"
+    assert r0.cab_sha256 == sha_first
+    assert r0.cab_size_bytes == 4096u64
+    assert r0.summary.contains("</component>")
+
+    // Release 1.0.1 has direct_loc with NO direct_sha, and an incomplete artifact with sha_second (no location):
+    // MUST NOT cross-mix direct-only.cab with sha_second!
+    let r1 = c.releases[1u64]
+    assert r1.version == "1.0.1"
+    assert r1.cab_filename == "direct-only.cab"
+    assert r1.cab_sha256.is_empty()
+
+    // parse_cab_metainfo_xml ignores leading commented <component>, collects ALL flashed GUIDs across
+    // multiple <provides> blocks into guids, and collects <requires> from both <component> and <release>!
+    let cab_xml = "<!-- <component><id>fake</id></component> --><component type=\"firmware\"><id>com.vendor.cab</id><provides><firmware type=\"flashed\">11111111-1111-1111-1111-111111111111</firmware></provides><provides><firmware type=\"flashed\">22222222-2222-2222-2222-222222222222</firmware></provides><requires><id>org.freedesktop.fwupd</id><hardware>chid-1234</hardware></requires><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"1.2.3\"><description><![CDATA[</component>]]></description><requires><firmware compare=\"ge\" version=\"1.0.0\">bootloader</firmware></requires></release></releases></component>"
+    let meta = parse_cab_metainfo_xml(cab_xml)?
+    assert meta.component_id == "com.vendor.cab"
+    assert meta.guid == guid_1
+    assert meta.guids.len() == 2u64
+    assert meta.guids[0u64] == guid_1
+    assert meta.guids[1u64] == guid_2
+    assert meta.r#requires.len() == 3u64
+    assert meta.r#requires[0u64].kind == "id"
+    assert meta.r#requires[1u64].kind == "hardware"
+    assert meta.r#requires[1u64].value == "chid-1234"
+    assert meta.r#requires[2u64].kind == "firmware"
+    assert meta.r#requires[2u64].value == "bootloader"
+}
+
+test "cache I/O enforces bounded reads and refuses symlinked ancestors, non-regular entries, and traversal segments" {
+    let guid_sys = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let xml = "<components><component type=\"firmware\"><id>com.v.c</id><provides><firmware type=\"flashed\">$guid_sys</firmware></provides></component></components>"
+    let zst_bytes = test_zstd_compress(xml)
+    let zst_sha = test_fnv_digest(zst_bytes.view_of())
+    let jcat_gz = test_gzip_compress(sample_jcat_json(zst_sha, [sample_pkcs7_pem("CACHE_OK")]))
+    let esrt = make_esrt_report("ok", [make_esrt_entry("entry0", guid_sys, 1u64, .None)])
+
+    provide {
+        std.sys.MemFs,
+        MockLvfsLogLayer,
+        MockLvfsTransport(zst_bytes, jcat_gz),
+        MockLvfsVerifier("CACHE_OK"),
+    } {
+        // 1. Direct read_regular_bounded checks: valid regular file, oversized file, symlink, directory
+        std.sys.Fs.make_dir_all("/bnd/sub")?
+        std.sys.Fs.write("/bnd/small.bin", [1u8, 2u8, 3u8, 4u8])?
+        std.sys.Fs.symlink("/bnd/small.bin", "/bnd/link.bin")?
+
+        assert read_regular_bounded("/bnd/small.bin", 4u64)? == [1u8, 2u8, 3u8, 4u8]
+
+        let e_over = try {
+            let _ = read_regular_bounded("/bnd/small.bin", 3u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_over is Error.CacheIo { .. }
+
+        let e_sym = try {
+            let _ = read_regular_bounded("/bnd/link.bin", 16u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_sym is Error.CacheIo { .. }
+        assert e_sym.describe().contains("symlink")
+
+        let e_dir = try {
+            let _ = read_regular_bounded("/bnd/sub", 16u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_dir is Error.CacheIo { .. }
+
+        // 2. Symlinked ancestor directory refused during write_verified_cache / check_lvfs_for_esrt
+        std.sys.Fs.make_dir_all("/real-parent")?
+        std.sys.Fs.symlink("/real-parent", "/sym-parent")?
+        let e_anc = try {
+            let _ = check_lvfs_for_esrt(esrt, .Some("/sym-parent/lvfs"), 10000u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_anc is Error.CacheIo { .. }
+        assert e_anc.describe().contains("symlink")
+
+        // 3. '..' traversal in cache path refused
+        let e_dotdot = try {
+            let _ = check_lvfs_for_esrt(esrt, .Some("/real-parent/../lvfs"), 10000u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_dotdot is Error.CacheIo { .. }
+
+        // 4. Populate normal cache, then replace fetched_at.txt with > 64 bytes -> fails Error.CacheIo
+        let _ = check_lvfs_for_esrt(esrt, .Some("/real-parent/lvfs"), 10000u64)?
+        let big_ts = std.text.Builder.with_capacity(128u64)
+        let i: u64 = 0u64
+        while i < 80u64 {
+            big_ts.push_byte(49u8)
+            i += 1u64
+        }
+        std.sys.Fs.write("/real-parent/lvfs/fetched_at.txt", std.bytes.of_str(big_ts.finish()))?
+        let e_big_ts = try {
+            let _ = check_lvfs_for_esrt(esrt, .Some("/real-parent/lvfs"), 10010u64)?
+            Error.NotFound { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e_big_ts is Error.CacheIo { .. }
+    }
+}

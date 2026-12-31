@@ -79,6 +79,27 @@ fn resolve_fw_out_dir(raw: str) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+fn resolve_lvfs_cache_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return .Some(std.path.join_in(std.path.PathFlavor.Posix, xt, "prana/lvfs"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return .Some(std.path.join_in(std.path.PathFlavor.Posix, ht, ".cache/prana/lvfs"))
+        }
+    }
+    .None
+}
+
+fn current_unix_secs() -> u64 needs { std.sys.Clock } {
+    let secs = std.sys.Clock.wall().ns / 1000000000i64
+    if secs < 0i64 { 0u64 } else { secs.to_u64() }
+}
+
 fn resolve_audio_assets_dir(raw: str) -> Option<str> needs { std.sys.Env } {
     let trimmed = raw.trim()
     if !trimmed.is_empty() {
@@ -572,6 +593,11 @@ priv fn emit_catalog_error(cmd: str, err: prana.fw.catalog.Error, json: bool) ->
     prana.envelope.emit_error(env, rc, json)
 }
 
+priv fn emit_lvfs_error(cmd: str, err: prana.fw.lvfs.Error, json: bool) -> u8 needs { std.sys.Stdio } {
+    let (env, rc) = prana.envelope.map_lvfs_error(cmd, err)
+    prana.envelope.emit_error(env, rc, json)
+}
+
 priv fn emit_sysfs_error(cmd: str, err: prana.sysfs.Error, json: bool) -> u8 needs { std.sys.Stdio } {
     let (env, rc) = prana.envelope.map_sysfs_error(cmd, err)
     prana.envelope.emit_error(env, rc, json)
@@ -583,9 +609,25 @@ priv fn emit_archive_error(cmd: str, err: prana.fw.inspect.ArchiveError, json: b
 }
 
 priv enum FwOp {
-    Check { vendor: str, product: str, bios: str },
+    Check {
+        vendor: str,
+        product: str,
+        bios: str,
+        esrt: prana.hw.esrt.Report,
+        lvfs_cache_dir: Option<str>,
+        now_secs: u64,
+    },
     Inspect { path: str, sysroot: str },
-    Download { model_id: str, current_bios: str, out_dir: str },
+    Download {
+        sys_vendor: str,
+        model_id: str,
+        current_bios: str,
+        out_dir: str,
+        component_guid: Option<str>,
+        lvfs_cache_dir: Option<str>,
+        now_secs: u64,
+        esrt: prana.hw.esrt.Report,
+    },
 }
 
 priv enum FwOutcome {
@@ -599,21 +641,44 @@ priv fn run_fw_op(
     op: FwOp,
     json: bool,
     color_enabled: bool,
-) -> u8 needs { std.sys.Fs, prana.fw.transport.Transport, prana.fw.inspect.ArchiveExtractor, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, prana.fw.transport.Transport, prana.fw.lvfs.Verifier, prana.fw.inspect.ArchiveExtractor, std.sys.Stdio } {
     let outcome = try {
         match op {
-            .Check { vendor, product, bios } => FwOutcome.Checked(
-                prana.fw.catalog.check_catalog_for_device(vendor, product, bios)?,
+            .Check { vendor, product, bios, esrt, lvfs_cache_dir, now_secs } => FwOutcome.Checked(
+                prana.fw.catalog.check_firmware_for_host(
+                    vendor,
+                    product,
+                    bios,
+                    esrt,
+                    lvfs_cache_dir,
+                    now_secs,
+                )?,
             ),
             .Inspect { path, sysroot } => FwOutcome.Inspected(
                 prana.fw.inspect.inspect_file(path, sysroot)?,
             ),
-            .Download { model_id, current_bios, out_dir } => FwOutcome.Downloaded(
-                prana.fw.download.download_bios_package(prana.fw.download.Request {
-                    model_id: model_id.clone(),
-                    current_bios: current_bios.clone(),
-                    out_dir: out_dir.clone(),
-                })?,
+            .Download {
+                sys_vendor,
+                model_id,
+                current_bios,
+                out_dir,
+                component_guid,
+                lvfs_cache_dir,
+                now_secs,
+                esrt,
+            } => FwOutcome.Downloaded(
+                prana.fw.download.download_firmware_package(
+                    prana.fw.download.Request {
+                        model_id: model_id.clone(),
+                        current_bios: current_bios.clone(),
+                        out_dir: out_dir.clone(),
+                        sys_vendor: sys_vendor.clone(),
+                        component_guid: component_guid.clone(),
+                        lvfs_cache_dir: lvfs_cache_dir.clone(),
+                        now_secs,
+                    },
+                    esrt,
+                )?,
             ),
         }
     } catch {
@@ -634,6 +699,27 @@ priv fn run_fw_op(
         }
         prana.fw.catalog.Error.NotFound { detail } => {
             return emit_catalog_error(cmd, prana.fw.catalog.Error.NotFound { detail }, json)
+        }
+        prana.fw.lvfs.Error.Transport { detail } => {
+            return emit_lvfs_error(cmd, prana.fw.lvfs.Error.Transport { detail }, json)
+        }
+        prana.fw.lvfs.Error.VerificationFailed { detail } => {
+            return emit_lvfs_error(cmd, prana.fw.lvfs.Error.VerificationFailed { detail }, json)
+        }
+        prana.fw.lvfs.Error.DecompressFailed { detail } => {
+            return emit_lvfs_error(cmd, prana.fw.lvfs.Error.DecompressFailed { detail }, json)
+        }
+        prana.fw.lvfs.Error.Parse { detail } => {
+            return emit_lvfs_error(cmd, prana.fw.lvfs.Error.Parse { detail }, json)
+        }
+        prana.fw.lvfs.Error.CacheIo { detail } => {
+            return emit_lvfs_error(cmd, prana.fw.lvfs.Error.CacheIo { detail }, json)
+        }
+        prana.fw.lvfs.Error.UnsupportedProtocol { protocol, detail } => {
+            return emit_lvfs_error(cmd, prana.fw.lvfs.Error.UnsupportedProtocol { protocol, detail }, json)
+        }
+        prana.fw.lvfs.Error.NotFound { detail } => {
+            return emit_lvfs_error(cmd, prana.fw.lvfs.Error.NotFound { detail }, json)
         }
         prana.sysfs.Error.Missing { path } => {
             return emit_sysfs_error(cmd, prana.sysfs.Error.Missing { path }, json)
@@ -689,9 +775,22 @@ priv fn run_fw_op(
     }
 }
 
-fn dispatch_fw(fw_cmd: prana.cli.FwCommand, color_enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+fn fw_transport_policy_for_host(vendor: str, product: str) -> prana.fw.transport.UrlPolicy {
+    match prana.fw.catalog.resolve_provider(vendor, product) {
+        .Lenovo83dn => prana.fw.transport.lenovo_url_policy(),
+        .LenovoCatalog { .. } => prana.fw.transport.default_url_policy(),
+        .LvfsGeneric => prana.fw.transport.lvfs_url_policy(),
+        .LocalCapsuleOnly => prana.fw.transport.UrlPolicy {
+            provider: "local_capsule_only",
+            allowed_prefixes: [],
+        },
+    }
+}
+
+fn dispatch_fw(fw_cmd: prana.cli.FwCommand, color_enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
     provide {
         prana.fw.transport.CurlTransport,
+        prana.fw.lvfs.HostLvfsVerifier,
         prana.fw.inspect.BsdtarExtractor,
         prana.fw.stage.LiveEspHost,
     } {
@@ -701,16 +800,29 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand, color_enabled: bool) -> u8 needs { s
                 if dmi.product_name.trim().is_empty() {
                     return fail_dmi_missing("prana fw check", dmi, json)
                 }
-                run_fw_op(
-                    "prana fw check",
-                    FwOp.Check {
-                        vendor: dmi.sys_vendor,
-                        product: dmi.product_name,
-                        bios: dmi.bios_version,
-                    },
-                    json,
-                    color_enabled,
-                )
+                let esrt = prana.hw.esrt.probe_at(sysroot)
+                let lvfs_cache_dir: Option<str> = if is_live_root(sysroot) {
+                    resolve_lvfs_cache_dir()
+                } else {
+                    Option.None
+                }
+                let now_secs = current_unix_secs()
+                let url_policy = fw_transport_policy_for_host(dmi.sys_vendor, dmi.product_name)
+                provide { prana.fw.transport.PolicyCurlTransport(url_policy) } {
+                    run_fw_op(
+                        "prana fw check",
+                        FwOp.Check {
+                            vendor: dmi.sys_vendor,
+                            product: dmi.product_name,
+                            bios: dmi.bios_version,
+                            esrt,
+                            lvfs_cache_dir,
+                            now_secs,
+                        },
+                        json,
+                        color_enabled,
+                    )
+                }
             }
             .Inspect { path, json, sysroot } => {
                 run_fw_op(
@@ -723,7 +835,7 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand, color_enabled: bool) -> u8 needs { s
                     color_enabled,
                 )
             }
-            .Download { out: raw_out, json, sysroot } => {
+            .Download { out: raw_out, component, json, sysroot } => {
                 let out_dir = match resolve_fw_out_dir(raw_out) {
                     .Some(d) => d,
                     .None => {
@@ -740,16 +852,31 @@ fn dispatch_fw(fw_cmd: prana.cli.FwCommand, color_enabled: bool) -> u8 needs { s
                 if dmi.product_name.trim().is_empty() {
                     return fail_dmi_missing("prana fw download", dmi, json)
                 }
-                run_fw_op(
-                    "prana fw download",
-                    FwOp.Download {
-                        model_id: dmi.product_name,
-                        current_bios: dmi.bios_version,
-                        out_dir,
-                    },
-                    json,
-                    color_enabled,
-                )
+                let esrt = prana.hw.esrt.probe_at(sysroot)
+                let lvfs_cache_dir: Option<str> = if is_live_root(sysroot) {
+                    resolve_lvfs_cache_dir()
+                } else {
+                    Option.None
+                }
+                let now_secs = current_unix_secs()
+                let url_policy = fw_transport_policy_for_host(dmi.sys_vendor, dmi.product_name)
+                provide { prana.fw.transport.PolicyCurlTransport(url_policy) } {
+                    run_fw_op(
+                        "prana fw download",
+                        FwOp.Download {
+                            sys_vendor: dmi.sys_vendor,
+                            model_id: dmi.product_name,
+                            current_bios: dmi.bios_version,
+                            out_dir,
+                            component_guid: component.clone(),
+                            lvfs_cache_dir,
+                            now_secs,
+                            esrt,
+                        },
+                        json,
+                        color_enabled,
+                    )
+                }
             }
             .Stage { path, apply, dry_run: _, esp, expected_sha256, json, sysroot } => {
                 let report = try {
@@ -814,10 +941,17 @@ struct TraceRecordReport {
     summary: prana.doctor.Summary,
 }
 
+fn format_u32_hex(v: u32) -> str {
+    let b = std.text.Builder.with_capacity(10u64)
+    b.push_str("0x")
+    b.push_hex(v.to_u64(), 1u64, std.enc.Case.Lower)
+    b.finish()
+}
+
 fn format_tables_text(r: prana.hw.tables.Report) -> str {
     let out = std.text.Builder.new()
     out.push_str("prana tables\n")
-    out.push_str("Status: ${r.status} | smbios=${r.smbios_status}, fadt=${r.fadt_status}, bgrt=${r.bgrt_status}\n")
+    out.push_str("Status: ${r.status} | smbios=${r.smbios_status}, fadt=${r.fadt_status}, bgrt=${r.bgrt_status}, wsmt=${r.wsmt_status}, dmar=${r.dmar_status}, ivrs=${r.ivrs_status}, tpm2=${r.tpm2_status}\n")
     if r.smbios is .Some(s) {
         out.push_str("SMBIOS: bios=${s.bios_vendor} ${s.bios_version} (${s.bios_date}), system=${s.sys_manufacturer} ${s.sys_product}, mem_slots=${s.memory_slots.len()}\n")
     }
@@ -826,6 +960,18 @@ fn format_tables_text(r: prana.hw.tables.Report) -> str {
     }
     if r.bgrt is .Some(b) {
         out.push_str("BGRT  : version=${b.version}, status=${b.status}, offset=(${b.image_offset_x}, ${b.image_offset_y})\n")
+    }
+    if r.wsmt is .Some(w) {
+        out.push_str("WSMT  : oem=${w.oem_id}, flags=${format_u32_hex(w.protection_flags)} (fixed_comm=${w.fixed_comm_buffers}, nested_ptr=${w.comm_buffer_nested_ptr_protection}, sys_res=${w.system_resource_protection})\n")
+    }
+    if r.dmar is .Some(d) {
+        out.push_str("DMAR  : oem=${d.oem_id}, haw=${d.host_address_width}, intr_remap=${d.intr_remap}, x2apic_opt_out=${d.x2apic_opt_out}, dma_opt_in=${d.dma_ctrl_platform_opt_in}, drhd=${d.drhd_count}, rmrr=${d.rmrr_count}\n")
+    }
+    if r.ivrs is .Some(iv) {
+        out.push_str("IVRS  : oem=${iv.oem_id}, dma_remap=${iv.dma_remap_supported}, ivhd=${iv.ivhd_count}, ivmd=${iv.ivmd_count}\n")
+    }
+    if r.tpm2 is .Some(t) {
+        out.push_str("TPM2  : oem=${t.oem_id}, platform_class=${t.platform_class}, start_method=${t.start_method} (${t.start_method_label})\n")
     }
     if r.needs_root_count > 0u64 {
         out.push_str("Hint: Run 'sudo prana tables' to inspect root-only SMBIOS/ACPI table files.\n")
@@ -1919,6 +2065,14 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
                 prana.envelope.EXIT_FAIL
             } else {
                 prana.envelope.EXIT_OK
+            }
+        }
+        .Security { json, sysroot } => {
+            let report = prana.hw.security.probe_at(sysroot)
+            if json {
+                write_stdout(encode_pretty<prana.hw.security.Report>(report))
+            } else {
+                write_human_stdout(prana.hw.security.format_security_text(report), color_enabled)
             }
         }
         .Trace(trace_cmd) => dispatch_trace(trace_cmd, color_enabled),

@@ -2,6 +2,7 @@ namespace prana.hw.efivars
 
 pub const EFI_GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 pub const EFI_CAPSULE_REPORT_GUID: str = "39b68c46-f7fb-441b-b6ec-16b0f69821f3"
+pub const FMP_CAPSULE_GUID: str = "6dcbd5ed-e82d-4c44-bda1-7194199ad92a"
 
 pub const OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED: u64 = 0x04u64
 pub const OS_IND_FMP_CAPSULE_SUPPORTED: u64 = 0x08u64
@@ -48,14 +49,43 @@ pub fn efi_status_label(code: u64) -> str {
         0x8000000000000007u64 => "DeviceError",
         0x8000000000000008u64 => "WriteProtected",
         0x8000000000000009u64 => "OutOfResources",
+        0x800000000000000au64 => "VolumeCorrupted",
         0x800000000000000bu64 => "VolumeFull",
+        0x800000000000000cu64 => "NoMedia",
+        0x800000000000000du64 => "MediaChanged",
+        0x800000000000000eu64 => "NotFound",
         0x800000000000000fu64 => "AccessDenied",
+        0x8000000000000010u64 => "NoResponse",
+        0x8000000000000011u64 => "NoMapping",
+        0x8000000000000012u64 => "Timeout",
+        0x8000000000000013u64 => "NotStarted",
+        0x8000000000000014u64 => "AlreadyStarted",
+        0x8000000000000015u64 => "Aborted",
+        0x8000000000000016u64 => "IcmpError",
+        0x8000000000000017u64 => "TftpError",
+        0x8000000000000018u64 => "ProtocolError",
         0x8000000000000019u64 => "IncompatibleVersion",
         0x800000000000001au64 => "SecurityViolation",
         0x800000000000001bu64 => "CrcError",
+        0x800000000000001cu64 => "EndOfMedia",
+        0x800000000000001fu64 => "EndOfFile",
+        0x8000000000000020u64 => "InvalidLanguage",
         0x8000000000000021u64 => "CompromisedData",
+        0x8000000000000022u64 => "IpAddressConflict",
+        0x8000000000000023u64 => "HttpError",
         other => "Status(${hex_u64(other)})",
     }
+}
+
+/// Parsed `EFI_CAPSULE_RESULT_VARIABLE_FMP` extension following `EFI_CAPSULE_RESULT_VARIABLE_HEADER`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CapsuleResultFmpInfo {
+    version: u16,
+    payload_index: u8,
+    update_image_index: u8,
+    update_image_type_id: str,
+    capsule_file_name: Option<str>,
+    capsule_target: Option<str>,
 }
 
 /// Parsed `EFI_CAPSULE_RESULT_VARIABLE_HEADER` from a `CapsuleXXXX` efivar.
@@ -67,6 +97,7 @@ pub struct CapsuleResultEntry {
     processed_utc: str,
     status_code: u64,
     status_label: str,
+    fmp: Option<CapsuleResultFmpInfo> = Option.None,
 }
 
 /// Snapshot of Capsule-on-Disk UEFI variables under `/sys/firmware/efi/efivars`.
@@ -83,6 +114,7 @@ pub struct Report {
     os_indications: Option<u64>,
     capsule_delivery_armed: bool,
     capsule_last: Option<str>,
+    capsule_max: Option<str> = Option.None,
     capsule_results: Vec<CapsuleResultEntry>,
     notes: Vec<str>,
 }
@@ -143,7 +175,95 @@ fn parse_utf16_efivar(path: str, raw: [u8]) -> str fails { prana.sysfs.Error } {
     std.utf16.utf16_to_utf8_lossy(trimmed.view_of())
 }
 
-/// Parses a `CapsuleXXXX` result efivar (`4B attr + 48B EFI_CAPSULE_RESULT_VARIABLE_HEADER`).
+fn sanitize_control_chars(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 0xc2u8 && i + 1u64 < n && raw.byte(i + 1u64) >= 0x80u8 && raw.byte(i + 1u64) <= 0x9fu8 {
+            out.push_byte(32u8)
+            i += 2u64
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            out.push_byte(32u8)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+fn decode_utf16le_zstr(bytes: [u8], start: u64) -> (Option<str>, u64) {
+    let end = bytes.len()
+    let pos = start
+    if pos > end || (end - pos) < 2u64 {
+        return (Option.None, end)
+    }
+    let units: Vec<u16> = []
+    while pos <= end && (end - pos) >= 2u64 {
+        let lo = bytes[pos].to_u64()
+        let hi = bytes[pos + 1u64].to_u64()
+        let unit = (lo | (hi << 8u64)).to_u16()
+        pos += 2u64
+        if unit == 0u16 {
+            break
+        }
+        units.push(unit)
+    }
+    if units.is_empty() {
+        return (Option.None, pos)
+    }
+    let decoded = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    let clean = sanitize_control_chars(decoded)
+    if clean.is_empty() {
+        (Option.None, pos)
+    } else {
+        (Option.Some(clean), pos)
+    }
+}
+
+fn parse_capsule_result_fmp(name: str, fmp_bytes: [u8]) -> CapsuleResultFmpInfo fails { prana.sysfs.Error } {
+    let fr = std.bytes.Reader.new(fmp_bytes)
+    let version = match fr.u16_le() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.Error.Malformed { path: name.clone(), detail: "truncated FMP version" },
+    }
+    let payload_index = match fr.u8() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.Error.Malformed { path: name.clone(), detail: "truncated FMP payload_index" },
+    }
+    let update_image_index = match fr.u8() {
+        .Some(v) => v,
+        .None => fail prana.sysfs.Error.Malformed { path: name.clone(), detail: "truncated FMP update_image_index" },
+    }
+    let type_guid_bytes = match fr.take(16u64) {
+        .Some(s) => s,
+        .None => fail prana.sysfs.Error.Malformed { path: name.clone(), detail: "truncated FMP update_image_type_id" },
+    }
+    let type_guid = try {
+        prana.hw.esrt.EfiGuid.from_bytes_le(type_guid_bytes)?
+    } catch {
+        prana.sysfs.Error.Malformed { detail, .. } => {
+            fail prana.sysfs.Error.Malformed { path: name.clone(), detail }
+        }
+        other => fail other,
+    }
+    let (capsule_file_name, after_file) = decode_utf16le_zstr(fmp_bytes, 20u64)
+    let (capsule_target, _) = decode_utf16le_zstr(fmp_bytes, after_file)
+    CapsuleResultFmpInfo {
+        version,
+        payload_index,
+        update_image_index,
+        update_image_type_id: prana.hw.esrt.EfiGuid.format(type_guid),
+        capsule_file_name,
+        capsule_target,
+    }
+}
+
+/// Parses a `CapsuleXXXX` result efivar (`4B attr + 48B EFI_CAPSULE_RESULT_VARIABLE_HEADER`
+/// plus optional `EFI_CAPSULE_RESULT_VARIABLE_FMP` payload when `capsule_guid == FMP_CAPSULE_GUID`).
 pub fn parse_capsule_result_var(name: str, raw: [u8]) -> CapsuleResultEntry fails { prana.sysfs.Error } {
     if raw.len() < 52u64 {
         fail prana.sysfs.Error.Malformed {
@@ -164,6 +284,20 @@ pub fn parse_capsule_result_var(name: str, raw: [u8]) -> CapsuleResultEntry fail
         fail prana.sysfs.Error.Malformed {
             path: name.clone(),
             detail: "capsule result total_size $total_size < 48",
+        }
+    }
+    let var_end = try {
+        std.u64.checked_add(4u64, total_size.to_u64())?
+    } catch {
+        std.Overflow {} => fail prana.sysfs.Error.Malformed {
+            path: name.clone(),
+            detail: "capsule result total_size overflow: $total_size",
+        },
+    }
+    if var_end > raw.len() {
+        fail prana.sysfs.Error.Malformed {
+            path: name.clone(),
+            detail: "capsule result truncated: declared end $var_end > raw length ${raw.len()}",
         }
     }
     let _reserved = match r.u32_le() {
@@ -215,14 +349,21 @@ pub fn parse_capsule_result_var(name: str, raw: [u8]) -> CapsuleResultEntry fail
         .Some(v) => v,
         .None => fail prana.sysfs.Error.Malformed { path: name.clone(), detail: "truncated EFI_STATUS" },
     }
+    let capsule_guid = prana.hw.esrt.EfiGuid.format(guid)
+    let fmp: Option<CapsuleResultFmpInfo> = if capsule_guid == FMP_CAPSULE_GUID && var_end >= 72u64 {
+        Option.Some(parse_capsule_result_fmp(name, raw[52u64..var_end])?)
+    } else {
+        Option.None
+    }
     let processed_utc = "${pad4(year)}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}"
     CapsuleResultEntry {
         name: name.clone(),
         total_size,
-        capsule_guid: prana.hw.esrt.EfiGuid.format(guid),
+        capsule_guid,
         processed_utc,
         status_code,
         status_label: efi_status_label(status_code),
+        fmp,
     }
 }
 
@@ -252,6 +393,12 @@ pub fn is_capsule_last_var_name(entry_name: str) -> bool {
     matches_exact_efivar_name(entry_name, "CapsuleLast-", EFI_CAPSULE_REPORT_GUID)
 }
 
+/// Returns `true` iff `entry_name` is an exact `CapsuleMax-<EFI_CAPSULE_REPORT_GUID>`
+/// efivar name (exact prefix case, ASCII case-insensitive on the GUID).
+pub fn is_capsule_max_var_name(entry_name: str) -> bool {
+    matches_exact_efivar_name(entry_name, "CapsuleMax-", EFI_CAPSULE_REPORT_GUID)
+}
+
 /// Returns `true` iff `entry_name` is an exact `CapsuleXXXX-<EFI_CAPSULE_REPORT_GUID>`
 /// result efivar name (`0000..FFFF`, exact prefix case, ASCII case-insensitive on the GUID).
 pub fn is_capsule_result_var_name(entry_name: str) -> bool {
@@ -278,6 +425,7 @@ pub fn is_capsule_result_var_name(entry_name: str) -> bool {
 pub fn is_prana_tracked_efivar_name(entry_name: str) -> bool {
     is_os_indications_var_name(entry_name)
         || is_capsule_last_var_name(entry_name)
+        || is_capsule_max_var_name(entry_name)
         || is_capsule_result_var_name(entry_name)
 }
 
@@ -404,6 +552,23 @@ pub fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
             notes.push(err.describe())
         }
     }
+
+    let max_path = std.path.join_in(std.path.PathFlavor.Posix, dir, "CapsuleMax-$EFI_CAPSULE_REPORT_GUID")
+    let capsule_max: Option<str> = .None
+    try {
+        let raw = prana.sysfs.read_bytes_ro(max_path)?
+        capsule_max = .Some(parse_utf16_efivar(max_path, raw.view_of())?)
+    } catch {
+        prana.sysfs.Error.Missing { .. } => { missing += 1 }
+        prana.sysfs.Error.NeedsRoot { path } => {
+            needs_root += 1
+            notes.push(prana.sysfs.Error.NeedsRoot { path }.describe())
+        }
+        err => {
+            errors += 1
+            notes.push(err.describe())
+        }
+    }
     let _ = missing
 
     let result_names: Vec<str> = []
@@ -458,6 +623,7 @@ pub fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
         os_indications: ind_val,
         capsule_delivery_armed: (ind_bits & OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64,
         capsule_last,
+        capsule_max,
         capsule_results,
         notes,
     }

@@ -63,6 +63,9 @@ pub struct Report {
     platform_ini: Option<prana.fw.insyde.PlatformIniSummary>,
     preflight: Vec<PreflightCheck>,
     verdict: str,
+    lvfs_metainfo: Option<prana.fw.lvfs.CabMetainfo> = Option.None,
+    lvfs_jcat_sha256_verified: bool = false,
+    lvfs_raw_capsule_payload: bool = false,
 }
 
 fn is_safe_archive_member_path(raw: str) -> bool {
@@ -85,6 +88,8 @@ fn is_firmware_member(name: str) -> bool {
         || lower.ends_with(".fd")
         || lower.ends_with(".bin")
         || lower.ends_with(".inf")
+        || lower.ends_with(".metainfo.xml")
+        || lower.ends_with(".jcat")
         || lower.ends_with("/platform.ini")
         || lower == "platform.ini"
 }
@@ -620,67 +625,306 @@ fn find_esrt_by_guid(esrt: prana.hw.esrt.Report, guid: str) -> Option<prana.hw.e
     .None
 }
 
+fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+fn has_ascii_digit_str(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn has_ascii_alpha_str(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn is_model_code_token(tok: str) -> bool {
+    tok.len() >= 4u64 && has_ascii_alpha_str(tok) && has_ascii_digit_str(tok)
+}
+
+fn is_product_stop_word(tok: str) -> bool {
+    match tok {
+        "lenovo" | "laptop" | "series" | "gen"
+        | "yoga" | "slim" | "pro" | "ideapad" | "legion"
+        | "thinkpad" | "thinkbook" | "aura" | "edition"
+        | "creator" | "flex" | "loq" | "gaming" | "carbon" | "extreme" => true,
+        _ => false,
+    }
+}
+
+fn extract_product_tokens(raw: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lower.len() {
+        while i < lower.len() && !is_ascii_alnum_byte(lower.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < lower.len() && is_ascii_alnum_byte(lower.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok = lower[start..i].clone()
+            if tok.len() >= 2u64 && !is_product_stop_word(tok) && !out.contains(tok) {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+fn extract_model_code_tokens(tokens: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tokens {
+        if is_model_code_token(t) && !out.contains(t) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn has_specific_product_tokens(tokens: Vec<str>) -> bool {
+    if tokens.len() >= 2u64 {
+        return true
+    }
+    for t in tokens {
+        if is_model_code_token(t) {
+            return true
+        }
+    }
+    false
+}
+
+fn bvdt_product_matches_dmi(bv_product: str, dmi: prana.hw.dmi.Report) -> bool {
+    let bv_lc = std.text.ascii_lower_str(bv_product.trim())
+    if bv_lc.is_empty() {
+        return false
+    }
+    let bv_tokens = extract_product_tokens(bv_lc)
+    if bv_tokens.is_empty() {
+        return false
+    }
+    let fam_lc = std.text.ascii_lower_str(dmi.product_family.trim())
+    let name_lc = std.text.ascii_lower_str(dmi.product_name.trim())
+    let fam_tokens = extract_product_tokens(fam_lc)
+    let name_tokens = extract_product_tokens(name_lc)
+
+    let dmi_tokens: Vec<str> = []
+    for t in fam_tokens {
+        if !dmi_tokens.contains(t) {
+            dmi_tokens.push(t.clone())
+        }
+    }
+    for t in name_tokens {
+        if !dmi_tokens.contains(t) {
+            dmi_tokens.push(t.clone())
+        }
+    }
+
+    let bv_codes = extract_model_code_tokens(bv_tokens)
+    let dmi_codes = extract_model_code_tokens(dmi_tokens)
+    if !bv_codes.is_empty() && !dmi_codes.is_empty() {
+        let code_matched = for bc in bv_codes {
+            if dmi_codes.contains(bc) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !code_matched {
+            return false
+        }
+    }
+
+    if has_specific_product_tokens(bv_tokens) {
+        if has_specific_product_tokens(fam_tokens) && (bv_lc.contains(fam_lc) || fam_lc.contains(bv_lc)) {
+            return true
+        }
+        if has_specific_product_tokens(name_tokens) && (bv_lc.contains(name_lc) || name_lc.contains(bv_lc)) {
+            return true
+        }
+    }
+
+    let overlap: u64 = 0u64
+    for bt in bv_tokens {
+        if dmi_tokens.contains(bt) {
+            overlap += 1u64
+            if is_model_code_token(bt) {
+                return true
+            }
+        }
+    }
+    overlap >= 2u64
+}
+
 fn eval_model_checks(
     dmi: prana.hw.dmi.Report,
+    uefi_capsule: Option<prana.fw.capsule.UefiCapsuleInfo>,
+    lvfs_metainfo: Option<prana.fw.lvfs.CabMetainfo>,
     insyde_fd: Option<prana.fw.insyde.FdInfo>,
+    platform_ini: Option<prana.fw.insyde.PlatformIniSummary>,
     mut checks: Vec<PreflightCheck>,
 ) {
-    if dmi.is_target_model {
-        add_check(mut checks, CheckSpec {
-            severity: "ok",
-            name: "model",
-            detail: "DMI matches LENOVO / 83DN (BIOS ${dmi.bios_version})",
-        })
-    } else if dmi.status == "needs_root" {
+    let is_standard_capsule = insyde_fd.is_none() && (uefi_capsule.is_some() || lvfs_metainfo.is_some())
+    let dmi_readable = dmi.status != "missing"
+        && dmi.status != "error"
+        && dmi.status != "needs_root"
+        && !(dmi.sys_vendor.trim().is_empty() && dmi.product_name.trim().is_empty())
+
+    if dmi.status == "needs_root" {
         add_check(mut checks, CheckSpec {
             severity: "needs_root",
             name: "model",
             detail: "DMI identity requires root",
-            hint: "Run with sudo to verify LENOVO / 83DN identity",
+            hint: "Run with sudo to verify host DMI identity",
         })
-    } else if dmi.status == "missing" || dmi.status == "error" {
+    } else if dmi.status == "missing" || dmi.status == "error" || !dmi_readable {
         add_check(mut checks, CheckSpec {
             severity: "fail",
             name: "model",
             detail: "DMI identity unreadable (status=${dmi.status})",
             hint: "Verify /sys/class/dmi/id exposure before firmware operations",
         })
+    } else if is_standard_capsule {
+        let detail = if dmi.is_target_model {
+            "DMI matches LENOVO / 83DN (BIOS ${dmi.bios_version})"
+        } else {
+            "DMI readable: ${dmi.sys_vendor} / ${dmi.product_name} (BIOS ${dmi.bios_version}); hardware binding enforced by live ESRT GUID"
+        }
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "model",
+            detail,
+        })
+    } else if insyde_fd.is_some() {
+        if dmi.is_target_model {
+            add_check(mut checks, CheckSpec {
+                severity: "ok",
+                name: "model",
+                detail: "DMI matches LENOVO / 83DN (BIOS ${dmi.bios_version})",
+            })
+        } else if prana.hw.dmi.is_vendor(dmi, "LENOVO") {
+            add_check(mut checks, CheckSpec {
+                severity: "ok",
+                name: "model",
+                detail: "DMI matches LENOVO / ${dmi.product_name} (BIOS ${dmi.bios_version})",
+            })
+        } else {
+            add_check(mut checks, CheckSpec {
+                severity: "fail",
+                name: "model",
+                detail: "Non-Lenovo model '${dmi.sys_vendor} / ${dmi.product_name}' rejected for Insyde .fd image",
+                hint: "Insyde raw .fd images require a matching Lenovo host",
+            })
+        }
+    } else if dmi.is_target_model {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "model",
+            detail: "DMI matches LENOVO / 83DN (BIOS ${dmi.bios_version})",
+        })
     } else {
         add_check(mut checks, CheckSpec {
             severity: "fail",
             name: "model",
             detail: "Non-target laptop model: ${dmi.sys_vendor} / ${dmi.product_name}",
-            hint: "Refusing 83DN firmware on a different machine model",
+            hint: "Refusing firmware on an unsupported machine model",
         })
     }
 
     if insyde_fd is .Some(fd) {
         if fd.bvdt is .Some(bv) {
-            let prod_lc = std.text.ascii_lower_str(bv.product_name)
-            let ver_lc = std.text.ascii_lower_str(bv.bios_version)
-            if prod_lc.contains("yoga pro 9 16imh9") && ver_lc.starts_with("nkcn") {
+            if dmi.status == "needs_root" {
                 add_check(mut checks, CheckSpec {
-                    severity: "ok",
+                    severity: "needs_root",
                     name: "bvdt_target",
-                    detail: "Insyde BVDT matches '${bv.product_name}' (${bv.bios_version})",
+                    detail: "DMI requires root to verify Insyde BVDT '${bv.product_name}' (${bv.bios_version})",
+                    hint: "Run with sudo to verify BVDT against live DMI",
                 })
             } else {
-                add_check(mut checks, CheckSpec {
-                    severity: "fail",
-                    name: "bvdt_target",
-                    detail: "Insyde BVDT mismatch: product='${bv.product_name}', version='${bv.bios_version}'",
-                    hint: "Do not stage firmware meant for a different platform",
-                })
+                let cur_gen = prana.fw.catalog.parse_generic_bios_revision(dmi.bios_version)
+                let cand_gen = prana.fw.catalog.parse_generic_bios_revision(bv.bios_version)
+                let family_ok = match (cur_gen, cand_gen) {
+                    (.Some(cg), .Some(bg)) => prana.fw.catalog.compare_generic_revisions(bg, cg).is_some(),
+                    _ => false,
+                }
+                let prod_ok = if dmi.is_target_model {
+                    std.text.ascii_lower_str(bv.product_name).contains("yoga pro 9 16imh9")
+                } else {
+                    bvdt_product_matches_dmi(bv.product_name, dmi)
+                }
+                if family_ok && prod_ok {
+                    add_check(mut checks, CheckSpec {
+                        severity: "ok",
+                        name: "bvdt_target",
+                        detail: "Insyde BVDT matches '${bv.product_name}' (${bv.bios_version})",
+                    })
+                } else {
+                    add_check(mut checks, CheckSpec {
+                        severity: "fail",
+                        name: "bvdt_target",
+                        detail: "Insyde BVDT mismatch: product='${bv.product_name}', version='${bv.bios_version}' (host='${dmi.product_family}' / '${dmi.product_name}', live BIOS='${dmi.bios_version}')",
+                        hint: "Do not stage firmware meant for a different platform or BIOS family",
+                    })
+                }
             }
         } else {
             add_check(mut checks, CheckSpec {
                 severity: "warn",
                 name: "bvdt_target",
                 detail: "No $$BVDT metadata block found in Insyde PE image",
-                hint: "Verify package origin manually against Lenovo 83DN catalog",
+                hint: "Verify package origin manually against Lenovo catalog",
             })
         }
+
+        if !dmi.is_target_model && dmi.status != "needs_root" {
+            let via_esp_val: Option<u64> = match platform_ini {
+                .Some(ini) => ini.via_esp,
+                .None => Option.None,
+            }
+            match via_esp_val {
+                .Some(v) if v != 0u64 => {
+                    add_check(mut checks, CheckSpec {
+                        severity: "ok",
+                        name: "via_esp",
+                        detail: "platform.ini advertises SecureUpdate viaESP=$v for Capsule-on-Disk",
+                    })
+                }
+                _ => {
+                    add_check(mut checks, CheckSpec {
+                        severity: "fail",
+                        name: "via_esp",
+                        detail: "Non-83DN Lenovo Insyde .fd requires platform.ini [SecureUpdate] viaESP!=0 (absent or 0)",
+                        hint: "Refusing Insyde .fd without platform.ini viaESP support on non-83DN Lenovo models",
+                    })
+                }
+            }
+        }
     }
+}
+
+struct DeferredSameVersion {
+    entry_name: str,
+    guid: str,
+    version: u64,
 }
 
 fn eval_capsule_checks(
@@ -718,6 +962,11 @@ fn eval_capsule_checks(
             })
             return
         }
+        let is_combo = cap.payloads.len() > 1u64
+        let upgraded_count: u64 = 0u64
+        let needs_root_ver_count: u64 = 0u64
+        let same_version_payloads: Vec<DeferredSameVersion> = []
+
         for p in cap.payloads {
             if !p.has_pkcs7_auth {
                 add_check(mut checks, CheckSpec {
@@ -748,37 +997,58 @@ fn eval_capsule_checks(
                     match (p.fmp_fw_version, entry.fw_version) {
                         (.Some(cand), .Some(cur)) => {
                             let cand_u64 = cand.to_u64()
-                            if cand_u64 <= cur {
+                            let below_lsv: Option<u64> = match entry.lowest_supported_fw_version {
+                                .Some(lsv) if cand_u64 < lsv => Option.Some(lsv),
+                                _ => Option.None,
+                            }
+                            if below_lsv is .Some(lsv) {
                                 add_check(mut checks, CheckSpec {
                                     severity: "fail",
                                     name: "version",
-                                    detail: "FMP payload #${p.index} version $cand_u64 is not newer than ESRT $cur (${entry.name})",
+                                    detail: "FMP payload #${p.index} version $cand_u64 is below lowest_supported_fw_version $lsv",
+                                })
+                            } else if cand_u64 < cur {
+                                add_check(mut checks, CheckSpec {
+                                    severity: "fail",
+                                    name: "version",
+                                    detail: "FMP payload #${p.index} version $cand_u64 is a downgrade from ESRT $cur (${entry.name})",
                                     hint: "Refusing same-version or downgrade capsule",
                                 })
-                            } else if entry.lowest_supported_fw_version is .Some(lsv) {
-                                if cand_u64 < lsv {
+                            } else if cand_u64 == cur {
+                                if is_combo {
+                                    same_version_payloads.push(DeferredSameVersion {
+                                        entry_name: entry.name.clone(),
+                                        guid: p.image_type_guid.clone(),
+                                        version: cand_u64,
+                                    })
+                                } else {
                                     add_check(mut checks, CheckSpec {
                                         severity: "fail",
                                         name: "version",
-                                        detail: "FMP payload #${p.index} version $cand_u64 is below lowest_supported_fw_version $lsv",
+                                        detail: "FMP payload #${p.index} version $cand_u64 is not newer than ESRT $cur (${entry.name})",
+                                        hint: "Refusing same-version or downgrade capsule",
                                     })
-                                } else {
+                                }
+                            } else {
+                                upgraded_count += 1u64
+                                if entry.lowest_supported_fw_version is .Some(lsv) {
                                     add_check(mut checks, CheckSpec {
                                         severity: "ok",
                                         name: "version",
                                         detail: "ESRT ${entry.name} (${p.image_type_guid}) upgrade $cur -> $cand_u64 (>= min $lsv)",
                                     })
+                                } else {
+                                    add_check(mut checks, CheckSpec {
+                                        severity: "ok",
+                                        name: "version",
+                                        detail: "ESRT ${entry.name} (${p.image_type_guid}) upgrade $cur -> $cand_u64",
+                                    })
                                 }
-                            } else {
-                                add_check(mut checks, CheckSpec {
-                                    severity: "ok",
-                                    name: "version",
-                                    detail: "ESRT ${entry.name} (${p.image_type_guid}) upgrade $cur -> $cand_u64",
-                                })
                             }
                         }
                         (_, .None) => {
                             if entry.status == "needs_root" {
+                                needs_root_ver_count += 1u64
                                 add_check(mut checks, CheckSpec {
                                     severity: "needs_root",
                                     name: "esrt_version",
@@ -811,6 +1081,7 @@ fn eval_capsule_checks(
                 }
                 .None => {
                     if esrt.needs_root_count > 0u64 {
+                        needs_root_ver_count += 1u64
                         add_check(mut checks, CheckSpec {
                             severity: "needs_root",
                             name: "esrt_match",
@@ -825,6 +1096,29 @@ fn eval_capsule_checks(
                         })
                     }
                 }
+            }
+        }
+
+        for d in same_version_payloads {
+            if upgraded_count > 0u64 {
+                add_check(mut checks, CheckSpec {
+                    severity: "ok",
+                    name: "version",
+                    detail: "ESRT ${d.entry_name} (${d.guid}) version ${d.version} unchanged in combo capsule ($upgraded_count payload(s) upgrade)",
+                })
+            } else if needs_root_ver_count > 0u64 {
+                add_check(mut checks, CheckSpec {
+                    severity: "needs_root",
+                    name: "version",
+                    detail: "ESRT ${d.entry_name} (${d.guid}) version ${d.version} unchanged; root required to inspect remaining combo payload(s)",
+                })
+            } else {
+                add_check(mut checks, CheckSpec {
+                    severity: "fail",
+                    name: "version",
+                    detail: "ESRT ${d.entry_name} (${d.guid}) version ${d.version} unchanged: no payload upgrades current ESRT firmware",
+                    hint: "Refusing same-version combo capsule",
+                })
             }
         }
     } else {
@@ -854,6 +1148,251 @@ fn eval_capsule_checks(
             }
         }
     }
+}
+
+fn eval_lvfs_metadata_checks(
+    lvfs_metainfo: Option<prana.fw.lvfs.CabMetainfo>,
+    lvfs_jcat_check: Option<PreflightCheck>,
+    mut checks: Vec<PreflightCheck>,
+) {
+    if lvfs_metainfo is .Some(meta) {
+        let proto = meta.update_protocol.trim()
+        if !proto.is_empty() {
+            if prana.fw.lvfs.is_supported_uefi_capsule_protocol(proto) {
+                add_check(mut checks, CheckSpec {
+                    severity: "ok",
+                    name: "protocol",
+                    detail: "LVFS update protocol '$proto' is supported",
+                })
+            } else {
+                add_check(mut checks, CheckSpec {
+                    severity: "fail",
+                    name: "protocol",
+                    detail: "unsupported_protocol: '$proto' (only org.uefi.capsule is supported)",
+                    hint: "Only org.uefi.capsule LVFS packages are supported by prana",
+                })
+            }
+        }
+    }
+    if lvfs_jcat_check is .Some(chk) {
+        checks.push(chk.clone())
+    }
+}
+
+fn collect_cab_meta_guids(meta: prana.fw.lvfs.CabMetainfo) -> Vec<str> {
+    let out: Vec<str> = []
+    let primary = std.text.ascii_lower_str(meta.guid.trim())
+    if !primary.is_empty() {
+        out.push(primary)
+    }
+    for g in meta.guids {
+        let low = std.text.ascii_lower_str(g.trim())
+        if !low.is_empty() && !out.contains(low) {
+            out.push(low)
+        }
+    }
+    out
+}
+
+fn find_matching_lvfs_esrt(
+    meta: prana.fw.lvfs.CabMetainfo,
+    esrt: prana.hw.esrt.Report,
+) -> Option<(str, prana.hw.esrt.Entry)> {
+    let guids = collect_cab_meta_guids(meta)
+    for g in guids {
+        if find_esrt_by_guid(esrt, g) is .Some(entry) {
+            return Option.Some((g.clone(), entry))
+        }
+    }
+    Option.None
+}
+
+fn eval_lvfs_cab_requirements(
+    meta: prana.fw.lvfs.CabMetainfo,
+    target_guid: str,
+    esrt: prana.hw.esrt.Report,
+    mut checks: Vec<PreflightCheck>,
+) {
+    if meta.r#requires.is_empty() {
+        return
+    }
+    let req_failures = prana.fw.lvfs.evaluate_cab_requirements(
+        meta.r#requires,
+        meta.version_format,
+        target_guid,
+        esrt,
+    )
+    if !req_failures.is_empty() {
+        add_check(mut checks, CheckSpec {
+            severity: "fail",
+            name: "requirements",
+            detail: std.text.join(req_failures, "; "),
+            hint: "LVFS firmware.metainfo.xml <requires> constraints are not satisfied on this host",
+        })
+    } else {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "requirements",
+            detail: "LVFS firmware.metainfo.xml <requires> satisfied",
+        })
+    }
+}
+
+fn eval_lvfs_raw_capsule_checks(
+    meta: prana.fw.lvfs.CabMetainfo,
+    esrt: prana.hw.esrt.Report,
+    mut checks: Vec<PreflightCheck>,
+) {
+    let esrt_denied = esrt.status == "needs_root"
+        || (esrt.entry_count > 0u64 && esrt.readable_count == 0u64 && esrt.needs_root_count > 0u64)
+    let guids = collect_cab_meta_guids(meta)
+    let guids_disp = std.text.join(guids, ", ")
+    if esrt_denied {
+        add_check(mut checks, CheckSpec {
+            severity: "needs_root",
+            name: "esrt_match",
+            detail: "ESRT entries require root to match LVFS metainfo GUID '$guids_disp'",
+            hint: "Run 'sudo prana fw inspect <file>' to match LVFS GUID against ESRT",
+        })
+    } else if esrt.status == "missing" || esrt.status == "error" {
+        add_check(mut checks, CheckSpec {
+            severity: "fail",
+            name: "esrt_match",
+            detail: "ESRT table unavailable (status=${esrt.status})",
+            hint: "Cannot validate LVFS target GUID without ESRT",
+        })
+    } else if guids.is_empty() {
+        add_check(mut checks, CheckSpec {
+            severity: "fail",
+            name: "esrt_match",
+            detail: "LVFS firmware.metainfo.xml is missing target ESRT firmware GUID",
+        })
+    } else {
+        match find_matching_lvfs_esrt(meta, esrt) {
+            .Some((matched_guid, entry)) => {
+                add_check(mut checks, CheckSpec {
+                    severity: "ok",
+                    name: "esrt_match",
+                    detail: "LVFS metainfo GUID $matched_guid matches ESRT ${entry.name}",
+                })
+                eval_lvfs_cab_requirements(meta, matched_guid, esrt, mut checks)
+                match entry.fw_version {
+                    .Some(cur_u64) => {
+                        if cur_u64 > std.u32.MAX_U64 {
+                            add_check(mut checks, CheckSpec {
+                                severity: "fail",
+                                name: "version",
+                                detail: "ESRT ${entry.name} fw_version $cur_u64 exceeds u32 range",
+                            })
+                        } else {
+                            let lsv_overflow: Option<u64> = match entry.lowest_supported_fw_version {
+                                .Some(lsv_u64) if lsv_u64 > std.u32.MAX_U64 => Option.Some(lsv_u64),
+                                _ => Option.None,
+                            }
+                            if lsv_overflow is .Some(lsv_u64) {
+                                add_check(mut checks, CheckSpec {
+                                    severity: "fail",
+                                    name: "version",
+                                    detail: "ESRT lowest_supported_fw_version $lsv_u64 exceeds u32 range; refusing LVFS capsule",
+                                    hint: "Refusing LVFS capsule when ESRT lowest_supported_fw_version cannot be validated",
+                                })
+                            } else {
+                                let below_lsv: Option<u64> = match entry.lowest_supported_fw_version {
+                                    .Some(lsv_u64) => {
+                                        match prana.fw.lvfs.compare_version_to_esrt(
+                                            lsv_u64.to_u32(),
+                                            meta.version,
+                                            meta.version_format,
+                                        ) {
+                                            .Some(.Less) => Option.Some(lsv_u64),
+                                            _ => Option.None,
+                                        }
+                                    }
+                                    .None => Option.None,
+                                }
+                                if below_lsv is .Some(lsv_u64) {
+                                    add_check(mut checks, CheckSpec {
+                                        severity: "fail",
+                                        name: "version",
+                                        detail: "LVFS version '${meta.version}' (${meta.version_format}) is below lowest_supported_fw_version $lsv_u64 (${entry.name})",
+                                        hint: "Refusing firmware below lowest_supported_fw_version",
+                                    })
+                                } else {
+                                    match prana.fw.lvfs.compare_version_to_esrt(
+                                        cur_u64.to_u32(),
+                                        meta.version,
+                                        meta.version_format,
+                                    ) {
+                                        .Some(.Greater) => {
+                                            add_check(mut checks, CheckSpec {
+                                                severity: "ok",
+                                                name: "version",
+                                                detail: "ESRT ${entry.name} ($matched_guid) upgrade $cur_u64 -> ${meta.version} (${meta.version_format})",
+                                            })
+                                        }
+                                        .Some(.Equal) | .Some(.Less) => {
+                                            add_check(mut checks, CheckSpec {
+                                                severity: "fail",
+                                                name: "version",
+                                                detail: "LVFS version '${meta.version}' (${meta.version_format}) is not newer than ESRT $cur_u64 (${entry.name})",
+                                                hint: "Refusing same-version or downgrade LVFS capsule",
+                                            })
+                                        }
+                                        .None => {
+                                            add_check(mut checks, CheckSpec {
+                                                severity: "fail",
+                                                name: "version",
+                                                detail: "Could not compare LVFS version '${meta.version}' (${meta.version_format}) against ESRT $cur_u64",
+                                                hint: "Unparseable LVFS version format fails closed",
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if entry.status == "needs_root" {
+                            add_check(mut checks, CheckSpec {
+                                severity: "needs_root",
+                                name: "esrt_version",
+                                detail: "ESRT entry ${entry.name} ($matched_guid) requires root to read fw_version",
+                            })
+                        } else {
+                            add_check(mut checks, CheckSpec {
+                                severity: "fail",
+                                name: "esrt_version",
+                                detail: "ESRT entry ${entry.name} ($matched_guid) is missing fw_version",
+                            })
+                        }
+                    }
+                }
+            }
+            .None => {
+                if esrt.needs_root_count > 0u64 {
+                    add_check(mut checks, CheckSpec {
+                        severity: "needs_root",
+                        name: "esrt_match",
+                        detail: "Some ESRT entries require root; cannot confirm absence of $guids_disp",
+                    })
+                } else {
+                    add_check(mut checks, CheckSpec {
+                        severity: "fail",
+                        name: "esrt_match",
+                        detail: "No ESRT entry matches LVFS metainfo GUID $guids_disp",
+                        hint: "Do not stage firmware for an unmatched firmware class GUID",
+                    })
+                }
+            }
+        }
+    }
+
+    add_check(mut checks, CheckSpec {
+        severity: "warn",
+        name: "staging_format",
+        detail: "LVFS raw capsule payload requires EFI_CAPSULE_HEADER wrapping for Capsule-on-Disk",
+        hint: "prana fw stage wraps this payload automatically after protocol, firmware.jcat signature/SHA-256, and ESRT checks pass",
+    })
 }
 
 fn eval_insyde_checks(
@@ -894,31 +1433,48 @@ fn eval_insyde_checks(
     }
 
     if fd.bvdt is .Some(bv) {
-        let cur_rev = prana.fw.catalog.parse_bios_revision(dmi.bios_version)
-        let cand_rev = prana.fw.catalog.parse_bios_revision(bv.bios_version)
-        match (cur_rev, cand_rev) {
-            (.Some(cur), .Some(cand)) => {
-                if cand > cur {
+        let cur_gen = prana.fw.catalog.parse_generic_bios_revision(dmi.bios_version)
+        let cand_gen = prana.fw.catalog.parse_generic_bios_revision(bv.bios_version)
+        match (cur_gen, cand_gen) {
+            (.Some(cg), .Some(bg)) => match prana.fw.catalog.compare_generic_revisions(bg, cg) {
+                .Some(.Greater) => {
                     add_check(mut checks, CheckSpec {
                         severity: "ok",
                         name: "version",
-                        detail: "BIOS upgrade ${dmi.bios_version} (rev $cur) -> ${bv.bios_version} (rev $cand)",
+                        detail: "BIOS upgrade ${dmi.bios_version} -> ${bv.bios_version}",
                     })
-                } else {
+                }
+                .Some(.Equal) | .Some(.Less) => {
                     add_check(mut checks, CheckSpec {
                         severity: "fail",
                         name: "version",
-                        detail: "Candidate ${bv.bios_version} (rev $cand) is not newer than ${dmi.bios_version} (rev $cur)",
+                        detail: "Candidate ${bv.bios_version} is not newer than ${dmi.bios_version}",
                         hint: "Refusing same-version or downgrade BIOS image",
                     })
                 }
-            }
+                .None => {
+                    add_check(mut checks, CheckSpec {
+                        severity: "fail",
+                        name: "version",
+                        detail: "Cross-family BIOS version mismatch: live '${dmi.bios_version}' vs candidate '${bv.bios_version}'",
+                        hint: "Do not stage a BIOS image from a different firmware family",
+                    })
+                }
+            },
             _ => {
-                add_check(mut checks, CheckSpec {
-                    severity: "warn",
-                    name: "version",
-                    detail: "Could not compare BIOS versions '${dmi.bios_version}' vs '${bv.bios_version}'",
-                })
+                if dmi.status == "needs_root" {
+                    add_check(mut checks, CheckSpec {
+                        severity: "needs_root",
+                        name: "version",
+                        detail: "DMI requires root to compare live BIOS version against '${bv.bios_version}'",
+                    })
+                } else {
+                    add_check(mut checks, CheckSpec {
+                        severity: "warn",
+                        name: "version",
+                        detail: "Could not compare BIOS versions '${dmi.bios_version}' vs '${bv.bios_version}'",
+                    })
+                }
             }
         }
     }
@@ -1030,9 +1586,34 @@ fn eval_insyde_checks(
     })
 }
 
+fn is_verified_desktop_for_fw(
+    inv: prana.hw.discovery.SysfsInventory,
+    caps: prana.hw.discovery.DeviceCapabilities,
+    power: prana.hw.power.Report,
+) -> bool {
+    let explicit_desktop_chassis = match inv.chassis_type {
+        .Some(ct) => prana.hw.dmi.is_desktop_chassis_type(ct),
+        .None => false,
+    }
+    if !explicit_desktop_chassis || caps.has_battery || !inv.backlights.is_empty() {
+        return false
+    }
+    if power.adp0.online == Option.Some(false) {
+        return false
+    }
+    for s in inv.power_supplies {
+        if std.text.ascii_lower_str(s.name.trim()).starts_with("bat") {
+            return false
+        }
+    }
+    true
+}
+
 fn eval_efivars_and_power(
     efivars: prana.hw.efivars.Report,
     power: prana.hw.power.Report,
+    inv: prana.hw.discovery.SysfsInventory,
+    caps: prana.hw.discovery.DeviceCapabilities,
     platform_ini: Option<prana.fw.insyde.PlatformIniSummary>,
     mut checks: Vec<PreflightCheck>,
 ) {
@@ -1055,6 +1636,20 @@ fn eval_efivars_and_power(
             name: "capsule_on_disk",
             detail: "Capsule-on-Disk support unavailable or incomplete (status=${efivars.status})",
         })
+    }
+
+    if is_verified_desktop_for_fw(inv, caps, power) {
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "ac_power",
+            detail: "ok: desktop chassis (AC mains)",
+        })
+        add_check(mut checks, CheckSpec {
+            severity: "ok",
+            name: "battery",
+            detail: "ok: desktop chassis (no battery)",
+        })
+        return
     }
 
     if power.adp0.online is .Some(true) {
@@ -1143,7 +1738,353 @@ struct ParsedImage {
     uefi_capsule: Option<prana.fw.capsule.UefiCapsuleInfo>,
     insyde_fd: Option<prana.fw.insyde.FdInfo>,
     platform_ini: Option<prana.fw.insyde.PlatformIniSummary>,
+    lvfs_metainfo: Option<prana.fw.lvfs.CabMetainfo>,
+    lvfs_jcat_sha256_verified: bool,
+    lvfs_raw_capsule_payload: bool,
+    lvfs_jcat_check: Option<PreflightCheck>,
     payload_bytes: Vec<u8>,
+}
+
+fn member_basename(name: str) -> str {
+    let norm = name.replace("\\", "/")
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < norm.len() {
+        if norm.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    match last_slash {
+        .Some(pos) => norm[(pos + 1u64)..norm.len()].clone(),
+        .None => norm,
+    }
+}
+
+fn find_lvfs_raw_capsule_member(
+    members: Vec<ExtractedMember>,
+    content_filename: Option<str>,
+) -> Option<ExtractedMember> {
+    let order = sorted_member_indices(members)
+    if content_filename is .Some(raw_want) {
+        let want = std.text.ascii_lower_str(raw_want.trim())
+        if !want.is_empty() {
+            let want_base = member_basename(want)
+            for item in order {
+                let norm = std.text.ascii_lower_str(item.name.replace("\\", "/"))
+                if norm == want || member_basename(norm) == want_base {
+                    return .Some(members[item.idx].clone())
+                }
+            }
+            return .None
+        }
+    }
+    for item in order {
+        let lower = std.text.ascii_lower_str(item.name)
+        if lower.ends_with(".bin") || lower.ends_with(".cap") {
+            let is_ux = try {
+                let info = prana.fw.capsule.parse_uefi_capsule(members[item.idx].bytes.view_of())?
+                info.capsule_guid == prana.fw.capsule.UX_CAPSULE_GUID
+            } catch {
+                prana.fw.capsule.Error.Truncated { .. }
+                | prana.fw.capsule.Error.InvalidHeader { .. }
+                | prana.fw.capsule.Error.InvalidFmp { .. } => false,
+            }
+            if !is_ux {
+                return .Some(members[item.idx].clone())
+            }
+        }
+    }
+    .None
+}
+
+fn jcat_item_has_pkcs7_blob(item: prana.fw.lvfs.JcatItem) -> bool {
+    for blob in item.blobs {
+        if blob.kind == prana.fw.lvfs.JCAT_KIND_PKCS7 {
+            return true
+        }
+    }
+    false
+}
+
+fn verify_jcat_member_entry(
+    jcat_file: prana.fw.lvfs.JcatFile,
+    member_name: str,
+    member_bytes: [u8],
+    actual_sha: str,
+    require_cms: bool,
+    mut fail_reasons: Vec<str>,
+) -> bool needs { prana.fw.lvfs.Verifier } {
+    let base_name = member_basename(member_name)
+    let item_opt = match prana.fw.lvfs.find_jcat_item(jcat_file, base_name) {
+        .Some(it) => Option.Some(it),
+        .None => prana.fw.lvfs.find_jcat_item(jcat_file, member_name),
+    }
+    let item = match item_opt {
+        .Some(it) => it,
+        .None => {
+            fail_reasons.push("firmware.jcat has no item matching '$base_name'")
+            return false
+        }
+    }
+    let ok = true
+    match prana.fw.lvfs.jcat_item_sha256(item) {
+        .Some(raw_jcat_sha) => {
+            let norm_res: Result<str, prana.fw.transport.Error> = try {
+                Result.Ok(prana.fw.transport.normalize_sha256_hex(raw_jcat_sha)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match norm_res {
+                .Ok(exp_jcat) => {
+                    if exp_jcat != actual_sha {
+                        ok = false
+                        fail_reasons.push("firmware.jcat SHA-256 mismatch for '$base_name' (expected $exp_jcat, got $actual_sha)")
+                    }
+                }
+                .Err(e) => {
+                    ok = false
+                    fail_reasons.push("firmware.jcat SHA-256 invalid for '$base_name': ${e.describe()}")
+                }
+            }
+        }
+        .None => {
+            ok = false
+            fail_reasons.push("firmware.jcat item '$base_name' is missing SHA-256 (Kind=1) checksum")
+        }
+    }
+    if require_cms || jcat_item_has_pkcs7_blob(item) {
+        let cms_res: Result<(), prana.fw.lvfs.Error> = try {
+            prana.fw.lvfs.verify_jcat_item_cms(item, member_bytes)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match cms_res {
+            .Ok(()) => {}
+            .Err(e) => {
+                ok = false
+                fail_reasons.push("firmware.jcat PKCS#7/CMS verification failed for '$base_name': ${e.describe()}")
+            }
+        }
+    }
+    ok
+}
+
+fn starts_with_uefi_capsule_guid(bytes: [u8], meta: prana.fw.lvfs.CabMetainfo) -> bool {
+    if bytes.len() < 16u64 {
+        return false
+    }
+    let g_res: Result<prana.hw.esrt.EfiGuid, prana.sysfs.Error> = try {
+        Result.Ok(prana.hw.esrt.EfiGuid.from_bytes_le(bytes[0u64..16u64])?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let lead_guid = match g_res {
+        .Ok(g) => prana.hw.esrt.EfiGuid.format(g),
+        .Err(_) => return false,
+    }
+    if lead_guid == prana.fw.capsule.FMP_CAPSULE_GUID {
+        return true
+    }
+    let meta_guids = collect_cab_meta_guids(meta)
+    meta_guids.contains(lead_guid)
+}
+
+fn any_cap_member_has_uefi_guid(
+    members: Vec<ExtractedMember>,
+    meta: prana.fw.lvfs.CabMetainfo,
+) -> bool {
+    for m in members {
+        let lower = std.text.ascii_lower_str(m.name)
+        if lower.ends_with(".cap") && starts_with_uefi_capsule_guid(m.bytes.view_of(), meta) {
+            return true
+        }
+    }
+    false
+}
+
+fn verify_cab_lvfs_integrity(
+    member_name: str,
+    member_bytes: [u8],
+    metainfo: Option<prana.fw.lvfs.CabMetainfo>,
+    metainfo_member: Option<ExtractedMember>,
+    jcat_member: Option<ExtractedMember>,
+    is_raw_capsule: bool,
+) -> (bool, Option<PreflightCheck>) needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
+} fails {
+    prana.sysfs.Error,
+    prana.fw.transport.Error,
+} {
+    let meta_sha_opt: Option<str> = match metainfo {
+        .Some(m) => match m.content_sha256 {
+            .Some(s) if !s.trim().is_empty() => Option.Some(s.clone()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+    if jcat_member.is_none() {
+        if is_raw_capsule {
+            return (
+                false,
+                Option.Some(PreflightCheck {
+                    severity: "fail",
+                    name: "lvfs_jcat",
+                    detail: "LVFS raw capsule .cab is missing firmware.jcat signature/checksum catalog",
+                    hint: "Refusing unsigned raw LVFS capsule without verified firmware.jcat",
+                }),
+            )
+        }
+        if meta_sha_opt is .Some(raw_exp) {
+            let raw_actual = hash_bytes_via_temp(member_bytes)?
+            let actual_sha = std.text.ascii_lower_str(raw_actual.trim())
+            let norm_res: Result<str, prana.fw.transport.Error> = try {
+                Result.Ok(prana.fw.transport.normalize_sha256_hex(raw_exp)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match norm_res {
+                .Ok(exp) => {
+                    if exp != actual_sha {
+                        return (
+                            false,
+                            Option.Some(PreflightCheck {
+                                severity: "fail",
+                                name: "lvfs_jcat",
+                                detail: "metainfo content SHA-256 mismatch (expected $exp, got $actual_sha)",
+                                hint: "Do not stage CAB payload with failed or incomplete LVFS integrity verification",
+                            }),
+                        )
+                    }
+                }
+                .Err(e) => {
+                    return (
+                        false,
+                        Option.Some(PreflightCheck {
+                            severity: "fail",
+                            name: "lvfs_jcat",
+                            detail: "metainfo content SHA-256 invalid: ${e.describe()}",
+                            hint: "Do not stage CAB payload with failed or incomplete LVFS integrity verification",
+                        }),
+                    )
+                }
+            }
+        }
+        return (false, Option.None)
+    }
+
+    let raw_actual = hash_bytes_via_temp(member_bytes)?
+    let actual_sha = std.text.ascii_lower_str(raw_actual.trim())
+    let ok = true
+    let fail_reasons: Vec<str> = []
+
+    if meta_sha_opt is .Some(raw_exp) {
+        let norm_res: Result<str, prana.fw.transport.Error> = try {
+            Result.Ok(prana.fw.transport.normalize_sha256_hex(raw_exp)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match norm_res {
+            .Ok(exp) => {
+                if exp != actual_sha {
+                    ok = false
+                    fail_reasons.push("metainfo content SHA-256 mismatch (expected $exp, got $actual_sha)")
+                }
+            }
+            .Err(e) => {
+                ok = false
+                fail_reasons.push("metainfo content SHA-256 invalid: ${e.describe()}")
+            }
+        }
+    }
+
+    let jm = match jcat_member {
+        .Some(m) => m,
+        .None => return (false, Option.None),
+    }
+    let jcat_res: Result<prana.fw.lvfs.JcatFile, prana.fw.lvfs.Error> = try {
+        let jcat_text = prana.fw.lvfs.gunzip_jcat_bytes_pure(jm.bytes.view_of(), 4194304u64)?
+        Result.Ok(prana.fw.lvfs.parse_jcat_json(jcat_text)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let verified_meta = false
+    match jcat_res {
+        .Ok(jcat_file) => {
+            if !verify_jcat_member_entry(
+                jcat_file,
+                member_name,
+                member_bytes,
+                actual_sha,
+                is_raw_capsule,
+                mut fail_reasons,
+            ) {
+                ok = false
+            }
+            match metainfo_member {
+                .Some(mm) => {
+                    let raw_meta_actual = hash_bytes_via_temp(mm.bytes.view_of())?
+                    let meta_actual_sha = std.text.ascii_lower_str(raw_meta_actual.trim())
+                    if verify_jcat_member_entry(
+                        jcat_file,
+                        mm.name,
+                        mm.bytes.view_of(),
+                        meta_actual_sha,
+                        is_raw_capsule,
+                        mut fail_reasons,
+                    ) {
+                        verified_meta = true
+                    } else {
+                        ok = false
+                    }
+                }
+                .None => {
+                    if is_raw_capsule {
+                        ok = false
+                        fail_reasons.push("LVFS raw capsule .cab is missing firmware.metainfo.xml")
+                    }
+                }
+            }
+        }
+        .Err(e) => {
+            ok = false
+            fail_reasons.push("firmware.jcat parse/decompress failed: ${e.describe()}")
+        }
+    }
+
+    if ok {
+        let detail = if verified_meta {
+            if is_raw_capsule {
+                "CAB payload '$member_name' and firmware.metainfo.xml SHA-256 + PKCS#7/CMS verified against LVFS Root CA ($actual_sha)"
+            } else {
+                "CAB payload '$member_name' and firmware.metainfo.xml verified against firmware.jcat ($actual_sha)"
+            }
+        } else {
+            "CAB payload '$member_name' verified against firmware.jcat ($actual_sha)"
+        }
+        (
+            true,
+            Option.Some(PreflightCheck {
+                severity: "ok",
+                name: "lvfs_jcat",
+                detail,
+                hint: "",
+            }),
+        )
+    } else {
+        (
+            false,
+            Option.Some(PreflightCheck {
+                severity: "fail",
+                name: "lvfs_jcat",
+                detail: std.text.join(fail_reasons, "; "),
+                hint: "Do not stage CAB payload with failed or incomplete LVFS integrity verification",
+            }),
+        )
+    }
 }
 
 fn parse_firmware_slice(
@@ -1151,9 +2092,13 @@ fn parse_firmware_slice(
     bytes: [u8],
     include_payload: bool,
 ) -> ParsedImage needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,
+    prana.fw.transport.Error,
     ArchiveError,
 } {
     let raw_len = bytes.len()
@@ -1170,6 +2115,10 @@ fn parse_firmware_slice(
     let uefi_capsule: Option<prana.fw.capsule.UefiCapsuleInfo> = .None
     let insyde_fd: Option<prana.fw.insyde.FdInfo> = .None
     let platform_ini: Option<prana.fw.insyde.PlatformIniSummary> = .None
+    let lvfs_metainfo: Option<prana.fw.lvfs.CabMetainfo> = .None
+    let lvfs_jcat_sha256_verified = false
+    let lvfs_raw_capsule_payload = false
+    let lvfs_jcat_check: Option<PreflightCheck> = .None
     let payload_bytes: Vec<u8> = []
 
     let is_cab = raw_len >= 4u64
@@ -1182,44 +2131,133 @@ fn parse_firmware_slice(
     if is_cab {
         let members = ArchiveExtractor.extract_archive_bytes(bytes, "cab")?
         platform_ini = find_platform_ini(members)
-        let cap_sel = match select_capsule_member(members) {
-            .Ok(sel) => sel,
-            .Err(e) => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
-        }
-        match move cap_sel {
-            .Some((cap_m, parsed)) => {
-                detected_format = "cab_uefi_capsule"
-                container_note = "CAB member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
-                uefi_capsule = .Some(parsed)
-                if include_payload {
-                    payload_bytes = move cap_m.bytes
-                }
+        let metainfo_member = find_member_by_ext(members, ".metainfo.xml")
+        if metainfo_member is .Some(meta_m) {
+            let xml_txt = std.text.from_utf8_lossy(meta_m.bytes.view_of())
+            let parsed_meta = try {
+                prana.fw.lvfs.parse_cab_metainfo_xml(xml_txt)?
+            } catch {
+                e => fail prana.sysfs.Error.Malformed {
+                    path: path.clone(),
+                    detail: e.describe(),
+                },
             }
-            .None => match find_member_by_ext(members, ".fd") {
-                .Some(fd_m) => {
-                    let parsed = try {
-                        prana.fw.insyde.parse_insyde_fd(fd_m.bytes.view_of())?
-                    } catch {
-                        e => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
-                    }
-                    detected_format = "cab_insyde_fd"
-                    container_note = "CAB member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
-                    insyde_fd = .Some(parsed)
-                    if include_payload {
-                        payload_bytes = move fd_m.bytes
-                    }
+            lvfs_metainfo = .Some(parsed_meta)
+        }
+        let jcat_member = find_member_by_ext(members, ".jcat")
+
+        let unsupported_proto = match lvfs_metainfo {
+            .Some(meta) => !meta.update_protocol.trim().is_empty()
+                && !prana.fw.lvfs.is_supported_uefi_capsule_protocol(meta.update_protocol),
+            .None => false,
+        }
+        if unsupported_proto {
+            let proto_lbl = match lvfs_metainfo {
+                .Some(meta) => meta.update_protocol.clone(),
+                .None => "",
+            }
+            detected_format = "cab_lvfs_unsupported_protocol"
+            container_note = "CAB LVFS package with unsupported protocol '$proto_lbl'"
+        } else {
+            let cap_sel = select_capsule_member(members)
+            let selected_name = ""
+            let selected_bytes: Vec<u8> = []
+            match move cap_sel {
+                .Ok(.Some((cap_m, parsed))) => {
+                    detected_format = "cab_uefi_capsule"
+                    container_note = "CAB member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
+                    uefi_capsule = .Some(parsed)
+                    selected_name = cap_m.name.clone()
+                    selected_bytes = move cap_m.bytes
                 }
-                .None => {
-                    if has_ux_capsule_member(members) {
-                        fail ArchiveError.ExtractFailed {
-                            detail: "CAB archive contains only UEFI UX splash capsule(s) and no primary firmware payload",
+                .Ok(.None) => match find_member_by_ext(members, ".fd") {
+                    .Some(fd_m) => {
+                        let parsed = try {
+                            prana.fw.insyde.parse_insyde_fd(fd_m.bytes.view_of())?
+                        } catch {
+                            e => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
+                        }
+                        detected_format = "cab_insyde_fd"
+                        container_note = "CAB member '${fd_m.name}' (${fd_m.bytes.len()} bytes)"
+                        insyde_fd = .Some(parsed)
+                        selected_name = fd_m.name.clone()
+                        selected_bytes = move fd_m.bytes
+                    }
+                    .None => {
+                        let handled_raw = false
+                        if lvfs_metainfo is .Some(meta) {
+                            if prana.fw.lvfs.is_supported_uefi_capsule_protocol(meta.update_protocol) {
+                                if find_lvfs_raw_capsule_member(members, meta.content_filename) is .Some(raw_m) {
+                                    if starts_with_uefi_capsule_guid(raw_m.bytes.view_of(), meta) {
+                                        let cap_detail = try {
+                                            let _ = prana.fw.capsule.parse_uefi_capsule(raw_m.bytes.view_of())?
+                                            "corrupted UEFI capsule '${raw_m.name}'"
+                                        } catch {
+                                            e => e.describe(),
+                                        }
+                                        fail prana.sysfs.Error.Malformed {
+                                            path: path.clone(),
+                                            detail: cap_detail,
+                                        }
+                                    }
+                                    detected_format = "cab_lvfs_raw_capsule"
+                                    container_note = "LVFS raw capsule member '${raw_m.name}' (${raw_m.bytes.len()} bytes)"
+                                    lvfs_raw_capsule_payload = true
+                                    selected_name = raw_m.name.clone()
+                                    selected_bytes = move raw_m.bytes
+                                    handled_raw = true
+                                }
+                            }
+                        }
+                        if !handled_raw {
+                            if has_ux_capsule_member(members) {
+                                fail ArchiveError.ExtractFailed {
+                                    detail: "CAB archive contains only UEFI UX splash capsule(s) and no primary firmware payload",
+                                }
+                            }
+                            fail ArchiveError.ExtractFailed {
+                                detail: "CAB archive contains no .cap, UEFI capsule .bin, or .fd member",
+                            }
                         }
                     }
-                    fail ArchiveError.ExtractFailed {
-                        detail: "CAB archive contains no .cap, UEFI capsule .bin, or .fd member",
+                },
+                .Err(cap_err) => {
+                    let handled_raw = false
+                    if lvfs_metainfo is .Some(meta) {
+                        if prana.fw.lvfs.is_supported_uefi_capsule_protocol(meta.update_protocol)
+                            && !any_cap_member_has_uefi_guid(members, meta)
+                        {
+                            if find_lvfs_raw_capsule_member(members, meta.content_filename) is .Some(raw_m) {
+                                if !starts_with_uefi_capsule_guid(raw_m.bytes.view_of(), meta) {
+                                    detected_format = "cab_lvfs_raw_capsule"
+                                    container_note = "LVFS raw capsule member '${raw_m.name}' (${raw_m.bytes.len()} bytes)"
+                                    lvfs_raw_capsule_payload = true
+                                    selected_name = raw_m.name.clone()
+                                    selected_bytes = move raw_m.bytes
+                                    handled_raw = true
+                                }
+                            }
+                        }
+                    }
+                    if !handled_raw {
+                        fail prana.sysfs.Error.Malformed { path: path.clone(), detail: cap_err.describe() }
                     }
                 }
-            },
+            }
+
+            let (verified_jcat, jcat_chk) = verify_cab_lvfs_integrity(
+                selected_name,
+                selected_bytes.view_of(),
+                lvfs_metainfo,
+                metainfo_member,
+                jcat_member,
+                lvfs_raw_capsule_payload,
+            )?
+            lvfs_jcat_sha256_verified = verified_jcat
+            lvfs_jcat_check = jcat_chk
+            if include_payload {
+                payload_bytes = move selected_bytes
+            }
         }
     } else if is_mz {
         match prana.fw.insyde.detect_7z_sfx(bytes) {
@@ -1322,6 +2360,10 @@ fn parse_firmware_slice(
         uefi_capsule,
         insyde_fd,
         platform_ini,
+        lvfs_metainfo,
+        lvfs_jcat_sha256_verified,
+        lvfs_raw_capsule_payload,
+        lvfs_jcat_check,
         payload_bytes,
     }
 }
@@ -1408,6 +2450,7 @@ fn load_and_parse_image(
 ) -> (ParsedImage, str) needs {
     std.sys.Fs,
     prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,
@@ -1475,6 +2518,7 @@ fn inspect_file_inner(path: str, sysroot: str, include_payload: bool) -> LoadedF
     std.sys.Fs,
     prana.sysfs.Read,
     prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,
@@ -1487,17 +2531,35 @@ fn inspect_file_inner(path: str, sysroot: str, include_payload: bool) -> LoadedF
     let dmi = prana.hw.dmi.probe_at_ro(root)
     let esrt = prana.hw.esrt.probe_at_ro(root)
     let efivars = prana.hw.efivars.probe_at_ro(root)
-    let power = prana.hw.power.probe_at_ro(root)
+    let inv = prana.hw.discovery.probe_inventory_ro(root)
+    let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    let power = prana.hw.power.probe_with_inventory_ro(root, inv)
 
     let preflight: Vec<PreflightCheck> = []
-    eval_model_checks(dmi, img.insyde_fd, mut preflight)
+    eval_model_checks(dmi, img.uefi_capsule, img.lvfs_metainfo, img.insyde_fd, img.platform_ini, mut preflight)
+    eval_lvfs_metadata_checks(img.lvfs_metainfo, img.lvfs_jcat_check, mut preflight)
     if img.uefi_capsule is .Some(cap) {
         eval_capsule_checks(cap, esrt, mut preflight)
+        if img.lvfs_metainfo is .Some(meta) {
+            let esrt_denied = esrt.status == "needs_root"
+                || (esrt.entry_count > 0u64 && esrt.readable_count == 0u64 && esrt.needs_root_count > 0u64)
+            if !esrt_denied && !meta.r#requires.is_empty() {
+                let target_guid = match find_matching_lvfs_esrt(meta, esrt) {
+                    .Some((g, _)) => g,
+                    .None => meta.guid.clone(),
+                }
+                eval_lvfs_cab_requirements(meta, target_guid, esrt, mut preflight)
+            }
+        }
+    } else if img.lvfs_raw_capsule_payload {
+        if img.lvfs_metainfo is .Some(meta) {
+            eval_lvfs_raw_capsule_checks(meta, esrt, mut preflight)
+        }
     }
     if img.insyde_fd is .Some(fd) {
         eval_insyde_checks(fd, dmi, esrt, mut preflight)
     }
-    eval_efivars_and_power(efivars, power, img.platform_ini, mut preflight)
+    eval_efivars_and_power(efivars, power, inv, caps, img.platform_ini, mut preflight)
     let verdict = compute_verdict(preflight)
 
     LoadedFirmware {
@@ -1513,6 +2575,9 @@ fn inspect_file_inner(path: str, sysroot: str, include_payload: bool) -> LoadedF
             platform_ini: img.platform_ini,
             preflight,
             verdict,
+            lvfs_metainfo: img.lvfs_metainfo,
+            lvfs_jcat_sha256_verified: img.lvfs_jcat_sha256_verified,
+            lvfs_raw_capsule_payload: img.lvfs_raw_capsule_payload,
         },
         payload_bytes: img.payload_bytes,
         esrt,
@@ -1524,6 +2589,7 @@ pub fn inspect_and_load_file_ro(path: str, sysroot: str) -> LoadedFirmware needs
     std.sys.Fs,
     prana.sysfs.Read,
     prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,
@@ -1538,6 +2604,7 @@ pub fn inspect_file_ro(path: str, sysroot: str) -> Report needs {
     std.sys.Fs,
     prana.sysfs.Read,
     prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,
@@ -1553,6 +2620,7 @@ pub fn inspect_file_ro(path: str, sysroot: str) -> Report needs {
 pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
     std.sys.Fs,
     prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,
@@ -1569,6 +2637,7 @@ pub fn inspect_and_load_file(path: str, sysroot: str) -> LoadedFirmware needs {
 pub fn inspect_file(path: str, sysroot: str) -> Report needs {
     std.sys.Fs,
     prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,

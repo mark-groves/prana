@@ -1,0 +1,1147 @@
+namespace prana.hw.security
+
+const EFI_GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+const EFI_IMAGE_SECURITY_DB_GUID: str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+const EFI_MOR_CONTROL_GUID: str = "e20939be-32d4-41be-a150-897f85d49829"
+const EFI_MOR_LOCK_GUID: str = "bb983ccf-151d-40e1-a07b-4a17be168292"
+const MAX_EFI_SIGNATURE_LISTS: u64 = 4096u64
+
+/// Read-only UEFI Secure Boot, key-enrollment counts, and Memory Overwrite Request posture.
+/// Raw X.509 certificate blobs and private keys are never extracted or emitted.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct SecureBootInfo {
+    status: str,
+    secure_boot: Option<bool>,
+    setup_mode: Option<bool>,
+    deployed_mode: Option<bool>,
+    audit_mode: Option<bool>,
+    vendor_keys: Option<bool>,
+    mor_control: Option<u8>,
+    mor_lock: Option<u8>,
+    pk_count: Option<u64>,
+    kek_count: Option<u64>,
+    db_count: Option<u64>,
+    dbx_count: Option<u64>,
+    custom_pk_suspected: bool,
+    notes: Vec<str>,
+}
+
+/// Read-only TPM 2.0 device presence, SHA-256 PCR bank activity, and event log accessibility.
+/// Raw PCR digest values are never emitted.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct TpmInfo {
+    present: bool,
+    device: Option<str>,
+    version_major: Option<u64>,
+    sha256_pcr_bank_present: bool,
+    pcr0_nonzero: Option<bool>,
+    pcr7_nonzero: Option<bool>,
+    event_log_status: str,
+}
+
+/// Per-domain Thunderbolt / USB4 security level and IOMMU DMA protection flag.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct ThunderboltDomainSecurity {
+    domain: str,
+    security: Option<str>,
+    iommu_dma_protection: Option<bool>,
+}
+
+/// IOMMU group count and Thunderbolt / USB4 external DMA protection posture.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct DmaIsolationInfo {
+    iommu_group_count: u64,
+    thunderbolt_domains: Vec<ThunderboltDomainSecurity>,
+    any_thunderbolt_unprotected: bool,
+}
+
+/// Single kernel CPU vulnerability mitigation reading from `/sys/devices/system/cpu/vulnerabilities/*`.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct CpuMitigationEntry {
+    name: str,
+    status: str,
+    vulnerable: bool,
+}
+
+/// Kernel lockdown mode, active LSM stack, CPU microcode revision, and vulnerability mitigations.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct KernelSecurityInfo {
+    lockdown_active: Option<str>,
+    lockdown_available: Vec<str>,
+    lsm_list: Vec<str>,
+    cpu_microcode_version: Option<str>,
+    mitigations: Vec<CpuMitigationEntry>,
+    vulnerable_count: u64,
+}
+
+/// Security-relevant ACPI tables (`WSMT`, `DMAR`, `IVRS`, `TPM2`) surfaced from firmware table probes.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct AcpiSecurityInfo {
+    wsmt_status: str,
+    wsmt: Option<prana.hw.tables.WsmtInfo>,
+    dmar_status: str,
+    dmar: Option<prana.hw.tables.DmarInfo>,
+    ivrs_status: str,
+    ivrs: Option<prana.hw.tables.IvrsInfo>,
+    tpm2_status: str,
+    tpm2: Option<prana.hw.tables.Tpm2AcpiInfo>,
+}
+
+/// Hardware radio kill switches, EC camera kill switch, and Video4Linux device nodes.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct PrivacySwitchInfo {
+    rfkill_count: u64,
+    any_radio_hard_blocked: bool,
+    any_radio_soft_blocked: bool,
+    camera_power: Option<bool>,
+    video4linux_devices: Vec<str>,
+}
+
+/// Advisory or warning finding produced by the read-only hardware security auditor.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct Finding {
+    id: str,
+    severity: str,
+    title: str,
+    detail: str,
+    hint: str,
+}
+
+/// Complete read-only hardware & platform security posture audit report (`prana security`).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct Report {
+    schema_version: u64,
+    ok: bool,
+    root: str,
+    posture_level: str,
+    failing_prerequisites: Vec<str>,
+    secure_boot: SecureBootInfo,
+    tpm: TpmInfo,
+    dma: DmaIsolationInfo,
+    kernel: KernelSecurityInfo,
+    acpi: AcpiSecurityInfo,
+    privacy: PrivacySwitchInfo,
+    findings: Vec<Finding>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+fn normalize_root(root: str) -> str {
+    let trimmed = root.trim()
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn security_redaction() -> prana.envelope.RedactionAttestation {
+    let base = prana.envelope.default_redaction()
+    let omitted = base.omitted_fields.clone()
+    omitted.push("efi_x509_certificates")
+    omitted.push("efi_private_keys")
+    omitted.push("tpm_pcr_digests")
+    omitted.push("thunderbolt_unique_id")
+    prana.envelope.RedactionAttestation {
+        omitted_fields: omitted,
+        policy: "hardware serial numbers, UUIDs, raw EDID serial descriptors, raw X.509 certificates, private keys, and raw TPM PCR digests are omitted",
+    }
+}
+
+fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+/// Counts signature entries in a raw UEFI `EFI_SIGNATURE_LIST` efivar (including its 4-byte attribute prefix).
+/// Validates every header bound and arithmetic step without copying or decoding certificate/key bytes.
+pub fn parse_efi_signature_list_count(raw: [u8]) -> Option<u64> {
+    let total = raw.len()
+    if total < 4u64 {
+        return Option.None
+    }
+    let off: u64 = 4u64
+    let count: u64 = 0u64
+    let lists: u64 = 0u64
+    while off < total {
+        if lists >= MAX_EFI_SIGNATURE_LISTS {
+            return Option.None
+        }
+        if total - off < 28u64 {
+            return Option.None
+        }
+        let list_size = read_u32_le(raw, off + 16u64).to_u64()
+        let hdr_size = read_u32_le(raw, off + 20u64).to_u64()
+        let sig_size = read_u32_le(raw, off + 24u64).to_u64()
+        if list_size < 28u64 || list_size > total - off {
+            return Option.None
+        }
+        let body_size = list_size - 28u64
+        if hdr_size > body_size || sig_size == 0u64 {
+            return Option.None
+        }
+        let sig_data_size = body_size - hdr_size
+        if (sig_data_size % sig_size) != 0u64 {
+            return Option.None
+        }
+        let entries = sig_data_size / sig_size
+        count = try {
+            std.u64.checked_add(count, entries)?
+        } catch {
+            std.Overflow {} => return Option.None,
+        }
+        off = off + list_size
+        lists = lists + 1u64
+    }
+    Option.Some(count)
+}
+
+fn matches_efivar_name(entry_name: str, prefix: str, guid: str) -> bool {
+    let plen = prefix.len()
+    if entry_name.len() != plen + guid.len() {
+        return false
+    }
+    if !entry_name.starts_with(prefix) {
+        return false
+    }
+    let tail = entry_name[plen..entry_name.len()]
+    std.text.eq_ignore_ascii_case(tail, guid)
+}
+
+fn parse_u8_efivar(raw: [u8]) -> Option<u8> {
+    if raw.len() != 5u64 {
+        return Option.None
+    }
+    Option.Some(raw[4u64])
+}
+
+fn parse_bool_efivar(raw: [u8]) -> Option<bool> {
+    match parse_u8_efivar(raw) {
+        Option.Some(v) => Option.Some(v != 0u8),
+        Option.None => Option.None,
+    }
+}
+
+fn parse_pcr_nonzero(raw: str) -> Option<bool> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return Option.None
+    }
+    let bytes: [u8] = s
+    let any_nonzero = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if !std.text.is_ascii_hexdigit(b) {
+            return Option.None
+        }
+        if b != 48u8 {
+            any_nonzero = true
+        }
+        i = i + 1u64
+    }
+    Option.Some(any_nonzero)
+}
+
+fn empty_secure_boot(status: str, notes: Vec<str>) -> SecureBootInfo {
+    SecureBootInfo {
+        status: status.clone(),
+        secure_boot: Option.None,
+        setup_mode: Option.None,
+        deployed_mode: Option.None,
+        audit_mode: Option.None,
+        vendor_keys: Option.None,
+        mor_control: Option.None,
+        mor_lock: Option.None,
+        pk_count: Option.None,
+        kek_count: Option.None,
+        db_count: Option.None,
+        dbx_count: Option.None,
+        custom_pk_suspected: false,
+        notes: notes.clone(),
+    }
+}
+
+struct EfivarReadCounters {
+    needs_root: u64 = 0u64,
+    errors: u64 = 0u64,
+    notes: Vec<str> = [],
+}
+
+fn read_efivar_bytes_ro(
+    dir: str,
+    name: str,
+    mut ctr: EfivarReadCounters,
+) -> Option<Vec<u8>> needs { prana.sysfs.Read } {
+    let path = std.path.join_in(std.path.PathFlavor.Posix, dir, name)
+    try {
+        Option.Some(prana.sysfs.read_bytes_ro(path)?)
+    } catch {
+        prana.sysfs.Error.Missing { .. } => Option.None,
+        prana.sysfs.Error.NeedsRoot { path: p } => {
+            ctr.needs_root = ctr.needs_root + 1u64
+            ctr.notes.push(prana.sysfs.Error.NeedsRoot { path: p }.describe())
+            Option.None
+        }
+        err => {
+            ctr.errors = ctr.errors + 1u64
+            ctr.notes.push(err.describe())
+            Option.None
+        }
+    }
+}
+
+fn probe_secure_boot_ro(base: str) -> SecureBootInfo needs { prana.sysfs.Read } {
+    let dir = prana.util.join_root(base, "sys/firmware/efi/efivars")
+    let dir_notes: Vec<str> = []
+    let entries = try {
+        prana.sysfs.list_dir_ro(dir)?
+    } catch {
+        prana.sysfs.Error.Missing { path } => {
+            dir_notes.push(prana.sysfs.Error.Missing { path }.describe())
+            return empty_secure_boot("missing", dir_notes)
+        }
+        prana.sysfs.Error.NeedsRoot { path } => {
+            dir_notes.push(prana.sysfs.Error.NeedsRoot { path }.describe())
+            return empty_secure_boot("needs_root", dir_notes)
+        }
+        err => {
+            dir_notes.push(err.describe())
+            return empty_secure_boot("error", dir_notes)
+        }
+    }
+
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+
+    let ctr = EfivarReadCounters {}
+    let secure_boot: Option<bool> = Option.None
+    let setup_mode: Option<bool> = Option.None
+    let deployed_mode: Option<bool> = Option.None
+    let audit_mode: Option<bool> = Option.None
+    let vendor_keys: Option<bool> = Option.None
+    let mor_control: Option<u8> = Option.None
+    let mor_lock: Option<u8> = Option.None
+    let pk_count: Option<u64> = Option.None
+    let kek_count: Option<u64> = Option.None
+    let db_count: Option<u64> = Option.None
+    let dbx_count: Option<u64> = Option.None
+
+    // Strictly read only the 11 allowlisted public Secure Boot / MOR efivars.
+    for name in names {
+        if matches_efivar_name(name, "SecureBoot-", EFI_GLOBAL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_bool_efivar(raw.view_of()) {
+                    .Some(v) => secure_boot = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed efivar: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "SetupMode-", EFI_GLOBAL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_bool_efivar(raw.view_of()) {
+                    .Some(v) => setup_mode = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed efivar: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "DeployedMode-", EFI_GLOBAL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_bool_efivar(raw.view_of()) {
+                    .Some(v) => deployed_mode = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed efivar: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "AuditMode-", EFI_GLOBAL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_bool_efivar(raw.view_of()) {
+                    .Some(v) => audit_mode = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed efivar: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "VendorKeys-", EFI_GLOBAL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_bool_efivar(raw.view_of()) {
+                    .Some(v) => vendor_keys = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed efivar: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "MemoryOverwriteRequestControl-", EFI_MOR_CONTROL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_u8_efivar(raw.view_of()) {
+                    .Some(v) => mor_control = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed efivar: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "MemoryOverwriteRequestControlLock-", EFI_MOR_LOCK_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_u8_efivar(raw.view_of()) {
+                    .Some(v) => mor_lock = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed efivar: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "PK-", EFI_GLOBAL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_efi_signature_list_count(raw.view_of()) {
+                    .Some(v) => pk_count = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed EFI_SIGNATURE_LIST: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "KEK-", EFI_GLOBAL_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_efi_signature_list_count(raw.view_of()) {
+                    .Some(v) => kek_count = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed EFI_SIGNATURE_LIST: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "db-", EFI_IMAGE_SECURITY_DB_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_efi_signature_list_count(raw.view_of()) {
+                    .Some(v) => db_count = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed EFI_SIGNATURE_LIST: $name")
+                    }
+                }
+            }
+        } else if matches_efivar_name(name, "dbx-", EFI_IMAGE_SECURITY_DB_GUID) {
+            if read_efivar_bytes_ro(dir, name, mut ctr) is .Some(raw) {
+                match parse_efi_signature_list_count(raw.view_of()) {
+                    .Some(v) => dbx_count = Option.Some(v),
+                    .None => {
+                        ctr.errors = ctr.errors + 1u64
+                        ctr.notes.push("malformed EFI_SIGNATURE_LIST: $name")
+                    }
+                }
+            }
+        }
+    }
+
+    let any_parsed = secure_boot.is_some()
+        || setup_mode.is_some()
+        || deployed_mode.is_some()
+        || audit_mode.is_some()
+        || vendor_keys.is_some()
+        || mor_control.is_some()
+        || mor_lock.is_some()
+        || pk_count.is_some()
+        || kek_count.is_some()
+        || db_count.is_some()
+        || dbx_count.is_some()
+    let status = if ctr.errors > 0u64 && !any_parsed {
+        "error"
+    } else if ctr.needs_root > 0u64 && !any_parsed {
+        "needs_root"
+    } else if !any_parsed {
+        "missing"
+    } else if ctr.errors > 0u64 || ctr.needs_root > 0u64 {
+        "partial"
+    } else {
+        "ok"
+    }
+
+    let custom_pk_suspected = vendor_keys == Option.Some(false) && (pk_count ?? 0u64) > 0u64
+
+    SecureBootInfo {
+        status,
+        secure_boot,
+        setup_mode,
+        deployed_mode,
+        audit_mode,
+        vendor_keys,
+        mor_control,
+        mor_lock,
+        pk_count,
+        kek_count,
+        db_count,
+        dbx_count,
+        custom_pk_suspected,
+        notes: ctr.notes,
+    }
+}
+
+fn probe_tpm_ro(base: str) -> TpmInfo needs { prana.sysfs.Read } {
+    let tpm_class_dir = prana.util.join_root(base, "sys/class/tpm")
+    let names = prana.sysfs.list_sorted_names_ro(tpm_class_dir)
+    let found_dev: Option<str> = Option.None
+    for name in names {
+        if name.starts_with("tpm") {
+            found_dev = Option.Some(name.clone())
+            break
+        }
+    }
+    let dev = match found_dev {
+        .Some(d) => d,
+        .None => {
+            return TpmInfo {
+                present: false,
+                device: Option.None,
+                version_major: Option.None,
+                sha256_pcr_bank_present: false,
+                pcr0_nonzero: Option.None,
+                pcr7_nonzero: Option.None,
+                event_log_status: "missing",
+            }
+        }
+    }
+
+    let dev_dir = std.path.join_in(std.path.PathFlavor.Posix, tpm_class_dir, dev)
+    let version_major = prana.sysfs.opt_u64_ro(
+        std.path.join_in(std.path.PathFlavor.Posix, dev_dir, "tpm_version_major"),
+    )
+    let pcr_dir = std.path.join_in(std.path.PathFlavor.Posix, dev_dir, "pcr-sha256")
+    let sha256_pcr_bank_present = prana.sysfs.exists_quiet_ro(pcr_dir)
+    let pcr0_nonzero: Option<bool> = if sha256_pcr_bank_present {
+        match prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, pcr_dir, "0")) {
+            .Some(raw) => parse_pcr_nonzero(raw),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let pcr7_nonzero: Option<bool> = if sha256_pcr_bank_present {
+        match prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, pcr_dir, "7")) {
+            .Some(raw) => parse_pcr_nonzero(raw),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+
+    let event_log_path = prana.util.join_root(base, "sys/kernel/security/$dev/binary_bios_measurements")
+    let event_log_status = try {
+        let _ = prana.sysfs.read_bytes_ro(event_log_path)?
+        "readable"
+    } catch {
+        prana.sysfs.Error.NeedsRoot { .. } => "needs_root",
+        prana.sysfs.Error.Missing { .. } => "missing",
+        prana.sysfs.Error.Malformed { .. } | prana.sysfs.Error.Io { .. } => "error",
+    }
+
+    TpmInfo {
+        present: true,
+        device: Option.Some(dev),
+        version_major,
+        sha256_pcr_bank_present,
+        pcr0_nonzero,
+        pcr7_nonzero,
+        event_log_status,
+    }
+}
+
+fn is_thunderbolt_domain_unprotected(
+    security: Option<str>,
+    iommu_dma_protection: Option<bool>,
+) -> bool {
+    let sec_is_none = match security {
+        .Some(s) => std.text.ascii_lower_str(s) == "none",
+        .None => false,
+    }
+    iommu_dma_protection == Option.Some(false)
+        || (sec_is_none && iommu_dma_protection != Option.Some(true))
+}
+
+fn probe_dma_ro(base: str) -> DmaIsolationInfo needs { prana.sysfs.Read } {
+    let iommu_group_count = prana.sysfs.count_dir_entries_ro(
+        prana.util.join_root(base, "sys/kernel/iommu_groups"),
+    )
+    let tb_dir = prana.util.join_root(base, "sys/bus/thunderbolt/devices")
+    let names = prana.sysfs.list_sorted_names_ro(tb_dir)
+    let thunderbolt_domains: Vec<ThunderboltDomainSecurity> = []
+    let any_domain_unprotected = false
+
+    for name in names {
+        if !name.starts_with("domain") {
+            continue
+        }
+        let ddir = std.path.join_in(std.path.PathFlavor.Posix, tb_dir, name)
+        let security = prana.sysfs.opt_nonempty_ro(
+            std.path.join_in(std.path.PathFlavor.Posix, ddir, "security"),
+        )
+        let iommu_dma_protection = prana.sysfs.opt_bool_01_ro(
+            std.path.join_in(std.path.PathFlavor.Posix, ddir, "iommu_dma_protection"),
+        )
+        let domain_unprotected = is_thunderbolt_domain_unprotected(security, iommu_dma_protection)
+        if domain_unprotected {
+            any_domain_unprotected = true
+        }
+        thunderbolt_domains.push(ThunderboltDomainSecurity {
+            domain: name.clone(),
+            security,
+            iommu_dma_protection,
+        })
+    }
+
+    let any_thunderbolt_unprotected = any_domain_unprotected
+        || (!thunderbolt_domains.is_empty() && iommu_group_count == 0u64)
+
+    DmaIsolationInfo {
+        iommu_group_count,
+        thunderbolt_domains,
+        any_thunderbolt_unprotected,
+    }
+}
+
+fn probe_kernel_ro(base: str) -> KernelSecurityInfo needs { prana.sysfs.Read } {
+    let (lockdown_active, lockdown_available): (Option<str>, Vec<str>) = match prana.sysfs.opt_trimmed_ro(
+        prana.util.join_root(base, "sys/kernel/security/lockdown"),
+    ) {
+        .Some(raw) => prana.sysfs.parse_bracketed_list(raw),
+        .None => (Option.None, []),
+    }
+
+    let lsm_list: Vec<str> = []
+    if prana.sysfs.opt_trimmed_ro(prana.util.join_root(base, "sys/kernel/security/lsm")) is .Some(raw) {
+        for item in std.text.split(raw, ",") {
+            let trimmed = item.trim()
+            if !trimmed.is_empty() {
+                lsm_list.push(trimmed)
+            }
+        }
+    }
+
+    let cpu_microcode_version = prana.sysfs.opt_nonempty_ro(
+        prana.util.join_root(base, "sys/devices/system/cpu/cpu0/microcode/version"),
+    )
+
+    let vuln_dir = prana.util.join_root(base, "sys/devices/system/cpu/vulnerabilities")
+    let vuln_names = prana.sysfs.list_sorted_names_ro(vuln_dir)
+    let mitigations: Vec<CpuMitigationEntry> = []
+    let vulnerable_count: u64 = 0u64
+    for name in vuln_names {
+        let p = std.path.join_in(std.path.PathFlavor.Posix, vuln_dir, name)
+        if prana.sysfs.opt_nonempty_ro(p) is .Some(status) {
+            let vulnerable = std.text.ascii_lower_str(status).starts_with("vulnerable")
+            if vulnerable {
+                vulnerable_count = vulnerable_count + 1u64
+            }
+            mitigations.push(CpuMitigationEntry {
+                name: name.clone(),
+                status,
+                vulnerable,
+            })
+        }
+    }
+
+    KernelSecurityInfo {
+        lockdown_active,
+        lockdown_available,
+        lsm_list,
+        cpu_microcode_version,
+        mitigations,
+        vulnerable_count,
+    }
+}
+
+fn acpi_from_tables(tables: prana.hw.tables.Report) -> AcpiSecurityInfo {
+    AcpiSecurityInfo {
+        wsmt_status: tables.wsmt_status.clone(),
+        wsmt: tables.wsmt.clone(),
+        dmar_status: tables.dmar_status.clone(),
+        dmar: tables.dmar.clone(),
+        ivrs_status: tables.ivrs_status.clone(),
+        ivrs: tables.ivrs.clone(),
+        tpm2_status: tables.tpm2_status.clone(),
+        tpm2: tables.tpm2.clone(),
+    }
+}
+
+fn probe_privacy_ro(
+    base: str,
+    radio: prana.hw.radio.Report,
+    camera_power: Option<bool>,
+) -> PrivacySwitchInfo needs { prana.sysfs.Read } {
+    let v4l_dir = prana.util.join_root(base, "sys/class/video4linux")
+    let names = prana.sysfs.list_sorted_names_ro(v4l_dir)
+    let video4linux_devices: Vec<str> = []
+    for name in names {
+        if name.starts_with("video") {
+            video4linux_devices.push(name.clone())
+        }
+    }
+    PrivacySwitchInfo {
+        rfkill_count: radio.rfkill.len(),
+        any_radio_hard_blocked: radio.any_hard_blocked,
+        any_radio_soft_blocked: radio.any_soft_blocked,
+        camera_power,
+        video4linux_devices,
+    }
+}
+
+fn evaluate_posture_and_findings(
+    sb: SecureBootInfo,
+    tpm: TpmInfo,
+    dma: DmaIsolationInfo,
+    kernel: KernelSecurityInfo,
+) -> (str, Vec<str>, Vec<Finding>) {
+    let failing: Vec<str> = []
+    if sb.secure_boot != Option.Some(true) {
+        failing.push("secure_boot_enabled")
+    }
+    if sb.setup_mode == Option.Some(true) {
+        failing.push("setup_mode_disabled")
+    }
+    if sb.dbx_count == Option.Some(0u64) {
+        failing.push("dbx_populated")
+    }
+    let tpm2_sha256_ready = tpm.present
+        && tpm.version_major == Option.Some(2u64)
+        && tpm.sha256_pcr_bank_present
+    if !tpm2_sha256_ready {
+        failing.push("tpm2_sha256_pcr_bank")
+    }
+    if dma.iommu_group_count == 0u64 {
+        failing.push("iommu_groups_active")
+    }
+    if dma.any_thunderbolt_unprotected {
+        failing.push("thunderbolt_dma_protected")
+    }
+    if kernel.vulnerable_count > 0u64 {
+        failing.push("cpu_mitigations_no_vulnerable")
+    }
+    let lockdown_enforced = kernel.lockdown_active == Option.Some("integrity")
+        || kernel.lockdown_active == Option.Some("confidentiality")
+    if !lockdown_enforced {
+        failing.push("kernel_lockdown_enforced")
+    }
+
+    let setup_unlocked = sb.setup_mode == Option.Some(true) && sb.secure_boot != Option.Some(true)
+    let tpm2_present = tpm.present && tpm.version_major == Option.Some(2u64)
+    let posture_level = if failing.is_empty() {
+        "hardened"
+    } else if kernel.vulnerable_count == 0u64
+        && !dma.any_thunderbolt_unprotected
+        && !setup_unlocked
+        && (tpm2_present || dma.iommu_group_count > 0u64)
+    {
+        "standard"
+    } else {
+        "basic"
+    }
+
+    let findings: Vec<Finding> = []
+
+    if sb.secure_boot == Option.Some(true) {
+        let pk_txt = match sb.pk_count { .Some(n) => "$n", .None => "?" }
+        let kek_txt = match sb.kek_count { .Some(n) => "$n", .None => "?" }
+        let db_txt = match sb.db_count { .Some(n) => "$n", .None => "?" }
+        let dbx_txt = match sb.dbx_count { .Some(n) => "$n", .None => "?" }
+        findings.push(Finding {
+            id: "SEC_SECURE_BOOT_ENABLED",
+            severity: "ok",
+            title: "UEFI Secure Boot enabled",
+            detail: "SecureBoot=1 (PK=$pk_txt, KEK=$kek_txt, db=$db_txt, dbx=$dbx_txt)",
+            hint: "",
+        })
+    } else if sb.secure_boot == Option.Some(false) {
+        findings.push(Finding {
+            id: "SEC_SECURE_BOOT_DISABLED",
+            severity: "info",
+            title: "UEFI Secure Boot disabled",
+            detail: "SecureBoot=0 (standard Arch/Omarchy default unless custom keys or shim are enrolled)",
+            hint: "Optional: enroll Secure Boot keys via sbctl or UEFI setup if hardening boot verification",
+        })
+    }
+
+    if setup_unlocked {
+        findings.push(Finding {
+            id: "SEC_SETUP_MODE_UNLOCKED",
+            severity: "warn",
+            title: "UEFI Secure Boot is in Setup Mode",
+            detail: "SetupMode=1 while Secure Boot is inactive; firmware accepts unauthenticated Platform Key enrollment",
+            hint: "Enroll a Platform Key (PK) and exit Setup Mode, or finish sbctl provisioning",
+        })
+    }
+
+    if sb.custom_pk_suspected {
+        let pk_n = sb.pk_count ?? 0u64
+        findings.push(Finding {
+            id: "SEC_CUSTOM_PK",
+            severity: "info",
+            title: "Custom UEFI Platform Key suspected",
+            detail: "VendorKeys=0 with $pk_n PK signature entry/entries (typical of sbctl or custom PK management)",
+            hint: "Keep custom KEK/db/dbx signatures updated alongside firmware updates",
+        })
+    }
+
+    if sb.secure_boot == Option.Some(true) && sb.dbx_count == Option.Some(0u64) {
+        findings.push(Finding {
+            id: "SEC_DBX_EMPTY",
+            severity: "warn",
+            title: "UEFI revocation database (dbx) is empty",
+            detail: "Secure Boot is enabled with 0 dbx revocation entries; known revoked bootloaders are not blocked",
+            hint: "Update UEFI dbx revocations via vendor firmware updates or LVFS",
+        })
+    }
+
+    if sb.mor_lock == Option.Some(0u8) || (sb.mor_control.is_some() && sb.mor_lock.is_none()) {
+        let lock_txt = match sb.mor_lock {
+            .Some(v) => "$v",
+            .None => "absent",
+        }
+        findings.push(Finding {
+            id: "SEC_MOR_UNLOCKED",
+            severity: "info",
+            title: "UEFI Memory Overwrite Request (MOR) lock is unlocked",
+            detail: "MemoryOverwriteRequestControlLock=$lock_txt (firmware cold-boot memory-clear lock not enforced)",
+            hint: "Advisory only; firmware/OS MOR locking is optional on desktop/laptop Linux",
+        })
+    }
+
+    if tpm2_sha256_ready {
+        let dev_txt = prana.util.opt_str_or(tpm.device, "tpm0")
+        let p0 = match tpm.pcr0_nonzero { .Some(true) => "nonzero", .Some(false) => "zero", .None => "unknown" }
+        let p7 = match tpm.pcr7_nonzero { .Some(true) => "nonzero", .Some(false) => "zero", .None => "unknown" }
+        findings.push(Finding {
+            id: "SEC_TPM2_ACTIVE",
+            severity: "ok",
+            title: "TPM 2.0 SHA-256 PCR bank active",
+            detail: "$dev_txt v2 present with pcr-sha256 bank (PCR0=$p0, PCR7=$p7)",
+            hint: "",
+        })
+    }
+
+    if tpm.present && tpm.event_log_status == "needs_root" {
+        let dev_txt = prana.util.opt_str_or(tpm.device, "tpm0")
+        findings.push(Finding {
+            id: "SEC_TPM_EVENT_LOG_NEEDS_ROOT",
+            severity: "needs_root",
+            title: "TPM measured boot event log requires root",
+            detail: "/sys/kernel/security/$dev_txt/binary_bios_measurements is permission-gated",
+            hint: "Run 'sudo prana security' to inspect TPM BIOS event log accessibility",
+        })
+    }
+
+    if dma.iommu_group_count > 0u64 {
+        findings.push(Finding {
+            id: "SEC_IOMMU_ACTIVE",
+            severity: "ok",
+            title: "IOMMU DMA isolation active",
+            detail: "${dma.iommu_group_count} active IOMMU group(s) under /sys/kernel/iommu_groups",
+            hint: "",
+        })
+    } else {
+        findings.push(Finding {
+            id: "SEC_IOMMU_NONE",
+            severity: "info",
+            title: "No active IOMMU groups detected",
+            detail: "/sys/kernel/iommu_groups has 0 groups (VT-d / AMD-Vi may be disabled in firmware or kernel cmdline)",
+            hint: "Enable Intel VT-d or AMD-Vi in UEFI setup for hardware DMA isolation",
+        })
+    }
+
+    if dma.any_thunderbolt_unprotected {
+        let bad_domains: Vec<str> = []
+        for d in dma.thunderbolt_domains {
+            if is_thunderbolt_domain_unprotected(d.security, d.iommu_dma_protection)
+                || dma.iommu_group_count == 0u64
+            {
+                bad_domains.push(d.domain.clone())
+            }
+        }
+        let dom_txt = if bad_domains.is_empty() {
+            "thunderbolt"
+        } else {
+            std.text.join(bad_domains, ", ")
+        }
+        findings.push(Finding {
+            id: "SEC_TB_DMA_UNPROTECTED",
+            severity: "warn",
+            title: "Thunderbolt/USB4 domain lacks DMA protection",
+            detail: "Unprotected Thunderbolt/USB4 domain(s): $dom_txt (security=none without iommu_dma_protection=1, iommu_dma_protection=0, or IOMMU inactive)",
+            hint: "Enable IOMMU (VT-d / AMD-Vi) and Thunderbolt DMA protection / security mode in UEFI setup",
+        })
+    }
+
+    if kernel.lockdown_active == Option.Some("none") {
+        findings.push(Finding {
+            id: "SEC_LOCKDOWN_NONE",
+            severity: "info",
+            title: "Kernel lockdown is set to 'none'",
+            detail: "Kernel lockdown is inactive (standard Arch/Omarchy default for unsigned modules and diagnostics)",
+            hint: "Optional: boot with lockdown=integrity or lockdown=confidentiality if hardening kernel boundaries",
+        })
+    }
+
+    if kernel.vulnerable_count > 0u64 {
+        let vuln_list: Vec<str> = []
+        for m in kernel.mitigations {
+            if m.vulnerable {
+                vuln_list.push(m.name.clone())
+            }
+        }
+        let names_txt = std.text.join(vuln_list, ", ")
+        findings.push(Finding {
+            id: "SEC_CPU_MITIGATION_VULNERABLE",
+            severity: "warn",
+            title: "CPU vulnerability mitigation reports Vulnerable",
+            detail: "${kernel.vulnerable_count} vulnerable CPU mitigation(s): $names_txt",
+            hint: "Remove mitigations=off from kernel cmdline if set and install updated CPU microcode",
+        })
+    } else if !kernel.mitigations.is_empty() {
+        findings.push(Finding {
+            id: "SEC_CPU_MITIGATIONS_CLEAN",
+            severity: "ok",
+            title: "CPU vulnerability mitigations clean",
+            detail: "All ${kernel.mitigations.len()} reported CPU vulnerability checks are mitigated or not affected",
+            hint: "",
+        })
+    }
+
+    (posture_level, failing, findings)
+}
+
+/// Returns an empty default hardware security `Report` (used for backward-compatible default fields).
+pub fn empty_report() -> Report {
+    Report {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        root: "/",
+        posture_level: "basic",
+        failing_prerequisites: [],
+        secure_boot: empty_secure_boot("missing", []),
+        tpm: TpmInfo {
+            present: false,
+            device: Option.None,
+            version_major: Option.None,
+            sha256_pcr_bank_present: false,
+            pcr0_nonzero: Option.None,
+            pcr7_nonzero: Option.None,
+            event_log_status: "missing",
+        },
+        dma: DmaIsolationInfo {
+            iommu_group_count: 0u64,
+            thunderbolt_domains: [],
+            any_thunderbolt_unprotected: false,
+        },
+        kernel: KernelSecurityInfo {
+            lockdown_active: Option.None,
+            lockdown_available: [],
+            lsm_list: [],
+            cpu_microcode_version: Option.None,
+            mitigations: [],
+            vulnerable_count: 0u64,
+        },
+        acpi: AcpiSecurityInfo {
+            wsmt_status: "missing",
+            wsmt: Option.None,
+            dmar_status: "missing",
+            dmar: Option.None,
+            ivrs_status: "missing",
+            ivrs: Option.None,
+            tpm2_status: "missing",
+            tpm2: Option.None,
+        },
+        privacy: PrivacySwitchInfo {
+            rfkill_count: 0u64,
+            any_radio_hard_blocked: false,
+            any_radio_soft_blocked: false,
+            camera_power: Option.None,
+            video4linux_devices: [],
+        },
+        findings: [],
+        redaction: security_redaction(),
+    }
+}
+
+/// Probes hardware & platform security posture under `root` via strictly read-only `prana.sysfs.Read`,
+/// reusing pre-probed ACPI tables, radio rfkill state, and EC camera power state.
+pub fn probe_with_tables_and_radio_ro(
+    root: str,
+    tables: prana.hw.tables.Report,
+    radio: prana.hw.radio.Report,
+    camera_power: Option<bool>,
+) -> Report needs { prana.sysfs.Read } {
+    let base = normalize_root(root)
+    let secure_boot = probe_secure_boot_ro(base)
+    let tpm = probe_tpm_ro(base)
+    let dma = probe_dma_ro(base)
+    let kernel = probe_kernel_ro(base)
+    let acpi = acpi_from_tables(tables)
+    let privacy = probe_privacy_ro(base, radio, camera_power)
+    let (posture_level, failing_prerequisites, findings) = evaluate_posture_and_findings(
+        secure_boot,
+        tpm,
+        dma,
+        kernel,
+    )
+
+    Report {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        root: base,
+        posture_level,
+        failing_prerequisites,
+        secure_boot,
+        tpm,
+        dma,
+        kernel,
+        acpi,
+        privacy,
+        findings,
+        redaction: security_redaction(),
+    }
+}
+
+/// Probes hardware & platform security posture under `root` via strictly read-only `prana.sysfs.Read`.
+pub fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
+    let base = normalize_root(root)
+    let tables = prana.hw.tables.probe_at_ro(base)
+    let inv = prana.hw.discovery.probe_inventory_ro(base)
+    let camera_power: Option<bool> = match inv.ideapad_dir {
+        .Some(rel) => prana.sysfs.opt_bool_01_ro(prana.util.join_root(base, "$rel/camera_power")),
+        .None => Option.None,
+    }
+    let radio = prana.hw.radio.probe_with_inventory_ro(base, inv)
+    probe_with_tables_and_radio_ro(base, tables, radio, camera_power)
+}
+
+/// Probes hardware & platform security posture under `root`.
+pub fn probe_at(root: str) -> Report needs { std.sys.Fs } {
+    provide { prana.sysfs.Read.FromFs } {
+        probe_at_ro(root)
+    }
+}
+
+fn security_severity_tag(sev: str) -> str {
+    match sev {
+        "ok" => "OK  ",
+        "info" => "INFO",
+        "warn" => "WARN",
+        "fail" => "FAIL",
+        "needs_root" => "ROOT",
+        other => other.clone(),
+    }
+}
+
+fn opt_bool_txt(v: Option<bool>) -> str {
+    match v {
+        .Some(true) => "yes",
+        .Some(false) => "no",
+        .None => "n/a",
+    }
+}
+
+fn opt_u64_txt(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "$n",
+        .None => "n/a",
+    }
+}
+
+fn opt_u8_txt(v: Option<u8>) -> str {
+    match v {
+        .Some(n) => "$n",
+        .None => "n/a",
+    }
+}
+
+/// Formats a hardware security `Report` as human-readable terminal text.
+/// Never emits raw certificate payloads, private keys, or raw TPM PCR digests.
+pub fn format_security_text(r: Report) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana security\n")
+    out.push_str("Posture : ${r.posture_level}")
+    if !r.failing_prerequisites.is_empty() {
+        out.push_str(" (hardened prerequisites unmet: ${std.text.join(r.failing_prerequisites, ", ")})")
+    }
+    out.push_str("\n")
+
+    out.push_str(
+        "Boot    : status=${r.secure_boot.status}, secure_boot=${opt_bool_txt(r.secure_boot.secure_boot)}, setup_mode=${opt_bool_txt(r.secure_boot.setup_mode)}, deployed=${opt_bool_txt(r.secure_boot.deployed_mode)}, vendor_keys=${opt_bool_txt(r.secure_boot.vendor_keys)}\n",
+    )
+    out.push_str(
+        "Keys    : PK=${opt_u64_txt(r.secure_boot.pk_count)}, KEK=${opt_u64_txt(r.secure_boot.kek_count)}, db=${opt_u64_txt(r.secure_boot.db_count)}, dbx=${opt_u64_txt(r.secure_boot.dbx_count)}, custom_pk=${r.secure_boot.custom_pk_suspected}, mor_ctrl=${opt_u8_txt(r.secure_boot.mor_control)}, mor_lock=${opt_u8_txt(r.secure_boot.mor_lock)}\n",
+    )
+
+    if r.tpm.present {
+        let dev = prana.util.opt_str_or(r.tpm.device, "tpm0")
+        out.push_str(
+            "TPM     : $dev v${opt_u64_txt(r.tpm.version_major)}, sha256_pcr_bank=${r.tpm.sha256_pcr_bank_present}, pcr0_nonzero=${opt_bool_txt(r.tpm.pcr0_nonzero)}, pcr7_nonzero=${opt_bool_txt(r.tpm.pcr7_nonzero)}, event_log=${r.tpm.event_log_status}\n",
+        )
+    } else {
+        out.push_str("TPM     : absent\n")
+    }
+
+    out.push_str(
+        "DMA     : iommu_groups=${r.dma.iommu_group_count}, thunderbolt_domains=${r.dma.thunderbolt_domains.len()}, unprotected=${r.dma.any_thunderbolt_unprotected}\n",
+    )
+    for d in r.dma.thunderbolt_domains {
+        let sec = prana.util.opt_str_or(d.security, "n/a")
+        out.push_str(
+            "          ${d.domain}: security=$sec, iommu_dma_protection=${opt_bool_txt(d.iommu_dma_protection)}\n",
+        )
+    }
+
+    let ld = prana.util.opt_str_or(r.kernel.lockdown_active, "n/a")
+    let lsm = if r.kernel.lsm_list.is_empty() { "none" } else { std.text.join(r.kernel.lsm_list, ",") }
+    let ucode = prana.util.opt_str_or(r.kernel.cpu_microcode_version, "n/a")
+    out.push_str(
+        "Kernel  : lockdown=$ld, lsm=[$lsm], microcode=$ucode, mitigations=${r.kernel.mitigations.len()} (vulnerable=${r.kernel.vulnerable_count})\n",
+    )
+
+    let wsmt_detail = match r.acpi.wsmt {
+        .Some(w) => "ok (flags=${w.protection_flags})",
+        .None => r.acpi.wsmt_status.clone(),
+    }
+    let dmar_detail = match r.acpi.dmar {
+        .Some(d) => "ok (drhd=${d.drhd_count}, rmrr=${d.rmrr_count}, intr_remap=${d.intr_remap})",
+        .None => r.acpi.dmar_status.clone(),
+    }
+    let ivrs_detail = match r.acpi.ivrs {
+        .Some(iv) => "ok (ivhd=${iv.ivhd_count}, ivmd=${iv.ivmd_count}, dma_remap=${iv.dma_remap_supported})",
+        .None => r.acpi.ivrs_status.clone(),
+    }
+    let tpm2_detail = match r.acpi.tpm2 {
+        .Some(t) => "ok (${t.start_method_label})",
+        .None => r.acpi.tpm2_status.clone(),
+    }
+    out.push_str("ACPI    : WSMT=$wsmt_detail | DMAR=$dmar_detail | IVRS=$ivrs_detail | TPM2=$tpm2_detail\n")
+
+    let v4l_txt = if r.privacy.video4linux_devices.is_empty() {
+        "none"
+    } else {
+        std.text.join(r.privacy.video4linux_devices, ",")
+    }
+    out.push_str(
+        "Privacy : rfkill=${r.privacy.rfkill_count} (hard=${r.privacy.any_radio_hard_blocked}, soft=${r.privacy.any_radio_soft_blocked}), camera_power=${opt_bool_txt(r.privacy.camera_power)}, v4l=[$v4l_txt]\n",
+    )
+
+    if !r.findings.is_empty() {
+        out.push_str("\nFindings:\n")
+        for f in r.findings {
+            let tag = security_severity_tag(f.severity)
+            out.push_str("  [$tag] ${f.id}: ${f.title} — ${f.detail}\n")
+            if !f.hint.is_empty() {
+                out.push_str("         hint: ${f.hint}\n")
+            }
+        }
+    }
+
+    out.finish()
+}

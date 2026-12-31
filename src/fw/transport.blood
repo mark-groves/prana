@@ -4,8 +4,10 @@ pub const LENOVO_DOWNLOAD_PREFIX: str = "https://download.lenovo.com/"
 pub const LVFS_CDN_PREFIX: str = "https://cdn.fwupd.org/"
 pub const LVFS_MIRROR_PREFIX: str = "https://fwupd.org/downloads/"
 pub const MAX_TEXT_DOWNLOAD_BYTES: u64 = 2097152u64
+pub const MAX_LVFS_METADATA_BYTES: u64 = 16777216u64
 pub const MAX_REDIRECT_HOPS: u64 = 3u64
 pub const CURL_TIMEOUT_NS: u64 = 25000000000u64
+pub const BYTES_CURL_TIMEOUT_NS: u64 = 65000000000u64
 pub const FILE_CURL_TIMEOUT_NS: u64 = 125000000000u64
 pub const HASH_TIMEOUT_NS: u64 = 30000000000u64
 
@@ -235,6 +237,13 @@ pub fn parse_sha256sum_output(stdout: str) -> str fails { Error } {
     normalize_sha256_hex(trimmed[0u64..64u64].clone())?
 }
 
+/// Request parameters for bounded HTTPS binary fetch into memory (up to `MAX_LVFS_METADATA_BYTES`).
+@derive(std.Eq, std.Show)
+pub struct BoundedFetch {
+    url: str,
+    max_bytes: u64,
+}
+
 /// Request parameters for verified text download (avoids positional swappable strings).
 pub struct VerifiedFetch {
     url: str,
@@ -253,6 +262,7 @@ pub struct VerifiedDownload {
 /// Keeps unaudited Blood TLS and crypto completely out of firmware code paths.
 pub service Transport {
     fn fetch_text(url: str) -> str fails { Error };
+    fn fetch_bytes(req: BoundedFetch) -> Vec<u8> fails { Error };
     fn fetch_verified_text(req: VerifiedFetch) -> str fails { Error };
     fn download_verified_file(req: VerifiedDownload) -> u64 fails { Error };
     fn sha256_file(path: str) -> str fails { Error };
@@ -297,6 +307,31 @@ priv fn make_curl_args(url: str, out_file: Option<str>) -> Vec<str> {
     args.push("--")
     args.push(url.clone())
     args
+}
+
+priv fn make_bytes_curl_args(url: str, max_bytes: u64, out_file: str) -> Vec<str> {
+    [
+        "-q",
+        "-g",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--max-redirs",
+        "0",
+        "--max-time",
+        "60",
+        "--max-filesize",
+        "$max_bytes",
+        "-fsS",
+        "-o",
+        out_file.clone(),
+        "-w",
+        "%{http_code}\t%{redirect_url}",
+        "--",
+        url.clone(),
+    ]
 }
 
 priv fn make_file_curl_args(req: VerifiedDownload, out_file: str) -> Vec<str> {
@@ -455,6 +490,112 @@ fn curl_fetch_text_with_policy(url: str, policy: UrlPolicy) -> str needs { std.s
         program: "curl",
         detail: "too many redirects (exceeded max $MAX_REDIRECT_HOPS hops)",
     }
+}
+
+fn curl_fetch_bytes_with_policy(req: BoundedFetch, policy: UrlPolicy) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    validate_url_for_policy(req.url, policy)?
+    if req.max_bytes == 0u64 || req.max_bytes > MAX_LVFS_METADATA_BYTES {
+        fail Error.Io {
+            detail: "max_bytes (${req.max_bytes}) must be in 1..=$MAX_LVFS_METADATA_BYTES",
+        }
+    }
+    let tmp_root_exists = try {
+        std.sys.Fs.exists("/tmp")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !tmp_root_exists {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/tmp")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("prana-fw")
+    let tmp_dir = "/tmp/prana-fw-$pid-$nonce"
+    try {
+        std.sys.Fs.create_dir_mode(tmp_dir, 448u32)?
+    } catch {
+        e => fail Error.Io { detail: "create temp dir ${e.path}" },
+    }
+    defer {
+        let removed = try {
+            std.sys.Fs.remove_tree(tmp_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = removed
+    }
+    let tmp_file = "$tmp_dir/payload.bin"
+    let cur_url = req.url.clone()
+    let hops: u64 = 0u64
+    let downloaded = false
+    while hops <= MAX_REDIRECT_HOPS {
+        let cmd = std.sys.command("curl")
+        cmd.args = make_bytes_curl_args(cur_url, req.max_bytes, tmp_file)
+        cmd.timeout_ns = BYTES_CURL_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail Error.CommandFailed { program: "curl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {}
+            _ => fail format_exit_failure("curl", out),
+        }
+        let meta = parse_curl_meta(out.stdout)?
+        if is_redirect_status(meta.http_code) {
+            let _ = try {
+                std.sys.Fs.remove(tmp_file)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            cur_url = resolve_redirect_url(cur_url, meta, hops, policy)?
+            hops += 1u64
+            continue
+        }
+        if meta.http_code < 200u64 || meta.http_code >= 300u64 {
+            fail Error.CommandFailed {
+                program: "curl",
+                detail: "unexpected HTTP status ${meta.http_code}",
+            }
+        }
+        downloaded = true
+        break
+    }
+    if !downloaded {
+        fail Error.CommandFailed {
+            program: "curl",
+            detail: "too many redirects (exceeded max $MAX_REDIRECT_HOPS hops)",
+        }
+    }
+    let st = try {
+        std.sys.Fs.lstat(tmp_file)?
+    } catch {
+        e => fail Error.Io { detail: "lstat temp file ${e.path}" },
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail Error.Io { detail: "downloaded temp file is not a regular file: $tmp_file" }
+    }
+    if st.len > req.max_bytes {
+        fail Error.Io {
+            detail: "downloaded ${st.len} bytes exceeding max_bytes (${req.max_bytes})",
+        }
+    }
+    let data = try {
+        std.sys.Fs.read(tmp_file)?
+    } catch {
+        std.sys.IoError { path, .. } => fail Error.Io { detail: "read $path" },
+    }
+    if data.len() > req.max_bytes {
+        fail Error.Io {
+            detail: "downloaded ${data.len()} bytes exceeding max_bytes (${req.max_bytes})",
+        }
+    }
+    data
 }
 
 fn curl_fetch_verified_text_with_policy(req: VerifiedFetch, policy: UrlPolicy) -> str needs { std.sys.Process, std.sys.Fs } fails { Error } {
@@ -709,6 +850,10 @@ pub layer PolicyCurlTransport(policy: UrlPolicy): Transport needs { std.sys.Proc
         curl_fetch_text_with_policy(url, policy)?
     }
 
+    fn fetch_bytes(req: BoundedFetch) -> Vec<u8> fails { Error } {
+        curl_fetch_bytes_with_policy(req, policy)?
+    }
+
     fn sha256_file(path: str) -> str fails { Error } {
         run_sha256sum(path)?
     }
@@ -727,6 +872,12 @@ pub layer CurlTransport: Transport needs { std.sys.Process, std.sys.Fs } {
     fn fetch_text(url: str) -> str fails { Error } {
         provide { PolicyCurlTransport(default_url_policy()) } {
             Transport.fetch_text(url)?
+        }
+    }
+
+    fn fetch_bytes(req: BoundedFetch) -> Vec<u8> fails { Error } {
+        provide { PolicyCurlTransport(default_url_policy()) } {
+            Transport.fetch_bytes(req)?
         }
     }
 

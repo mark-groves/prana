@@ -236,11 +236,23 @@ test "run_reboot_verify writes strictly read-only post-reboot.md with Tier-2 hum
 
         let md = std.sys.Fs.read_text("/rb_bundle/post-reboot.md")?
         assert md.contains("prana diff /rb_bundle/pre-reboot-snapshot / --json")
+        assert md.contains("prana explain --json")
         assert md.contains("prana esrt --json")
+        assert md.contains("prana security --json")
         assert md.contains("prana fw unstage --json")
+        assert md.contains("Capsule Results & Security Regression Review Checklist")
+        assert md.contains("Safe Dry-Run EC Knob Recovery")
+        assert md.contains("diff.recovery_suggestions")
         assert md.contains("NEVER")
         assert md.contains("prana fw unstage --apply")
         assert md.contains("Tier-2 Human-Gated")
+        assert rep.read_only_commands == [
+            "prana diff /rb_bundle/pre-reboot-snapshot / --json",
+            "prana explain --json",
+            "prana esrt --json",
+            "prana security --json",
+            "prana fw unstage --json",
+        ]
 
         let calls = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut xs: Vec<str>| xs.clone())
         assert calls == ["omarchy::agent|resume|set|--prompt-file|/rb_bundle/post-reboot.md"]
@@ -341,6 +353,7 @@ test "diff_sysroots suppresses unprivileged needs_root vs missing observability 
             let diff = diff_sysroots("/priv_snap", "/priv_live", Option.None, Option.None)?
             assert diff.added_issues.is_empty()
             assert diff.resolved_issues.is_empty()
+            assert diff.esrt_deltas.is_empty()
         }
     }
 }
@@ -1493,5 +1506,559 @@ test "probe_daemon_context_opt queries live 0600 Unix daemon and enriches incide
         let dctx_raw = std.sys.Fs.read_text("$out_dir/daemon_context.json")?
         let dctx_dec = std.json.decode<DaemonContext>(dctx_raw)?
         assert dctx_dec == dctx
+    }
+}
+
+fn write_mem_bytes_snap(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/"
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, data)?
+}
+
+fn make_snap_esrt_entry(
+    root: str,
+    name: str,
+    guid: str,
+    fw_ver: str,
+    last_status: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = "$root/sys/firmware/efi/esrt/entries/$name"
+    write_mem("$d/fw_class", "$guid\n")?
+    write_mem("$d/fw_type", "1\n")?
+    write_mem("$d/fw_version", "$fw_ver\n")?
+    write_mem("$d/lowest_supported_fw_version", "1\n")?
+    write_mem("$d/capsule_flags", "0x0\n")?
+    write_mem("$d/last_attempt_version", "$fw_ver\n")?
+    write_mem("$d/last_attempt_status", "$last_status\n")?
+}
+
+fn make_snap_fmp_capsule_var(
+    status: u64,
+    year: u16,
+    image_guid_str: str,
+    file_name: str,
+) -> Vec<u8> fails { prana.sysfs.Error } {
+    let tail = Vec.new<u8>()
+    tail.push_u16_le(1u16)
+    tail.push(0u8)
+    tail.push(1u8)
+    let ig = prana.hw.esrt.EfiGuid.parse(image_guid_str)?
+    tail.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(ig).view_of())
+    for u in std.utf16.utf8_to_utf16(file_name) {
+        tail.push_u16_le(u)
+    }
+    tail.push_u16_le(0u16)
+    tail.push_u16_le(0u16)
+
+    let fg = prana.hw.esrt.EfiGuid.parse(prana.hw.efivars.FMP_CAPSULE_GUID)?
+    let w = Vec.with_capacity<u8>(52u64 + tail.len())
+    w.push_u32_le(0x06u32)
+    w.push_u32_le((48u64 + tail.len()).to_u32())
+    w.push_u32_le(0u32)
+    w.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fg).view_of())
+    w.push_u16_le(year)
+    w.push(12u8)
+    w.push(30u8)
+    w.push(12u8)
+    w.push(0u8)
+    w.push(0u8)
+    w.push(0u8)
+    w.push_u32_le(0u32)
+    w.push_u16_le(0u16)
+    w.push(0u8)
+    w.push(0u8)
+    w.push_u64_le(status)
+    w.push_bytes(tail.view_of())
+    w
+}
+
+fn find_esrt_delta(deltas: Vec<EsrtEntryDelta>, fw_class: str) -> Option<EsrtEntryDelta> {
+    for d in deltas {
+        if d.fw_class is .Some(dc) && dc == fw_class {
+            return Option.Some(d.clone())
+        }
+    }
+    Option.None
+}
+
+fn find_knob_drift(drifts: Vec<KnobDrift>, knob: str) -> Option<KnobDrift> {
+    for k in drifts {
+        if k.knob == knob {
+            return Option.Some(k.clone())
+        }
+    }
+    Option.None
+}
+
+test "diff_sysroots computes ESRT deltas, all 7 EC/ctl drift knobs with dry-run recovery, and added CapsuleXXXX results" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let base = "/drift_base"
+        let cur = "/drift_cur"
+        seed_snapshot_source(base, "NKCN32WW", "balanced", "80000000", "suspended", "85")?
+        seed_snapshot_source(cur, "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+
+        // ESRT deltas: upgraded, downgraded, status_changed (EDK2 FMP subcode), removed, added.
+        let g_up = "12345678-1234-5678-9abc-def012345678"
+        let g_down = "22222222-1234-5678-9abc-def012345678"
+        let g_stat = "33333333-1234-5678-9abc-def012345678"
+        let g_rem = "44444444-1234-5678-9abc-def012345678"
+        let g_add = "55555555-1234-5678-9abc-def012345678"
+
+        make_snap_esrt_entry(base, "entry0", g_up, "32", "0")?
+        make_snap_esrt_entry(base, "entry1", g_down, "10", "0")?
+        make_snap_esrt_entry(base, "entry2", g_stat, "5", "0")?
+        make_snap_esrt_entry(base, "entry3", g_rem, "7", "0")?
+
+        make_snap_esrt_entry(cur, "entry0", g_up, "34", "0")?
+        make_snap_esrt_entry(cur, "entry1", g_down, "8", "0")?
+        make_snap_esrt_entry(cur, "entry2", g_stat, "5", "4114")?
+        make_snap_esrt_entry(cur, "entry4", g_add, "1", "0")?
+
+        // All 7 EC/battery knobs drifted across reboot.
+        let vpc_b = "$base/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"
+        let vpc_c = "$cur/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00"
+        write_mem("$vpc_b/conservation_mode", "1\n")?
+        write_mem("$vpc_b/fn_lock", "1\n")?
+        write_mem("$vpc_b/usb_charging", "0\n")?
+        write_mem("$vpc_b/camera_power", "1\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/charge_control_start_threshold", "60\n")?
+        write_mem("$base/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+        write_mem("$vpc_c/conservation_mode", "0\n")?
+        write_mem("$vpc_c/fn_lock", "0\n")?
+        write_mem("$vpc_c/usb_charging", "1\n")?
+        write_mem("$vpc_c/camera_power", "0\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/charge_types", "[Fast] Standard Long_Life\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/charge_control_start_threshold", "0\n")?
+        write_mem("$cur/sys/class/power_supply/BAT0/charge_control_end_threshold", "100\n")?
+
+        // Existing Capsule0000 in both; new failed FMP Capsule0001 in cur.
+        let ev_b = "$base/sys/firmware/efi/efivars"
+        let ev_c = "$cur/sys/firmware/efi/efivars"
+        let sup_bytes: Vec<u8> = [0x06u8, 0u8, 0u8, 0u8, 0x7fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        write_mem_bytes_snap("$ev_b/OsIndicationsSupported-${prana.hw.efivars.EFI_GLOBAL_GUID}", sup_bytes)?
+        write_mem_bytes_snap("$ev_c/OsIndicationsSupported-${prana.hw.efivars.EFI_GLOBAL_GUID}", sup_bytes)?
+        let cap0 = make_snap_fmp_capsule_var(0u64, 2026u16, g_up, "prev.cap")?
+        let cap1 = make_snap_fmp_capsule_var(0x800000000000001au64, 2026u16, g_stat, "bad.cap")?
+        write_mem_bytes_snap("$ev_b/Capsule0000-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}", cap0)?
+        write_mem_bytes_snap("$ev_c/Capsule0000-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}", cap0)?
+        write_mem_bytes_snap("$ev_c/Capsule0001-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}", cap1)?
+
+        let diff = diff_sysroots(base, cur, Option.None, Option.None)?
+        assert diff.esrt_deltas.len() == 5u64
+        assert find_esrt_delta(diff.esrt_deltas, g_up) is .Some(du)
+            && du.change == "upgraded"
+            && du.version_before == Option.Some(32u64)
+            && du.version_after == Option.Some(34u64)
+        assert find_esrt_delta(diff.esrt_deltas, g_down) is .Some(dd)
+            && dd.change == "downgraded"
+            && dd.version_before == Option.Some(10u64)
+            && dd.version_after == Option.Some(8u64)
+        assert find_esrt_delta(diff.esrt_deltas, g_stat) is .Some(ds)
+            && ds.change == "status_changed"
+            && ds.last_attempt_status_before == Option.Some(0u64)
+            && ds.last_attempt_status_after == Option.Some(0x1012u64)
+            && ds.last_attempt_label_after == Option.Some("FmpDxe:ImageAuthFailure")
+        assert find_esrt_delta(diff.esrt_deltas, g_rem) is .Some(dr) && dr.change == "removed"
+        assert find_esrt_delta(diff.esrt_deltas, g_add) is .Some(da) && da.change == "added"
+
+        // All 7 knobs reported with exact dry-run Tier-1 recovery commands.
+        assert diff.ctl_drift.len() == 7u64
+        assert find_knob_drift(diff.ctl_drift, "conservation_mode") is .Some(k1)
+            && k1.before == Option.Some("on")
+            && k1.after == Option.Some("off")
+            && k1.recovery_command == Option.Some("prana ctl conservation on --dry-run")
+        assert find_knob_drift(diff.ctl_drift, "fn_lock") is .Some(k2)
+            && k2.recovery_command == Option.Some("prana ctl fn-lock on --dry-run")
+        assert find_knob_drift(diff.ctl_drift, "usb_charging") is .Some(k3)
+            && k3.recovery_command == Option.Some("prana ctl usb-charging off --dry-run")
+        assert find_knob_drift(diff.ctl_drift, "camera_power") is .Some(k4)
+            && k4.recovery_command == Option.Some("prana ctl camera on --dry-run")
+        assert find_knob_drift(diff.ctl_drift, "charge_type") is .Some(k5)
+            && k5.before == Option.Some("Long_Life")
+            && k5.after == Option.Some("Fast")
+            && k5.recovery_command == Option.Some("prana ctl charge-type Long_Life --dry-run")
+        assert find_knob_drift(diff.ctl_drift, "charge_control_start_threshold") is .Some(k6)
+            && k6.before == Option.Some("60")
+            && k6.after == Option.Some("0")
+            && k6.recovery_command == Option.Some("prana ctl charge-start-threshold 60 --dry-run")
+        assert find_knob_drift(diff.ctl_drift, "charge_control_end_threshold") is .Some(k7)
+            && k7.before == Option.Some("80")
+            && k7.after == Option.Some("100")
+            && k7.recovery_command == Option.Some("prana ctl charge-end-threshold 80 --dry-run")
+
+        // Only Capsule0001 was added; failed capsule adds read-only `prana explain --json` suggestion.
+        assert diff.capsule_results_added.len() == 1u64
+        assert diff.capsule_results_added[0u64].name == "Capsule0001"
+        assert diff.capsule_results_added[0u64].status_label == "SecurityViolation"
+        assert diff.capsule_results_added[0u64].fmp is .Some(cf) && cf.capsule_file_name == Option.Some("bad.cap")
+        assert diff.recovery_suggestions.contains("prana ctl conservation on --dry-run")
+        assert diff.recovery_suggestions.contains("prana ctl charge-end-threshold 80 --dry-run")
+        assert diff.recovery_suggestions.contains("prana explain --json")
+        for sug in diff.recovery_suggestions {
+            assert !sug.contains("--apply")
+        }
+
+        // Knobs missing on one side (Some vs None) must NOT be recorded as drift.
+        seed_snapshot_source("/one_side_b", "NKCN32WW", "balanced", "80000000", "suspended", "85")?
+        seed_snapshot_source("/one_side_c", "NKCN32WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("/one_side_b/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "1\n")?
+        let one_side_diff = diff_sysroots("/one_side_b", "/one_side_c", Option.None, Option.None)?
+        assert one_side_diff.ctl_drift.is_empty()
+
+        let txt = format_diff_text(diff)
+        assert txt.contains("ESRT Deltas")
+        assert txt.contains("EC/Ctl Drift")
+        assert txt.contains("Capsule Results Added")
+        assert txt.contains("Recovery Suggestions")
+        assert txt.contains("prana ctl conservation on --dry-run")
+
+        let json = std.json.encode<DiffReport>(diff)
+        let decoded = std.json.decode<DiffReport>(json)?
+        assert decoded == diff
+    }
+}
+
+test "diff detects platform security regressions (Secure Boot, SetupMode, dbx, posture, CPU vulns, DMA) and formats them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_snapshot_source("/sec_b", "NKCN32WW", "balanced", "80000000", "suspended", "85")?
+        seed_snapshot_source("/sec_c", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+
+        let b_doc = prana.doctor.probe_at("/sec_b")
+        let c_doc = prana.doctor.probe_at("/sec_c")
+
+        b_doc.security.posture_level = "hardened"
+        b_doc.security.secure_boot.status = "ok"
+        b_doc.security.secure_boot.secure_boot = Option.Some(true)
+        b_doc.security.secure_boot.setup_mode = Option.Some(false)
+        b_doc.security.secure_boot.dbx_count = Option.Some(38u64)
+        b_doc.security.kernel.mitigations = [
+            prana.hw.security.CpuMitigationEntry {
+                name: "spectre_v2",
+                status: "Mitigation: Enhanced / Automatic IBRS",
+                vulnerable: false,
+            },
+        ]
+        b_doc.security.kernel.vulnerable_count = 0u64
+        b_doc.security.dma.thunderbolt_domains = [
+            prana.hw.security.ThunderboltDomainSecurity {
+                domain: "domain0",
+                security: Option.Some("user"),
+                iommu_dma_protection: Option.Some(true),
+            },
+        ]
+        b_doc.security.dma.any_thunderbolt_unprotected = false
+        b_doc.security.dma.iommu_group_count = 16u64
+
+        c_doc.security.posture_level = "basic"
+        c_doc.security.secure_boot.status = "ok"
+        c_doc.security.secure_boot.secure_boot = Option.Some(false)
+        c_doc.security.secure_boot.setup_mode = Option.Some(true)
+        c_doc.security.secure_boot.dbx_count = Option.Some(0u64)
+        c_doc.security.kernel.mitigations = [
+            prana.hw.security.CpuMitigationEntry {
+                name: "spectre_v2",
+                status: "Vulnerable",
+                vulnerable: true,
+            },
+            prana.hw.security.CpuMitigationEntry {
+                name: "meltdown",
+                status: "Vulnerable",
+                vulnerable: true,
+            },
+        ]
+        c_doc.security.kernel.vulnerable_count = 2u64
+        c_doc.security.dma.thunderbolt_domains = [
+            prana.hw.security.ThunderboltDomainSecurity {
+                domain: "domain0",
+                security: Option.Some("none"),
+                iommu_dma_protection: Option.Some(false),
+            },
+        ]
+        c_doc.security.dma.any_thunderbolt_unprotected = true
+        c_doc.security.dma.iommu_group_count = 0u64
+
+        let diff = diff_doctor_reports("/sec_b", "/sec_c", b_doc, c_doc)
+        let joined_regs = std.text.join(diff.security_regressions, "\n")
+        assert diff.security_regressions.len() == 7u64
+        assert joined_regs.contains("Secure Boot disabled")
+        assert joined_regs.contains("SetupMode enabled")
+        assert joined_regs.contains("dbx revocation list cleared")
+        assert joined_regs.contains("hardened -> basic")
+        assert joined_regs.contains("0 -> 2")
+        assert joined_regs.contains("Thunderbolt/USB4 DMA protection regressed")
+        assert joined_regs.contains("IOMMU groups dropped to 0")
+        assert diff.recovery_suggestions.contains("prana security --json")
+
+        let txt = format_diff_text(diff)
+        assert txt.contains("Security Regressions")
+        assert txt.contains("prana security --json")
+
+        // Legacy v2 DiffReport JSON omitting additive fields decodes cleanly.
+        let legacy_diff = "{\"schema_version\":2,\"ok\":true,\"base_root\":\"/a\",\"cur_root\":\"/b\",\"added_issues\":[],\"resolved_issues\":[],\"bios_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"ec_firmware_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"esrt_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"charge_type_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"profile_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"thermal_clamp_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"dgpu_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"audio_changed\":{\"changed\":false,\"before\":null,\"after\":null},\"sleep_s0ix_pct_delta\":null,\"sleep_residency_us_delta\":null,\"redaction\":{\"omitted_fields\":[\"gpu_uuid\"],\"policy\":\"test\"}}"
+        let dec = std.json.decode<DiffReport>(legacy_diff)?
+        assert dec.esrt_deltas.is_empty()
+        assert dec.ctl_drift.is_empty()
+        assert dec.capsule_results_added.is_empty()
+        assert dec.security_regressions.is_empty()
+        assert dec.recovery_suggestions.is_empty()
+    }
+}
+
+test "diff_sysroots rejects shell metacharacters and CLI flags in charge_type recovery commands" {
+    assert is_safe_charge_type_token("Long_Life")
+    assert is_safe_charge_type_token("Standard")
+    assert is_safe_charge_type_token("Fast")
+    assert is_safe_charge_type_token("Long-Life2")
+    assert is_safe_charge_type_token("A2345678901234567890123456789012")
+    assert !is_safe_charge_type_token("")
+    assert !is_safe_charge_type_token("A23456789012345678901234567890123")
+    assert !is_safe_charge_type_token("--apply")
+    assert !is_safe_charge_type_token("-f")
+    assert !is_safe_charge_type_token("_Long_Life")
+    assert !is_safe_charge_type_token("1Standard")
+    assert !is_safe_charge_type_token("Standard;rm$${IFS}-rf$${IFS}/")
+    assert !is_safe_charge_type_token("Fast|id")
+    assert !is_safe_charge_type_token("Fast`id`")
+    assert !is_safe_charge_type_token("Fast&id")
+    assert !is_safe_charge_type_token("Fast Standard")
+
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // Case 1: Shell metacharacter payload without whitespace in BAT0/charge_types.
+        seed_snapshot_source("/inj_b1", "NKCN32WW", "balanced", "80000000", "suspended", "85")?
+        seed_snapshot_source("/inj_c1", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("/inj_b1/sys/class/power_supply/BAT0/charge_types", "[Standard;rm$${IFS}-rf$${IFS}/] Fast\n")?
+        write_mem("/inj_c1/sys/class/power_supply/BAT0/charge_types", "[Fast] Standard\n")?
+
+        let diff1 = diff_sysroots("/inj_b1", "/inj_c1", Option.None, Option.None)?
+        assert find_knob_drift(diff1.ctl_drift, "charge_type") is .Some(kd1)
+            && kd1.before == Option.Some("Standard;rm$${IFS}-rf$${IFS}/")
+            && kd1.after == Option.Some("Fast")
+            && kd1.recovery_command.is_none()
+        for sug in diff1.recovery_suggestions {
+            assert !sug.contains("charge-type")
+            assert !sug.contains("rm")
+            assert !sug.contains("IFS")
+        }
+
+        // Case 2: Leading-hyphen CLI flag injection (--apply) in BAT0/charge_types.
+        seed_snapshot_source("/inj_b2", "NKCN32WW", "balanced", "80000000", "suspended", "85")?
+        seed_snapshot_source("/inj_c2", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("/inj_b2/sys/class/power_supply/BAT0/charge_types", "[--apply] Standard\n")?
+        write_mem("/inj_c2/sys/class/power_supply/BAT0/charge_types", "[Standard]\n")?
+
+        let diff2 = diff_sysroots("/inj_b2", "/inj_c2", Option.None, Option.None)?
+        assert find_knob_drift(diff2.ctl_drift, "charge_type") is .Some(kd2)
+            && kd2.before == Option.Some("--apply")
+            && kd2.after == Option.Some("Standard")
+            && kd2.recovery_command.is_none()
+        for sug in diff2.recovery_suggestions {
+            assert !sug.contains("--apply")
+            assert !sug.contains("charge-type")
+        }
+    }
+}
+
+priv fn make_snap_sig_list_efivar() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(48u64)
+    out.push_u32_le(0x27u32)
+    let g: u64 = 0u64
+    while g < 16u64 {
+        out.push((0xa0u64 + g).to_u8())
+        g = g + 1u64
+    }
+    out.push_u32_le(44u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(16u32)
+    let s: u64 = 0u64
+    while s < 16u64 {
+        out.push(0x42u8)
+        s = s + 1u64
+    }
+    out
+}
+
+priv fn seed_full_security_sysroot(
+    root: str,
+    secure_boot_on: bool,
+    setup_mode_on: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_snapshot_source(root, "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+    let ev = "$root/sys/firmware/efi/efivars"
+    let sb_val: u8 = if secure_boot_on { 1u8 } else { 0u8 }
+    let sm_val: u8 = if setup_mode_on { 1u8 } else { 0u8 }
+    write_mem_bytes_snap("$ev/SecureBoot-${prana.hw.efivars.EFI_GLOBAL_GUID}", [0x06u8, 0u8, 0u8, 0u8, sb_val])?
+    write_mem_bytes_snap("$ev/SetupMode-8BE4DF61-93CA-11D2-AA0D-00E098032B8C", [0x06u8, 0u8, 0u8, 0u8, sm_val])?
+    write_mem_bytes_snap("$ev/DeployedMode-${prana.hw.efivars.EFI_GLOBAL_GUID}", [0x06u8, 0u8, 0u8, 0u8, 1u8])?
+    write_mem_bytes_snap("$ev/AuditMode-${prana.hw.efivars.EFI_GLOBAL_GUID}", [0x06u8, 0u8, 0u8, 0u8, 0u8])?
+    write_mem_bytes_snap("$ev/VendorKeys-${prana.hw.efivars.EFI_GLOBAL_GUID}", [0x06u8, 0u8, 0u8, 0u8, 1u8])?
+    write_mem_bytes_snap("$ev/MemoryOverwriteRequestControl-e20939be-32d4-41be-a150-897f85d49829", [0x07u8, 0u8, 0u8, 0u8, 0u8])?
+    write_mem_bytes_snap("$ev/MemoryOverwriteRequestControlLock-bb983ccf-151d-40e1-a07b-4a17be168292", [0x07u8, 0u8, 0u8, 0u8, 1u8])?
+
+    // Secret / forbidden efivars that snapshots MUST strictly omit.
+    let cert_blob = make_snap_sig_list_efivar()
+    write_mem_bytes_snap("$ev/PK-${prana.hw.efivars.EFI_GLOBAL_GUID}", cert_blob)?
+    write_mem_bytes_snap("$ev/KEK-${prana.hw.efivars.EFI_GLOBAL_GUID}", cert_blob)?
+    write_mem_bytes_snap("$ev/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f", cert_blob)?
+    write_mem_bytes_snap("$ev/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f", cert_blob)?
+    write_mem_bytes_snap("$ev/SecureBoot-00000000-0000-0000-0000-000000000000", [0x06u8, 0u8, 0u8, 0u8, 1u8])?
+
+    // Kernel security surface.
+    write_mem("$root/sys/kernel/security/lockdown", "none [integrity] confidentiality\n")?
+    write_mem("$root/sys/kernel/security/lsm", "landlock,lockdown,yama,integrity,apparmor\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/microcode/version", "0x11c\n")?
+    write_mem("$root/sys/devices/system/cpu/vulnerabilities/spectre_v2", "Mitigation: Enhanced / Automatic IBRS\n")?
+    write_mem("$root/sys/devices/system/cpu/vulnerabilities/meltdown", "Not affected\n")?
+
+    // TPM version major + forbidden PCR digests and BIOS event log.
+    write_mem("$root/sys/class/tpm/tpm0/tpm_version_major", "2\n")?
+    write_mem("$root/sys/class/tpm/tpm0/pcr-sha256/0", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")?
+    write_mem("$root/sys/class/tpm/tpm0/pcr-sha256/7", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n")?
+    write_mem_bytes_snap("$root/sys/kernel/security/tpm0/binary_bios_measurements", [0x01u8, 0x02u8, 0x03u8, 0x04u8])?
+
+    // IOMMU groups.
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/0")?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/1")?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/2")?
+
+    // Thunderbolt domain + forbidden unique_id.
+    write_mem("$root/sys/bus/thunderbolt/devices/domain0/security", "user\n")?
+    write_mem("$root/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+    write_mem("$root/sys/bus/thunderbolt/devices/domain0/unique_id", "deadbeef-1111-2222-3333-444455556666\n")?
+}
+
+layer DenyEfivarsDirFs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("/efivars") {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "create_snapshot captures safe non-secret security posture state and strictly omits keys, PCRs, event logs, and Thunderbolt unique_id" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_full_security_sysroot("/sec_src", true, false)?
+
+        let meta = create_snapshot("/sec_src", "/sec_snap")?
+        assert meta.ok
+
+        let out_ev = "/sec_snap/sys/firmware/efi/efivars"
+        assert std.sys.Fs.exists("$out_ev/SecureBoot-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        assert std.sys.Fs.exists("$out_ev/SetupMode-8BE4DF61-93CA-11D2-AA0D-00E098032B8C")?
+        assert std.sys.Fs.exists("$out_ev/DeployedMode-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        assert std.sys.Fs.exists("$out_ev/AuditMode-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        assert std.sys.Fs.exists("$out_ev/VendorKeys-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        assert std.sys.Fs.exists("$out_ev/MemoryOverwriteRequestControl-e20939be-32d4-41be-a150-897f85d49829")?
+        assert std.sys.Fs.exists("$out_ev/MemoryOverwriteRequestControlLock-bb983ccf-151d-40e1-a07b-4a17be168292")?
+
+        // Strictly omitted secret / sensitive files:
+        assert !std.sys.Fs.exists("$out_ev/PK-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        assert !std.sys.Fs.exists("$out_ev/KEK-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+        assert !std.sys.Fs.exists("$out_ev/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f")?
+        assert !std.sys.Fs.exists("$out_ev/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f")?
+        assert !std.sys.Fs.exists("$out_ev/SecureBoot-00000000-0000-0000-0000-000000000000")?
+        assert !std.sys.Fs.exists("/sec_snap/sys/class/tpm/tpm0/pcr-sha256/0")?
+        assert !std.sys.Fs.exists("/sec_snap/sys/class/tpm/tpm0/pcr-sha256/7")?
+        assert !std.sys.Fs.exists("/sec_snap/sys/kernel/security/tpm0/binary_bios_measurements")?
+        assert !std.sys.Fs.exists("/sec_snap/sys/bus/thunderbolt/devices/domain0/unique_id")?
+
+        // Safe kernel / TPM / IOMMU / Thunderbolt files captured and replayable:
+        assert std.sys.Fs.exists("/sec_snap/sys/kernel/security/lockdown")?
+        assert std.sys.Fs.exists("/sec_snap/sys/kernel/security/lsm")?
+        assert std.sys.Fs.exists("/sec_snap/sys/devices/system/cpu/cpu0/microcode/version")?
+        assert std.sys.Fs.exists("/sec_snap/sys/devices/system/cpu/vulnerabilities/spectre_v2")?
+        assert std.sys.Fs.exists("/sec_snap/sys/class/tpm/tpm0/tpm_version_major")?
+        assert std.sys.Fs.exists("/sec_snap/sys/kernel/iommu_groups/0")?
+        assert std.sys.Fs.exists("/sec_snap/sys/kernel/iommu_groups/1")?
+        assert std.sys.Fs.exists("/sec_snap/sys/kernel/iommu_groups/2")?
+        assert std.sys.Fs.exists("/sec_snap/sys/bus/thunderbolt/devices/domain0/security")?
+        assert std.sys.Fs.exists("/sec_snap/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection")?
+
+        let replayed = prana.hw.security.probe_at("/sec_snap")
+        assert has_observable_security_surface(replayed)
+        assert replayed.secure_boot.secure_boot == Option.Some(true)
+        assert replayed.secure_boot.setup_mode == Option.Some(false)
+        assert replayed.secure_boot.deployed_mode == Option.Some(true)
+        assert replayed.secure_boot.audit_mode == Option.Some(false)
+        assert replayed.secure_boot.vendor_keys == Option.Some(true)
+        assert replayed.secure_boot.mor_control == Option.Some(0u8)
+        assert replayed.secure_boot.mor_lock == Option.Some(1u8)
+        assert replayed.secure_boot.pk_count.is_none()
+        assert replayed.secure_boot.dbx_count.is_none()
+        assert replayed.tpm.present
+        assert replayed.tpm.version_major == Option.Some(2u64)
+        assert !replayed.tpm.sha256_pcr_bank_present
+        assert replayed.tpm.event_log_status == "missing"
+        assert replayed.dma.iommu_group_count == 3u64
+        assert replayed.dma.thunderbolt_domains.len() == 1u64
+        assert !replayed.dma.any_thunderbolt_unprotected
+        assert replayed.kernel.lockdown_active == Option.Some("integrity")
+        assert replayed.kernel.lsm_list.contains("apparmor")
+        assert replayed.kernel.cpu_microcode_version == Option.Some("0x11c")
+        assert replayed.kernel.mitigations.len() == 2u64
+        assert replayed.kernel.vulnerable_count == 0u64
+    }
+}
+
+test "diff_sysroots catches post-reboot Secure Boot disabling while suppressing empty/unprivileged security and capsule false positives" {
+    assert !has_observable_security_surface(prana.hw.security.empty_report())
+
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // 1. Pre-reboot snapshot -> post-reboot sysroot with Secure Boot disabled & SetupMode enabled.
+        seed_full_security_sysroot("/rb_pre_live", true, false)?
+        let _ = create_snapshot("/rb_pre_live", "/rb_pre_snap")?
+        seed_full_security_sysroot("/rb_post_live", false, true)?
+
+        let reg_diff = diff_sysroots("/rb_pre_snap", "/rb_post_live", Option.None, Option.None)?
+        let reg_txt = std.text.join(reg_diff.security_regressions, "\n")
+        assert reg_txt.contains("Secure Boot disabled (true -> false)")
+        assert reg_txt.contains("UEFI SetupMode enabled")
+        assert reg_diff.recovery_suggestions.contains("prana security --json")
+
+        // 2. Live sysroot compared against empty/minimal snapshot (no security files) in BOTH directions -> ZERO false positives.
+        seed_snapshot_source("/empty_min_snap", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("/rb_post_live/sys/devices/system/cpu/vulnerabilities/meltdown", "Vulnerable\n")?
+        write_mem("/rb_post_live/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+
+        let live_vs_empty = diff_sysroots("/rb_pre_live", "/empty_min_snap", Option.None, Option.None)?
+        assert live_vs_empty.security_regressions.is_empty()
+
+        let empty_vs_live = diff_sysroots("/empty_min_snap", "/rb_post_live", Option.None, Option.None)?
+        assert empty_vs_live.security_regressions.is_empty()
+
+        // 3. Root vs unprivileged (efivars needs_root) emits ZERO false-positive security posture or CapsuleXXXX regressions!
+        let g_fw = "12345678-1234-5678-9abc-def012345678"
+        let sup_bytes: Vec<u8> = [0x06u8, 0u8, 0u8, 0u8, 0x7fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let cap0 = make_snap_fmp_capsule_var(0u64, 2026u16, g_fw, "hist.cap")?
+        write_mem_bytes_snap("/rb_pre_live/sys/firmware/efi/efivars/OsIndicationsSupported-${prana.hw.efivars.EFI_GLOBAL_GUID}", sup_bytes)?
+        write_mem_bytes_snap("/rb_pre_live/sys/firmware/efi/efivars/Capsule0000-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}", cap0)?
+
+        let root_doc = prana.doctor.probe_at("/rb_pre_live")
+        let unpriv_doc = provide { DenyEfivarsDirFs } {
+            prana.doctor.probe_at("/rb_pre_live")
+        }
+        assert root_doc.security.posture_level == "hardened"
+        assert root_doc.efivars.status == "ok"
+        assert root_doc.efivars.capsule_results.len() == 1u64
+        assert unpriv_doc.security.secure_boot.status == "needs_root"
+        assert unpriv_doc.security.posture_level == "standard"
+        assert unpriv_doc.efivars.status == "needs_root"
+
+        let diff_r2u = diff_doctor_reports("/rb_pre_live", "/rb_pre_live", root_doc, unpriv_doc)
+        assert diff_r2u.security_regressions.is_empty()
+        assert diff_r2u.capsule_results_added.is_empty()
+
+        let diff_u2r = diff_doctor_reports("/rb_pre_live", "/rb_pre_live", unpriv_doc, root_doc)
+        assert diff_u2r.security_regressions.is_empty()
+        assert diff_u2r.capsule_results_added.is_empty()
+        assert compute_capsule_results_added(unpriv_doc.efivars, root_doc.efivars).is_empty()
+        assert compute_capsule_results_added(root_doc.efivars, unpriv_doc.efivars).is_empty()
     }
 }

@@ -49,6 +49,11 @@ layer MockCatalogTransport(expected_sha: str, desc_xml: str): prana.fw.transport
         fail prana.fw.transport.Error.CommandFailed { program: "mock", detail: "unexpected url $url" }
     }
 
+    fn fetch_bytes(req: prana.fw.transport.BoundedFetch) -> Vec<u8> fails { prana.fw.transport.Error } {
+        let _ = req
+        []
+    }
+
     fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
         prana.fw.transport.validate_lenovo_url(req.url)?
         let got = prana.fw.transport.normalize_sha256_hex(req.expected_sha256)?
@@ -223,6 +228,9 @@ layer RejectAllTransport: prana.fw.transport.Transport {
     fn fetch_text(url: str) -> str fails { prana.fw.transport.Error } {
         fail prana.fw.transport.Error.InvalidUrl { url: url.clone(), detail: "network must not be called for non-83DN metadata report" }
     }
+    fn fetch_bytes(req: prana.fw.transport.BoundedFetch) -> Vec<u8> fails { prana.fw.transport.Error } {
+        fail prana.fw.transport.Error.InvalidUrl { url: req.url.clone(), detail: "unexpected fetch_bytes" }
+    }
     fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
         fail prana.fw.transport.Error.InvalidUrl { url: req.url.clone(), detail: "unexpected network fetch" }
     }
@@ -272,6 +280,10 @@ layer WidenedCrossProviderMockTransport(
         prana.fw.transport.validate_url_for_policy(url, prana.fw.transport.default_url_policy())?
         CROSS_PROVIDER_CATALOG_XML.clone()
     }
+    fn fetch_bytes(req: prana.fw.transport.BoundedFetch) -> Vec<u8> fails { prana.fw.transport.Error } {
+        let _ = req
+        []
+    }
     fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
         std.sync.Shared.with_mutex<u64, ()>(verified_calls, |mut n: u64| { n = n + 1u64 })
         prana.fw.transport.validate_url_for_policy(req.url, prana.fw.transport.default_url_policy())?
@@ -315,4 +327,314 @@ test "check_catalog_for_device canonicalizes Yoga Pro 9 16IMH9 to 83DN and block
     }
     let fetch_count = std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| n)
     assert fetch_count == 0u64
+}
+
+fn cat_fnv_hex_64(bytes: [u8]) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_hex(h, 16u64, std.enc.Case.Lower)
+    out.push_hex(bytes.len(), 16u64, std.enc.Case.Lower)
+    out.push_hex(h ^ 0x55aa55aa55aa55aau64, 16u64, std.enc.Case.Lower)
+    out.push_hex(h + bytes.len(), 16u64, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+fn cat_zstd_compress(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    let out = std.Vec.with_capacity<u8>(raw.len() + 64u64)
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let _ = std.compress.zstd.compress_with_scratch_into(raw.view_of(), mut scratch, mut out)
+    out
+}
+
+fn cat_gzip_compress(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    std.compress.gzip.compress(raw.view_of())
+}
+
+fn cat_make_esrt(status: str, fw_class: str, fw_ver: u64) -> prana.hw.esrt.Report {
+    if status == "needs_root" {
+        return prana.hw.esrt.Report {
+            status: "needs_root",
+            entry_count: 1u64,
+            readable_count: 0u64,
+            needs_root_count: 1u64,
+            error_count: 0u64,
+            fw_resource_count: Option.Some(1u64),
+            fw_resource_count_max: Option.Some(16u64),
+            fw_resource_version: Option.Some(1u64),
+            entries: [],
+            detail: "needs root",
+        }
+    }
+    let entry = prana.hw.esrt.Entry {
+        name: "entry0",
+        status: "ok",
+        fw_class: Option.Some(fw_class.clone()),
+        fw_type: Option.Some(1u64),
+        fw_type_label: Option.Some("SystemFirmware"),
+        fw_version: Option.Some(fw_ver),
+        lowest_supported_fw_version: Option.Some(1u64),
+        capsule_flags: Option.Some(0u64),
+        last_attempt_version: Option.Some(fw_ver),
+        last_attempt_status: Option.Some(0u64),
+        last_attempt_status_label: Option.Some("Success"),
+        error_detail: Option.None,
+    }
+    prana.hw.esrt.Report {
+        status: status.clone(),
+        entry_count: 1u64,
+        readable_count: 1u64,
+        needs_root_count: 0u64,
+        error_count: 0u64,
+        fw_resource_count: Option.Some(1u64),
+        fw_resource_count_max: Option.Some(16u64),
+        fw_resource_version: Option.Some(1u64),
+        entries: [entry],
+        detail: "ok",
+    }
+}
+
+const SAMPLE_82Y7_CATALOG_XML: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><packages count=\"1\">\n  <package>\n    <location>https://download.lenovo.com/consumer/mobiles/kfcn45ww.xml</location>\n    <category>BIOS UEFI</category>\n    <checksum type=\"sha256\">1111111111111111111111111111111111111111111111111111111111111111</checksum>\n  </package>\n</packages>\n"
+
+const SAMPLE_82Y7_DESC_XML: str = """
+<?xml version="1.0" encoding="utf-8"?>
+<Package name="BIOS_KFCN" id="kfcn45ww" version="KFCN45WW" hide="False">
+  <Title default="EN"><Desc id="EN">BIOS Update - IdeaPad</Desc></Title>
+  <Vendor>Lenovo</Vendor>
+  <ReleaseDate>2026-09-10</ReleaseDate>
+  <DiskSpaceNeeded>20000000</DiskSpaceNeeded>
+  <Dependencies><And><_Bios><Level>KFCN42W*</Level></_Bios></And></Dependencies>
+  <Files>
+    <Installer>
+      <File>
+        <Name>kfcn45ww.exe</Name>
+        <CRC>2222222222222222222222222222222222222222222222222222222222222222</CRC>
+        <Size>12000000</Size>
+      </File>
+    </Installer>
+  </Files>
+</Package>
+"""
+
+layer MockHostCheckTransport(
+    lenovo_82y7_ok: bool,
+    lvfs_zst: Vec<u8>,
+    lvfs_jcat: Vec<u8>,
+): prana.fw.transport.Transport needs { std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_lenovo_url(url)?
+        if lenovo_82y7_ok && url == "https://download.lenovo.com/catalog/82Y7_Win11.xml" {
+            return SAMPLE_82Y7_CATALOG_XML.clone()
+        }
+        if url == "https://download.lenovo.com/catalog/83DN_Win11.xml" {
+            return SAMPLE_CATALOG_XML.clone()
+        }
+        fail prana.fw.transport.Error.CommandFailed {
+            program: "curl",
+            detail: "exit 22: curl: (22) The requested URL returned error: 404",
+        }
+    }
+
+    fn fetch_bytes(req: prana.fw.transport.BoundedFetch) -> Vec<u8> fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_url_for_policy(req.url, prana.fw.transport.lvfs_url_policy())?
+        if req.url == prana.fw.lvfs.LVFS_METADATA_URL {
+            return lvfs_zst.clone()
+        }
+        if req.url == prana.fw.lvfs.LVFS_JCAT_URL {
+            return lvfs_jcat.clone()
+        }
+        fail prana.fw.transport.Error.CommandFailed { program: "curl", detail: "404" }
+    }
+
+    fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_lenovo_url(req.url)?
+        if req.url.ends_with("/kfcn45ww.xml") {
+            return SAMPLE_82Y7_DESC_XML.clone()
+        }
+        SAMPLE_DESC_XML.clone()
+    }
+
+    fn download_verified_file(req: prana.fw.transport.VerifiedDownload) -> u64 fails { prana.fw.transport.Error } {
+        let _ = req
+        0u64
+    }
+
+    fn sha256_file(path: str) -> str fails { prana.fw.transport.Error } {
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => fail prana.fw.transport.Error.Io { detail: e.path.clone() },
+        }
+        cat_fnv_hex_64(data.view_of())
+    }
+}
+
+layer MockHostLvfsVerifier: prana.fw.lvfs.Verifier {
+    fn gunzip_bytes(gzip_bytes: [u8], max_bytes: u64) -> Vec<u8> fails { prana.fw.lvfs.Error } {
+        let text = prana.fw.lvfs.gunzip_jcat_bytes_pure(gzip_bytes, max_bytes)?
+        std.bytes.of_str(text)
+    }
+
+    fn verify_cms_detached(content_bytes: [u8], pkcs7_pem: str, ca_pem: str) -> () fails { prana.fw.lvfs.Error } {
+        if content_bytes.is_empty() || ca_pem != prana.fw.lvfs.LVFS_CA_PEM || !pkcs7_pem.contains("TEST_LVFS_SIG") {
+            fail prana.fw.lvfs.Error.VerificationFailed { detail: "mock cms mismatch" }
+        }
+    }
+}
+
+test "extract_lenovo_mtm4 and resolve_provider route consumer Lenovo MTM4 models to LenovoCatalog while preserving ThinkPad LVFS" {
+    assert extract_lenovo_mtm4("82Y7") == Option.Some("82Y7")
+    assert extract_lenovo_mtm4("82Y70012US") == Option.Some("82Y7")
+    assert extract_lenovo_mtm4("83dh") == Option.Some("83DH")
+    assert extract_lenovo_mtm4("82Y7-0012US") == Option.Some("82Y7")
+    assert extract_lenovo_mtm4("Yoga Slim 7 83DH") == Option.Some("83DH")
+    assert extract_lenovo_mtm4("IdeaPad Pro 5 (83D20001US)") == Option.Some("83D2")
+    assert extract_lenovo_mtm4("ABCD") == Option.None
+    assert extract_lenovo_mtm4("1234") == Option.None
+    assert extract_lenovo_mtm4("82Y") == Option.None
+    assert extract_lenovo_mtm4("82-7") == Option.None
+    assert extract_lenovo_mtm4("Yoga Pro 9 16IMH9") == Option.None
+    assert extract_lenovo_mtm4("") == Option.None
+
+    assert resolve_provider("LENOVO", "82Y7") == FirmwareProviderKind.LenovoCatalog { mtm: "82Y7" }
+    assert resolve_provider("LENOVO", "82Y70012US") == FirmwareProviderKind.LenovoCatalog { mtm: "82Y7" }
+    assert resolve_provider("Lenovo", "83DH") == FirmwareProviderKind.LenovoCatalog { mtm: "83DH" }
+    assert resolve_provider("LENOVO", "Yoga Slim 7 83DH") == FirmwareProviderKind.LenovoCatalog { mtm: "83DH" }
+    assert resolve_provider("LENOVO", "Legion Tower 90V7") == FirmwareProviderKind.LenovoCatalog { mtm: "90V7" }
+    assert FirmwareProviderKind.LenovoCatalog { mtm: "82Y7" }.label() == "lenovo_catalog"
+    assert FirmwareProviderKind.LenovoCatalog { mtm: "82Y7" }.url_policy() == prana.fw.transport.lenovo_url_policy()
+
+    // ThinkPad models continue to route directly to LVFS.
+    assert resolve_provider("LENOVO", "21HM0001US") == FirmwareProviderKind.LvfsGeneric
+    assert resolve_provider("LENOVO", "20XW003JUS") == FirmwareProviderKind.LvfsGeneric
+    assert resolve_provider("LENOVO", "22AA0001US") == FirmwareProviderKind.LvfsGeneric
+    assert resolve_provider("LENOVO", "ThinkPad X1 Carbon Gen 11") == FirmwareProviderKind.LvfsGeneric
+    assert resolve_provider("LENOVO", "Yoga Slim 7i") == FirmwareProviderKind.LvfsGeneric
+}
+
+test "check_firmware_for_host supports generic Lenovo MTM4 catalog, 404 fallback to LVFS, direct LVFS, and needs_root" {
+    let guid_sys = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let cab_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let xml = "<components version=\"0.9\"><component type=\"firmware\"><id>com.lenovo.bios</id><name>System Firmware</name><summary>BIOS update</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.26\" urgency=\"high\"><artifacts><artifact type=\"binary\"><location>bios-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><size type=\"download\">4096</size></artifact></artifacts></release></releases></component></components>"
+    let zst = cat_zstd_compress(xml)
+    let zst_sha = cat_fnv_hex_64(zst.view_of())
+    let jcat_json = "{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$zst_sha\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nTEST_LVFS_SIG\\n-----END PKCS7-----\"}]}]}"
+    let jcat_gz = cat_gzip_compress(jcat_json)
+
+    let esrt_outdated = cat_make_esrt("ok", guid_sys, 0x00010019u64)
+    let esrt_current = cat_make_esrt("ok", guid_sys, 0x0001001au64)
+    let esrt_unmatched = cat_make_esrt("ok", "99999999-8888-7777-6666-555555555555", 10u64)
+    let esrt_root = cat_make_esrt("needs_root", guid_sys, 0u64)
+
+    provide {
+        std.sys.MemFs,
+        MockHostCheckTransport(true, zst.clone(), jcat_gz.clone()),
+        MockHostLvfsVerifier,
+    } {
+        // 1. Consumer Lenovo MTM4 (`82Y7`) succeeds directly against 82Y7_Win11.xml.
+        let r_lenovo = check_firmware_for_host("LENOVO", "82Y70012US", "KFCN42WW", esrt_outdated, Option.None, 1000u64)?
+        assert r_lenovo.provider == "lenovo_catalog"
+        assert r_lenovo.model_id == "82Y7"
+        assert r_lenovo.catalog_url == "https://download.lenovo.com/catalog/82Y7_Win11.xml"
+        assert r_lenovo.latest.version == "KFCN45WW"
+        assert r_lenovo.update_status == "update_available"
+        assert r_lenovo.current_revision == Option.Some(42u64)
+        assert r_lenovo.latest_revision == Option.Some(45u64)
+
+        // 2. Consumer Lenovo MTM4 (`83DH`) gets 404 on 83DH_Win11.xml -> falls back to verified LVFS.
+        let r_fallback = check_firmware_for_host("LENOVO", "83DH", "M3CN30WW", esrt_outdated, Option.Some("/cache/lvfs"), 1000u64)?
+        assert r_fallback.provider == "lvfs_generic"
+        assert r_fallback.lvfs_signature_verified
+        assert r_fallback.lvfs_metadata_sha256 == Option.Some(zst_sha.clone())
+        assert r_fallback.update_status == "update_available"
+        assert r_fallback.components.len() == 1u64
+        assert r_fallback.notes.contains("Lenovo catalog 83DH_Win11.xml returned 404; fell back to LVFS")
+
+        // 3. check_catalog_for_device on 83DH (404) falls back to generic LVFS guidance with note.
+        let r_legacy_fb = check_catalog_for_device("LENOVO", "83DH", "M3CN30WW")?
+        assert r_legacy_fb.provider == "lvfs_generic"
+        assert r_legacy_fb.update_status == "use_fwupdmgr"
+        assert r_legacy_fb.notes.contains("Lenovo catalog 83DH_Win11.xml returned 404; fell back to LVFS")
+
+        // 4. Direct LVFS host (Framework) hits verified LVFS cache and computes up_to_date / no_matching_components / needs_root.
+        let r_up = check_firmware_for_host("Framework", "Laptop 13", "03.05", esrt_current, Option.Some("/cache/lvfs"), 1100u64)?
+        assert r_up.provider == "lvfs_generic"
+        assert r_up.lvfs_cached
+        assert r_up.lvfs_signature_verified
+        assert r_up.update_status == "up_to_date"
+
+        let r_none = check_firmware_for_host("Framework", "Laptop 13", "03.05", esrt_unmatched, Option.Some("/cache/lvfs"), 1200u64)?
+        assert r_none.update_status == "no_matching_components"
+        assert r_none.components.is_empty()
+
+        let r_root = check_firmware_for_host("Framework", "Laptop 13", "03.05", esrt_root, Option.Some("/cache/lvfs"), 1200u64)?
+        assert r_root.update_status == "needs_root"
+
+        // 5. Text formatter renders Provider and LVFS component details.
+        let rendered = prana.fw.format.format_catalog_check_text(r_fallback)
+        assert rendered.contains("Provider: lvfs_generic")
+        assert rendered.contains(guid_sys)
+        assert rendered.contains("0.1.26")
+        assert rendered.contains("org.uefi.capsule")
+        assert rendered.contains(cab_sha)
+    }
+}
+
+test "check_firmware_for_host aggregates LVFS requirements_not_met, unsupported_protocol, no_releases, unknown, and newer_than_lvfs" {
+    let guid_sys = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let cab_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+    // 1. requirements_not_met must NOT report up_to_date.
+    let xml_req = "<components version=\"0.9\"><component type=\"firmware\"><id>com.fw.req</id><name>System Firmware</name><summary>BIOS</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.26\"><requires><firmware compare=\"ge\" version=\"0.5.0\"/></requires><artifacts><artifact type=\"binary\"><location>bios-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><size type=\"download\">4096</size></artifact></artifacts></release></releases></component></components>"
+    let zst_req = cat_zstd_compress(xml_req)
+    let sha_req = cat_fnv_hex_64(zst_req.view_of())
+    let jcat_req = cat_gzip_compress("{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$sha_req\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nTEST_LVFS_SIG\\n-----END PKCS7-----\"}]}]}")
+    provide { std.sys.MemFs, MockHostCheckTransport(false, zst_req, jcat_req), MockHostLvfsVerifier } {
+        let r = check_firmware_for_host("Framework", "Laptop 13", "03.05", cat_make_esrt("ok", guid_sys, 0x00010019u64), Option.None, 1000u64)?
+        assert r.update_status == "requirements_not_met"
+        assert !r.current_eligible
+    }
+
+    // 2. unsupported_protocol must NOT report up_to_date.
+    let xml_unsup = "<components version=\"0.9\"><component type=\"firmware\"><id>com.intel.tbt</id><name>Thunderbolt</name><summary>TBT</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">com.intel.thunderbolt</value></custom><releases><release version=\"0.1.26\"><artifacts><artifact type=\"binary\"><location>tbt-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><size type=\"download\">4096</size></artifact></artifacts></release></releases></component></components>"
+    let zst_unsup = cat_zstd_compress(xml_unsup)
+    let sha_unsup = cat_fnv_hex_64(zst_unsup.view_of())
+    let jcat_unsup = cat_gzip_compress("{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$sha_unsup\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nTEST_LVFS_SIG\\n-----END PKCS7-----\"}]}]}")
+    provide { std.sys.MemFs, MockHostCheckTransport(false, zst_unsup, jcat_unsup), MockHostLvfsVerifier } {
+        let r = check_firmware_for_host("Framework", "Laptop 13", "03.05", cat_make_esrt("ok", guid_sys, 0x00010019u64), Option.None, 1000u64)?
+        assert r.update_status == "unsupported_protocol"
+        assert !r.current_eligible
+    }
+
+    // 3. no_releases must NOT report up_to_date.
+    let xml_norel = "<components version=\"0.9\"><component type=\"firmware\"><id>com.fw.empty</id><name>System Firmware</name><summary>BIOS</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases></releases></component></components>"
+    let zst_norel = cat_zstd_compress(xml_norel)
+    let sha_norel = cat_fnv_hex_64(zst_norel.view_of())
+    let jcat_norel = cat_gzip_compress("{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$sha_norel\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nTEST_LVFS_SIG\\n-----END PKCS7-----\"}]}]}")
+    provide { std.sys.MemFs, MockHostCheckTransport(false, zst_norel, jcat_norel), MockHostLvfsVerifier } {
+        let r = check_firmware_for_host("Framework", "Laptop 13", "03.05", cat_make_esrt("ok", guid_sys, 0x00010019u64), Option.None, 1000u64)?
+        assert r.update_status == "no_releases"
+        assert !r.current_eligible
+    }
+
+    // 4. unknown (ESRT fw_version > u32::MAX) reports unknown; newer_than_lvfs reports up_to_date.
+    let xml_ok = "<components version=\"0.9\"><component type=\"firmware\"><id>com.fw.bios</id><name>System Firmware</name><summary>BIOS</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.26\"><artifacts><artifact type=\"binary\"><location>bios-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><size type=\"download\">4096</size></artifact></artifacts></release></releases></component></components>"
+    let zst_ok = cat_zstd_compress(xml_ok)
+    let sha_ok = cat_fnv_hex_64(zst_ok.view_of())
+    let jcat_ok = cat_gzip_compress("{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$sha_ok\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nTEST_LVFS_SIG\\n-----END PKCS7-----\"}]}]}")
+    provide { std.sys.MemFs, MockHostCheckTransport(false, zst_ok, jcat_ok), MockHostLvfsVerifier } {
+        let r_unk = check_firmware_for_host("Framework", "Laptop 13", "03.05", cat_make_esrt("ok", guid_sys, 4294967296u64), Option.None, 1000u64)?
+        assert r_unk.update_status == "unknown"
+        assert !r_unk.current_eligible
+
+        let r_newer = check_firmware_for_host("Framework", "Laptop 13", "03.05", cat_make_esrt("ok", guid_sys, 0x00020000u64), Option.None, 1000u64)?
+        assert r_newer.update_status == "up_to_date"
+        assert r_newer.current_eligible
+    }
 }

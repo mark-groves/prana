@@ -48,6 +48,11 @@ layer MockDownloadTransport(desc_xml: str, fail_hash: bool): prana.fw.transport.
         DL_CATALOG_XML.clone()
     }
 
+    fn fetch_bytes(req: prana.fw.transport.BoundedFetch) -> Vec<u8> fails { prana.fw.transport.Error } {
+        let _ = req
+        []
+    }
+
     fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
         prana.fw.transport.validate_lenovo_url(req.url)?
         let _ = prana.fw.transport.normalize_sha256_hex(req.expected_sha256)?
@@ -135,5 +140,273 @@ test "download_bios_package rejects checksum mismatch, empty out_dir, and traver
             other => fail other,
         }
         assert traversal
+    }
+}
+
+fn dl_fnv_hex_64(bytes: [u8]) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_hex(h, 16u64, std.enc.Case.Lower)
+    out.push_hex(bytes.len(), 16u64, std.enc.Case.Lower)
+    out.push_hex(h ^ 0x55aa55aa55aa55aau64, 16u64, std.enc.Case.Lower)
+    out.push_hex(h + bytes.len(), 16u64, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+fn dl_zstd_compress(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    let out = std.Vec.with_capacity<u8>(raw.len() + 64u64)
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let _ = std.compress.zstd.compress_with_scratch_into(raw.view_of(), mut scratch, mut out)
+    out
+}
+
+fn dl_gzip_compress(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    std.compress.gzip.compress(raw.view_of())
+}
+
+fn dl_make_esrt(fw_class: str, fw_ver: u64) -> prana.hw.esrt.Report {
+    prana.hw.esrt.Report {
+        status: "ok",
+        entry_count: 1u64,
+        readable_count: 1u64,
+        needs_root_count: 0u64,
+        error_count: 0u64,
+        fw_resource_count: Option.Some(1u64),
+        fw_resource_count_max: Option.Some(16u64),
+        fw_resource_version: Option.Some(1u64),
+        entries: [
+            prana.hw.esrt.Entry {
+                name: "entry0",
+                status: "ok",
+                fw_class: Option.Some(fw_class.clone()),
+                fw_type: Option.Some(1u64),
+                fw_type_label: Option.Some("SystemFirmware"),
+                fw_version: Option.Some(fw_ver),
+                lowest_supported_fw_version: Option.Some(1u64),
+                capsule_flags: Option.Some(0u64),
+                last_attempt_version: Option.Some(fw_ver),
+                last_attempt_status: Option.Some(0u64),
+                last_attempt_status_label: Option.Some("Success"),
+                error_detail: Option.None,
+            },
+        ],
+        detail: "ok",
+    }
+}
+
+layer MockHostDownloadTransport(
+    lvfs_zst: Vec<u8>,
+    lvfs_jcat: Vec<u8>,
+): prana.fw.transport.Transport needs { std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_lenovo_url(url)?
+        if url.ends_with("/83DN_Win11.xml") {
+            return DL_CATALOG_XML.clone()
+        }
+        fail prana.fw.transport.Error.CommandFailed {
+            program: "curl",
+            detail: "exit 22: curl: (22) The requested URL returned error: 404",
+        }
+    }
+
+    fn fetch_bytes(req: prana.fw.transport.BoundedFetch) -> Vec<u8> fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_url_for_policy(req.url, prana.fw.transport.lvfs_url_policy())?
+        if req.url == prana.fw.lvfs.LVFS_METADATA_URL {
+            return lvfs_zst.clone()
+        }
+        if req.url == prana.fw.lvfs.LVFS_JCAT_URL {
+            return lvfs_jcat.clone()
+        }
+        fail prana.fw.transport.Error.CommandFailed { program: "curl", detail: "404" }
+    }
+
+    fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_lenovo_url(req.url)?
+        let _ = prana.fw.transport.normalize_sha256_hex(req.expected_sha256)?
+        DL_DESC_XML.clone()
+    }
+
+    fn download_verified_file(req: prana.fw.transport.VerifiedDownload) -> u64 fails { prana.fw.transport.Error } {
+        prana.fw.transport.validate_url_for_policy(req.url, prana.fw.transport.default_url_policy())?
+        let _ = prana.fw.transport.normalize_sha256_hex(req.expected_sha256)?
+        req.max_bytes
+    }
+
+    fn sha256_file(path: str) -> str fails { prana.fw.transport.Error } {
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => fail prana.fw.transport.Error.Io { detail: e.path.clone() },
+        }
+        dl_fnv_hex_64(data.view_of())
+    }
+}
+
+layer MockDownloadLvfsVerifier: prana.fw.lvfs.Verifier {
+    fn gunzip_bytes(gzip_bytes: [u8], max_bytes: u64) -> Vec<u8> fails { prana.fw.lvfs.Error } {
+        let text = prana.fw.lvfs.gunzip_jcat_bytes_pure(gzip_bytes, max_bytes)?
+        std.bytes.of_str(text)
+    }
+
+    fn verify_cms_detached(content_bytes: [u8], pkcs7_pem: str, ca_pem: str) -> () fails { prana.fw.lvfs.Error } {
+        if content_bytes.is_empty() || ca_pem != prana.fw.lvfs.LVFS_CA_PEM || !pkcs7_pem.contains("DL_LVFS_SIG") {
+            fail prana.fw.lvfs.Error.VerificationFailed { detail: "mock cms mismatch" }
+        }
+    }
+}
+
+test "download_firmware_package downloads LVFS .cab, handles Lenovo 404 fallback, and rejects local-only" {
+    let guid_sys = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let cab_sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    let xml = "<components version=\"0.9\"><component type=\"firmware\"><id>com.framework.bios</id><name>Framework BIOS</name><summary>BIOS</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.26\" urgency=\"high\"><artifacts><artifact type=\"binary\"><location>fw-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><size type=\"download\">65536</size></artifact></artifacts></release></releases></component></components>"
+    let zst = dl_zstd_compress(xml)
+    let zst_sha = dl_fnv_hex_64(zst.view_of())
+    let jcat_json = "{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$zst_sha\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nDL_LVFS_SIG\\n-----END PKCS7-----\"}]}]}"
+    let jcat_gz = dl_gzip_compress(jcat_json)
+    let esrt = dl_make_esrt(guid_sys, 0x00010019u64)
+
+    provide {
+        std.sys.MemFs,
+        MockHostDownloadTransport(zst.clone(), jcat_gz.clone()),
+        MockDownloadLvfsVerifier,
+    } {
+        // 1. LVFS direct host downloads .cab into <out_dir>/<fw_class>/<latest_version>/<cab_filename>.
+        let r_lvfs = download_firmware_package(
+            Request {
+                model_id: "Laptop 13",
+                current_bios: "03.05",
+                out_dir: "/var/cache/prana/fw",
+                sys_vendor: "Framework",
+                component_guid: Option.Some(guid_sys.clone()),
+                lvfs_cache_dir: Option.Some("/cache/lvfs"),
+                now_secs: 1000u64,
+            },
+            esrt,
+        )?
+        assert r_lvfs.version == "0.1.26"
+        assert r_lvfs.out_dir == "/var/cache/prana/fw/$guid_sys/0.1.26"
+        assert r_lvfs.files.len() == 1u64
+        assert r_lvfs.files[0].role == "cab"
+        assert r_lvfs.files[0].name == "fw-0126.cab"
+        assert r_lvfs.files[0].dest_path == "/var/cache/prana/fw/$guid_sys/0.1.26/fw-0126.cab"
+        assert r_lvfs.files[0].sha256 == cab_sha
+        assert r_lvfs.files[0].size_bytes == 65536u64
+        assert r_lvfs.files[0].sha256_verified
+        assert r_lvfs.current_eligible
+
+        // 2. Consumer Lenovo MTM4 whose catalog 404s falls back to LVFS and downloads the .cab.
+        let r_fb = download_firmware_package(
+            Request {
+                model_id: "83DH",
+                current_bios: "M3CN30WW",
+                out_dir: "/var/cache/prana/fw",
+                sys_vendor: "LENOVO",
+                lvfs_cache_dir: Option.Some("/cache/lvfs"),
+                now_secs: 1050u64,
+            },
+            esrt,
+        )?
+        assert r_fb.files.len() == 1u64
+        assert r_fb.files[0].role == "cab"
+        assert r_fb.notes.contains("Lenovo catalog 83DH_Win11.xml returned 404; fell back to LVFS")
+
+        // 3. Lenovo 83DN downloads installer + readme cleanly through download_firmware_package.
+        let r_83dn = download_firmware_package(
+            Request {
+                model_id: "83DN",
+                current_bios: "NKCN32WW",
+                out_dir: "/var/cache/prana/fw",
+                sys_vendor: "LENOVO",
+            },
+            esrt,
+        )?
+        assert r_83dn.version == "NKCN35WW"
+        assert r_83dn.files.len() == 2u64
+        assert r_83dn.files[0].role == "installer"
+
+        // 4. LocalCapsuleOnly fails closed with catalog.Error.NotFound.
+        let local_err = try {
+            let _ = download_firmware_package(
+                Request {
+                    model_id: "Standard PC (Q35 + ICH9, 2009)",
+                    current_bios: "rel-1.16.3",
+                    out_dir: "/var/cache/prana/fw",
+                    sys_vendor: "QEMU",
+                },
+                esrt,
+            )?
+            false
+        } catch {
+            prana.fw.catalog.Error.NotFound { .. } => true,
+            other => fail other,
+        }
+        assert local_err
+    }
+}
+
+test "download_firmware_package sets current_eligible from actual LVFS component update_status" {
+    let guid_sys = "2082b5e0-7a64-478a-b1b2-e3404fab6dad"
+    let cab_sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    let xml = "<components version=\"0.9\"><component type=\"firmware\"><id>com.framework.bios</id><name>Framework BIOS</name><summary>BIOS</summary><provides><firmware type=\"flashed\">$guid_sys</firmware></provides><custom><value key=\"LVFS::VersionFormat\">triplet</value><value key=\"LVFS::UpdateProtocol\">org.uefi.capsule</value></custom><releases><release version=\"0.1.26\" urgency=\"high\"><artifacts><artifact type=\"binary\"><location>fw-0126.cab</location><checksum type=\"sha256\">$cab_sha</checksum><size type=\"download\">65536</size></artifact></artifacts></release></releases></component></components>"
+    let zst = dl_zstd_compress(xml)
+    let zst_sha = dl_fnv_hex_64(zst.view_of())
+    let jcat_json = "{\"JcatVersionMajor\":0,\"JcatVersionMinor\":1,\"Items\":[{\"Id\":\"firmware.xml.zst\",\"Blobs\":[{\"Kind\":1,\"Flags\":1,\"Timestamp\":1700000000,\"Data\":\"$zst_sha\"},{\"Kind\":3,\"Flags\":1,\"Timestamp\":1700000001,\"Data\":\"-----BEGIN PKCS7-----\\nDL_LVFS_SIG\\n-----END PKCS7-----\"}]}]}"
+    let jcat_gz = dl_gzip_compress(jcat_json)
+
+    provide {
+        std.sys.MemFs,
+        MockHostDownloadTransport(zst, jcat_gz),
+        MockDownloadLvfsVerifier,
+    } {
+        let r_same = download_firmware_package(
+            Request {
+                model_id: "Laptop 13",
+                current_bios: "03.05",
+                out_dir: "/var/cache/prana/fw",
+                sys_vendor: "Framework",
+                component_guid: Option.Some(guid_sys.clone()),
+            },
+            dl_make_esrt(guid_sys, 0x0001001au64),
+        )?
+        assert r_same.update_status == "up_to_date"
+        assert r_same.current_eligible
+
+        let r_newer = download_firmware_package(
+            Request {
+                model_id: "Laptop 13",
+                current_bios: "03.05",
+                out_dir: "/var/cache/prana/fw",
+                sys_vendor: "Framework",
+                component_guid: Option.Some(guid_sys.clone()),
+            },
+            dl_make_esrt(guid_sys, 0x00020000u64),
+        )?
+        assert r_newer.update_status == "newer_than_lvfs"
+        assert r_newer.current_eligible
+
+        let unknown_rejected = try {
+            let _ = download_firmware_package(
+                Request {
+                    model_id: "Laptop 13",
+                    current_bios: "03.05",
+                    out_dir: "/var/cache/prana/fw",
+                    sys_vendor: "Framework",
+                    component_guid: Option.Some(guid_sys.clone()),
+                },
+                dl_make_esrt(guid_sys, 4294967296u64),
+            )?
+            false
+        } catch {
+            prana.fw.lvfs.Error.NotFound { .. } => true,
+            other => fail other,
+        }
+        assert unknown_rejected
     }
 }
