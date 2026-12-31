@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Blood `v0.0.27` (pinned in `package.blood` at `version: "0.2.0"` / `toolchain: "0.0.27"` and matched in `.github/workflows/ci.yml`)
+- Blood `v0.0.28` (pinned in `package.blood` at `version: "0.2.0"` / `toolchain: "0.0.28"` and matched in `.github/workflows/ci.yml`)
 - Host `clang`, `curl`, `sha256sum`, `bsdtar`, and `jq`
 
 Do not add Arch package installation steps or dependencies on `fwupd`, `innoextract`, or `cabextract`. Keep `package.blood` pinned to the compile-time zero-FFI capability sandbox (`caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]`).

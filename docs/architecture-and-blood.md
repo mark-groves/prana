@@ -1,6 +1,6 @@
 # Why Blood? Performance & Safety Architecture
 
-`prana` (`v0.2.0`) is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.27`) — **~47,000+ lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, multi-device sysfs discovery and controls, a stdio MCP server, and a multiplexed non-blocking Unix-socket daemon.
+`prana` (`v0.2.0`) is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.28`) — **~47,000+ lines of Blood with zero `unsafe` blocks** across the entire codebase, including raw binary firmware parsers, multi-device sysfs discovery and controls, a stdio MCP server, and a multiplexed non-blocking Unix-socket daemon.
 
 This document explains the concrete engineering advantages Blood brings to Linux hardware tooling, backed by live measurements on Linux `x86_64` and CI verification across the full test, sanitizer, fuzzer, and microbenchmark matrix.
 
@@ -8,13 +8,13 @@ This document explains the concrete engineering advantages Blood brings to Linux
 
 ## Measured Footprint & Performance
 
-Measured on the portable release binary built with `BLOOD_CPU=generic blood build --opt z -o prana` (Blood `v0.0.27`, Linux `x86_64`):
+Measured on the portable release binary built with `BLOOD_CPU=generic blood build --opt z -o prana` (Blood `v0.0.28`, Linux `x86_64`):
 
 | Metric | Measured Value | Notes |
 | --- | --- | --- |
 | **Binary size** | **~2.88 MB** | Portable `BLOOD_CPU=generic` single native executable (CLI + multi-device discovery + parsers + causal engine + zstd FlightRecorder + MCP server + multiplexed Unix daemon) |
 | **Shared library dependencies** | **`libc.so.6` only** | Verified with `ldd` — no Python, Node, JVM, `libssl`, `libzstd`, or `libcurl` runtime dependencies |
-| **Compile-time sandbox** | **Zero FFI** | `package.blood` pins `version: "0.2.0"`, `toolchain: "0.0.27"`, and `caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]` |
+| **Compile-time sandbox** | **Zero FFI** | `package.blood` pins `version: "0.2.0"`, `toolchain: "0.0.28"`, and `caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]` |
 | **Resident memory (`VmRSS`)** | **~4.3 MB** | Measured via `/proc/<pid>/status` during live `prana watch` |
 | **Private heap + stack (`RssAnon`)** | **~276 KB** | Over 90% of `VmRSS` is shared read-only libc/binary pages |
 | **Zero-alloc binary parser (`prana tables --json`)** | **~0.7 ms** median | Parses raw SMBIOS & ACPI tables with zero heap allocations |
@@ -26,7 +26,7 @@ Measured on the portable release binary built with `BLOOD_CPU=generic blood buil
 
 ---
 
-## Six Things Blood v0.0.27 Lets `prana` Do That Are Hard Elsewhere
+## Six Things Blood v0.0.28 Lets `prana` Do That Are Hard Elsewhere
 
 ### 1. Read-Only Mode & Zero-FFI Sandbox Enforced by the Compiler (`caps` & `needs { ... }`)
 
@@ -68,7 +68,7 @@ Firmware images, EDID blocks, SMBIOS tables, and ACPI tables are untrusted binar
 
 ### 5. Composable Effect Middleware, Typed CLI, MCP & Multiplexed Daemon
 
-Because I/O, parsing, and event loops sit on first-class Blood v0.0.27 stdlib primitives, production behaviors compose cleanly without ad-hoc glue:
+Because I/O, parsing, and event loops sit on first-class Blood v0.0.28 stdlib primitives, production behaviors compose cleanly without ad-hoc glue:
 - **Write-proof dry-run & LIFO journal rollback:** `prana.sysfs.Write.DryRun` intercepts `--dry-run` writes in [src/ctl/ctl.blood](../src/ctl/ctl.blood) with zero `prana.sysfs.Write` capability dependency; `prana.sysfs.Write.Journal` snapshots prior values and provides automatic LIFO `rollback()` on mid-flight multi-CPU/preset failures and `apply_and_verify` regressions (including restoring distinct per-CPU values when `cpu_epp` was `"mixed"`).
 - **Deterministic FlightRecorder & test-module instrumentation:** `prana.sysfs.Read.Record` / O(1) `Map`-indexed `prana.sysfs.Read.Replay` ([src/flight.blood](../src/flight.blood)) capture redacted sessions into zstd-compressed `PRNT` bundles (`bind.Pack` + `std.compress.zstd`) that replay deterministically on `std.sys.Fs.Empty` with zero host access, while test-only instrumentation layers (`AccessProbe.Record`/`Replay` and `Read.Audit`) live cleanly in [src/sysfs_tests.blood](../src/sysfs_tests.blood).
 - **Typed CLI (`@derive(cli.Command)`):** [src/cli.blood](../src/cli.blood) uses struct flattening for shared control flags, declarative `conflicts:` rules (for example `--apply` vs `--dry-run`), and `cli.ErrorStyle.Json` so `--json` flag errors emit structured JSON.
