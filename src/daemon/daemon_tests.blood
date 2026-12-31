@@ -4506,3 +4506,624 @@ test "connect_subscribe_fd, run_events_client, and probe_daemon_brief handle str
         assert brief == Option.Some(BriefStatus { running: true, tick_count: 42u64, active_leases: 2u64 })
     }
 }
+
+// -----------------------------------------------------------------------------
+// Adversarial Review Regression Tests (Findings #2, #3, #4, #5, #8, #9, #10, #11)
+// -----------------------------------------------------------------------------
+
+layer FailOnSubstringWrite(needle: str, keep_failing: bool): prana.sysfs.Write needs { prana.sysfs.Write } {
+    let tripped: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn write_sysfs(path: str, value: str) fails { prana.sysfs.Error } {
+        let should_fail = std.sync.Shared.with_mutex<bool, bool>(tripped, |mut t: bool| {
+            if path.contains(needle) {
+                t = true
+                true
+            } else {
+                keep_failing && t
+            }
+        })
+        if should_fail {
+            fail prana.sysfs.Error.Io { path: path.clone(), detail: "injected mid-apply failure" }
+        }
+        prana.sysfs.Write.write_sysfs(path, value)?
+    }
+}
+
+layer FixedWallClock(mono_ns: u64, wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { mono_ns }
+    fn sleep(d: std.time.Duration) { let _ = d }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+}
+
+test "review regression: policy bounds, notify dash injection guard, and bundle slug validation" {
+    provide { MockNotifyCtrlMem, RecordingNotifyHost(true), std.Log.Null } {
+        // Finding #2: hold_s / cooldown_s upper bounds prevent u64 nanosecond overflow
+        let ok_bounds = PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "bounds-ok",
+                when: PolicyCondition { ac_online: Option.Some(false) },
+                hold_s: MAX_POLICY_HOLD_S,
+                cooldown_s: MAX_POLICY_COOLDOWN_S,
+                action: PolicyAction { kind: "preset", preset: Option.Some("quiet") },
+            }],
+        }
+        assert validate_policy_file(ok_bounds).is_none()
+
+        let bad_hold = PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "hold-overflow",
+                when: PolicyCondition {},
+                hold_s: MAX_POLICY_HOLD_S + 1u64,
+                action: PolicyAction { kind: "preset", preset: Option.Some("quiet") },
+            }],
+        }
+        assert validate_policy_file(bad_hold) is .Some(msg) && msg.contains("hold_s")
+
+        let bad_cd = PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "cd-overflow",
+                when: PolicyCondition {},
+                cooldown_s: MAX_POLICY_COOLDOWN_S + 1u64,
+                action: PolicyAction { kind: "preset", preset: Option.Some("quiet") },
+            }],
+        }
+        assert validate_policy_file(bad_cd) is .Some(msg) && msg.contains("cooldown_s")
+
+        // Finding #9: leading-dash notify title rejected by validator AND safely prefixed in helper
+        let bad_notify = PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "dash-title",
+                when: PolicyCondition {},
+                action: PolicyAction {
+                    kind: "notify",
+                    title: Option.Some("--urgency=critical"),
+                    message: Option.Some("hi"),
+                },
+            }],
+        }
+        assert validate_policy_file(bad_notify) is .Some(msg) && msg.contains("'-'")
+
+        MockNotifyCtrl.clear()
+        assert send_daemon_notification("--injected", "body", "normal")
+        let recs = MockNotifyCtrl.snapshot()
+        assert recs.len() == 1u64
+        assert recs[0].argv.contains("Prana: --injected")
+        assert !recs[0].argv.contains("--injected")
+
+        // Finding #11: bundle fallback slug (rule.id) and leading dot/dash slugs strictly validated
+        let bad_fallback = PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "../escape",
+                when: PolicyCondition {},
+                action: PolicyAction { kind: "bundle" },
+            }],
+        }
+        assert validate_policy_file(bad_fallback).is_some()
+
+        let bad_dot_slug = PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "ok-id",
+                when: PolicyCondition {},
+                action: PolicyAction { kind: "bundle", bundle_slug: Option.Some(".hidden") },
+            }],
+        }
+        assert validate_policy_file(bad_dot_slug).is_some()
+
+        let bad_dash_slug = PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "ok-id",
+                when: PolicyCondition {},
+                action: PolicyAction { kind: "bundle", bundle_slug: Option.Some("-flag") },
+            }],
+        }
+        assert validate_policy_file(bad_dash_slug).is_some()
+    }
+}
+
+test "review regression: mid-apply lease failure rolls back sysfs cleanly and preserves WAL when rollback fails" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(1000000000u64)
+        populate_model_sysfs("/d_midfail")?
+        std.sys.Fs.make_dir_all("/run")?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            FsWalStore,
+            std.Log.Null,
+        } {
+            let sock_ok = "/run/midfail-rb-ok.sock"
+            let wal_ok = wal_path_for_socket(sock_ok)
+            let core_ok = Core.new(Config {
+                socket_path: sock_ok,
+                sysroot: "/d_midfail",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+
+            // Part A: Preset fails mid-way on cpu1 after mutating platform_profile + cpu0;
+            // rollback succeeds -> sysfs restored to baseline AND tentative WAL cleaned up.
+            provide { FailOnSubstringWrite("cpu1/cpufreq", false) } {
+                let err_a = try {
+                    let _ = create_lease_cap(mut core_ok, LeaseCreateReq {
+                        knob: "preset",
+                        value: "quiet",
+                        ttl_ms: 5000u64,
+                    })?
+                    Error.LeaseNotFound { id: 0u64 }
+                } catch {
+                    e => e,
+                }
+                assert err_a is .CtlFailed { .. }
+            }
+            assert core_ok.leases.is_empty()
+            assert !std.sys.Fs.exists(wal_ok)?
+            assert prana.sysfs.read_trimmed_ro("/d_midfail/sys/firmware/acpi/platform_profile")? == "balanced"
+            assert prana.sysfs.read_trimmed_ro("/d_midfail/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+
+            // Part B: Preset fails mid-way on cpu1 AND rollback also fails -> tentative WAL
+            // MUST stay on disk so startup crash recovery can finish restoring sysfs!
+            let sock_keep = "/run/midfail-rb-fail.sock"
+            let wal_keep = wal_path_for_socket(sock_keep)
+            let core_keep = Core.new(Config {
+                socket_path: sock_keep,
+                sysroot: "/d_midfail",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            provide { FailOnSubstringWrite("cpu1/cpufreq", true) } {
+                let err_b = try {
+                    let _ = create_lease_cap(mut core_keep, LeaseCreateReq {
+                        knob: "preset",
+                        value: "quiet",
+                        ttl_ms: 5000u64,
+                    })?
+                    Error.LeaseNotFound { id: 0u64 }
+                } catch {
+                    e => e,
+                }
+                assert err_b is .CtlFailed { .. }
+            }
+            assert core_keep.leases.is_empty()
+            assert std.sys.Fs.exists(wal_keep)?
+            let preserved = WalStore.load(wal_keep)?
+            assert preserved is .Some(w) && w.entries.len() == 1u64
+        }
+    }
+}
+
+test "review regression: Human/Agent Priority applies to companion charge thresholds in both directions" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, MockNotifyCtrlMem } {
+        populate_model_sysfs("/d_comp_prio")?
+        let bat_dir = "/d_comp_prio/sys/class/power_supply/BAT0"
+        std.sys.Fs.make_dir_all("/etc/prana")?
+        let pol_path = "/etc/prana/comp-prio.json"
+        let pol_json = std.json.encode<PolicyFile>(PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "policy-start-high",
+                description: "Raise start threshold on battery",
+                when: PolicyCondition { ac_online: Option.Some(false) },
+                hold_s: 0u64,
+                cooldown_s: 1u64,
+                action: PolicyAction {
+                    kind: "knob",
+                    knob: Option.Some("charge_control_start_threshold"),
+                    value: Option.Some("75"),
+                },
+            }],
+        })
+        write_text_mem(pol_path, pol_json)?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            KernelThresholdBoundsWrite(bat_dir),
+            prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
+            RecordingNotifyHost(true),
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/tmp/comp-prio.sock",
+                sysroot: "/d_comp_prio",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+                policy_path: Option.Some(pol_path),
+            })
+            let _ = reload_policies_cap(mut core)
+
+            // Tick 1: policy sets charge_control_start_threshold = 75 (baseline was 40, end is 80).
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.len() == 1u64 && core.leases[0].owner == "policy"
+            assert prana.sysfs.read_u64_ro("$bat_dir/charge_control_start_threshold")? == 75u64
+
+            // Manual lease sets companion charge_control_end_threshold = 70 (< policy's 75, > baseline 40).
+            // Preemption MUST revert policy's start=75 back to 40 BEFORE companion validation!
+            let manual_end = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "charge_control_end_threshold",
+                value: "70",
+                ttl_ms: 30000u64,
+            })?
+            assert manual_end.owner == "manual"
+            assert core.leases.len() == 1u64 && core.leases[0].id == manual_end.id
+            assert prana.sysfs.read_u64_ro("$bat_dir/charge_control_start_threshold")? == 40u64
+            assert prana.sysfs.read_u64_ro("$bat_dir/charge_control_end_threshold")? == 70u64
+
+            // While manual end threshold lease is active, policy start threshold MUST yield!
+            std.sim.ClockCtrl.advance(5000000000u64)
+            let dry_raw = handle_request_line_daemon_cap(mut core, "{\"cmd\":\"policy_dry_run\"}", Option.None)
+            let dry = std.json.decode<PolicyDryRunResp>(dry_raw)?
+            assert dry.ok
+            assert dry.rules.len() == 1u64
+            assert !dry.rules[0].would_fire
+            assert dry.rules[0].blocked_reason is .Some(br) && br.contains("yielded to manual lease")
+
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.len() == 1u64 && core.leases[0].id == manual_end.id
+            assert prana.sysfs.read_u64_ro("$bat_dir/charge_control_start_threshold")? == 40u64
+        }
+    }
+}
+
+test "review regression: WAL reconciliation rejects u64::MAX id, clamps backward wall skew, and treats empty boot_id conservatively" {
+    provide { std.sys.MemFs } {
+        populate_model_sysfs("/d_wal_edge")?
+        std.sys.Fs.make_dir_all("/run")?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            FsWalStore,
+            std.Log.Null,
+        } {
+            let sock = "/run/wal-edge.sock"
+            let wal_path = wal_path_for_socket(sock)
+
+            // Part A: u64::MAX lease id in WAL is rejected cleanly as corrupt (no overflow trap).
+            let corrupt_wal = LeaseWalState {
+                version: LEASE_WAL_VERSION,
+                boot_id: "boot-ok",
+                next_lease_id: std.u64.MAX,
+                entries: [PersistedLease {
+                    lease: LeaseRecord {
+                        id: std.u64.MAX,
+                        knob: "conservation_mode",
+                        previous: "0",
+                        applied: "1",
+                        created_at_ns: 1000u64,
+                        expires_at_ns: 6000u64,
+                    },
+                    expires_at_wall_ns: 6000000000i64,
+                    journal: [],
+                }],
+            }
+            provide { FixedWallClock(1000u64, 1000000000i64) } {
+                WalStore.persist(wal_path, corrupt_wal)?
+                let core_a = Core.new(Config {
+                    socket_path: sock.clone(),
+                    sysroot: "/d_wal_edge",
+                    interval_ms: 1000u64,
+                    ring_size: 4u64,
+                })
+                let rec_a = reconcile_wal_on_startup_cap(mut core_a)
+                assert rec_a.len() == 1u64
+                assert rec_a[0].reason == "crash_recovery_corrupt"
+                assert !std.sys.Fs.exists(wal_path)?
+                assert core_a.leases.is_empty()
+            }
+
+            // Part B: Backward wall-clock skew (including negative pre-1970 RTC) clamps rehydrated TTL
+            // to original TTL (5s), never producing an unbounded lease or signed overflow.
+            std.sys.Fs.make_dir_all("/d_wal_edge/proc/sys/kernel/random")?
+            write_text_mem("/d_wal_edge/proc/sys/kernel/random/boot_id", "boot-skew-1\n")?
+            let skew_wal = LeaseWalState {
+                version: LEASE_WAL_VERSION,
+                boot_id: "boot-skew-1",
+                next_lease_id: 2u64,
+                entries: [PersistedLease {
+                    lease: LeaseRecord {
+                        id: 1u64,
+                        knob: "conservation_mode",
+                        previous: "0",
+                        applied: "1",
+                        created_at_ns: 1000000000u64,
+                        expires_at_ns: 6000000000u64, // original TTL = 5s
+                    },
+                    expires_at_wall_ns: 105000000000i64,
+                    journal: [],
+                }],
+            }
+            provide { FixedWallClock(20000000000u64, -5000000000i64) } {
+                WalStore.persist(wal_path, skew_wal)?
+                let core_b = Core.new(Config {
+                    socket_path: sock.clone(),
+                    sysroot: "/d_wal_edge",
+                    interval_ms: 1000u64,
+                    ring_size: 4u64,
+                })
+                let rec_b = reconcile_wal_on_startup_cap(mut core_b)
+                assert rec_b.is_empty()
+                assert core_b.leases.len() == 1u64
+                assert core_b.leases[0].expires_at_ns == 25000000000u64 // mono_now (20s) + clamped orig TTL (5s)
+            }
+
+            // Part C: Missing/empty boot_id MUST NOT match "" == "" as same-boot; it conservatively
+            // rolls back EC-persistent knobs and drops volatile knobs without touching volatile sysfs.
+            std.sys.Fs.remove("/d_wal_edge/proc/sys/kernel/random/boot_id")?
+            write_text_mem("/d_wal_edge/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "1\n")?
+            write_text_mem("/d_wal_edge/sys/firmware/acpi/platform_profile", "low-power\n")?
+            let empty_boot_wal = LeaseWalState {
+                version: LEASE_WAL_VERSION,
+                boot_id: "",
+                next_lease_id: 3u64,
+                entries: [
+                    PersistedLease {
+                        lease: LeaseRecord {
+                            id: 1u64,
+                            knob: "conservation_mode",
+                            previous: "0",
+                            applied: "1",
+                            created_at_ns: 1000u64,
+                            expires_at_ns: 60000000000u64,
+                        },
+                        expires_at_wall_ns: 999999999999i64,
+                        journal: [prana.sysfs.JournalEntry {
+                            path: "/d_wal_edge/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode",
+                            previous: Option.Some("0\n"),
+                            written: "1",
+                        }],
+                    },
+                    PersistedLease {
+                        lease: LeaseRecord {
+                            id: 2u64,
+                            knob: "platform_profile",
+                            previous: "balanced",
+                            applied: "performance",
+                            created_at_ns: 1000u64,
+                            expires_at_ns: 60000000000u64,
+                        },
+                        expires_at_wall_ns: 999999999999i64,
+                        journal: [prana.sysfs.JournalEntry {
+                            path: "/d_wal_edge/sys/firmware/acpi/platform_profile",
+                            previous: Option.Some("balanced\n"),
+                            written: "performance",
+                        }],
+                    },
+                ],
+            }
+            provide { FixedWallClock(2000u64, 2000i64) } {
+                WalStore.persist(wal_path, empty_boot_wal)?
+                let core_c = Core.new(Config {
+                    socket_path: sock,
+                    sysroot: "/d_wal_edge",
+                    interval_ms: 1000u64,
+                    ring_size: 4u64,
+                })
+                let rec_c = reconcile_wal_on_startup_cap(mut core_c)
+                assert rec_c.len() == 2u64
+                assert core_c.leases.is_empty()
+                assert prana.sysfs.read_trimmed_ro("/d_wal_edge/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+                assert prana.sysfs.read_trimmed_ro("/d_wal_edge/sys/firmware/acpi/platform_profile")? == "low-power"
+            }
+        }
+    }
+}
+
+test "review regression: policy_reload reverts orphaned policy leases while preserving manual leases" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, MockNotifyCtrlMem } {
+        populate_model_sysfs("/d_reload")?
+        std.sys.Fs.make_dir_all("/etc/prana")?
+        let pol_path = "/etc/prana/reload.json"
+        let pol_v1 = std.json.encode<PolicyFile>(PolicyFile {
+            version: 1u64,
+            rules: [
+                PolicyRule {
+                    id: "rule-remove",
+                    when: PolicyCondition { ac_online: Option.Some(false) },
+                    action: PolicyAction { kind: "knob", knob: Option.Some("conservation_mode"), value: Option.Some("on") },
+                },
+                PolicyRule {
+                    id: "rule-disable",
+                    when: PolicyCondition { ac_online: Option.Some(false) },
+                    action: PolicyAction { kind: "knob", knob: Option.Some("fn_lock"), value: Option.Some("on") },
+                },
+            ],
+        })
+        write_text_mem(pol_path, pol_v1)?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
+            RecordingNotifyHost(true),
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/tmp/reload.sock",
+                sysroot: "/d_reload",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+                policy_path: Option.Some(pol_path.clone()),
+            })
+            let _ = reload_policies_cap(mut core)
+            let manual_l = create_lease_cap(mut core, LeaseCreateReq {
+                knob: "usb_charging",
+                value: "on",
+                ttl_ms: 60000u64,
+            })?
+
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            assert core.leases.len() == 3u64
+            assert prana.sysfs.read_trimmed_ro("/d_reload/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+            assert prana.sysfs.read_trimmed_ro("/d_reload/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")? == "1"
+
+            // Reload with rule-remove deleted and rule-disable disabled.
+            let pol_v2 = std.json.encode<PolicyFile>(PolicyFile {
+                version: 1u64,
+                rules: [PolicyRule {
+                    id: "rule-disable",
+                    enabled: false,
+                    when: PolicyCondition { ac_online: Option.Some(false) },
+                    action: PolicyAction { kind: "knob", knob: Option.Some("fn_lock"), value: Option.Some("on") },
+                }],
+            })
+            write_text_mem(pol_path, pol_v2)?
+            let _ = Core.drain_events(mut core)
+            let rel = reload_policies_cap(mut core)
+            assert rel.ok
+
+            // Both orphaned policy leases reverted cleanly; manual lease intact!
+            assert core.leases.len() == 1u64 && core.leases[0].id == manual_l.id
+            assert prana.sysfs.read_trimmed_ro("/d_reload/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+            assert prana.sysfs.read_trimmed_ro("/d_reload/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")? == "0"
+            assert prana.sysfs.read_trimmed_ro("/d_reload/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging")? == "1"
+
+            let evs = Core.drain_events(mut core)
+            let rev_count: u64 = 0u64
+            for ev in evs {
+                if ev.event_type == "lease_reverted" {
+                    rev_count = rev_count + 1u64
+                }
+            }
+            assert rev_count == 2u64
+        }
+    }
+}
+
+test "review regression: notify_alerts suppresses dGPU Active on Battery alert while on AC power" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, MockNotifyCtrlMem } {
+        populate_daemon_sysfs("/d_ac_dgpu")?
+        // On AC power + dGPU waking and remaining active.
+        write_text_mem("/d_ac_dgpu/sys/class/power_supply/ADP0/online", "1\n")?
+        write_text_mem("/d_ac_dgpu/sys/class/power_supply/BAT0/status", "Charging\n")?
+        write_text_mem("/d_ac_dgpu/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            NullWalStore,
+            RecordingNotifyHost(true),
+            std.Log.Null,
+        } {
+            let core = Core.new(Config {
+                socket_path: "/tmp/ac-dgpu.sock",
+                sysroot: "/d_ac_dgpu",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+                notify_alerts: true,
+            })
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            write_text_mem("/d_ac_dgpu/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            // Zero alerts while on AC!
+            assert MockNotifyCtrl.snapshot().is_empty()
+
+            // Switch to battery -> 2 ticks of active dGPU triggers the alert!
+            write_text_mem("/d_ac_dgpu/sys/class/power_supply/ADP0/online", "0\n")?
+            write_text_mem("/d_ac_dgpu/sys/class/power_supply/BAT0/status", "Discharging\n")?
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            std.sim.ClockCtrl.advance(1000000000u64)
+            let _ = Core.tick_daemon_cap(mut core)
+            let recs = MockNotifyCtrl.snapshot()
+            assert recs.len() == 1u64
+            assert recs[0].argv.contains("Prana: dGPU Active on Battery")
+        }
+    }
+}
+
+test "review regression: policy bundle action emits event and writes confined redacted bundle on disk" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null, NullNotifyHost } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-pol-bundle")
+        let dir = "/tmp/prana-pol-bundle-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let root = "$dir/root"
+        let sock = "$dir/daemon.sock"
+        let pol_path = "$dir/policies.json"
+        let bundle_base = "$dir/bundles"
+        populate_daemon_sysfs(root)?
+        let pol_json = std.json.encode<PolicyFile>(PolicyFile {
+            version: 1u64,
+            rules: [PolicyRule {
+                id: "auto-bundle",
+                when: PolicyCondition { ac_online: Option.Some(false) },
+                action: PolicyAction { kind: "bundle", bundle_slug: Option.Some("thermal-spike") },
+            }],
+        })
+        std.sys.Fs.write(pol_path, std.bytes.of_str(pol_json))?
+
+        provide { SysfsWriteSemantics() } {
+            let cfg = Config {
+                socket_path: sock.clone(),
+                sysroot: root.clone(),
+                interval_ms: 15u64,
+                ring_size: 4u64,
+                max_ticks: 1u64,
+                policy_path: Option.Some(pol_path),
+                bundle_base_dir: Option.Some(bundle_base.clone()),
+            }
+            let core = Core.new(cfg)
+            provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs, prana.sysfs.AccessProbe.FromFs, NullWalStore } {
+                let _ = reload_policies_cap(mut core)
+            }
+
+            let listener_opt: Option<std.os.Fd> = Option.Some(
+                std.sys.Unix.listen_with_mode(sock, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?,
+            )
+            defer close_opt_fd(move listener_opt)
+            let sub = connect_and_send_line(sock, "{\"cmd\":\"subscribe\",\"filters\":[\"policy_bundle_triggered\"]}\n")?
+            defer std.sys.Net.close_quiet(move sub)
+
+            let listener = match std.mem.take(mut listener_opt) {
+                .Some(l) => move l,
+                .None => fail std.sys.io(std.sys.IoKind.Invalid, sock),
+            }
+            let rc = serve_daemon_listener(move listener, cfg, mut core)
+            assert rc == 0u8
+
+            let stream = recv_all_str(sub)?
+            assert stream.contains("\"event_type\":\"policy_bundle_triggered\"")
+            assert std.sys.Fs.exists("$bundle_base/thermal-spike/status.json")?
+            assert std.sys.Fs.exists("$bundle_base/thermal-spike/redaction.json")?
+            let saw_created = false
+            let hi: u64 = 0u64
+            while hi < core.policy_engine.history.len() {
+                if core.policy_engine.history.get(hi) is .Some(ev) && ev.outcome == "bundle_created" {
+                    saw_created = true
+                }
+                hi = hi + 1u64
+            }
+            assert saw_created
+        }
+    }
+}

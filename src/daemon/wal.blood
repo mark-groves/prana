@@ -382,6 +382,43 @@ pub fn reconcile_wal_on_startup_cap(
         .None => return [],
     }
 
+    // Reject corrupt lease IDs at u64::MAX that would overflow `next_lease_id`.
+    let has_corrupt_id = wal.next_lease_id == std.u64.MAX
+    if !has_corrupt_id {
+        for entry in wal.entries {
+            if entry.lease.id == std.u64.MAX {
+                has_corrupt_id = true
+                break
+            }
+        }
+    }
+    if has_corrupt_id {
+        let _ = try {
+            WalStore.remove(wal_path)?
+            true
+        } catch {
+            rm_err => {
+                std.Log.warn("daemon failed to remove corrupt WAL with u64::MAX lease id", [
+                    std.log.Field.Str("path", wal_path),
+                    std.log.Field.Str("error", rm_err.describe()),
+                ])
+                false
+            }
+        }
+        let ev = LeaseRollbackEvent {
+            id: 0u64,
+            knob: "wal",
+            restored_to: "",
+            succeeded: false,
+            error: Option.Some("corrupt WAL contains u64::MAX lease id"),
+            reason: "crash_recovery_corrupt",
+        }
+        core.crash_recoveries = core.crash_recoveries + 1u64
+        core.recovery_events.push(ev.clone())
+        push_rollback_history(mut core, ev.clone())
+        return [ev]
+    }
+
     if wal.next_lease_id > core.next_lease_id {
         core.next_lease_id = wal.next_lease_id
     }
@@ -391,9 +428,12 @@ pub fn reconcile_wal_on_startup_cap(
         }
     }
 
-    let same_boot = wal.boot_id == current_boot_id
+    // Require a non-empty kernel boot_id match for same-boot classification; when boot_id
+    // is unavailable, conservatively treat recovery as unknown/post-reboot.
+    let same_boot = !current_boot_id.is_empty() && wal.boot_id == current_boot_id
     let mono_now_ns = std.sys.Clock.now()
     let wall_now_ns = std.sys.Clock.wall().ns
+    let max_ttl_ns = MAX_LEASE_TTL_MS * 1000000u64
     let recovered: Vec<LeaseRollbackEvent> = []
 
     if same_boot {
@@ -415,12 +455,24 @@ pub fn reconcile_wal_on_startup_cap(
                 push_rollback_history(mut core, move ev)
             }
         }
-        // 2. Re-hydrate unexpired entries in original chronological order.
+        // 2. Re-hydrate unexpired entries in original chronological order with skew-clamped TTL.
         for entry in wal.entries {
             if entry.expires_at_wall_ns > wall_now_ns {
-                let rem_ns = (entry.expires_at_wall_ns - wall_now_ns).to_u64()
+                let orig_ttl_ns = if entry.lease.expires_at_ns > entry.lease.created_at_ns {
+                    let raw_orig = entry.lease.expires_at_ns - entry.lease.created_at_ns
+                    if raw_orig > max_ttl_ns { max_ttl_ns } else { raw_orig }
+                } else {
+                    max_ttl_ns
+                }
+                // Overflow-safe wall-clock delta (guards negative pre-1970 RTC / i64::MAX skew).
+                let raw_rem_ns: u64 = if wall_now_ns < 0i64 && entry.expires_at_wall_ns >= 0i64 {
+                    orig_ttl_ns
+                } else {
+                    (entry.expires_at_wall_ns - wall_now_ns).to_u64()
+                }
+                let rem_ns = if raw_rem_ns > orig_ttl_ns { orig_ttl_ns } else { raw_rem_ns }
                 let rehydrated = LeaseRecord {
-                    expires_at_ns: mono_now_ns + rem_ns,
+                    expires_at_ns: std.u64.saturating_add(mono_now_ns, rem_ns),
                     ..entry.lease.clone()
                 }
                 core.leases.push(rehydrated.clone())

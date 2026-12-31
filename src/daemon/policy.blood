@@ -7,6 +7,10 @@ pub const MAX_POLICY_RULES: u64 = 64u64
 /// Maximum number of policy evaluation history records retained in memory.
 pub const MAX_POLICY_HISTORY: u64 = 64u64
 const MAX_POLICY_FILE_BYTES: u64 = 262144u64
+/// Hard upper bound on per-rule hysteresis hold duration (24 hours) preventing u64 ns overflow.
+pub const MAX_POLICY_HOLD_S: u64 = 86400u64
+/// Hard upper bound on per-rule cooldown duration (7 days) preventing u64 ns overflow.
+pub const MAX_POLICY_COOLDOWN_S: u64 = 604800u64
 
 /// Declarative predicate matching live daemon telemetry on every tick.
 /// Every non-`None` field must match simultaneously (logical AND).
@@ -199,6 +203,10 @@ fn is_safe_bundle_slug(slug: str) -> bool {
     if slug.is_empty() || slug.len() > 64u64 || slug == "." || slug == ".." || slug.contains("..") {
         return false
     }
+    let first = slug.byte(0u64)
+    if first == 46u8 || first == 45u8 {
+        return false
+    }
     let i: u64 = 0u64
     while i < slug.len() {
         let b = slug.byte(i)
@@ -291,6 +299,12 @@ pub fn validate_policy_file(pf: PolicyFile) -> Option<str> {
         if rule.when.battery_pct_lte is .Some(pct) && pct > 100u64 {
             return Option.Some("policy rule '$rid': battery_pct_lte=$pct out of range 0..=100")
         }
+        if rule.hold_s > MAX_POLICY_HOLD_S {
+            return Option.Some("policy rule '$rid': hold_s=${rule.hold_s} exceeds max $MAX_POLICY_HOLD_S")
+        }
+        if rule.cooldown_s > MAX_POLICY_COOLDOWN_S {
+            return Option.Some("policy rule '$rid': cooldown_s=${rule.cooldown_s} exceeds max $MAX_POLICY_COOLDOWN_S")
+        }
 
         let act = rule.action
         match act.kind {
@@ -329,6 +343,9 @@ pub fn validate_policy_file(pf: PolicyFile) -> Option<str> {
                 }
             }
             "notify" => {
+                if act.title is .Some(t) && t.trim().starts_with("-") {
+                    return Option.Some("policy rule '$rid': notify title must not start with '-'")
+                }
                 let has_title = match act.title {
                     .Some(t) => !t.trim().is_empty(),
                     .None => false,
@@ -345,8 +362,9 @@ pub fn validate_policy_file(pf: PolicyFile) -> Option<str> {
                 }
             }
             "bundle" => {
-                if act.bundle_slug is .Some(slug) && !is_safe_bundle_slug(slug) {
-                    return Option.Some("policy rule '$rid': unsafe bundle_slug '$slug'")
+                let effective_slug = act.bundle_slug ?? rid.clone()
+                if !is_safe_bundle_slug(effective_slug) {
+                    return Option.Some("policy rule '$rid': unsafe bundle_slug '$effective_slug'")
                 }
             }
             other => {
@@ -518,7 +536,12 @@ pub fn eval_policy_dry_run(
         } else if matched {
             if resolve_policy_action_target(rule.action) is .Some((target_knob, _)) {
                 for l in active_leases {
-                    if lease_knobs_overlap(l.knob, target_knob) {
+                    let conflicts = if l.owner != "policy" {
+                        lease_knobs_conflict_for_priority(l.knob, target_knob)
+                    } else {
+                        lease_knobs_overlap(l.knob, target_knob)
+                    }
+                    if conflicts {
                         if l.owner != "policy" {
                             blocked_reason = Option.Some("yielded to manual lease #${l.id} on '${l.knob}'")
                         } else if l.policy_rule != Option.Some(rule.id.clone()) {
@@ -596,15 +619,110 @@ fn find_active_policy_lease_for_rule(leases: Vec<LeaseRecord>, rule_id: str) -> 
     Option.None
 }
 
-fn apply_loaded_policy_rules(mut core: Core, pf_opt: Option<PolicyFile>) {
+fn find_policy_rule_by_id(rules: Vec<PolicyRule>, id: str) -> Option<PolicyRule> {
+    for r in rules {
+        if r.id == id {
+            return Option.Some(r.clone())
+        }
+    }
+    Option.None
+}
+
+fn revert_orphaned_policy_leases_cap(
+    mut core: Core,
+    old_rules: Vec<PolicyRule>,
+    new_rules: Vec<PolicyRule>,
+    now_ns: u64,
+) needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Clock,
+    std.Log,
+} {
+    let to_revert: Vec<(u64, str)> = []
+    for l in core.leases {
+        if l.owner != "policy" {
+            continue
+        }
+        let rid = match l.policy_rule {
+            .Some(r) => r.clone(),
+            .None => {
+                if l.condition_held {
+                    to_revert.push((l.id, "unknown"))
+                }
+                continue
+            }
+        }
+        let new_r_opt = find_policy_rule_by_id(new_rules, rid)
+        let should_revert = match new_r_opt {
+            .None => true,
+            .Some(nr) => {
+                if !nr.enabled {
+                    true
+                } else {
+                    match find_policy_rule_by_id(old_rules, rid) {
+                        .Some(orule) => orule.action != nr.action,
+                        .None => false,
+                    }
+                }
+            }
+        }
+        if should_revert {
+            to_revert.push((l.id, rid))
+        }
+    }
+    let i = to_revert.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let (lid, rid) = to_revert[i].clone()
+        let _ = try {
+            let ev = revert_lease_with_reason_cap(mut core, lid, "policy_reloaded")?
+            push_policy_history(mut core.policy_engine, PolicyEvent {
+                monotonic_ns: now_ns,
+                rule_id: rid.clone(),
+                outcome: "reverted_on_reload",
+                detail: "reverted policy lease #$lid (${ev.knob} -> ${ev.restored_to}) after policy reload",
+                lease_id: Option.Some(lid),
+            })
+            true
+        } catch {
+            err => {
+                std.Log.warn("daemon policy reload revert failed", [
+                    std.log.Field.Str("rule_id", rid),
+                    std.log.Field.Uint("lease_id", lid),
+                    std.log.Field.Str("error", err.describe()),
+                ])
+                false
+            }
+        }
+    }
+}
+
+fn apply_loaded_policy_rules_cap(
+    mut core: Core,
+    pf_opt: Option<PolicyFile>,
+    now_ns: u64,
+) needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Clock,
+    std.Log,
+} {
+    let old_rules = core.policy_engine.rules.clone()
     match pf_opt {
         .None => {
+            revert_orphaned_policy_leases_cap(mut core, old_rules, [], now_ns)
             core.policy_engine.loaded = false
             core.policy_engine.load_error = Option.None
             core.policy_engine.rules = []
             core.policy_engine.states = []
         }
         .Some(pf) => {
+            revert_orphaned_policy_leases_cap(mut core, old_rules, pf.rules, now_ns)
             let old_states = core.policy_engine.states.clone()
             let new_states: Vec<PolicyRuleRuntime> = []
             for rule in pf.rules {
@@ -615,16 +733,18 @@ fn apply_loaded_policy_rules(mut core: Core, pf_opt: Option<PolicyFile>) {
                         break
                     }
                 }
-                let active_lid = match prev_opt {
-                    .Some(p) => match p.active_lease_id {
-                        .Some(id) => Option.Some(id),
-                        .None => find_active_policy_lease_for_rule(core.leases, rule.id),
-                    },
-                    .None => find_active_policy_lease_for_rule(core.leases, rule.id),
+                let action_unchanged = match find_policy_rule_by_id(old_rules, rule.id) {
+                    .Some(orule) => orule.action == rule.action && rule.enabled,
+                    .None => rule.enabled,
+                }
+                let active_lid: Option<u64> = if action_unchanged {
+                    find_active_policy_lease_for_rule(core.leases, rule.id)
+                } else {
+                    Option.None
                 }
                 let last_fired: Option<u64> = match prev_opt {
-                    .Some(p) => p.last_fired_ns,
-                    .None => Option.None,
+                    .Some(p) if action_unchanged => p.last_fired_ns,
+                    _ => Option.None,
                 }
                 let matched_since: Option<u64> = match prev_opt {
                     .Some(p) => p.matched_since_ns,
@@ -659,15 +779,24 @@ fn apply_loaded_policy_rules(mut core: Core, pf_opt: Option<PolicyFile>) {
 }
 
 /// Reloads declarative policy rules from `core.policy_engine.policy_path` without stopping
-/// the daemon or reverting active leases. On validation/parse error, preserves previous rules.
+/// the daemon or reverting manual leases. Reverts active policy leases for removed, disabled,
+/// or action-modified rules. On validation/parse error, preserves previous rules.
 pub fn reload_policies_cap(
     mut core: Core,
-) -> PolicyReloadResp needs { std.sys.Fs, std.sys.Clock, std.Log } {
+) -> PolicyReloadResp needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.Log,
+} {
     let now_ns = std.sys.Clock.now()
     let path_opt = core.policy_engine.policy_path.clone()
     match path_opt {
         .None => {
-            apply_loaded_policy_rules(mut core, Option.None)
+            apply_loaded_policy_rules_cap(mut core, Option.None, now_ns)
             PolicyReloadResp {
                 ok: true,
                 cmd: "policy_reload",
@@ -680,7 +809,7 @@ pub fn reload_policies_cap(
         .Some(path) => {
             try {
                 let pf_opt = load_policy_file(path)?
-                apply_loaded_policy_rules(mut core, pf_opt)
+                apply_loaded_policy_rules_cap(mut core, pf_opt, now_ns)
                 let count = core.policy_engine.rules.len()
                 push_policy_history(mut core.policy_engine, PolicyEvent {
                     monotonic_ns: now_ns,
@@ -868,7 +997,8 @@ fn evaluate_policies_on_tick_cap(
         }
         let since = core.policy_engine.states[idx].matched_since_ns ?? now_ns
         let held_ns = if now_ns >= since { now_ns - since } else { 0u64 }
-        if held_ns < rule.hold_s * 1000000000u64 {
+        let clamped_hold_s = if rule.hold_s > MAX_POLICY_HOLD_S { MAX_POLICY_HOLD_S } else { rule.hold_s }
+        if held_ns < clamped_hold_s * 1000000000u64 {
             idx = idx + 1u64
             continue
         }
@@ -905,9 +1035,10 @@ fn evaluate_policies_on_tick_cap(
             continue
         }
 
-        // Enforce per-rule cooldown after last firing.
+        // Enforce per-rule cooldown after last firing (overflow-safe clamp).
+        let clamped_cooldown_s = if rule.cooldown_s > MAX_POLICY_COOLDOWN_S { MAX_POLICY_COOLDOWN_S } else { rule.cooldown_s }
         if core.policy_engine.states[idx].last_fired_ns is .Some(last_ns) {
-            if now_ns < last_ns || (now_ns - last_ns) < rule.cooldown_s * 1000000000u64 {
+            if now_ns < last_ns || (now_ns - last_ns) < clamped_cooldown_s * 1000000000u64 {
                 idx = idx + 1u64
                 continue
             }
@@ -919,7 +1050,12 @@ fn evaluate_policies_on_tick_cap(
                     let manual_blocker: Option<LeaseRecord> = Option.None
                     let policy_blocker: Option<LeaseRecord> = Option.None
                     for l in core.leases {
-                        if lease_knobs_overlap(l.knob, target_knob) {
+                        let conflicts = if l.owner != "policy" {
+                            lease_knobs_conflict_for_priority(l.knob, target_knob)
+                        } else {
+                            lease_knobs_overlap(l.knob, target_knob)
+                        }
+                        if conflicts {
                             if l.owner != "policy" {
                                 manual_blocker = Option.Some(l.clone())
                                 break
@@ -1000,17 +1136,41 @@ fn evaluate_policies_on_tick_cap(
             "bundle" => {
                 let slug = rule.action.bundle_slug ?? rule.id.clone()
                 core.policy_engine.states[idx].last_fired_ns = Option.Some(now_ns)
-                push_policy_history(mut core.policy_engine, PolicyEvent {
-                    monotonic_ns: now_ns,
-                    rule_id: rule.id.clone(),
-                    outcome: "bundle_triggered",
-                    detail: "policy requested diagnostic bundle '$slug'",
-                    lease_id: Option.None,
-                })
-                std.Log.info("daemon policy triggered diagnostic bundle", [
-                    std.log.Field.Str("rule_id", rule.id),
-                    std.log.Field.Str("slug", slug),
-                ])
+                if is_safe_bundle_slug(slug) {
+                    if !core.pending_bundle_slugs.contains(slug) {
+                        core.pending_bundle_slugs.push(slug.clone())
+                    }
+                    push_daemon_event(
+                        mut core,
+                        "policy_bundle_triggered",
+                        now_ns,
+                        "policy '${rule.id}' requested diagnostic bundle '$slug'",
+                        Option.None,
+                        Option.None,
+                        Option.None,
+                        Option.None,
+                        Option.Some(rule.id.clone()),
+                    )
+                    push_policy_history(mut core.policy_engine, PolicyEvent {
+                        monotonic_ns: now_ns,
+                        rule_id: rule.id.clone(),
+                        outcome: "bundle_triggered",
+                        detail: "policy requested diagnostic bundle '$slug'",
+                        lease_id: Option.None,
+                    })
+                    std.Log.info("daemon policy triggered diagnostic bundle", [
+                        std.log.Field.Str("rule_id", rule.id),
+                        std.log.Field.Str("slug", slug),
+                    ])
+                } else {
+                    push_policy_history(mut core.policy_engine, PolicyEvent {
+                        monotonic_ns: now_ns,
+                        rule_id: rule.id.clone(),
+                        outcome: "error",
+                        detail: "refused unsafe bundle slug '$slug'",
+                        lease_id: Option.None,
+                    })
+                }
             }
             _ => {}
         }

@@ -46,6 +46,17 @@ pub fn lease_knobs_overlap(a: str, b: str) -> bool {
     false
 }
 
+/// Returns `true` when two canonical lease targets conflict under the Human/Agent Priority Rule,
+/// extending `lease_knobs_overlap` to include companion charge thresholds (`start` <-> `end`)
+/// so a policy lease can never block or conflict with a manual charge-threshold lease.
+pub fn lease_knobs_conflict_for_priority(a: str, b: str) -> bool {
+    if lease_knobs_overlap(a, b) {
+        return true
+    }
+    (a == "charge_control_start_threshold" && b == "charge_control_end_threshold")
+        || (a == "charge_control_end_threshold" && b == "charge_control_start_threshold")
+}
+
 struct Tier1ApplyReq {
     root: str,
     knob: str,
@@ -486,14 +497,55 @@ fn capture_pre_wal_snapshot_cap(
 
 /// Validates static value/knob preconditions (ignoring `expect_previous`, which must be checked
 /// AFTER preempting any overlapping policy lease so the baseline is restored first).
+/// When a policy lease holds the companion battery charge threshold, validates against the
+/// companion's restored baseline rather than the temporary policy-applied sysfs value.
 fn preflight_value_before_preempt_cap(
     sysroot: str,
+    leases: Vec<LeaseRecord>,
     target: LeaseTarget,
     raw_value: str,
 ) needs {
     prana.sysfs.Read,
     prana.sysfs.AccessProbe,
 } fails { Error } {
+    if target is .Knob(k) {
+        let is_start = k == prana.ctl.Knob.ChargeControlStartThreshold
+        let is_end = k == prana.ctl.Knob.ChargeControlEndThreshold
+        if is_start || is_end {
+            let comp_name = if is_start {
+                "charge_control_end_threshold"
+            } else {
+                "charge_control_start_threshold"
+            }
+            let comp_prev_opt: Option<u64> = Option.None
+            for l in leases {
+                if l.owner == "policy" && l.knob == comp_name {
+                    comp_prev_opt = prana.util.parse_u64_opt(l.previous)
+                    break
+                }
+            }
+            if comp_prev_opt is .Some(comp_prev) {
+                let parsed = match prana.util.parse_u64_opt(raw_value) {
+                    .Some(v) => v,
+                    .None => fail Error.CtlFailed {
+                        detail: "invalid charge threshold value '$raw_value'",
+                    },
+                }
+                if is_start {
+                    if parsed > 99u64 || parsed >= comp_prev {
+                        fail Error.CtlFailed {
+                            detail: "charge_control_start_threshold ($parsed) must be in 0..=99 and < restored end threshold ($comp_prev)",
+                        }
+                    }
+                } else if parsed < 1u64 || parsed > 100u64 || comp_prev >= parsed {
+                    fail Error.CtlFailed {
+                        detail: "charge_control_end_threshold ($parsed) must be in 1..=100 and > restored start threshold ($comp_prev)",
+                    }
+                }
+                return
+            }
+        }
+    }
     let _ = capture_pre_wal_snapshot_cap(sysroot, target, raw_value, Option.None)?
 }
 
@@ -510,7 +562,7 @@ fn preempt_overlapping_policy_leases_cap(
 } fails { Error } {
     let preempt_ids: Vec<u64> = []
     for existing in core.leases {
-        if existing.owner == "policy" && lease_knobs_overlap(existing.knob, knob) {
+        if existing.owner == "policy" && lease_knobs_conflict_for_priority(existing.knob, knob) {
             preempt_ids.push(existing.id)
         }
     }
@@ -591,30 +643,43 @@ fn create_lease_validated_cap(
     let _ = expire_due_leases_cap(mut core)
 
     // Overlap check with Human/Agent Priority Rule:
-    // - Policy leases yield/reject on ANY overlapping manual OR policy lease.
-    // - Manual leases reject on overlapping manual leases, and cleanly preempt overlapping
-    //   policy leases (restoring original baseline) BEFORE applying the manual lease.
+    // - Policy leases yield/reject on ANY conflicting manual lease (including companion charge
+    //   thresholds) or overlapping policy lease.
+    // - Manual leases reject on overlapping manual leases, and cleanly preempt conflicting
+    //   policy leases (including companion charge thresholds) BEFORE threshold validation and apply.
     let has_policy_overlap = false
     for existing in core.leases {
-        if lease_knobs_overlap(existing.knob, knob) {
-            if is_policy || existing.owner != "policy" {
+        if is_policy {
+            let conflicts = if existing.owner != "policy" {
+                lease_knobs_conflict_for_priority(existing.knob, knob)
+            } else {
+                lease_knobs_overlap(existing.knob, knob)
+            }
+            if conflicts {
                 fail Error.CtlFailed {
                     detail: "active lease id=${existing.id} already holds knob '${existing.knob}' (conflicts with '$knob'); revert or wait for expiry before creating an overlapping lease",
                 }
             }
+        } else if existing.owner != "policy" {
+            if lease_knobs_overlap(existing.knob, knob) {
+                fail Error.CtlFailed {
+                    detail: "active lease id=${existing.id} already holds knob '${existing.knob}' (conflicts with '$knob'); revert or wait for expiry before creating an overlapping lease",
+                }
+            }
+        } else if lease_knobs_conflict_for_priority(existing.knob, knob) {
             has_policy_overlap = true
         }
-    }
-
-    if target is .Knob(parsed_knob) {
-        validate_companion_threshold_lease_cap(core.sysroot, core.leases, parsed_knob, req.value)?
     }
 
     if has_policy_overlap {
         // Validate the incoming manual request before preempting an active policy lease
         // so bogus values never disrupt active policy state.
-        preflight_value_before_preempt_cap(core.sysroot, target, req.value)?
+        preflight_value_before_preempt_cap(core.sysroot, core.leases, target, req.value)?
         preempt_overlapping_policy_leases_cap(mut core, knob)?
+    }
+
+    if target is .Knob(parsed_knob) {
+        validate_companion_threshold_lease_cap(core.sysroot, core.leases, parsed_knob, req.value)?
     }
 
     // Validate all preconditions (including expect_previous against restored baseline) and
@@ -660,6 +725,10 @@ fn create_lease_validated_cap(
     }
 
     // Step 2: Apply sysfs mutation under Write.Journal.
+    // On mid-apply failure, capture any already-written journal entries BEFORE clearing the
+    // journal so single-knob readback mismatches or partial multi-file failures roll back cleanly,
+    // and NEVER wipe the durable WAL entry if rollback could not confirm clean restoration!
+    let mut_entries_on_err: Vec<prana.sysfs.JournalEntry> = []
     let apply_res: Result<(AppliedLeaseInfo, Vec<prana.sysfs.JournalEntry>), Error> = provide { prana.sysfs.Write.Journal } {
         let r: Result<(AppliedLeaseInfo, Vec<prana.sysfs.JournalEntry>), Error> = try {
             let info = apply_tier1_ctl_in_journal_cap(Tier1ApplyReq {
@@ -672,6 +741,9 @@ fn create_lease_validated_cap(
             let entries = prana.sysfs.Write.Journal.entries()
             (info, entries)
         }
+        if r.is_err() {
+            mut_entries_on_err = prana.sysfs.Write.Journal.entries()
+        }
         prana.sysfs.Write.Journal.clear()
         r
     }
@@ -679,9 +751,46 @@ fn create_lease_validated_cap(
     let (info, journal_entries) = match apply_res {
         .Ok(pair) => pair,
         .Err(err) => {
+            let err_msg = err.describe()
+            let had_partial_rollback_err = err_msg.contains("rollback incomplete")
+            let clean_restore = !had_partial_rollback_err
+            if !mut_entries_on_err.is_empty() {
+                let rollback_rec = LeaseRecord {
+                    id,
+                    knob: knob.clone(),
+                    previous: pre.previous.clone(),
+                    applied: pre.tentative_applied.clone(),
+                    created_at_ns: mono_now_ns,
+                    expires_at_ns,
+                    owner: owner.clone(),
+                    policy_rule: req.policy_rule.clone(),
+                    condition_held: req.condition_held,
+                }
+                let j_opt: Option<Vec<prana.sysfs.JournalEntry>> = if target.uses_raw_journal_rollback() {
+                    Option.Some(mut_entries_on_err)
+                } else {
+                    Option.None
+                }
+                let rb_ev = rollback_single_lease_cap(core.sysroot, rollback_rec, j_opt, "apply_failed_rollback")
+                clean_restore = clean_restore && rb_ev.succeeded
+                if !rb_ev.succeeded {
+                    std.Log.warn("daemon lease mid-apply rollback failed; preserving WAL entry for crash recovery", [
+                        std.log.Field.Uint("lease_id", id),
+                        std.log.Field.Str("knob", knob),
+                        std.log.Field.Str("error", rb_ev.error ?? "unknown rollback error"),
+                    ])
+                }
+            }
             if wrote_wal {
-                // Best-effort restore WAL back to previous active leases.
-                sync_wal_from_core_cap(core)
+                if clean_restore {
+                    // Sysfs was never mutated or was verified restored -> safe to drop tentative WAL entry.
+                    sync_wal_from_core_cap(core)
+                } else {
+                    std.Log.warn("daemon retaining tentative WAL entry after incomplete mid-apply rollback", [
+                        std.log.Field.Uint("lease_id", id),
+                        std.log.Field.Str("knob", knob),
+                    ])
+                }
             }
             fail err
         }

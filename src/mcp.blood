@@ -652,7 +652,56 @@ priv fn validate_bundle_slug(raw: str) -> Result<str, str> {
     Result.Ok(raw.clone())
 }
 
-priv fn validate_diff_path(field: str, raw: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn path_within_dir(clean_path: str, clean_dir: str) -> bool {
+    if clean_dir.is_empty() {
+        return false
+    }
+    if clean_path == clean_dir {
+        return true
+    }
+    if clean_dir == "/" {
+        return clean_path.starts_with("/")
+    }
+    clean_path.starts_with("$clean_dir/")
+}
+
+priv fn validate_no_symlink_components(field: str, clean: str) -> Result<(), str> needs { std.sys.Fs } {
+    if clean == "/" {
+        return Result.Ok(())
+    }
+    let cur = "/"
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        cur = join_posix(cur, seg)
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .NotFound => Option.None,
+                other => {
+                    return Result.Err("parameter '$field' lstat failed on '$cur': ${std.sys.IoKind.message(other)}")
+                }
+            },
+        }
+        if st_opt is .Some(st) {
+            if st.kind == std.sys.FileKind.Symlink {
+                return Result.Err("parameter '$field' refuses symlink component '$cur'")
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                return Result.Err("parameter '$field' component '$cur' is not a directory")
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn validate_diff_path(
+    field: str,
+    raw: str,
+    cfg: Config,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     if raw.is_empty() || raw.trim().is_empty() {
         return Result.Err("parameter '$field' must be a non-empty absolute path")
     }
@@ -669,25 +718,94 @@ priv fn validate_diff_path(field: str, raw: str) -> Result<str, str> needs { std
         return Result.Err("parameter '$field' must not contain '..' path traversal segments")
     }
     let clean = trim_trailing_slashes(raw)
-    let st_opt: Option<std.sys.Stat> = try {
-        Option.Some(std.sys.Fs.lstat(clean)?)
-    } catch {
-        std.sys.IoError { kind, .. } => match kind {
-            .NotFound => Option.None,
-            other => {
-                return Result.Err("parameter '$field' lstat failed: ${std.sys.IoKind.message(other)}")
+    // Enforce server-root confinement: prana_diff may only inspect live "/", the configured
+    // server `--sysroot`, or snapshots confined under `$XDG_STATE_HOME/prana/bundles`.
+    let allowed = clean == "/"
+    if !allowed {
+        let cfg_root = trim_trailing_slashes(if cfg.sysroot.trim().is_empty() { "/" } else { cfg.sysroot.trim() })
+        if cfg_root != "/" && clean == cfg_root {
+            allowed = true
+        }
+    }
+    if !allowed {
+        if resolve_bundle_base_dir(cfg) is .Some(bundle_base) {
+            let clean_base = trim_trailing_slashes(bundle_base)
+            if path_within_dir(clean, clean_base) {
+                allowed = true
             }
-        },
-    }
-    if st_opt is .Some(st) {
-        if st.kind == std.sys.FileKind.Symlink {
-            return Result.Err("parameter '$field' refuses symlink target '$clean'")
-        }
-        if st.kind != std.sys.FileKind.Dir {
-            return Result.Err("parameter '$field' target '$clean' is not a directory")
         }
     }
-    Result.Ok(clean)
+    if !allowed {
+        return Result.Err("parameter '$field' path '$clean' is outside allowed diff roots ('/', configured sysroot, or $$XDG_STATE_HOME/prana/bundles)")
+    }
+    match validate_no_symlink_components(field, clean) {
+        .Ok(()) => Result.Ok(clean),
+        .Err(msg) => Result.Err(msg),
+    }
+}
+
+priv fn check_snapshot_path_no_symlinks(
+    root: str,
+    full_path: str,
+) -> () needs { std.sys.Fs } fails { prana.sysfs.Error } {
+    if root == "/" || !path_within_dir(full_path, root) {
+        return
+    }
+    let rel = if full_path.len() <= root.len() {
+        ""
+    } else {
+        full_path[(root.len() + 1u64)..full_path.len()].clone()
+    }
+    let cur = root.clone()
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        cur = join_posix(cur, seg)
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .NotFound => return,
+                other => fail prana.sysfs.map_io_error(std.sys.IoError { kind: other, path }),
+            },
+        }
+        if st_opt is .Some(st) && st.kind == std.sys.FileKind.Symlink {
+            fail prana.sysfs.Error.NeedsRoot { path: cur }
+        }
+    }
+}
+
+/// Symlink-refusing `prana.sysfs.Read` middleware for MCP `prana_diff`.
+/// Prevents untrusted snapshot directories from exfiltrating arbitrary host files through
+/// symlinks on `read_text`, `read_bytes`, or `list_dir`, while still permitting `read_link`
+/// (which inspects symlink target metadata without opening or reading the target file).
+layer ConfinedDiffRead(snap_a: str, snap_b: str): prana.sysfs.Read needs { std.sys.Fs, prana.sysfs.Read } {
+    fn read_text(path: str) -> str fails { prana.sysfs.Error } {
+        check_snapshot_path_no_symlinks(snap_a, path)?
+        check_snapshot_path_no_symlinks(snap_b, path)?
+        prana.sysfs.Read.read_text(path)?
+    }
+
+    fn read_bytes(path: str) -> Vec<u8> fails { prana.sysfs.Error } {
+        check_snapshot_path_no_symlinks(snap_a, path)?
+        check_snapshot_path_no_symlinks(snap_b, path)?
+        prana.sysfs.Read.read_bytes(path)?
+    }
+
+    fn read_link(path: str) -> str fails { prana.sysfs.Error } {
+        prana.sysfs.Read.read_link(path)?
+    }
+
+    fn list_dir(dir: str) -> Vec<std.sys.DirEntry> fails { prana.sysfs.Error } {
+        check_snapshot_path_no_symlinks(snap_a, dir)?
+        check_snapshot_path_no_symlinks(snap_b, dir)?
+        prana.sysfs.Read.list_dir(dir)?
+    }
+
+    fn exists(path: str) -> bool fails { prana.sysfs.Error } {
+        prana.sysfs.Read.exists(path)?
+    }
 }
 
 /// Builds a non-executing Tier-2 human-approval plan for privileged firmware/system actions.
@@ -805,29 +923,49 @@ fn build_ctl_set_output_schema() -> std.json.Value {
     std.json.Value.Object { keys: move keys, values: move values }
 }
 
-fn build_tool_list(allow_write: bool) -> ToolListResult {
+priv fn build_tool_list(allow_write: bool, include_output_schema: bool) -> ToolListResult {
     let empty_schema = std.JsonSchema.json_schema<EmptyToolArgs>()
     let ro_ann = ro_annotations()
+    let status_out: Option<std.json.Value> = if include_output_schema {
+        Option.Some(std.JsonSchema.json_schema<prana.status.Report>())
+    } else {
+        Option.None
+    }
+    let doctor_out: Option<std.json.Value> = if include_output_schema {
+        Option.Some(std.JsonSchema.json_schema<prana.doctor.IssuesReport>())
+    } else {
+        Option.None
+    }
+    let explain_out: Option<std.json.Value> = if include_output_schema {
+        Option.Some(std.JsonSchema.json_schema<prana.explain.Report>())
+    } else {
+        Option.None
+    }
+    let plan_out: Option<std.json.Value> = if include_output_schema {
+        Option.Some(std.JsonSchema.json_schema<ApprovalPlan>())
+    } else {
+        Option.None
+    }
     let tools: Vec<ToolDef> = [
         ToolDef {
             name: "prana_status",
             description: "Inspect atomic read-only hardware status summary (power, battery, thermals, fans, preset/EPP, PPD drift, dGPU, audio, daemon liveness, and knob writability)",
             inputSchema: empty_schema.clone(),
-            outputSchema: Option.Some(std.JsonSchema.json_schema<prana.status.Report>()),
+            outputSchema: status_out,
             annotations: ro_ann,
         },
         ToolDef {
             name: "prana_doctor",
             description: "Run read-only hardware diagnostics across DMI, ESRT, power, GPU, audio, sleep, efivars, thermal, Omarchy, and EDID (set only_issues=true for compact IssuesReport)",
             inputSchema: std.JsonSchema.json_schema<DoctorArgs>(),
-            outputSchema: Option.Some(std.JsonSchema.json_schema<prana.doctor.IssuesReport>()),
+            outputSchema: doctor_out,
             annotations: ro_ann,
         },
         ToolDef {
             name: "prana_explain",
             description: "Run read-only causal root-cause analysis linking thermal, power, PPD drift, dGPU, audio, and sleep signals to typed remediations",
             inputSchema: empty_schema.clone(),
-            outputSchema: Option.Some(std.JsonSchema.json_schema<prana.explain.Report>()),
+            outputSchema: explain_out,
             annotations: ro_ann,
         },
         ToolDef {
@@ -882,7 +1020,7 @@ fn build_tool_list(allow_write: bool) -> ToolListResult {
             name: "prana_plan_tier2",
             description: "Generate a non-executing Tier-2 human-approval plan (ApprovalPlan) for privileged firmware/system actions (fw_stage, fw_unstage, udev_rules, auto_power_rules, ctl_force_override, audio_set_full_restart, bios, efivars, esp, bootloader, kernel_params)",
             inputSchema: std.JsonSchema.json_schema<PlanTier2Args>(),
-            outputSchema: Option.Some(std.JsonSchema.json_schema<ApprovalPlan>()),
+            outputSchema: plan_out,
             annotations: ro_ann,
         },
         ToolDef {
@@ -926,11 +1064,16 @@ fn build_tool_list(allow_write: bool) -> ToolListResult {
     if allow_write {
         let write_ann = tier1_write_annotations()
         let lease_ann = lease_write_annotations()
+        let ctl_set_out: Option<std.json.Value> = if include_output_schema {
+            Option.Some(build_ctl_set_output_schema())
+        } else {
+            Option.None
+        }
         tools.push(ToolDef {
             name: "prana_ctl_set",
             description: "Apply or dry-run a Tier-1 hardware control change (defaults to dry_run=true, supports expect_previous, daemon lease_ttl_ms, and multi-sample verify_seconds; use prana_plan_tier2 for Tier-2 approval plans)",
             inputSchema: std.JsonSchema.json_schema<CtlSetArgs>(),
-            outputSchema: Option.Some(build_ctl_set_output_schema()),
+            outputSchema: ctl_set_out,
             annotations: write_ann,
         })
         tools.push(ToolDef {
@@ -2786,7 +2929,7 @@ pub fn handle_jsonrpc_line_session(
         "notifications/initialized" => Option.Some(build_jsonrpc_empty_ok(id_raw)),
         "ping" => Option.Some(build_jsonrpc_empty_ok(id_raw)),
         "tools/list" => {
-            let list = build_tool_list(config.allow_write)
+            let list = build_tool_list(config.allow_write, session.protocol_version == MCP_PROTOCOL_VERSION)
             Option.Some(build_jsonrpc_ok(id_raw, list))
         }
         "resources/list" => Option.Some(build_jsonrpc_ok(id_raw, build_resource_list())),
@@ -3211,17 +3354,20 @@ pub fn handle_jsonrpc_line_session(
                         }
                         .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
                     }
-                    let base_path = match validate_diff_path("base", base_raw) {
+                    let base_path = match validate_diff_path("base", base_raw, config) {
                         .Ok(p) => p,
                         .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
                     }
-                    let cur_path = match validate_diff_path("cur", cur_raw) {
+                    let cur_path = match validate_diff_path("cur", cur_raw, config) {
                         .Ok(p) => p,
                         .Err(msg) => return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg)),
                     }
                     let base_home: Option<str> = if base_path == "/" { resolve_home_dir(config) } else { Option.None }
                     let cur_home: Option<str> = if cur_path == "/" { resolve_home_dir(config) } else { Option.None }
-                    let diff_res: Result<str, str> = provide { prana.sysfs.Read.FromFs } {
+                    let diff_res: Result<str, str> = provide {
+                        prana.sysfs.Read.FromFs,
+                        ConfinedDiffRead(base_path.clone(), cur_path.clone()),
+                    } {
                         try {
                             let rep = prana.snapshot.diff_sysroots_ro(base_path, cur_path, base_home, cur_home)?
                             Result.Ok(std.json.encode<prana.snapshot.DiffReport>(rep))
@@ -3560,6 +3706,7 @@ fn run_attached_relay_loop(
 fn run_subscription_relay_fiber(
     sub_ch: std.sync.Channel<SubRelayCmd>,
     move out_sink: std.sync.Sink<str>,
+    relay_attached: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.Log } {
     loop (pending: Option<SubRelayCmd> = Option.None) {
         let next_cmd = match move pending {
@@ -3574,14 +3721,25 @@ fn run_subscription_relay_fiber(
         }
         match move next_cmd {
             .Attach { fd, uris } => {
+                relay_attached.store(true, std.sync.Ordering.Release)
                 let active_uris = uris
                 let follow = run_attached_relay_loop(move fd, mut active_uris, sub_ch, out_sink)
+                if !(follow is .Some(.Attach { .. })) {
+                    relay_attached.store(false, std.sync.Ordering.Release)
+                }
                 continue(move follow)
             }
-            .SetUris { .. } | .Disconnect => continue(Option.None),
-            .Stop => break,
+            .SetUris { .. } | .Disconnect => {
+                relay_attached.store(false, std.sync.Ordering.Release)
+                continue(Option.None)
+            }
+            .Stop => {
+                relay_attached.store(false, std.sync.Ordering.Release)
+                break
+            }
         }
     }
+    relay_attached.store(false, std.sync.Ordering.Release)
     std.sync.Sink.release(move out_sink)
 }
 
@@ -3692,6 +3850,7 @@ priv fn run_mcp_logged(
 } {
     let out_ch = std.sync.Channel.new<str>(128u64)
     let sub_ch = std.sync.Channel.new<SubRelayCmd>(32u64)
+    let relay_attached = std.sync.Atomic.new<bool>(false)
 
     let rc = scope {
         let out_sink_main = out_ch.sink()
@@ -3702,13 +3861,12 @@ priv fn run_mcp_logged(
         }
         let t_relay = fork {
             let out_sink_sub = out_ch.sink()
-            run_subscription_relay_fiber(sub_ch, move out_sink_sub)
+            run_subscription_relay_fiber(sub_ch, move out_sink_sub, relay_attached)
         }
 
         let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_JSONRPC_LINE_BYTES))
         let session = Session.new()
         let prev_uris: Vec<str> = []
-        let relay_attached = false
         let main_rc: u8 = 0u8
 
         while true {
@@ -3748,37 +3906,43 @@ priv fn run_mcp_logged(
             }
 
             // Sync daemon pub-sub relay state on the main fiber (which holds `std.sys.Unix` + `std.sys.Env`).
-            if session.subscribed_uris != prev_uris {
-                if session.subscribed_uris.is_empty() {
-                    if relay_attached {
-                        let _ = send_sub_cmd(sub_sink, SubRelayCmd.Disconnect)
-                        relay_attached = false
-                    }
-                } else if !relay_attached {
-                    if resolve_daemon_socket(config) is .Some(sock) {
-                        match (try { prana.daemon.connect_subscribe_fd(sock, [])? }) {
-                            .Ok(fd) => {
-                                if send_sub_cmd(sub_sink, SubRelayCmd.Attach {
-                                    fd: move fd,
-                                    uris: session.subscribed_uris.clone(),
-                                }) {
-                                    relay_attached = true
-                                }
-                            }
-                            .Err(e) => {
-                                std.Log.warn("prana mcp: daemon subscription connect failed", [
-                                    std.log.Field.Str("socket", sock),
-                                    std.log.Field.Str("error", e.describe()),
-                                ])
+            // Consult the live `relay_attached` atomic so disconnect/restart or initial daemon
+            // outage automatically retries attaching whenever subscriptions are active.
+            let is_attached = relay_attached.load(std.sync.Ordering.Acquire)
+            if session.subscribed_uris.is_empty() {
+                if is_attached {
+                    let _ = send_sub_cmd(sub_sink, SubRelayCmd.Disconnect)
+                    relay_attached.store(false, std.sync.Ordering.Release)
+                }
+                prev_uris = []
+            } else if !is_attached {
+                if resolve_daemon_socket(config) is .Some(sock) {
+                    match (try { prana.daemon.connect_subscribe_fd(sock, [])? }) {
+                        .Ok(fd) => {
+                            relay_attached.store(true, std.sync.Ordering.Release)
+                            if send_sub_cmd(sub_sink, SubRelayCmd.Attach {
+                                fd: move fd,
+                                uris: session.subscribed_uris.clone(),
+                            }) {
+                                prev_uris = session.subscribed_uris.clone()
+                            } else {
+                                relay_attached.store(false, std.sync.Ordering.Release)
                             }
                         }
-                    }
-                } else {
-                    if !send_sub_cmd(sub_sink, SubRelayCmd.SetUris { uris: session.subscribed_uris.clone() }) {
-                        relay_attached = false
+                        .Err(e) => {
+                            std.Log.warn("prana mcp: daemon subscription connect failed", [
+                                std.log.Field.Str("socket", sock),
+                                std.log.Field.Str("error", e.describe()),
+                            ])
+                        }
                     }
                 }
-                prev_uris = session.subscribed_uris.clone()
+            } else if session.subscribed_uris != prev_uris {
+                if send_sub_cmd(sub_sink, SubRelayCmd.SetUris { uris: session.subscribed_uris.clone() }) {
+                    prev_uris = session.subscribed_uris.clone()
+                } else {
+                    relay_attached.store(false, std.sync.Ordering.Release)
+                }
             }
         }
 
@@ -3796,6 +3960,7 @@ priv fn run_mcp_logged(
         if main_rc != 0u8 { main_rc } else { writer_rc }
     }
 
+    let _ = std.sync.Atomic.into_inner(move relay_attached)
     std.sync.Channel.close_drain(move sub_ch) { move item =>
         close_sub_relay_cmd(move item)
     }
