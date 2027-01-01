@@ -97,7 +97,7 @@ Reversible wheel-writable controls and user-scoped actions:
 - `prana setup --apply` (installs ONLY user-owned Tier-1 files; never touches `/usr/share/omarchy/` or `/etc/udev/rules.d/`)
 - `prana audio set <music|dynamic|off|PRESET>` (restart-free unit) and `prana audio bt codec <CODEC>`
 - `prana display ac-switch [auto|ac|battery]` and `prana hook battery-low <PCT>`
-- `prana profile apply <SCENE> [--ttl-ms MS] [--verify-seconds N]` (atomic LIFO rollback or auto-reverting composite daemon leases)
+- `prana profile apply <SCENE> [--ttl-ms MS] [--verify-seconds N]` (atomic LIFO rollback; `--ttl-ms` creates auto-reverting composite daemon leases for sysfs-only scenes and fails closed on non-leased display/audio steps)
 
 Protocol for every Tier-1 write: preview with `-n -j`, pass `--expect-previous` for CAS, and pass `--verify-seconds` when verifying against `thermald` / PPD.
 

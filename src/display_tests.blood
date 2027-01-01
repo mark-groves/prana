@@ -330,15 +330,17 @@ test "LiveDisplayHost detects Hyprland, KDE, wlroots, headless fallback, and PPD
             let snap = expect_snap(Host.compositor_monitors())
             assert snap.compositor == "none"
             assert snap.monitors.is_empty()
+            assert Host.get_hyprland_vrr_option() == Result.Ok(Option.None)
             assert Host.apply_hyprland_monitor("eDP-1,3200x2000@60,0x0,2") is Result.Err(_)
             assert Host.apply_hyprland_vrr(0u64) is Result.Err(_)
             assert Host.apply_ppd_power_saver() == Result.Ok(false)
         }
     }
 
-    // 2. Hyprland via HYPRLAND_INSTANCE_SIGNATURE + apply_hyprland_monitor + apply_hyprland_vrr + PPD active.
+    // 2. Hyprland via HYPRLAND_INSTANCE_SIGNATURE + getoption misc:vrr + apply_hyprland_monitor + apply_hyprland_vrr + PPD active.
     let hypr_routes: Vec<(str, str, u8, str)> = [
         ("hyprctl", "monitors -j", 0u8, hyprland_sample_json()),
+        ("hyprctl", "getoption misc:vrr -j", 0u8, "{\"option\":\"misc:vrr\",\"int\":2,\"set\":true}\n"),
         ("hyprctl", "keyword monitor eDP-1,3200x2000@165.00,0x0,2", 0u8, "ok\n"),
         ("hyprctl", "keyword misc:vrr 2", 0u8, "ok\n"),
         ("powerprofilesctl", "get", 0u8, "balanced\n"),
@@ -353,10 +355,25 @@ test "LiveDisplayHost detects Hyprland, KDE, wlroots, headless fallback, and PPD
             let snap = expect_snap(Host.compositor_monitors())
             assert snap.compositor == "hyprland"
             assert snap.monitors.len() == 2u64
+            assert Host.get_hyprland_vrr_option() == Result.Ok(Option.Some(2u64))
             assert Host.apply_hyprland_monitor("eDP-1,3200x2000@165.00,0x0,2") == Result.Ok(())
             assert Host.apply_hyprland_vrr(2u64) == Result.Ok(())
             assert Host.apply_hyprland_vrr(9u64) is Result.Err(_)
             assert Host.apply_ppd_power_saver() == Result.Ok(true)
+        }
+    }
+
+    // 2b. Hyprland getoption misc:vrr falls back cleanly to Ok(None) when unavailable or malformed.
+    let bad_vrr_routes: Vec<(str, str, u8, str)> = [
+        ("hyprctl", "getoption misc:vrr -j", 1u8, ""),
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        provide {
+            MapEnv([("HYPRLAND_INSTANCE_SIGNATURE", "sig123")]),
+            ScriptedProcess(bad_vrr_routes, proc_log),
+            LiveDisplayHost,
+        } {
+            assert Host.get_hyprland_vrr_option() == Result.Ok(Option.None)
         }
     }
 
@@ -862,6 +879,127 @@ test "adversarial: apply_scene_display applies only specified hz or vrr without 
             assert restore_scene_display(r_hz.prev_rule, Option.Some(1u64)).is_ok()
             let calls3 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut xs: Vec<str>| std.mem.take(mut xs))
             assert calls3 == ["vrr:1", "monitor:eDP-1,2560x1600@165.00,0x0,2"]
+        }
+    }
+}
+
+test "parse_hyprland_vrr_option_json parses valid 0..=3 modes and rejects invalid payloads" {
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"int\":0,\"set\":true}") == Result.Ok(Option.Some(0u64))
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"int\":1,\"set\":true}") == Result.Ok(Option.Some(1u64))
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"int\":2,\"set\":true}") == Result.Ok(Option.Some(2u64))
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"int\":3,\"set\":true}") == Result.Ok(Option.Some(3u64))
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"set\":false}") == Result.Ok(Option.None)
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"int\":4,\"set\":true}") is Result.Err(_)
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"int\":-1,\"set\":true}") is Result.Err(_)
+    assert parse_hyprland_vrr_option_json("{\"option\":\"misc:vrr\",\"int\":2.5,\"set\":true}") is Result.Err(_)
+    assert parse_hyprland_vrr_option_json("") is Result.Err(_)
+    assert parse_hyprland_vrr_option_json("[]") is Result.Err(_)
+    assert parse_hyprland_vrr_option_json("{bad") is Result.Err(_)
+}
+
+test "regression: apply_scene_display captures Hyprland misc:vrr 2 and 3 from getoption and restores verbatim" {
+    let monitors_vrr_false = "[{\"id\":0,\"name\":\"eDP-1\",\"description\":\"BOE 0x0B8E\",\"width\":3200,\"height\":2000,\"refreshRate\":165.00000,\"x\":0,\"y\":0,\"scale\":2.00,\"transform\":0,\"vrr\":false,\"disabled\":false,\"availableModes\":[\"3200x2000@165.00Hz\",\"3200x2000@60.00Hz\"]}]"
+    let monitors_vrr_true = "[{\"id\":0,\"name\":\"eDP-1\",\"description\":\"BOE 0x0B8E\",\"width\":3200,\"height\":2000,\"refreshRate\":165.00000,\"x\":0,\"y\":0,\"scale\":2.00,\"transform\":0,\"vrr\":true,\"disabled\":false,\"availableModes\":[\"3200x2000@165.00Hz\",\"3200x2000@60.00Hz\"]}]"
+
+    // Case 1: misc:vrr = 2 (fullscreen only) while monitors -j reports vrr=false -> must capture & restore 2 (not 0).
+    let log2: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log2)
+    let routes2: Vec<(str, str, u8, str)> = [
+        ("hyprctl", "monitors -j", 0u8, monitors_vrr_false),
+        ("hyprctl", "getoption misc:vrr -j", 0u8, "{\"option\":\"misc:vrr\",\"int\":2,\"set\":true}\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@60.00,0x0,2", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 0", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 2", 0u8, "ok\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@165.00,0x0,2", 0u8, "ok\n"),
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        provide {
+            MapEnv([("HYPRLAND_INSTANCE_SIGNATURE", "sig-vrr2")]),
+            ScriptedProcess(routes2, log2),
+            LiveDisplayHost,
+        } {
+            let rep = apply_scene_display(SceneDisplayReq {
+                root: "/",
+                hz: Option.Some(60u64),
+                vrr: Option.Some(0u64),
+                dry_run: false,
+            })?
+            assert rep.monitor_applied && rep.vrr_applied
+            assert rep.prev_vrr == Option.Some(2u64)
+            assert rep.prev_rule == Option.Some("eDP-1,3200x2000@165.00,0x0,2")
+            assert restore_scene_display(rep.prev_rule, rep.prev_vrr) == Result.Ok(())
+        }
+    }
+    let cmds2 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log2, |mut xs: Vec<str>| std.mem.take(mut xs))
+    assert cmds2 == [
+        "hyprctl monitors -j",
+        "hyprctl getoption misc:vrr -j",
+        "hyprctl keyword monitor eDP-1,3200x2000@60.00,0x0,2",
+        "hyprctl keyword misc:vrr 0",
+        "hyprctl keyword misc:vrr 2",
+        "hyprctl keyword monitor eDP-1,3200x2000@165.00,0x0,2",
+    ]
+
+    // Case 2: misc:vrr = 3 (fullscreen games/video) while monitors -j reports vrr=true -> must capture & restore 3 (not 1).
+    let log3: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log3)
+    let routes3: Vec<(str, str, u8, str)> = [
+        ("hyprctl", "monitors -j", 0u8, monitors_vrr_true.clone()),
+        ("hyprctl", "getoption misc:vrr -j", 0u8, "{\"option\":\"misc:vrr\",\"int\":3,\"set\":true}\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@60.00,0x0,2", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 0", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 3", 0u8, "ok\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@165.00,0x0,2", 0u8, "ok\n"),
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        provide {
+            MapEnv([("HYPRLAND_INSTANCE_SIGNATURE", "sig-vrr3")]),
+            ScriptedProcess(routes3, log3),
+            LiveDisplayHost,
+        } {
+            let rep = apply_scene_display(SceneDisplayReq {
+                root: "/",
+                hz: Option.Some(60u64),
+                vrr: Option.Some(0u64),
+                dry_run: false,
+            })?
+            assert rep.monitor_applied && rep.vrr_applied
+            assert rep.prev_vrr == Option.Some(3u64)
+            assert restore_scene_display(rep.prev_rule, rep.prev_vrr) == Result.Ok(())
+        }
+    }
+    let cmds3 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log3, |mut xs: Vec<str>| std.mem.take(mut xs))
+    assert cmds3 == [
+        "hyprctl monitors -j",
+        "hyprctl getoption misc:vrr -j",
+        "hyprctl keyword monitor eDP-1,3200x2000@60.00,0x0,2",
+        "hyprctl keyword misc:vrr 0",
+        "hyprctl keyword misc:vrr 3",
+        "hyprctl keyword monitor eDP-1,3200x2000@165.00,0x0,2",
+    ]
+
+    // Case 3: getoption unavailable -> apply still succeeds cleanly with prev_vrr=None (never collapses boolean vrr).
+    let log_fb: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log_fb)
+    let routes_fb: Vec<(str, str, u8, str)> = [
+        ("hyprctl", "monitors -j", 0u8, monitors_vrr_true),
+        ("hyprctl", "getoption misc:vrr -j", 1u8, ""),
+        ("hyprctl", "keyword misc:vrr 0", 0u8, "ok\n"),
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        provide {
+            MapEnv([("HYPRLAND_INSTANCE_SIGNATURE", "sig-fb")]),
+            ScriptedProcess(routes_fb, log_fb),
+            LiveDisplayHost,
+        } {
+            let rep = apply_scene_display(SceneDisplayReq {
+                root: "/",
+                hz: Option.None,
+                vrr: Option.Some(0u64),
+                dry_run: false,
+            })?
+            assert !rep.monitor_applied && rep.vrr_applied
+            assert rep.prev_vrr == Option.None
         }
     }
 }

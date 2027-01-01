@@ -887,8 +887,6 @@ test "apply_scene composite lease mode supports dry-run, multi-lease creation, a
                     charge_end_threshold: Option.Some(95u64),
                     kbd_level: Option.Some(0u64),
                     brightness_pct: Option.Some(40u64),
-                    display_hz: Option.Some(60u64),
-                    audio_mode: Option.Some("music"),
                 },
             ],
         }
@@ -921,7 +919,7 @@ test "apply_scene composite lease mode supports dry-run, multi-lease creation, a
             }
             assert too_long.is_err()
 
-            // Dry-run plans all 6 daemon leases + display + audio without contacting daemon
+            // Dry-run plans all 6 daemon leases without contacting daemon or executing external steps
             let dry = apply_scene(ApplyReq {
                 root: "/m",
                 name: "timed-session",
@@ -933,7 +931,7 @@ test "apply_scene composite lease mode supports dry-run, multi-lease creation, a
             assert dry.dry_run
             assert dry.lease_mode
             assert dry.lease_ids.is_empty()
-            assert dry.steps.len() == 8u64
+            assert dry.steps.len() == 6u64
             assert dry.steps[0].step == "preset"
             assert dry.steps[1].step == "conservation_mode"
             assert dry.steps[2].step == "charge_control_end_threshold"
@@ -941,8 +939,7 @@ test "apply_scene composite lease mode supports dry-run, multi-lease creation, a
             assert dry.steps[4].step == "kbd_backlight"
             assert dry.steps[5].step == "backlight_brightness"
             assert dry.steps[5].target == "40%"
-            let dry_calls = MockSceneControl.take_calls()
-            assert dry_calls == ["display:60Hz:true", "audio:music:true"]
+            assert MockSceneControl.take_calls().is_empty()
 
             // Live composite lease creation succeeds and tracks all 6 lease IDs
             let live = apply_scene(ApplyReq {
@@ -976,25 +973,25 @@ test "apply_scene composite lease mode supports dry-run, multi-lease creation, a
             let reverted_order = MockSceneControl.reverted_ids()
             assert reverted_order == [110u64, 109u64, 108u64, 107u64]
 
-            // Failure on external audio step after all leases succeed ALSO reverts all leases,
-            // and partial revert failure surfaces cleanly in rollback_error + remaining lease_ids!
+            // Partial revert failure during LIFO lease rollback surfaces cleanly in rollback_error + remaining lease_ids!
             MockSceneControl.reset_logs()
-            MockSceneControl.set_fail_lease_knob(Option.None)
-            MockSceneControl.set_fail_audio(Option.Some("pipewire unavailable"))
+            MockSceneControl.set_fail_lease_knob(Option.Some("kbd_backlight"))
             MockSceneControl.set_fail_revert_id(Option.Some(112u64))
-            let failed_ext = apply_scene(ApplyReq {
+            let failed_partial = apply_scene(ApplyReq {
                 root: "/m",
                 name: "timed-session",
                 config_path: Option.Some("/cfg/profiles.json"),
                 ttl_ms: Option.Some(30000u64),
                 socket_path: "/custom/prana.sock",
             })?
-            assert !failed_ext.succeeded
-            assert failed_ext.rolled_back
-            assert !failed_ext.rollback_succeeded
-            assert failed_ext.rollback_error.is_some()
-            assert failed_ext.lease_ids == [112u64]
-            assert failed_ext.reverted_lease_ids == [116u64, 115u64, 114u64, 113u64, 111u64]
+            assert !failed_partial.succeeded
+            assert failed_partial.rolled_back
+            assert !failed_partial.rollback_succeeded
+            assert failed_partial.rollback_error.is_some()
+            assert failed_partial.lease_ids == [112u64]
+            assert failed_partial.reverted_lease_ids == [114u64, 113u64, 111u64]
+            MockSceneControl.set_fail_lease_knob(Option.None)
+            MockSceneControl.set_fail_revert_id(Option.None)
         }
 
         // Live composite lease mode without socket_path or env vars fails upfront with InvalidInput
@@ -1040,6 +1037,112 @@ test "apply_scene composite lease mode supports dry-run, multi-lease creation, a
     }
 }
 
+test "regression: apply_scene --ttl-ms fails closed upfront on mixed, display-only, audio-only, and empty scenes" {
+    provide { std.sys.MemFs, ProfileSysfsWriteSemantics, std.sys.Clock.Test } {
+        populate_profile_sysfs("/m", "LENOVO", "83DN")?
+        let pf = ProfilesFile {
+            version: 1u64,
+            scenes: [
+                SceneSpec {
+                    name: "mixed-scene",
+                    preset: Option.Some("quiet"),
+                    display_hz: Option.Some(60u64),
+                    vrr: Option.Some(0u64),
+                    audio_mode: Option.Some("music"),
+                },
+                SceneSpec {
+                    name: "display-only",
+                    display_hz: Option.Some(60u64),
+                },
+                SceneSpec {
+                    name: "vrr-only",
+                    vrr: Option.Some(2u64),
+                },
+                SceneSpec {
+                    name: "audio-only",
+                    audio_mode: Option.Some("music"),
+                },
+                SceneSpec {
+                    name: "empty-scene",
+                },
+            ],
+        }
+        write_profile_mem("/cfg/profiles.json", std.json.encode<ProfilesFile>(pf))?
+
+        let env = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run/user/1000")])?
+        provide { std.sys.Env.Fixed(move env), MockSceneHost } {
+            // Mixed scene fails closed in both live and dry-run modes before creating any leases or mutating hardware.
+            for dry in [true, false] {
+                let mixed_res: Result<ApplyReport, Error> = try {
+                    Result.Ok(apply_scene(ApplyReq {
+                        root: "/m",
+                        name: "mixed-scene",
+                        config_path: Option.Some("/cfg/profiles.json"),
+                        dry_run: dry,
+                        ttl_ms: Option.Some(60000u64),
+                        socket_path: "/run/prana.sock",
+                    })?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                match mixed_res {
+                    .Err(Error.InvalidInput { detail }) => {
+                        assert detail.contains("display_hz")
+                        assert detail.contains("vrr")
+                        assert detail.contains("audio_mode")
+                        assert detail.contains("--ttl-ms")
+                        assert detail.contains("sysfs-only")
+                    }
+                    _ => assert false,
+                }
+                assert MockSceneControl.take_calls().is_empty()
+                assert std.sys.Fs.read_text("/m/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+            }
+
+            // Built-in `travel` (contains display_hz + vrr) fails closed with --ttl-ms before any daemon/display calls.
+            let builtin_res: Result<ApplyReport, Error> = try {
+                Result.Ok(apply_scene(ApplyReq {
+                    root: "/m",
+                    name: "travel",
+                    config_path: Option.Some("/cfg/profiles.json"),
+                    ttl_ms: Option.Some(30000u64),
+                    socket_path: "/run/prana.sock",
+                })?)
+            } catch {
+                e => Result.Err(e),
+            }
+            assert builtin_res is .Err(Error.InvalidInput { .. })
+            assert MockSceneControl.take_calls().is_empty()
+
+            // Display-only, VRR-only, audio-only, and empty scenes all fail closed in both live and dry-run modes.
+            for scene_name in ["display-only", "vrr-only", "audio-only", "empty-scene"] {
+                for dry in [true, false] {
+                    let res: Result<ApplyReport, Error> = try {
+                        Result.Ok(apply_scene(ApplyReq {
+                            root: "/m",
+                            name: scene_name.clone(),
+                            config_path: Option.Some("/cfg/profiles.json"),
+                            dry_run: dry,
+                            ttl_ms: Option.Some(30000u64),
+                            socket_path: "/run/prana.sock",
+                        })?)
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match res {
+                        .Err(Error.InvalidInput { detail }) => {
+                            assert detail.contains("--ttl-ms")
+                            assert detail.contains("sysfs-only")
+                        }
+                        _ => assert false,
+                    }
+                    assert MockSceneControl.take_calls().is_empty()
+                }
+            }
+        }
+    }
+}
+
 layer HeadlessDisplayHost: prana.display.Host {
     fn compositor_monitors() -> Result<prana.display.CompositorSnapshot, str> {
         Result.Ok(prana.display.CompositorSnapshot {
@@ -1047,9 +1150,249 @@ layer HeadlessDisplayHost: prana.display.Host {
             monitors: [],
         })
     }
+    fn get_hyprland_vrr_option() -> Result<Option<u64>, str> { Result.Ok(Option.None) }
     fn apply_hyprland_monitor(_rule: str) -> Result<(), str> { Result.Ok(()) }
     fn apply_hyprland_vrr(_vrr: u64) -> Result<(), str> { Result.Ok(()) }
     fn apply_ppd_power_saver() -> Result<bool, str> { Result.Ok(false) }
+}
+
+layer FailingAudioRestartHost: prana.audio.Host {
+    fn restart_audio() -> () fails { prana.audio.Error } {
+        fail prana.audio.Error.CommandFailed { program: "systemctl", detail: "mock audio restart failure" }
+    }
+    fn restart_unit(unit: str) -> () fails { prana.audio.Error } {
+        let _ = unit
+        fail prana.audio.Error.CommandFailed { program: "systemctl", detail: "mock audio unit restart failure" }
+    }
+}
+
+layer ProfileScriptedProcess(
+    routes: Vec<(str, str, u8, str)>,
+    log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let args_key = std.text.join(cmd.args, " ")
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut xs: Vec<str>| {
+            xs.push("${cmd.program} $args_key")
+        })
+        for r in routes {
+            let (prog, want_args, code, out_text) = r
+            if cmd.program == prog && args_key == want_args {
+                return std.sys.Output {
+                    status: std.sys.Exit.Code { code },
+                    stdout: out_text.clone(),
+                    stderr: if code == 0u8 { "" } else { "mock error" },
+                    timed_out: false,
+                }
+            }
+        }
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: cmd.program.clone() }
+    }
+    ..
+}
+
+test "regression: LiveSceneHost captures Hyprland misc:vrr 2 and 3 via getoption and restores verbatim on audio rollback" {
+    let monitors_vrr_false = "[{\"id\":0,\"name\":\"eDP-1\",\"description\":\"BOE 0x0B8E\",\"width\":3200,\"height\":2000,\"refreshRate\":165.00000,\"x\":0,\"y\":0,\"scale\":2.00,\"transform\":0,\"vrr\":false,\"disabled\":false,\"availableModes\":[\"3200x2000@165.00Hz\",\"3200x2000@60.00Hz\"]}]"
+    let monitors_vrr_true = "[{\"id\":0,\"name\":\"eDP-1\",\"description\":\"BOE 0x0B8E\",\"width\":3200,\"height\":2000,\"refreshRate\":165.00000,\"x\":0,\"y\":0,\"scale\":2.00,\"transform\":0,\"vrr\":true,\"disabled\":false,\"availableModes\":[\"3200x2000@165.00Hz\",\"3200x2000@60.00Hz\"]}]"
+
+    let pf = ProfilesFile {
+        version: 1u64,
+        scenes: [
+            SceneSpec {
+                name: "display-then-audio",
+                preset: Option.Some("quiet"),
+                display_hz: Option.Some(60u64),
+                vrr: Option.Some(0u64),
+                audio_mode: Option.Some("music"),
+            },
+        ],
+    }
+
+    // 1. Prior Hyprland misc:vrr = 2 (fullscreen-only) with monitors -j vrr=false:
+    //    when subsequent audio step fails, rollback MUST restore misc:vrr 2 (NOT 0) and monitor rule + sysfs!
+    let log2: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log2)
+    let routes2: Vec<(str, str, u8, str)> = [
+        ("hyprctl", "monitors -j", 0u8, monitors_vrr_false),
+        ("hyprctl", "getoption misc:vrr -j", 0u8, "{\"option\":\"misc:vrr\",\"int\":2,\"set\":true}\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@60.00,0x0,2", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 0", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 2", 0u8, "ok\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@165.00,0x0,2", 0u8, "ok\n"),
+    ]
+    provide {
+        std.sys.MemFs,
+        ProfileSysfsWriteSemantics,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        FailingAudioRestartHost,
+    } {
+        populate_profile_sysfs("/m", "LENOVO", "83DN")?
+        write_profile_mem("/cfg/profiles.json", std.json.encode<ProfilesFile>(pf.clone()))?
+        write_profile_mem("/data/prana/audio/Dolby_Music_Balanced.conf", "# music\n")?
+        write_profile_mem("/data/prana/audio/Dolby_Music_Balanced.irs", "RIFF")?
+
+        let env = std.sys.EnvMap.from([
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("XDG_DATA_HOME", "/data"),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "sig-scene-vrr2"),
+        ])?
+        provide {
+            std.sys.Env.Fixed(move env),
+            ProfileScriptedProcess(routes2, log2),
+        } {
+            provide { prana.display.LiveDisplayHost } {
+                provide { LiveSceneHost } {
+                    let rep = apply_scene(ApplyReq {
+                        root: "/m",
+                        name: "display-then-audio",
+                        config_path: Option.Some("/cfg/profiles.json"),
+                    })?
+                    assert !rep.succeeded
+                    assert rep.rolled_back
+                    assert rep.rollback_succeeded
+                    assert rep.rollback_error == Option.None
+                    assert std.sys.Fs.read_text("/m/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+                }
+            }
+        }
+    }
+    let cmds2 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log2, |mut xs: Vec<str>| std.mem.take(mut xs))
+    assert cmds2 == [
+        "hyprctl monitors -j",
+        "hyprctl getoption misc:vrr -j",
+        "hyprctl keyword monitor eDP-1,3200x2000@60.00,0x0,2",
+        "hyprctl keyword misc:vrr 0",
+        "hyprctl keyword misc:vrr 2",
+        "hyprctl keyword monitor eDP-1,3200x2000@165.00,0x0,2",
+    ]
+
+    // 2. Prior Hyprland misc:vrr = 3 (fullscreen games/video) with monitors -j vrr=true:
+    //    when subsequent audio step fails, rollback MUST restore misc:vrr 3 (NOT 1)!
+    let log3: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log3)
+    let routes3: Vec<(str, str, u8, str)> = [
+        ("hyprctl", "monitors -j", 0u8, monitors_vrr_true.clone()),
+        ("hyprctl", "getoption misc:vrr -j", 0u8, "{\"option\":\"misc:vrr\",\"int\":3,\"set\":true}\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@60.00,0x0,2", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 0", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 3", 0u8, "ok\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@165.00,0x0,2", 0u8, "ok\n"),
+    ]
+    provide {
+        std.sys.MemFs,
+        ProfileSysfsWriteSemantics,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        FailingAudioRestartHost,
+    } {
+        populate_profile_sysfs("/m", "LENOVO", "83DN")?
+        write_profile_mem("/cfg/profiles.json", std.json.encode<ProfilesFile>(pf.clone()))?
+        write_profile_mem("/data/prana/audio/Dolby_Music_Balanced.conf", "# music\n")?
+        write_profile_mem("/data/prana/audio/Dolby_Music_Balanced.irs", "RIFF")?
+
+        let env = std.sys.EnvMap.from([
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("XDG_DATA_HOME", "/data"),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "sig-scene-vrr3"),
+        ])?
+        provide {
+            std.sys.Env.Fixed(move env),
+            ProfileScriptedProcess(routes3, log3),
+        } {
+            provide { prana.display.LiveDisplayHost } {
+                provide { LiveSceneHost } {
+                    let rep = apply_scene(ApplyReq {
+                        root: "/m",
+                        name: "display-then-audio",
+                        config_path: Option.Some("/cfg/profiles.json"),
+                    })?
+                    assert !rep.succeeded
+                    assert rep.rolled_back
+                    assert rep.rollback_succeeded
+                    assert rep.rollback_error == Option.None
+                    assert std.sys.Fs.read_text("/m/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+                }
+            }
+        }
+    }
+    let cmds3 = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log3, |mut xs: Vec<str>| std.mem.take(mut xs))
+    assert cmds3 == [
+        "hyprctl monitors -j",
+        "hyprctl getoption misc:vrr -j",
+        "hyprctl keyword monitor eDP-1,3200x2000@60.00,0x0,2",
+        "hyprctl keyword misc:vrr 0",
+        "hyprctl keyword misc:vrr 3",
+        "hyprctl keyword monitor eDP-1,3200x2000@165.00,0x0,2",
+    ]
+
+    // 3. When getoption misc:vrr -j fails: rollback still restores monitor rule + sysfs and reports VRR rollback gap honestly (never guesses 0/1).
+    let log_fb: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log_fb)
+    let routes_fb: Vec<(str, str, u8, str)> = [
+        ("hyprctl", "monitors -j", 0u8, monitors_vrr_true),
+        ("hyprctl", "getoption misc:vrr -j", 1u8, ""),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@60.00,0x0,2", 0u8, "ok\n"),
+        ("hyprctl", "keyword misc:vrr 0", 0u8, "ok\n"),
+        ("hyprctl", "keyword monitor eDP-1,3200x2000@165.00,0x0,2", 0u8, "ok\n"),
+    ]
+    provide {
+        std.sys.MemFs,
+        ProfileSysfsWriteSemantics,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        FailingAudioRestartHost,
+    } {
+        populate_profile_sysfs("/m", "LENOVO", "83DN")?
+        write_profile_mem("/cfg/profiles.json", std.json.encode<ProfilesFile>(pf))?
+        write_profile_mem("/data/prana/audio/Dolby_Music_Balanced.conf", "# music\n")?
+        write_profile_mem("/data/prana/audio/Dolby_Music_Balanced.irs", "RIFF")?
+
+        let env = std.sys.EnvMap.from([
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("XDG_DATA_HOME", "/data"),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "sig-scene-fb"),
+        ])?
+        provide {
+            std.sys.Env.Fixed(move env),
+            ProfileScriptedProcess(routes_fb, log_fb),
+        } {
+            provide { prana.display.LiveDisplayHost } {
+                provide { LiveSceneHost } {
+                    let rep = apply_scene(ApplyReq {
+                        root: "/m",
+                        name: "display-then-audio",
+                        config_path: Option.Some("/cfg/profiles.json"),
+                    })?
+                    assert !rep.succeeded
+                    assert rep.rolled_back
+                    assert !rep.rollback_succeeded
+                    match rep.rollback_error {
+                        .Some(msg) => assert msg.contains("misc:vrr"),
+                        .None => assert false,
+                    }
+                    assert std.sys.Fs.read_text("/m/sys/firmware/acpi/platform_profile")?.trim() == "balanced"
+                }
+            }
+        }
+    }
+    let cmds_fb = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log_fb, |mut xs: Vec<str>| std.mem.take(mut xs))
+    assert cmds_fb == [
+        "hyprctl monitors -j",
+        "hyprctl getoption misc:vrr -j",
+        "hyprctl keyword monitor eDP-1,3200x2000@60.00,0x0,2",
+        "hyprctl keyword misc:vrr 0",
+        "hyprctl keyword monitor eDP-1,3200x2000@165.00,0x0,2",
+    ]
 }
 
 test "LiveSceneHost wires backlight brightness, display ac_switch, audio set_mode, and daemon response parsing" {
@@ -1167,6 +1510,11 @@ test "format_list_text, format_show_text, format_apply_text, and Error.describe 
                     charge_end_threshold: Option.Some(80u64),
                 },
                 SceneSpec {
+                    name: "timed-quiet",
+                    preset: Option.Some("quiet"),
+                    kbd_level: Option.Some(0u64),
+                },
+                SceneSpec {
                     name: "empty-scene",
                 },
             ],
@@ -1177,7 +1525,7 @@ test "format_list_text, format_show_text, format_apply_text, and Error.describe 
         provide { std.sys.Env.Fixed(move env), MockSceneHost } {
             let list_rep = list_scenes(Option.None)?
             let list_txt = format_list_text(list_rep)
-            assert list_txt.contains("prana profile list (5 scenes)")
+            assert list_txt.contains("prana profile list (6 scenes)")
             assert list_txt.contains("travel [config, overrides builtin]")
             assert list_txt.contains("docked [builtin]")
             assert list_txt.contains("empty-scene [config]: no knobs")
@@ -1203,16 +1551,16 @@ test "format_list_text, format_show_text, format_apply_text, and Error.describe 
             assert apply_txt.contains("[ok] preset:")
             assert apply_txt.contains("Verify : 1s (2 samples")
 
-            // Rolled-back composite lease formatting
+            // Rolled-back composite lease formatting (sysfs-only scene)
             MockSceneControl.set_fail_lease_knob(Option.Some("kbd_backlight"))
             let rb_rep = apply_scene(ApplyReq {
                 root: "/m",
-                name: "travel",
+                name: "timed-quiet",
                 ttl_ms: Option.Some(15000u64),
                 socket_path: "/run/prana.sock",
             })?
             let rb_txt = format_apply_text(rb_rep)
-            assert rb_txt.contains("prana profile apply travel (rolled back)")
+            assert rb_txt.contains("prana profile apply timed-quiet (rolled back)")
             assert rb_txt.contains("Reverted:")
             assert rb_txt.contains("Rollback: [ok]")
             assert rb_txt.contains("[fail] kbd_backlight:")

@@ -368,7 +368,7 @@ priv fn parse_lease_revert_response(raw: str) -> Result<(), str> {
 }
 
 /// Default live `SceneHost` wired to `prana.ctl.Knob.BacklightBrightness` for panel brightness,
-/// `prana.display.ac_switch` for display refresh/VRR switching, `prana.audio.set_mode` for
+/// `prana.display.apply_scene_display` for display refresh/VRR switching, `prana.audio.set_mode` for
 /// restart-free audio presets, and `prana.daemon.send_client_request` for composite leases.
 pub layer LiveSceneHost: SceneHost needs {
     std.sys.Fs,
@@ -440,13 +440,15 @@ pub layer LiveSceneHost: SceneHost needs {
         // Encode captured prior display rule & VRR in `previous` for LIFO rollback if audio fails.
         let prev_parts: Vec<str> = []
         if rep.monitor_applied {
-            if rep.prev_rule is .Some(pr) {
-                prev_parts.push("rule=$pr")
+            match rep.prev_rule {
+                .Some(pr) => prev_parts.push("rule=$pr"),
+                .None => prev_parts.push("rule=unavailable"),
             }
         }
         if rep.vrr_applied {
-            if rep.prev_vrr is .Some(pv) {
-                prev_parts.push("vrr=$pv")
+            match rep.prev_vrr {
+                .Some(pv) => prev_parts.push("vrr=$pv"),
+                .None => prev_parts.push("vrr=unavailable"),
             }
         }
         let prev_encoded: Option<str> = if prev_parts.is_empty() {
@@ -477,18 +479,32 @@ pub layer LiveSceneHost: SceneHost needs {
     fn revert_display(prev_state: str) -> Result<(), str> {
         let prev_rule: Option<str> = Option.None
         let prev_vrr: Option<u64> = Option.None
+        let missing: Vec<str> = []
         for part in std.text.split(prev_state, "|") {
             let p = part.trim()
-            if p.starts_with("rule=") {
+            if p == "rule=unavailable" {
+                missing.push("prior monitor rule unavailable")
+            } else if p.starts_with("rule=") {
                 prev_rule = Option.Some(p[5u64..p.len()].clone())
+            } else if p == "vrr=unavailable" {
+                missing.push("prior misc:vrr policy unavailable")
             } else if p.starts_with("vrr=") {
                 prev_vrr = prana.util.parse_u64_opt(p[4u64..p.len()])
             }
         }
         if prev_rule.is_none() && prev_vrr.is_none() {
+            if !missing.is_empty() {
+                return Result.Err(std.text.join(missing, "; "))
+            }
             return Result.Err("no prior display rule/VRR captured for rollback")
         }
-        prana.display.restore_scene_display(prev_rule, prev_vrr)
+        let restore_res = prana.display.restore_scene_display(prev_rule, prev_vrr)
+        match (restore_res, missing.is_empty()) {
+            (.Ok(_), true) => Result.Ok(()),
+            (.Ok(_), false) => Result.Err(std.text.join(missing, "; ")),
+            (.Err(msg), true) => Result.Err(msg),
+            (.Err(msg), false) => Result.Err("$msg; ${std.text.join(missing, "; ")}"),
+        }
     }
 
     fn apply_audio(mode: str, dry_run: bool) -> Result<StepOutcome, str> {
@@ -1162,27 +1178,9 @@ priv fn apply_charge_thresholds_in_journal(
 priv fn apply_external_steps(
     root: str,
     scene: SceneSpec,
-    include_brightness: bool,
     dry_run: bool,
     mut steps: Vec<StepOutcome>,
 ) -> Option<str> needs { SceneHost } {
-    if include_brightness {
-        if scene.brightness_pct is .Some(pct) {
-            match SceneHost.apply_brightness_pct(root, pct, dry_run) {
-                .Ok(step) => steps.push(step),
-                .Err(msg) => {
-                    steps.push(StepOutcome {
-                        step: "backlight_brightness",
-                        target: "${pct}%",
-                        dry_run,
-                        succeeded: false,
-                        note: msg.clone(),
-                    })
-                    return Option.Some("backlight_brightness failed: $msg")
-                }
-            }
-        }
-    }
     if scene.display_hz.is_some() || scene.vrr.is_some() {
         let disp_target = format_display_target(scene.display_hz, scene.vrr)
         match SceneHost.apply_display(root, scene.display_hz, scene.vrr, dry_run) {
@@ -1556,7 +1554,7 @@ priv fn apply_scene_direct(
             }
 
             // 6. External SceneHost steps (display refresh/VRR, audio mode)
-            if apply_external_steps(root, scene, false, req.dry_run, mut steps) is .Some(err_msg) {
+            if apply_external_steps(root, scene, req.dry_run, mut steps) is .Some(err_msg) {
                 return build_direct_failure_report(req, scene.name, source, eff_path, steps, err_msg, ver_opt)
             }
 
@@ -1656,6 +1654,20 @@ priv fn revert_leases_lifo(
     (reverted, remaining, ok, err_opt)
 }
 
+priv fn unsupported_lease_fields(scene: SceneSpec) -> Vec<str> {
+    let fields: Vec<str> = []
+    if scene.display_hz.is_some() {
+        fields.push("display_hz")
+    }
+    if scene.vrr.is_some() {
+        fields.push("vrr")
+    }
+    if scene.audio_mode.is_some() {
+        fields.push("audio_mode")
+    }
+    fields
+}
+
 priv fn build_lease_failure_report(
     req: ApplyReq,
     scene_name: str,
@@ -1668,34 +1680,15 @@ priv fn build_lease_failure_report(
     err_msg: str,
     ver: Option<VerificationResult>,
 ) -> ApplyReport needs { SceneHost } {
-    let had_display = !req.dry_run && find_applied_step_by_name(steps, "display").is_some()
     let (rolled_back, rollback_succeeded, rollback_error, remaining_ids, reverted_ids): (
         bool,
         bool,
         Option<str>,
         Vec<u64>,
         Vec<u64>,
-    ) = if !req.dry_run && (!created_lease_ids.is_empty() || had_display) {
-        let rb_errs: Vec<str> = []
-        if had_display {
-            let (d_ok, d_err) = rollback_applied_display_step(steps)
-            if !d_ok {
-                rb_errs.push(d_err ?? "display rollback failed")
-            }
-        }
-        let (rev, rem, l_ok, l_err): (Vec<u64>, Vec<u64>, bool, Option<str>) = if !created_lease_ids.is_empty() {
-            revert_leases_lifo(socket_path, created_lease_ids)
-        } else {
-            ([], [], true, Option.None)
-        }
-        if !l_ok {
-            rb_errs.push(l_err ?? "lease rollback failed")
-        }
-        if rb_errs.is_empty() {
-            (true, true, Option.None, rem, rev)
-        } else {
-            (true, false, Option.Some(std.text.join(rb_errs, "; ")), rem, rev)
-        }
+    ) = if !req.dry_run && !created_lease_ids.is_empty() {
+        let (rev, rem, l_ok, l_err) = revert_leases_lifo(socket_path, created_lease_ids)
+        (true, l_ok, l_err, rem, rev)
     } else {
         (false, false, Option.None, created_lease_ids.clone(), [])
     }
@@ -1752,12 +1745,24 @@ priv fn apply_scene_composite_leases(
             detail: "ttl_ms=$ttl_ms out of range ($MIN_SCENE_TTL_MS..=$MAX_SCENE_TTL_MS)",
         }
     }
+    let non_leased = unsupported_lease_fields(scene)
+    if !non_leased.is_empty() {
+        let bad_list = std.text.join(non_leased, ", ")
+        fail Error.InvalidInput {
+            detail: "scene '${scene.name}' includes non-daemon-leased step(s) ($bad_list) that cannot expire with --ttl-ms; --ttl-ms only supports daemon-leased sysfs knobs (preset, brightness_pct, kbd_level, conservation, charge_start_threshold, charge_end_threshold). Apply without --ttl-ms or use a sysfs-only scene",
+        }
+    }
     let root = if req.root.trim().is_empty() { "/" } else { req.root.clone() }
     let (planned_leases, baseline) = provide { prana.sysfs.Read.FromFs } {
         (
             plan_composite_leases(root, scene),
             prana.ctl.snapshot_verify_state_ro(root, "platform_profile"),
         )
+    }
+    if planned_leases.is_empty() {
+        fail Error.InvalidInput {
+            detail: "scene '${scene.name}' has no daemon-leasable sysfs knobs for --ttl-ms; --ttl-ms only supports daemon-leased sysfs knobs (preset, brightness_pct, kbd_level, conservation, charge_start_threshold, charge_end_threshold). Apply without --ttl-ms or use a sysfs-only scene",
+        }
     }
 
     let steps: Vec<StepOutcome> = []
@@ -1773,9 +1778,6 @@ priv fn apply_scene_composite_leases(
                 lease_id: Option.None,
                 note: "dry run: would create daemon lease '${pl.knob}'='${pl.value}' (ttl_ms=$ttl_ms)",
             })
-        }
-        if apply_external_steps(root, scene, false, true, mut steps) is .Some(err_msg) {
-            return build_lease_failure_report(req, scene.name, ttl_ms, "", source, eff_path, steps, [], err_msg, Option.None)
         }
         return ApplyReport {
             schema_version: prana.envelope.SCHEMA_VERSION,
@@ -1794,20 +1796,15 @@ priv fn apply_scene_composite_leases(
             lease_ids: [],
             reverted_lease_ids: [],
             steps: steps.clone(),
-            note: "dry run: would create ${planned_leases.len()} daemon lease(s) (ttl_ms=$ttl_ms) across ${steps.len()} step(s) for scene '${scene.name}'",
+            note: "dry run: would create ${planned_leases.len()} daemon lease(s) (ttl_ms=$ttl_ms) for scene '${scene.name}'",
         }
     }
 
     let socket_path = match resolve_socket_path(req.socket_path) {
         .Some(s) => s,
-        .None => {
-            if !planned_leases.is_empty() {
-                fail Error.InvalidInput {
-                    detail: "no daemon socket path resolved (pass --socket or set XDG_RUNTIME_DIR/XDG_STATE_HOME/HOME)",
-                }
-            }
-            ""
-        }
+        .None => fail Error.InvalidInput {
+            detail: "no daemon socket path resolved (pass --socket or set XDG_RUNTIME_DIR/XDG_STATE_HOME/HOME)",
+        },
     }
 
     let created_ids: Vec<u64> = []
@@ -1885,21 +1882,6 @@ priv fn apply_scene_composite_leases(
         Option.None
     }
 
-    if apply_external_steps(root, scene, false, false, mut steps) is .Some(err_msg) {
-        return build_lease_failure_report(
-            req,
-            scene.name,
-            ttl_ms,
-            socket_path,
-            source,
-            eff_path,
-            steps,
-            created_ids,
-            err_msg,
-            ver_opt,
-        )
-    }
-
     let (sample_count, mean_uw, p95_uw, dgpu_wakes): (u64, Option<u64>, Option<u64>, u64) = match ver_opt {
         .Some(v) => (v.sample_count, v.mean_battery_power_uw, v.p95_battery_power_uw, v.dgpu_wake_samples),
         .None => (0u64, Option.None, Option.None, 0u64),
@@ -1925,7 +1907,7 @@ priv fn apply_scene_composite_leases(
         mean_battery_power_uw: mean_uw,
         p95_battery_power_uw: p95_uw,
         dgpu_wake_samples: dgpu_wakes,
-        note: "created ${created_ids.len()} daemon lease(s) (ttl_ms=$ttl_ms) across ${steps.len()} step(s) for scene '${scene.name}'",
+        note: "created ${created_ids.len()} daemon lease(s) (ttl_ms=$ttl_ms) for scene '${scene.name}'",
     }
 }
 

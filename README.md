@@ -138,7 +138,7 @@ prana setup --apply
 | Display EDID/DisplayID + compositor status & AC/battery Hz/VRR | `prana display status` / `prana display ac-switch` |
 | Power presets, panel brightness & charge thresholds | `prana ctl preset quiet` / `prana ctl brightness -10%` |
 | Universal speaker EQ presets, PipeWire health & BT codecs | `prana audio list` / `prana audio health` / `prana audio bt` |
-| Reversible multi-knob hardware scenes (with LIFO rollback or TTL) | `prana profile list` / `prana profile apply travel [--ttl-ms N]` |
+| Reversible multi-knob hardware scenes (LIFO rollback; `--ttl-ms` for sysfs-only scenes) | `prana profile list` / `prana profile apply travel` |
 | Platform security & integrity audit | `prana security` |
 | Shareable redacted Hardware Passport | `prana passport --markdown` |
 | FlightRecorder traces, timeline bisect & longitudinal ledger | `prana trace record` / `prana timeline regress` / `prana history` |

@@ -127,7 +127,7 @@ prana profile list [--config FILE] [--json]
 prana profile show <NAME> [--config FILE] [--json]
 prana profile apply <NAME> [--dry-run] [--ttl-ms MS] [--verify-seconds N] [--socket PATH] [--json]
   # Direct mode: atomic SysfsWrite.Journal + LIFO rollback across sysfs, brightness & display.
-  # Lease mode (--ttl-ms): composite auto-reverting daemon leases with atomic LIFO cleanup on error.
+  # Lease mode (--ttl-ms): composite auto-reverting daemon leases for sysfs-only scenes (fails closed on display/audio steps) with atomic LIFO cleanup on error.
 ```
 
 ---
