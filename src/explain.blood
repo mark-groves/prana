@@ -2203,12 +2203,20 @@ struct IndexedIdleState {
     entry: str,
 }
 
+struct ThreadSnap {
+    tid: u64,
+    comm: str,
+    voluntary_ctxt_switches: u64,
+    starttime: Option<u64> = Option.None,
+}
+
 struct ProcSnap {
     pid: u64,
     comm: str,
     total_ticks: u64,
     voluntary_ctxt_switches: u64,
     starttime: Option<u64> = Option.None,
+    threads: Vec<ThreadSnap> = [],
 }
 
 struct ParsedProcStat {
@@ -2391,6 +2399,87 @@ fn parse_proc_status_voluntary_ctxt(text: str) -> u64 {
     0u64
 }
 
+fn find_burst_cpu_dirs_ro(base: str) -> Vec<str> needs { prana.sysfs.Read } {
+    let cpu_root = prana.util.join_root(base, "sys/devices/system/cpu")
+    let names = prana.sysfs.list_sorted_names_ro(cpu_root)
+    let dirs: Vec<str> = []
+    for name in names {
+        if is_cpu_dir_name(name) {
+            dirs.push(std.path.join_in(std.path.PathFlavor.Posix, cpu_root, name))
+        }
+    }
+    dirs
+}
+
+fn sample_max_online_cpu_freq_khz_ro(cpu_dirs: Vec<str>) -> Option<u64> needs { prana.sysfs.Read } {
+    let max_khz: Option<u64> = Option.None
+    for cdir in cpu_dirs {
+        let online_path = std.path.join_in(std.path.PathFlavor.Posix, cdir, "online")
+        if prana.sysfs.opt_u64_ro(online_path) == Option.Some(0u64) {
+            continue
+        }
+        let freq_path = std.path.join_in(
+            std.path.PathFlavor.Posix,
+            std.path.join_in(std.path.PathFlavor.Posix, cdir, "cpufreq"),
+            "scaling_cur_freq",
+        )
+        if prana.sysfs.opt_u64_ro(freq_path) is .Some(f) && f > 0u64 {
+            max_khz = match max_khz {
+                .Some(prev) => Option.Some(if f > prev { f } else { prev }),
+                .None => Option.Some(f),
+            }
+        }
+    }
+    max_khz
+}
+
+fn snapshot_proc_threads_ro(
+    pid_dir: str,
+    pid: u64,
+    leader: ParsedProcStat,
+) -> (Vec<ThreadSnap>, u64) needs { prana.sysfs.Read } {
+    let task_dir = std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "task")
+    let tid_names = prana.sysfs.list_sorted_names_ro(task_dir)
+    let threads: Vec<ThreadSnap> = []
+    let total_vcs: u64 = 0u64
+    for tid_name in tid_names {
+        if !prana.util.is_ascii_digits(tid_name) {
+            continue
+        }
+        let tid = match prana.util.parse_u64_opt(tid_name) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let tid_dir = std.path.join_in(std.path.PathFlavor.Posix, task_dir, tid_name)
+        let status_path = std.path.join_in(std.path.PathFlavor.Posix, tid_dir, "status")
+        let status_text = match prana.sysfs.opt_text_ro(status_path) {
+            .Some(st) => st,
+            .None => continue,
+        }
+        let t_vcs = parse_proc_status_voluntary_ctxt(status_text)
+        let (t_comm, t_starttime): (str, Option<u64>) = if tid == pid {
+            (leader.comm.clone(), leader.starttime)
+        } else {
+            let t_stat_path = std.path.join_in(std.path.PathFlavor.Posix, tid_dir, "stat")
+            match prana.sysfs.opt_text_ro(t_stat_path) {
+                .Some(st_text) => match parse_proc_stat_line(st_text) {
+                    .Some(tp) => (tp.comm, tp.starttime),
+                    .None => (leader.comm.clone(), Option.None),
+                },
+                .None => (leader.comm.clone(), Option.None),
+            }
+        }
+        total_vcs = std.u64.saturating_add(total_vcs, t_vcs)
+        threads.push(ThreadSnap {
+            tid,
+            comm: t_comm,
+            voluntary_ctxt_switches: t_vcs,
+            starttime: t_starttime,
+        })
+    }
+    (threads, total_vcs)
+}
+
 fn snapshot_procs_ro(base: str) -> ProcSnapBatch needs { prana.sysfs.Read } {
     let proc_dir = prana.util.join_root(base, "proc")
     let names = prana.sysfs.list_sorted_names_ro(proc_dir)
@@ -2425,10 +2514,15 @@ fn snapshot_procs_ro(base: str) -> ProcSnapBatch needs { prana.sysfs.Read } {
             .Some(p) => p,
             .None => continue,
         }
-        let status_path = std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "status")
-        let vcs: u64 = match prana.sysfs.opt_text_ro(status_path) {
-            .Some(st_text) => parse_proc_status_voluntary_ctxt(st_text),
-            .None => 0u64,
+        let (threads, task_vcs) = snapshot_proc_threads_ro(pid_dir, pid, parsed)
+        let vcs: u64 = if !threads.is_empty() {
+            task_vcs
+        } else {
+            let status_path = std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "status")
+            match prana.sysfs.opt_text_ro(status_path) {
+                .Some(st_text) => parse_proc_status_voluntary_ctxt(st_text),
+                .None => 0u64,
+            }
         }
         procs.push(ProcSnap {
             pid,
@@ -2436,6 +2530,7 @@ fn snapshot_procs_ro(base: str) -> ProcSnapBatch needs { prana.sysfs.Read } {
             total_ticks: parsed.total_ticks,
             voluntary_ctxt_switches: vcs,
             starttime: parsed.starttime,
+            threads,
         })
     }
     ProcSnapBatch { procs, unreadable_pids }
@@ -2646,6 +2741,49 @@ fn cmp_proc_vcs_desc(a: BurstProcessDelta, b: BurstProcessDelta) -> std.Ordering
     if a.pid > b.pid { std.Ordering.Less } else if a.pid < b.pid { std.Ordering.Greater } else { std.Ordering.Equal }
 }
 
+fn compute_single_thread_vcs_delta(s_threads: Vec<ThreadSnap>, et: ThreadSnap) -> u64 {
+    for st in s_threads {
+        if st.tid == et.tid {
+            return match (st.starttime, et.starttime) {
+                (.Some(ts0), .Some(ts1)) => {
+                    if ts0 == ts1 {
+                        if et.voluntary_ctxt_switches >= st.voluntary_ctxt_switches {
+                            et.voluntary_ctxt_switches - st.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                    } else {
+                        et.voluntary_ctxt_switches
+                    }
+                }
+                _ => {
+                    if st.comm == et.comm {
+                        if et.voluntary_ctxt_switches >= st.voluntary_ctxt_switches {
+                            et.voluntary_ctxt_switches - st.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                    } else {
+                        0u64
+                    }
+                }
+            }
+        }
+    }
+    et.voluntary_ctxt_switches
+}
+
+fn compute_thread_vcs_delta(s_threads: Vec<ThreadSnap>, e_threads: Vec<ThreadSnap>) -> u64 {
+    let total_delta: u64 = 0u64
+    for et in e_threads {
+        total_delta = std.u64.saturating_add(
+            total_delta,
+            compute_single_thread_vcs_delta(s_threads, et),
+        )
+    }
+    total_delta
+}
+
 fn compute_proc_deltas(
     start: Vec<ProcSnap>,
     end: Vec<ProcSnap>,
@@ -2665,28 +2803,38 @@ fn compute_proc_deltas(
             .Some(s) => match (s.starttime, e.starttime) {
                 (.Some(st0), .Some(st1)) => {
                     if st0 == st1 {
-                        (
-                            if e.total_ticks >= s.total_ticks { e.total_ticks - s.total_ticks } else { 0u64 },
-                            if e.voluntary_ctxt_switches >= s.voluntary_ctxt_switches {
-                                e.voluntary_ctxt_switches - s.voluntary_ctxt_switches
-                            } else {
-                                0u64
-                            },
-                        )
+                        let td = if e.total_ticks >= s.total_ticks {
+                            e.total_ticks - s.total_ticks
+                        } else {
+                            0u64
+                        }
+                        let vd = if !s.threads.is_empty() && !e.threads.is_empty() {
+                            compute_thread_vcs_delta(s.threads, e.threads)
+                        } else if e.voluntary_ctxt_switches >= s.voluntary_ctxt_switches {
+                            e.voluntary_ctxt_switches - s.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                        (td, vd)
                     } else {
                         (e.total_ticks, e.voluntary_ctxt_switches)
                     }
                 }
                 _ => {
                     if s.comm == e.comm {
-                        (
-                            if e.total_ticks >= s.total_ticks { e.total_ticks - s.total_ticks } else { 0u64 },
-                            if e.voluntary_ctxt_switches >= s.voluntary_ctxt_switches {
-                                e.voluntary_ctxt_switches - s.voluntary_ctxt_switches
-                            } else {
-                                0u64
-                            },
-                        )
+                        let td = if e.total_ticks >= s.total_ticks {
+                            e.total_ticks - s.total_ticks
+                        } else {
+                            0u64
+                        }
+                        let vd = if !s.threads.is_empty() && !e.threads.is_empty() {
+                            compute_thread_vcs_delta(s.threads, e.threads)
+                        } else if e.voluntary_ctxt_switches >= s.voluntary_ctxt_switches {
+                            e.voluntary_ctxt_switches - s.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                        (td, vd)
                     } else {
                         (0u64, 0u64)
                     }
@@ -3081,7 +3229,7 @@ fn apply_burst_bdprochot_chain(
     match (active_load_proc, low_cur_freq_khz) {
         (.Some(proc), .Some(f)) => {
             extra_ev.push(
-                "burst active-load frequency clamp at ${end_mc / 1000i64}C (<75C): scaling_cur_freq=${f / 1000u64} MHz (<=800 MHz) while PID ${proc.pid} (${proc.comm}) consumed ${format_tenths_pct(proc.cpu_pct_x10)} CPU",
+                "burst active-load frequency clamp at ${end_mc / 1000i64}C (<75C): max online scaling_cur_freq=${f / 1000u64} MHz (<=800 MHz) while PID ${proc.pid} (${proc.comm}) consumed ${format_tenths_pct(proc.cpu_pct_x10)} CPU",
             )
         }
         _ => {}
@@ -3153,6 +3301,7 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
     let inv = prana.hw.discovery.probe_inventory_ro(base)
     let caps = prana.hw.discovery.capabilities_from_inventory(inv)
     let bat_dirs = find_burst_battery_dirs(base, inv)
+    let cpu_dirs = find_burst_cpu_dirs_ro(base)
     let pkg_temp_path = find_burst_pkg_temp_path_ro(base, inv)
     let dgpu_power_dir = find_burst_dgpu_power_dir(base, inv)
     let (rapl_energy_path, rapl_max_uj) = find_burst_rapl_pkg_paths_ro(base)
@@ -3171,6 +3320,7 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
     let prev_dgpu_status: Option<str> = Option.None
     let pkg_temp_start_mc: Option<i64> = Option.None
     let pkg_temp_end_mc: Option<i64> = Option.None
+    let burst_max_cur_freq_khz: Option<u64> = Option.None
     let observability_gap: Option<str> = Option.None
     let tracked: Vec<TrackedClient> = []
     let burst_start_ns: u64 = std.sys.Clock.now()
@@ -3221,6 +3371,14 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
             if prana.sysfs.opt_i64_ro(tp) is .Some(tmc) {
                 if pkg_temp_start_mc.is_none() { pkg_temp_start_mc = Option.Some(tmc) }
                 pkg_temp_end_mc = Option.Some(tmc)
+            }
+        }
+        if !cpu_dirs.is_empty() {
+            if sample_max_online_cpu_freq_khz_ro(cpu_dirs) is .Some(f) {
+                burst_max_cur_freq_khz = match burst_max_cur_freq_khz {
+                    .Some(prev) => Option.Some(if f > prev { f } else { prev }),
+                    .None => Option.Some(f),
+                }
             }
         }
         if dgpu_power_dir is .Some(pdir) {
@@ -3401,19 +3559,6 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
     }
 
     let exp = explain_at_with_home_ro(base, req.home_dir)
-    let scaling_cur_freq_khz: Option<u64> = if !top_cpu_procs.is_empty()
-        && top_cpu_procs[0u64].cpu_pct_x10 >= 250u64
-    {
-        prana.sysfs.opt_u64_ro(
-            std.path.join_in(
-                std.path.PathFlavor.Posix,
-                base,
-                "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
-            ),
-        )
-    } else {
-        Option.None
-    }
     let chains = exp.chains
     let burst_observed_dgpu = dgpu_active_duty_pct > 0u64
         || !new_gpu_clients.is_empty()
@@ -3507,7 +3652,7 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
         pkg_temp_end_mc,
         power_budget,
         top_cpu_procs,
-        scaling_cur_freq_khz,
+        burst_max_cur_freq_khz,
     )
 
     ProbeBurstReport {
