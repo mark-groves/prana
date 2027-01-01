@@ -6,6 +6,9 @@ pub const DYNAMIC_CONF: str = "Dolby_Dynamic_Balanced.conf"
 pub const DYNAMIC_IRS: str = "Dolby_Dynamic_Balanced.irs"
 pub const NO_SUSPEND_CONF: str = "53-speaker-no-suspend.conf"
 pub const LEGACY_EQ_CONF: str = "yoga-speaker-eq.conf"
+pub const PRESETS_SUBDIR: str = "presets"
+pub const PRESET_LINK_PREFIX: str = "90-prana-preset-"
+pub const PRESET_CONF_EXT: str = ".conf"
 pub const PRANA_FILTER_UNIT: str = "prana-speaker-tuning.service"
 pub const OMARCHY_FILTER_UNIT: str = "omarchy-speaker-tuning.service"
 pub const DEFAULT_FILTER_CONF: str = "prana-speaker-tuning.conf"
@@ -191,7 +194,7 @@ pub struct SetReq {
     no_restart: bool,
 }
 
-/// Result of switching (or dry-running) the active Lenovo Dolby PipeWire speaker profile.
+/// Result of switching (or dry-running) the active PipeWire speaker profile or filter-chain preset.
 @derive(std.Eq, std.Show, std.Json)
 pub struct SetReport {
     previous: Option<str>,
@@ -208,11 +211,89 @@ pub struct SetReport {
     note: str,
 }
 
+/// Single selectable PipeWire filter-chain preset (`dolby`, `user`, or `bypass`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct PresetEntry {
+    name: str,
+    kind: str,
+    path: Option<str>,
+    active: bool,
+}
+
+/// Read-only inventory of selectable PipeWire audio filter-chain presets for `prana audio list`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListReport {
+    active: Option<str>,
+    presets: Vec<PresetEntry>,
+    assets_dir: str,
+    presets_dir: str,
+    pipewire_dir: str,
+    filter_unit: Option<str>,
+    restart_free: bool,
+}
+
 struct ModeSpec {
     name: str,
     conf_file: str,
     irs_file: str,
     other_conf_file: str,
+}
+
+enum SetTarget {
+    Dolby(ModeSpec),
+    Off,
+    UserPreset { name: str, conf_file: str, link_file: str },
+}
+
+fn is_reserved_preset_name(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "music" | "dynamic" | "dolby-music" | "dolby-dynamic" | "off" | "mixed" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `name` is a valid non-reserved user preset name matching `[A-Za-z0-9._-]+`
+/// (rejecting leading `.`, leading `-`, `..`, `/`, and reserved names `music`, `dynamic`, `off`, `mixed`).
+pub fn is_valid_preset_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 {
+        return false
+    }
+    if name.starts_with(".") || name.starts_with("-") || std.text.contains(name, "..") {
+        return false
+    }
+    if is_reserved_preset_name(name) {
+        return false
+    }
+    let bytes: [u8] = name
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !is_alpha && !is_digit && !is_punct {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn extract_preset_link_name(filename: str) -> Option<str> {
+    if !filename.starts_with(PRESET_LINK_PREFIX) || !std.text.ends_with(filename, PRESET_CONF_EXT) {
+        return Option.None
+    }
+    let start = PRESET_LINK_PREFIX.len()
+    let end = filename.len() - PRESET_CONF_EXT.len()
+    if end <= start {
+        return Option.None
+    }
+    let stem = filename[start..end].clone()
+    if is_valid_preset_name(stem) {
+        Option.Some(stem)
+    } else {
+        Option.None
+    }
 }
 
 fn resolve_mode(raw: str) -> Option<ModeSpec> {
@@ -274,17 +355,83 @@ fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
     }
 }
 
+fn list_sorted_names_fs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = match (try { std.sys.Fs.list(dir)? }) {
+        .Ok(es) => es,
+        .Err(_) => return [],
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    names
+}
+
+fn discover_user_presets_fs(assets_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    if assets_dir.is_empty() {
+        return []
+    }
+    let presets_dir = join_posix(assets_dir, PRESETS_SUBDIR)
+    let names = list_sorted_names_fs(presets_dir)
+    let out: Vec<(str, str)> = []
+    for fname in names {
+        if !std.text.ends_with(fname, PRESET_CONF_EXT) || fname.len() <= PRESET_CONF_EXT.len() {
+            continue
+        }
+        let stem = fname[0u64..(fname.len() - PRESET_CONF_EXT.len())].clone()
+        if !is_valid_preset_name(stem) {
+            continue
+        }
+        let full = join_posix(presets_dir, fname)
+        if file_present_non_dir(full) {
+            out.push((stem, full))
+        }
+    }
+    out
+}
+
+fn list_preset_link_files_fs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = list_sorted_names_fs(dir)
+    let out: Vec<str> = []
+    for fname in names {
+        if extract_preset_link_name(fname).is_some() {
+            out.push(fname.clone())
+        }
+    }
+    out
+}
+
+fn active_user_preset_names_fs(pipewire_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = list_sorted_names_fs(pipewire_dir)
+    let out: Vec<str> = []
+    for fname in names {
+        if extract_preset_link_name(fname) is .Some(stem) {
+            if file_present_non_dir(join_posix(pipewire_dir, fname)) {
+                out.push(stem)
+            }
+        }
+    }
+    out
+}
+
 fn detect_active_mode(pipewire_dir: str) -> Option<str> needs { std.sys.Fs } {
-    let music_on = file_present_non_dir(join_posix(pipewire_dir, MUSIC_CONF))
-    let dynamic_on = file_present_non_dir(join_posix(pipewire_dir, DYNAMIC_CONF))
-    if music_on && dynamic_on {
-        Option.Some("mixed")
-    } else if music_on {
-        Option.Some("music")
-    } else if dynamic_on {
-        Option.Some("dynamic")
-    } else {
+    let active: Vec<str> = []
+    if file_present_non_dir(join_posix(pipewire_dir, MUSIC_CONF)) {
+        active.push("music")
+    }
+    if file_present_non_dir(join_posix(pipewire_dir, DYNAMIC_CONF)) {
+        active.push("dynamic")
+    }
+    for p in active_user_preset_names_fs(pipewire_dir) {
+        active.push(p.clone())
+    }
+    if active.is_empty() {
         Option.None
+    } else if active.len() == 1u64 {
+        Option.Some(active[0u64].clone())
+    } else {
+        Option.Some("mixed")
     }
 }
 
@@ -365,17 +512,59 @@ fn file_present_non_dir_ro(path: str) -> bool needs { prana.sysfs.Read } {
     false
 }
 
+fn discover_user_presets_ro(assets_dir: str) -> Vec<(str, str)> needs { prana.sysfs.Read } {
+    if assets_dir.is_empty() {
+        return []
+    }
+    let presets_dir = join_posix(assets_dir, PRESETS_SUBDIR)
+    let names = prana.sysfs.list_sorted_names_ro(presets_dir)
+    let out: Vec<(str, str)> = []
+    for fname in names {
+        if !std.text.ends_with(fname, PRESET_CONF_EXT) || fname.len() <= PRESET_CONF_EXT.len() {
+            continue
+        }
+        let stem = fname[0u64..(fname.len() - PRESET_CONF_EXT.len())].clone()
+        if !is_valid_preset_name(stem) {
+            continue
+        }
+        let full = join_posix(presets_dir, fname)
+        if file_present_non_dir_ro(full) {
+            out.push((stem, full))
+        }
+    }
+    out
+}
+
+fn active_user_preset_names_ro(pipewire_dir: str) -> Vec<str> needs { prana.sysfs.Read } {
+    let names = prana.sysfs.list_sorted_names_ro(pipewire_dir)
+    let out: Vec<str> = []
+    for fname in names {
+        if extract_preset_link_name(fname) is .Some(stem) {
+            if file_present_non_dir_ro(join_posix(pipewire_dir, fname)) {
+                out.push(stem)
+            }
+        }
+    }
+    out
+}
+
 fn detect_active_mode_ro(pipewire_dir: str) -> Option<str> needs { prana.sysfs.Read } {
-    let music_on = file_present_non_dir_ro(join_posix(pipewire_dir, MUSIC_CONF))
-    let dynamic_on = file_present_non_dir_ro(join_posix(pipewire_dir, DYNAMIC_CONF))
-    if music_on && dynamic_on {
-        Option.Some("mixed")
-    } else if music_on {
-        Option.Some("music")
-    } else if dynamic_on {
-        Option.Some("dynamic")
-    } else {
+    let active: Vec<str> = []
+    if file_present_non_dir_ro(join_posix(pipewire_dir, MUSIC_CONF)) {
+        active.push("music")
+    }
+    if file_present_non_dir_ro(join_posix(pipewire_dir, DYNAMIC_CONF)) {
+        active.push("dynamic")
+    }
+    for p in active_user_preset_names_ro(pipewire_dir) {
+        active.push(p.clone())
+    }
+    if active.is_empty() {
         Option.None
+    } else if active.len() == 1u64 {
+        Option.Some(active[0u64].clone())
+    } else {
+        Option.Some("mixed")
     }
 }
 
@@ -422,7 +611,8 @@ pub fn detect_backend_ro(req: StatusReq) -> ProfileBackend needs { prana.sysfs.R
         || file_present_non_dir_ro(join_posix(req.assets_dir, DYNAMIC_CONF))
         || file_present_non_dir_ro(join_posix(req.assets_dir, DYNAMIC_IRS))
     )
-    let has_yoga_profile_link = detect_active_mode_ro(pipewire_dir).is_some()
+    let has_yoga_profile_link = file_present_non_dir_ro(join_posix(pipewire_dir, MUSIC_CONF))
+        || file_present_non_dir_ro(join_posix(pipewire_dir, DYNAMIC_CONF))
         || file_present_non_dir_ro(join_posix(pipewire_dir, LEGACY_EQ_CONF))
     let bypass = prana.hw.audio.probe_bypass_script_at_ro(sysroot_base)
     if has_yoga_assets || has_yoga_profile_link || bypass.present || has_tas2781_sysfs_ro(sysroot_base) {
@@ -434,7 +624,7 @@ pub fn detect_backend_ro(req: StatusReq) -> ProfileBackend needs { prana.sysfs.R
 
 /// Strictly read-only (`SysfsRead`) probe of audio profile capability, detecting either
 /// `LenovoYogaDolby` (Dolby assets, PipeWire drop-in mode, filter unit, no-suspend, quad-amp readiness)
-/// or `GenericPipewire` (clean generic PipeWire/WirePlumber status without assuming Yoga files exist).
+/// or `GenericPipewire` (clean generic PipeWire/WirePlumber status, including user presets under `presets/*.conf`).
 pub fn probe_status_ro(req: StatusReq) -> StatusReport needs { prana.sysfs.Read } {
     let resolved_assets = req.assets_dir.clone()
     let sysroot_base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
@@ -446,6 +636,8 @@ pub fn probe_status_ro(req: StatusReq) -> StatusReport needs { prana.sysfs.Read 
     let no_suspend_installed = file_present_non_dir_ro(join_posix(wireplumber_dir, NO_SUSPEND_CONF))
     let pipewire_present = probe_pipewire_present_ro(sysroot_base, req.config_dir)
     let wireplumber_present = probe_wireplumber_present_ro(sysroot_base, req.config_dir)
+    let user_presets = discover_user_presets_ro(resolved_assets)
+    let active_mode = detect_active_mode_ro(pipewire_dir)
     let backend = detect_backend_ro(StatusReq {
         assets_dir: resolved_assets.clone(),
         config_dir: req.config_dir.clone(),
@@ -468,7 +660,9 @@ pub fn probe_status_ro(req: StatusReq) -> StatusReport needs { prana.sysfs.Read 
             {
                 available_modes.push("dynamic")
             }
-            let active_mode = detect_active_mode_ro(pipewire_dir)
+            for (preset_name, _) in user_presets {
+                available_modes.push(preset_name.clone())
+            }
             let bypass = prana.hw.audio.probe_bypass_script_at_ro(sysroot_base)
             let quad_amp_ready = bypass.present && bypass.quad_amp
             let ready = !available_modes.is_empty()
@@ -497,15 +691,19 @@ pub fn probe_status_ro(req: StatusReq) -> StatusReport needs { prana.sysfs.Read 
             }
         }
         .GenericPipewire => {
-            let ready = pipewire_present || wireplumber_present
+            let available_modes: Vec<str> = []
+            for (preset_name, _) in user_presets {
+                available_modes.push(preset_name.clone())
+            }
+            let ready = pipewire_present || wireplumber_present || !available_modes.is_empty()
             let note = if ready {
                 Option.Some("generic PipeWire/WirePlumber host detected (Yoga Dolby EQ profiles and 2pa-byps.sh quad-amp script are not applicable)")
             } else {
                 Option.Some("generic Linux audio host: PipeWire/WirePlumber not detected in sysroot or config dir")
             }
             StatusReport {
-                active_mode: Option.None,
-                available_modes: [],
+                active_mode,
+                available_modes,
                 assets_dir: resolved_assets,
                 pipewire_dir,
                 wireplumber_dir,
@@ -522,6 +720,84 @@ pub fn probe_status_ro(req: StatusReq) -> StatusReport needs { prana.sysfs.Read 
                 note,
             }
         }
+    }
+}
+
+/// Strictly read-only (`SysfsRead`) listing of selectable PipeWire audio presets (`dolby`, `user`, `bypass`).
+pub fn list_presets_ro(req: StatusReq) -> ListReport needs { prana.sysfs.Read } {
+    let resolved_assets = req.assets_dir.clone()
+    let presets_dir = if resolved_assets.is_empty() {
+        PRESETS_SUBDIR
+    } else {
+        join_posix(resolved_assets, PRESETS_SUBDIR)
+    }
+    let filter_unit = detect_filter_unit_ro(req.config_dir)
+    let (_, pipewire_dir) = filter_conf_paths(req.config_dir, filter_unit)
+    let restart_free = filter_unit.is_some()
+    let active_mode = detect_active_mode_ro(pipewire_dir)
+
+    let presets: Vec<PresetEntry> = []
+    if !resolved_assets.is_empty() {
+        let music_conf = join_posix(resolved_assets, MUSIC_CONF)
+        let music_irs = join_posix(resolved_assets, MUSIC_IRS)
+        if file_present_non_dir_ro(music_conf) && file_present_non_dir_ro(music_irs) {
+            presets.push(PresetEntry {
+                name: "music",
+                kind: "dolby",
+                path: Option.Some(music_conf),
+                active: active_mode == Option.Some("music"),
+            })
+        }
+        let dyn_conf = join_posix(resolved_assets, DYNAMIC_CONF)
+        let dyn_irs = join_posix(resolved_assets, DYNAMIC_IRS)
+        if file_present_non_dir_ro(dyn_conf) && file_present_non_dir_ro(dyn_irs) {
+            presets.push(PresetEntry {
+                name: "dynamic",
+                kind: "dolby",
+                path: Option.Some(dyn_conf),
+                active: active_mode == Option.Some("dynamic"),
+            })
+        }
+    }
+    for (name, full_path) in discover_user_presets_ro(resolved_assets) {
+        presets.push(PresetEntry {
+            name: name.clone(),
+            kind: "user",
+            path: Option.Some(full_path.clone()),
+            active: active_mode == Option.Some(name.clone()),
+        })
+    }
+    presets.push(PresetEntry {
+        name: "off",
+        kind: "bypass",
+        path: Option.None,
+        active: active_mode.is_none(),
+    })
+
+    let active = match active_mode {
+        .Some(m) => Option.Some(m),
+        .None => Option.Some("off"),
+    }
+    ListReport {
+        active,
+        presets,
+        assets_dir: resolved_assets,
+        presets_dir,
+        pipewire_dir,
+        filter_unit,
+        restart_free,
+    }
+}
+
+/// Lists all available Dolby, generic user (`<assets_dir>/presets/*.conf`), and bypass (`off`) audio presets.
+pub fn list_presets(req: StatusReq) -> ListReport needs { std.sys.Fs } {
+    let resolved_assets = resolve_assets_dir_opt(req.assets_dir)
+    provide { prana.sysfs.Read.FromFs } {
+        list_presets_ro(StatusReq {
+            assets_dir: resolved_assets,
+            config_dir: req.config_dir.clone(),
+            sysroot: req.sysroot.clone(),
+        })
     }
 }
 
@@ -779,58 +1055,141 @@ fn restore_entry_best_effort(path: str, saved: SavedEntry, mut rollback_errors: 
     }
 }
 
-/// Switches the active Lenovo Dolby PipeWire speaker profile between `music` and `dynamic`.
-/// Resolves relative `assets_dir` paths to absolute targets before symlinking, and rolls back
-/// filesystem changes on any post-mutation failure so disk state never drifts from runtime.
-pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Error } {
-    let spec = match resolve_mode(req.mode) {
-        .Some(s) => s,
-        .None => fail Error.InvalidMode {
-            mode: req.mode.trim(),
-            allowed: "music dynamic",
-        },
-    }
+struct EntryBackup {
+    path: str,
+    saved: SavedEntry,
+    touched: bool,
+}
 
-    let resolved_assets = if file_present_non_dir(join_posix(req.assets_dir, spec.conf_file)) {
-        resolve_assets_dir(req.assets_dir)?
+fn format_allowed_modes_hint(user_presets: Vec<(str, str)>) -> str {
+    if user_presets.is_empty() {
+        "music dynamic"
     } else {
-        req.assets_dir.clone()
+        let names: Vec<str> = ["music", "dynamic", "off"]
+        for (n, _) in user_presets {
+            names.push(n.clone())
+        }
+        std.text.join(names, " ")
     }
-    let target_conf = join_posix(resolved_assets, spec.conf_file)
-    let target_irs = join_posix(resolved_assets, spec.irs_file)
-    if !file_present_non_dir(target_conf) {
-        fail Error.MissingAsset {
-            path: target_conf,
-            detail: "Dolby PipeWire config not found",
+}
+
+fn lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try { std.sys.Fs.lstat(path)? }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn resolve_set_target(raw_mode: str, assets_dir: str) -> SetTarget needs { std.sys.Fs } fails { Error } {
+    let trimmed = raw_mode.trim()
+    if resolve_mode(trimmed) is .Some(spec) {
+        return SetTarget.Dolby(spec)
+    }
+    if std.text.ascii_lower_str(trimmed) == "off" {
+        return SetTarget.Off
+    }
+    let user_presets = discover_user_presets_fs(assets_dir)
+    if !is_valid_preset_name(trimmed) {
+        fail Error.InvalidMode {
+            mode: trimmed,
+            allowed: format_allowed_modes_hint(user_presets),
         }
     }
-    if !file_present_non_dir(target_irs) {
-        fail Error.MissingAsset {
-            path: target_irs,
-            detail: "Dolby convolver IRS impulse file not found",
+    let conf_file = "${trimmed}${PRESET_CONF_EXT}"
+    let candidate = join_posix(join_posix(assets_dir, PRESETS_SUBDIR), conf_file)
+    if file_present_non_dir(candidate) {
+        return SetTarget.UserPreset {
+            name: trimmed.clone(),
+            conf_file,
+            link_file: "${PRESET_LINK_PREFIX}${trimmed}${PRESET_CONF_EXT}",
         }
     }
+    if lstat_exists(candidate) {
+        fail Error.MissingAsset {
+            path: candidate,
+            detail: "user preset PipeWire config is missing or not a regular file",
+        }
+    }
+    fail Error.InvalidMode {
+        mode: trimmed,
+        allowed: format_allowed_modes_hint(user_presets),
+    }
+}
+
+fn rollback_backups(
+    backups: Vec<EntryBackup>,
+    host_conf_path: Option<str>,
+    created_host_conf: bool,
+) -> Vec<str> needs { std.sys.Fs } {
+    let rollback_errors: Vec<str> = []
+    let i = backups.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if backups[i].touched {
+            restore_entry_best_effort(backups[i].path, backups[i].saved, mut rollback_errors)
+        }
+    }
+    if host_conf_path is .Some(hp) && created_host_conf {
+        let _ = remove_for_rollback(hp, mut rollback_errors)
+    }
+    rollback_errors
+}
+
+fn remove_path_with_backup(path: str, mut backups: Vec<EntryBackup>) -> () needs { std.sys.Fs } fails { Error } {
+    let saved = snapshot_entry_best_effort(path)
+    ensure_entry_mutable(path, saved)?
+    let removed = remove_if_exists(path)?
+    if removed {
+        backups.push(EntryBackup {
+            path: path.clone(),
+            saved,
+            touched: true,
+        })
+    }
+}
+
+fn swap_symlink_with_backup(
+    target: str,
+    link_path: str,
+    detail: str,
+    mut backups: Vec<EntryBackup>,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let saved = snapshot_entry_best_effort(link_path)
+    ensure_entry_mutable(link_path, saved)?
+    atomic_symlink_replace(target, link_path, detail)?
+    backups.push(EntryBackup {
+        path: link_path.clone(),
+        saved,
+        touched: true,
+    })
+}
+
+/// Switches the active PipeWire speaker filter-chain profile (`music`, `dynamic`, `off`, or any
+/// validated user preset in `<assets_dir>/presets/<name>.conf`). Resolves relative `assets_dir`
+/// paths to absolute targets before symlinking, uses the dedicated restart-free filter unit when
+/// installed, and rolls back filesystem changes on any post-mutation failure.
+pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Error } {
+    let target = resolve_set_target(req.mode, req.assets_dir)?
 
     let filter_unit = detect_filter_unit(req.config_dir)
     let (host_conf_path, pipewire_dir) = filter_conf_paths(req.config_dir, filter_unit)
     let daemon_pw_dir = join_posix(req.config_dir, "pipewire/pipewire.conf.d")
     let wireplumber_dir = join_posix(req.config_dir, "wireplumber/wireplumber.conf.d")
-    let symlink_path = join_posix(pipewire_dir, spec.conf_file)
-    let other_link = join_posix(pipewire_dir, spec.other_conf_file)
-    let legacy_link = join_posix(pipewire_dir, LEGACY_EQ_CONF)
 
     let stale_daemon_music = join_posix(daemon_pw_dir, MUSIC_CONF)
     let stale_daemon_dynamic = join_posix(daemon_pw_dir, DYNAMIC_CONF)
     let stale_daemon_legacy = join_posix(daemon_pw_dir, LEGACY_EQ_CONF)
+    let stale_daemon_presets = if host_conf_path.is_some() {
+        list_preset_link_files_fs(daemon_pw_dir)
+    } else {
+        []
+    }
     let had_stale_daemon_filter = host_conf_path.is_some() && (
         path_exists_quiet(stale_daemon_music)
         || path_exists_quiet(stale_daemon_dynamic)
         || path_exists_quiet(stale_daemon_legacy)
+        || !stale_daemon_presets.is_empty()
     )
-
-    let no_suspend_src = join_posix(resolved_assets, NO_SUSPEND_CONF)
-    let has_no_suspend = file_present_non_dir(no_suspend_src)
-    let no_suspend_link = join_posix(wireplumber_dir, NO_SUSPEND_CONF)
 
     let previous = detect_active_mode(pipewire_dir)
     let restart_free = filter_unit.is_some()
@@ -839,19 +1198,109 @@ pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Err
         .None => FULL_STACK_RESTART_TARGET,
     }
 
+    let requested_name = ""
+    let symlink_path = ""
+    let target_conf = ""
+    let link_new_symlink = false
+    let no_suspend_src = ""
+    let has_no_suspend = false
+    let remove_in_pw_dir: Vec<str> = []
+
+    match target {
+        .Dolby(spec) => {
+            let resolved_assets = if file_present_non_dir(join_posix(req.assets_dir, spec.conf_file)) {
+                resolve_assets_dir(req.assets_dir)?
+            } else {
+                req.assets_dir.clone()
+            }
+            let t_conf = join_posix(resolved_assets, spec.conf_file)
+            let t_irs = join_posix(resolved_assets, spec.irs_file)
+            if !file_present_non_dir(t_conf) {
+                fail Error.MissingAsset {
+                    path: t_conf,
+                    detail: "Dolby PipeWire config not found",
+                }
+            }
+            if !file_present_non_dir(t_irs) {
+                fail Error.MissingAsset {
+                    path: t_irs,
+                    detail: "Dolby convolver IRS impulse file not found",
+                }
+            }
+            requested_name = spec.name.clone()
+            symlink_path = join_posix(pipewire_dir, spec.conf_file)
+            target_conf = t_conf
+            link_new_symlink = true
+            no_suspend_src = join_posix(resolved_assets, NO_SUSPEND_CONF)
+            has_no_suspend = file_present_non_dir(no_suspend_src)
+
+            remove_in_pw_dir.push(join_posix(pipewire_dir, spec.other_conf_file))
+            remove_in_pw_dir.push(join_posix(pipewire_dir, LEGACY_EQ_CONF))
+            for pname in list_preset_link_files_fs(pipewire_dir) {
+                remove_in_pw_dir.push(join_posix(pipewire_dir, pname))
+            }
+        }
+        .UserPreset { name, conf_file, link_file } => {
+            let resolved_assets = resolve_assets_dir(req.assets_dir)?
+            let t_conf = join_posix(join_posix(resolved_assets, PRESETS_SUBDIR), conf_file)
+            if !file_present_non_dir(t_conf) {
+                fail Error.MissingAsset {
+                    path: t_conf,
+                    detail: "user preset PipeWire config not found",
+                }
+            }
+            requested_name = name.clone()
+            symlink_path = join_posix(pipewire_dir, link_file)
+            target_conf = t_conf
+            link_new_symlink = true
+            no_suspend_src = join_posix(resolved_assets, NO_SUSPEND_CONF)
+            has_no_suspend = file_present_non_dir(no_suspend_src)
+
+            remove_in_pw_dir.push(join_posix(pipewire_dir, MUSIC_CONF))
+            remove_in_pw_dir.push(join_posix(pipewire_dir, DYNAMIC_CONF))
+            remove_in_pw_dir.push(join_posix(pipewire_dir, LEGACY_EQ_CONF))
+            for pname in list_preset_link_files_fs(pipewire_dir) {
+                if pname != link_file {
+                    remove_in_pw_dir.push(join_posix(pipewire_dir, pname))
+                }
+            }
+        }
+        .Off => {
+            requested_name = "off"
+            symlink_path = pipewire_dir.clone()
+            target_conf = "bypass"
+            link_new_symlink = false
+            has_no_suspend = false
+
+            remove_in_pw_dir.push(join_posix(pipewire_dir, MUSIC_CONF))
+            remove_in_pw_dir.push(join_posix(pipewire_dir, DYNAMIC_CONF))
+            remove_in_pw_dir.push(join_posix(pipewire_dir, LEGACY_EQ_CONF))
+            for pname in list_preset_link_files_fs(pipewire_dir) {
+                remove_in_pw_dir.push(join_posix(pipewire_dir, pname))
+            }
+        }
+    }
+
+    let no_suspend_link = join_posix(wireplumber_dir, NO_SUSPEND_CONF)
+
     if req.dry_run {
-        let note = if req.no_restart {
-            "dry run: would link '${spec.name}' (reload skipped via --no-restart)"
-        } else if restart_free && had_stale_daemon_filter {
-            "dry run: would migrate stale pipewire.conf.d Dolby config, link '${spec.name}', and restart PipeWire + '$restart_target'"
-        } else if restart_free {
-            "dry run: would link '${spec.name}' and restart dedicated filter unit '$restart_target' (restart-free)"
+        let action_desc = if link_new_symlink {
+            "link '$requested_name'"
         } else {
-            "dry run: would link '${spec.name}' and restart PipeWire/WirePlumber"
+            "remove active filter links (bypass)"
+        }
+        let note = if req.no_restart {
+            "dry run: would $action_desc (reload skipped via --no-restart)"
+        } else if restart_free && had_stale_daemon_filter {
+            "dry run: would migrate stale pipewire.conf.d filter config, $action_desc, and restart PipeWire + '$restart_target'"
+        } else if restart_free {
+            "dry run: would $action_desc and restart dedicated filter unit '$restart_target' (restart-free)"
+        } else {
+            "dry run: would $action_desc and restart PipeWire/WirePlumber"
         }
         return SetReport {
             previous,
-            requested: spec.name,
+            requested: requested_name,
             active: Option.None,
             symlink_path,
             target_path: target_conf,
@@ -865,22 +1314,8 @@ pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Err
         }
     }
 
-    let prev_symlink = snapshot_entry_best_effort(symlink_path)
-    let prev_other = snapshot_entry_best_effort(other_link)
-    let prev_legacy = snapshot_entry_best_effort(legacy_link)
-    let prev_daemon_music = if host_conf_path.is_some() { snapshot_entry_best_effort(stale_daemon_music) } else { SavedEntry.Missing }
-    let prev_daemon_dynamic = if host_conf_path.is_some() { snapshot_entry_best_effort(stale_daemon_dynamic) } else { SavedEntry.Missing }
-    let prev_daemon_legacy = if host_conf_path.is_some() { snapshot_entry_best_effort(stale_daemon_legacy) } else { SavedEntry.Missing }
-    let prev_no_suspend = if has_no_suspend { snapshot_entry_best_effort(no_suspend_link) } else { SavedEntry.Missing }
-
+    let backups: Vec<EntryBackup> = []
     let created_host_conf = false
-    let touched_symlink = false
-    let touched_other = false
-    let touched_legacy = false
-    let touched_daemon_music = false
-    let touched_daemon_dynamic = false
-    let touched_daemon_legacy = false
-    let touched_no_suspend = false
 
     let apply_res: Result<bool, Error> = try {
         if host_conf_path is .Some(hp) {
@@ -890,42 +1325,58 @@ pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Err
             } catch {
                 e => fail Error.Io { path: e.path.clone(), detail: "failed to create PipeWire config dir" },
             }
-            if !path_exists_quiet(hp) {
-                try {
-                    std.sys.Fs.write(hp, std.bytes.of_str(filter_host_conf_text()))?
-                } catch {
-                    e => fail Error.Io { path: e.path.clone(), detail: "failed to write PipeWire filter host config" },
+            let hp_lstat: Result<std.sys.Stat, std.sys.IoError> = try {
+                Result.Ok(std.sys.Fs.lstat(hp)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match hp_lstat {
+                .Ok(st) if st.kind == std.sys.FileKind.Symlink => {
+                    fail Error.Io { path: hp.clone(), detail: "refusing to follow symlink at PipeWire filter host config" }
                 }
-                created_host_conf = true
+                .Ok(_) => {}
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                    try {
+                        std.sys.Fs.write(hp, std.bytes.of_str(filter_host_conf_text()))?
+                    } catch {
+                        e => fail Error.Io { path: e.path.clone(), detail: "failed to write PipeWire filter host config" },
+                    }
+                    created_host_conf = true
+                }
+                .Err(e) => {
+                    fail Error.Io { path: if e.path.is_empty() { hp.clone() } else { e.path }, detail: "failed to inspect PipeWire filter host config" }
+                }
             }
             if !file_present_non_dir(hp) {
                 fail Error.Io { path: hp.clone(), detail: "PipeWire filter host config is missing or not a file" }
             }
         }
 
-        try {
-            std.sys.Fs.make_dir_all(pipewire_dir)?
-        } catch {
-            e => fail Error.Io { path: e.path.clone(), detail: "failed to create PipeWire config dir" },
+        if link_new_symlink {
+            try {
+                std.sys.Fs.make_dir_all(pipewire_dir)?
+            } catch {
+                e => fail Error.Io { path: e.path.clone(), detail: "failed to create PipeWire config dir" },
+            }
+            swap_symlink_with_backup(
+                target_conf,
+                symlink_path,
+                "failed to create PipeWire filter symlink",
+                mut backups,
+            )?
         }
 
-        // Atomically swap the active profile symlink via sibling temp symlink + rename
-        // (never unlinking an existing symlink in place), then remove competing profile links.
-        ensure_entry_mutable(symlink_path, prev_symlink)?
-        atomic_symlink_replace(target_conf, symlink_path, "failed to create PipeWire filter symlink")?
-        touched_symlink = true
+        for rm_path in remove_in_pw_dir {
+            remove_path_with_backup(rm_path, mut backups)?
+        }
 
-        ensure_entry_mutable(other_link, prev_other)?
-        touched_other = remove_if_exists(other_link)?
-        ensure_entry_mutable(legacy_link, prev_legacy)?
-        touched_legacy = remove_if_exists(legacy_link)?
         if host_conf_path.is_some() {
-            ensure_entry_mutable(stale_daemon_music, prev_daemon_music)?
-            touched_daemon_music = remove_if_exists(stale_daemon_music)?
-            ensure_entry_mutable(stale_daemon_dynamic, prev_daemon_dynamic)?
-            touched_daemon_dynamic = remove_if_exists(stale_daemon_dynamic)?
-            ensure_entry_mutable(stale_daemon_legacy, prev_daemon_legacy)?
-            touched_daemon_legacy = remove_if_exists(stale_daemon_legacy)?
+            remove_path_with_backup(stale_daemon_music, mut backups)?
+            remove_path_with_backup(stale_daemon_dynamic, mut backups)?
+            remove_path_with_backup(stale_daemon_legacy, mut backups)?
+            for sp in stale_daemon_presets {
+                remove_path_with_backup(join_posix(daemon_pw_dir, sp), mut backups)?
+            }
         }
 
         if has_no_suspend {
@@ -934,27 +1385,42 @@ pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Err
             } catch {
                 e => fail Error.Io { path: e.path.clone(), detail: "failed to create WirePlumber config dir" },
             }
-            ensure_entry_mutable(no_suspend_link, prev_no_suspend)?
-            atomic_symlink_replace(no_suspend_src, no_suspend_link, "failed to create WirePlumber no-suspend symlink")?
-            touched_no_suspend = true
+            swap_symlink_with_backup(
+                no_suspend_src,
+                no_suspend_link,
+                "failed to create WirePlumber no-suspend symlink",
+                mut backups,
+            )?
         }
 
-        let actual_target = match read_link_opt(symlink_path) {
-            .Some(t) => t,
-            .None => "",
-        }
-        if actual_target != target_conf {
-            fail Error.VerifyFailed {
-                path: symlink_path.clone(),
-                expected: target_conf.clone(),
-                actual: actual_target,
+        if link_new_symlink {
+            let actual_target = match read_link_opt(symlink_path) {
+                .Some(t) => t,
+                .None => "",
             }
-        }
-        if path_exists_quiet(other_link) {
-            fail Error.VerifyFailed {
-                path: other_link.clone(),
-                expected: "removed",
-                actual: "present",
+            if actual_target != target_conf {
+                fail Error.VerifyFailed {
+                    path: symlink_path.clone(),
+                    expected: target_conf.clone(),
+                    actual: actual_target,
+                }
+            }
+            for rm_path in remove_in_pw_dir {
+                if path_exists_quiet(rm_path) {
+                    fail Error.VerifyFailed {
+                        path: rm_path.clone(),
+                        expected: "removed",
+                        actual: "present",
+                    }
+                }
+            }
+        } else {
+            if detect_active_mode(pipewire_dir) is .Some(leftover) {
+                fail Error.VerifyFailed {
+                    path: pipewire_dir.clone(),
+                    expected: "bypass (no active filter links)",
+                    actual: leftover,
+                }
             }
         }
 
@@ -963,8 +1429,6 @@ pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Err
             match filter_unit {
                 .Some(unit) => {
                     if had_stale_daemon_filter {
-                        // One-time migration: unload the stale Dolby filter still running inside
-                        // main pipewire.service before starting the dedicated filter unit.
                         Host.restart_audio()?
                     }
                     Host.restart_unit(unit)?
@@ -981,33 +1445,7 @@ pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Err
     let restarted = match apply_res {
         .Ok(r) => r,
         .Err(err) => {
-            let rollback_errors: Vec<str> = []
-            if touched_no_suspend {
-                restore_entry_best_effort(no_suspend_link, prev_no_suspend, mut rollback_errors)
-            }
-            if host_conf_path is .Some(_) {
-                if touched_daemon_legacy {
-                    restore_entry_best_effort(stale_daemon_legacy, prev_daemon_legacy, mut rollback_errors)
-                }
-                if touched_daemon_dynamic {
-                    restore_entry_best_effort(stale_daemon_dynamic, prev_daemon_dynamic, mut rollback_errors)
-                }
-                if touched_daemon_music {
-                    restore_entry_best_effort(stale_daemon_music, prev_daemon_music, mut rollback_errors)
-                }
-            }
-            if touched_legacy {
-                restore_entry_best_effort(legacy_link, prev_legacy, mut rollback_errors)
-            }
-            if touched_other {
-                restore_entry_best_effort(other_link, prev_other, mut rollback_errors)
-            }
-            if touched_symlink {
-                restore_entry_best_effort(symlink_path, prev_symlink, mut rollback_errors)
-            }
-            if host_conf_path is .Some(hp) && created_host_conf {
-                let _ = remove_for_rollback(hp, mut rollback_errors)
-            }
+            let rollback_errors = rollback_backups(backups, host_conf_path, created_host_conf)
             if !rollback_errors.is_empty() {
                 fail append_rollback_errors(err, std.text.join(rollback_errors, "; "))
             }
@@ -1015,22 +1453,27 @@ pub fn set_mode(req: SetReq) -> SetReport needs { std.sys.Fs, Host } fails { Err
         }
     }
 
+    let verb = if link_new_symlink {
+        "switched to '$requested_name'"
+    } else {
+        "bypassed speaker filters ('off')"
+    }
     let note = if restarted {
         if restart_free && had_stale_daemon_filter {
-            "migrated stale pipewire.conf.d Dolby config, switched to '${spec.name}', and restarted PipeWire + '$restart_target'"
+            "migrated stale pipewire.conf.d filter config, $verb, and restarted PipeWire + '$restart_target'"
         } else if restart_free {
-            "switched to '${spec.name}' and restarted '$restart_target' (restart-free)"
+            "$verb and restarted '$restart_target' (restart-free)"
         } else {
-            "switched to '${spec.name}' and restarted PipeWire/WirePlumber"
+            "$verb and restarted PipeWire/WirePlumber"
         }
     } else {
-        "switched to '${spec.name}' (reload skipped via --no-restart)"
+        "$verb (reload skipped via --no-restart)"
     }
 
     SetReport {
         previous,
-        requested: spec.name.clone(),
-        active: Option.Some(spec.name),
+        requested: requested_name.clone(),
+        active: Option.Some(requested_name),
         symlink_path,
         target_path: target_conf,
         no_suspend_linked: has_no_suspend,

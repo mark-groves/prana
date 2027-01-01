@@ -1,0 +1,2186 @@
+namespace prana.watch
+
+/// Default telemetry ring buffer size in interactive cockpit mode when `req.ring_size == 0`.
+pub const DEFAULT_COCKPIT_RING_SIZE: u64 = 60u64
+/// Minimum terminal width used by the cockpit layout engine.
+pub const MIN_COCKPIT_COLS: u64 = 60u64
+/// Minimum terminal height used by the cockpit layout engine.
+pub const MIN_COCKPIT_ROWS: u64 = 16u64
+
+const COCKPIT_DAEMON_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
+const COCKPIT_DAEMON_RING_LIMIT: u64 = 60u64
+const COCKPIT_DAEMON_REFRESH_TICKS: u64 = 5u64
+const COCKPIT_TOAST_TTL_TICKS: u64 = 6u64
+const COCKPIT_STDIN_TOKEN: u64 = 1u64
+const COCKPIT_SIGNAL_TOKEN: u64 = 2u64
+const COCKPIT_TICK_SLOT: u64 = 0u64
+const COCKPIT_ESC_SLOT: u64 = 1u64
+const COCKPIT_ESC_TIMEOUT_NS: u64 = 35000000u64 // 35 ms bare-ESC disambiguation
+
+const ALT_SCREEN_ENTER: str = "\x1b[?1049h\x1b[?25l"
+const ALT_SCREEN_LEAVE: str = "\x1b[0m\x1b[?25h\x1b[?1049l"
+const ALT_SCREEN_LEAVE_PLAIN: str = "\x1b[?25h\x1b[?1049l"
+
+// -----------------------------------------------------------------------------
+// Sparklines & telemetry series extraction
+// -----------------------------------------------------------------------------
+
+priv fn spark_block(level: u64) -> str {
+    match level {
+        0u64 => "▁",
+        1u64 => "▂",
+        2u64 => "▃",
+        3u64 => "▄",
+        4u64 => "▅",
+        5u64 => "▆",
+        6u64 => "▇",
+        _ => "█",
+    }
+}
+
+priv fn scale_level_7(delta: u64, span: u64) -> u64 {
+    if span == 0u64 {
+        return 0u64
+    }
+    try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.mul_wide(delta, 7u64), span)?
+        if q > 7u64 { 7u64 } else { q }
+    } catch {
+        std.DivByZero {} | std.Overflow {} => 7u64,
+    }
+}
+
+priv fn scale_pct_u64(part: u64, total: u64) -> u64 {
+    if total == 0u64 || part == 0u64 {
+        return 0u64
+    }
+    try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.mul_wide(part, 100u64), total)?
+        if q > 100u64 { 100u64 } else { q }
+    } catch {
+        std.DivByZero {} | std.Overflow {} => 100u64,
+    }
+}
+
+/// Renders up to the last `width` values in `values` as an 8-level Unicode sparkline (`▁▂▃▄▅▆▇█`).
+/// Returns `""` for empty input or zero width; flat all-zero series render as `▁`, flat non-zero
+/// series render as mid-level `▄`, and varying series scale cleanly without `u64` overflow.
+priv fn render_sparkline(values: Vec<u64>, width: u64) -> str {
+    if width == 0u64 || values.is_empty() {
+        return ""
+    }
+    let total = values.len()
+    let start = if total > width { total - width } else { 0u64 }
+    let min_v = values[start]
+    let max_v = values[start]
+    let i = start + 1u64
+    while i < total {
+        let v = values[i]
+        if v < min_v {
+            min_v = v
+        }
+        if v > max_v {
+            max_v = v
+        }
+        i = i + 1u64
+    }
+
+    let out = std.text.Builder.with_capacity((total - start) * 3u64)
+    if min_v == max_v {
+        let glyph = if max_v == 0u64 { spark_block(0u64) } else { spark_block(3u64) }
+        let j = start
+        while j < total {
+            out.push_str(glyph)
+            j = j + 1u64
+        }
+        return out.finish()
+    }
+
+    let span = max_v - min_v
+    let k = start
+    while k < total {
+        let lvl = scale_level_7(values[k] - min_v, span)
+        out.push_str(spark_block(lvl))
+        k = k + 1u64
+    }
+    out.finish()
+}
+
+/// Computes dGPU active duty percentage (`0..=100`) for one telemetry sample from
+/// `dgpu_delta_active_ms / (dgpu_delta_active_ms + dgpu_delta_suspended_ms)`, falling back to
+/// `100` when `dgpu_status == "active"`, `0` when suspended, or `None` when no dGPU is present.
+priv fn sample_dgpu_duty_pct(s: Sample) -> Option<u64> {
+    match (s.dgpu_delta_active_ms, s.dgpu_delta_suspended_ms) {
+        (.Some(da), .Some(ds)) => {
+            let tot = std.u64.saturating_add(da, ds)
+            if tot > 0u64 {
+                return Option.Some(scale_pct_u64(da, tot))
+            }
+        }
+        _ => {}
+    }
+    match s.dgpu_status {
+        .Some("active") => Option.Some(100u64),
+        .Some(_) => Option.Some(0u64),
+        .None => Option.None,
+    }
+}
+
+priv fn sample_max_fan_rpm(s: Sample) -> Option<u64> {
+    match (s.fan1_rpm, s.fan2_rpm) {
+        (.Some(a), .Some(b)) => Option.Some(if a >= b { a } else { b }),
+        (.Some(a), .None) => Option.Some(a),
+        (.None, .Some(b)) => Option.Some(b),
+        (.None, .None) => Option.None,
+    }
+}
+
+struct SparkSeries {
+    battery_uw: Vec<u64>,
+    rapl_uw: Vec<u64>,
+    pkg_temp_mc: Vec<u64>,
+    fan_rpm: Vec<u64>,
+    dgpu_duty_pct: Vec<u64>,
+}
+
+priv fn extract_spark_series(ring: std.VecDeque<Sample>, latest: Option<Sample>) -> SparkSeries {
+    let battery_uw: Vec<u64> = []
+    let rapl_uw: Vec<u64> = []
+    let pkg_temp_mc: Vec<u64> = []
+    let fan_rpm: Vec<u64> = []
+    let dgpu_duty_pct: Vec<u64> = []
+
+    let len = ring.len()
+    if len == 0u64 {
+        if latest is .Some(s) {
+            if s.battery_power_uw is .Some(w) { battery_uw.push(w) }
+            if s.rapl_pkg_power_uw is .Some(w) { rapl_uw.push(w) }
+            if s.pkg_temp_mc is .Some(mc) {
+                pkg_temp_mc.push(if mc > 0i64 { mc.to_u64() } else { 0u64 })
+            }
+            if sample_max_fan_rpm(s) is .Some(rpm) { fan_rpm.push(rpm) }
+            if sample_dgpu_duty_pct(s) is .Some(pct) { dgpu_duty_pct.push(pct) }
+        }
+        return SparkSeries { battery_uw, rapl_uw, pkg_temp_mc, fan_rpm, dgpu_duty_pct }
+    }
+
+    let i: u64 = 0u64
+    while i < len {
+        if ring.get(i) is .Some(sv) {
+            let s = sv.to_owned()
+            if s.battery_power_uw is .Some(w) { battery_uw.push(w) }
+            if s.rapl_pkg_power_uw is .Some(w) { rapl_uw.push(w) }
+            if s.pkg_temp_mc is .Some(mc) {
+                pkg_temp_mc.push(if mc > 0i64 { mc.to_u64() } else { 0u64 })
+            }
+            if sample_max_fan_rpm(s) is .Some(rpm) { fan_rpm.push(rpm) }
+            if sample_dgpu_duty_pct(s) is .Some(pct) { dgpu_duty_pct.push(pct) }
+        }
+        i = i + 1u64
+    }
+    SparkSeries { battery_uw, rapl_uw, pkg_temp_mc, fan_rpm, dgpu_duty_pct }
+}
+
+// -----------------------------------------------------------------------------
+// Omarchy palette auto-sync (24-bit ANSI with ANSI-16 and plain fallbacks)
+// -----------------------------------------------------------------------------
+
+/// Parsed 24-bit RGB triplet from `#RRGGBB` notation.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Rgb {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+/// Semantic terminal color palette for the interactive watch cockpit.
+/// When `enabled` is `false`, every escape sequence is `""` so zero ANSI color codes are emitted.
+@derive(std.Eq, std.Show)
+pub struct CockpitPalette {
+    enabled: bool,
+    truecolor: bool,
+    accent: str,
+    green: str,
+    yellow: str,
+    red: str,
+    muted: str,
+    bold: str,
+    reset: str,
+}
+
+/// Returns a colorless palette emitting zero ANSI SGR escape sequences.
+priv fn cockpit_palette_plain() -> CockpitPalette {
+    CockpitPalette {
+        enabled: false,
+        truecolor: false,
+        accent: "",
+        green: "",
+        yellow: "",
+        red: "",
+        muted: "",
+        bold: "",
+        reset: "",
+    }
+}
+
+/// Returns the standard ANSI-16 fallback palette.
+priv fn cockpit_palette_ansi16() -> CockpitPalette {
+    CockpitPalette {
+        enabled: true,
+        truecolor: false,
+        accent: "\x1b[36m",
+        green: "\x1b[32m",
+        yellow: "\x1b[33m",
+        red: "\x1b[31m",
+        muted: "\x1b[90m",
+        bold: "\x1b[1m",
+        reset: "\x1b[0m",
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        Option.Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        Option.Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        Option.Some(b - 87u8)
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    match (hex_nibble(hi), hex_nibble(lo)) {
+        (.Some(h), .Some(l)) => Option.Some((h * 16u8) + l),
+        _ => Option.None,
+    }
+}
+
+/// Parses a `#RRGGBB` hexadecimal color string into an `Rgb` triplet.
+priv fn parse_hex_rgb(raw: str) -> Option<Rgb> {
+    let t = raw.trim()
+    if t.len() != 7u64 || t.byte(0u64) != 35u8 {
+        return Option.None
+    }
+    let r = parse_hex_byte(t.byte(1u64), t.byte(2u64))
+    let g = parse_hex_byte(t.byte(3u64), t.byte(4u64))
+    let b = parse_hex_byte(t.byte(5u64), t.byte(6u64))
+    match (r, g, b) {
+        (.Some(rv), .Some(gv), .Some(bv)) => Option.Some(Rgb { r: rv, g: gv, b: bv }),
+        _ => Option.None,
+    }
+}
+
+priv fn ansi_fg_rgb(c: Rgb) -> str {
+    "\x1b[38;2;${c.r};${c.g};${c.b}m"
+}
+
+priv fn extract_toml_string_val(raw_rhs: str) -> Option<str> {
+    let rhs = raw_rhs.trim()
+    if rhs.is_empty() {
+        return Option.None
+    }
+    let first = rhs.byte(0u64)
+    if first == 34u8 || first == 39u8 {
+        let i: u64 = 1u64
+        while i < rhs.len() {
+            if rhs.byte(i) == first {
+                return Option.Some(rhs[1u64..i].clone())
+            }
+            i = i + 1u64
+        }
+        return Option.None
+    }
+    let end = rhs.len()
+    let j: u64 = 0u64
+    while j < rhs.len() {
+        let b = rhs.byte(j)
+        if b == 32u8 || b == 9u8 || (j > 0u64 && b == 35u8) {
+            end = j
+            break
+        }
+        j = j + 1u64
+    }
+    Option.Some(rhs[0u64..end].trim())
+}
+
+/// Parses an Omarchy `colors.toml` document into a `CockpitPalette`.
+/// Reads `accent`, `green` (fallback `color2`), `yellow` (fallback `color3`), `red` (fallback
+/// `color1`), and `muted` (fallback `color8`). Falls back per-slot to ANSI-16 when missing or
+/// malformed, and returns `CockpitPalette.plain()` with zero SGR codes when `enabled` is `false`.
+priv fn parse_omarchy_colors_toml(toml_text: str, enabled: bool) -> CockpitPalette {
+    if !enabled {
+        return cockpit_palette_plain()
+    }
+    let accent_rgb: Option<Rgb> = Option.None
+    let green_rgb: Option<Rgb> = Option.None
+    let color2_rgb: Option<Rgb> = Option.None
+    let yellow_rgb: Option<Rgb> = Option.None
+    let color3_rgb: Option<Rgb> = Option.None
+    let red_rgb: Option<Rgb> = Option.None
+    let color1_rgb: Option<Rgb> = Option.None
+    let muted_rgb: Option<Rgb> = Option.None
+    let color8_rgb: Option<Rgb> = Option.None
+
+    for raw_line in toml_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("[") {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            Option.Some(std.text.find(line, "=")?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+        let eq = match eq_opt {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        let key = std.text.ascii_lower_str(line[0u64..eq].trim())
+        let rhs = line[(eq + 1u64)..line.len()]
+        let val_str = match extract_toml_string_val(rhs) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let parsed = match parse_hex_rgb(val_str) {
+            .Some(rgb) => rgb,
+            .None => continue,
+        }
+        match key {
+            "accent" => accent_rgb = Option.Some(parsed),
+            "green" => green_rgb = Option.Some(parsed),
+            "color2" => color2_rgb = Option.Some(parsed),
+            "yellow" => yellow_rgb = Option.Some(parsed),
+            "color3" => color3_rgb = Option.Some(parsed),
+            "red" => red_rgb = Option.Some(parsed),
+            "color1" => color1_rgb = Option.Some(parsed),
+            "muted" => muted_rgb = Option.Some(parsed),
+            "color8" => color8_rgb = Option.Some(parsed),
+            _ => {}
+        }
+    }
+
+    let base = cockpit_palette_ansi16()
+    let eff_green = match green_rgb { .Some(c) => Option.Some(c), .None => color2_rgb }
+    let eff_yellow = match yellow_rgb { .Some(c) => Option.Some(c), .None => color3_rgb }
+    let eff_red = match red_rgb { .Some(c) => Option.Some(c), .None => color1_rgb }
+    let eff_muted = match muted_rgb { .Some(c) => Option.Some(c), .None => color8_rgb }
+
+    let any_tc = accent_rgb.is_some()
+        || eff_green.is_some()
+        || eff_yellow.is_some()
+        || eff_red.is_some()
+        || eff_muted.is_some()
+
+    CockpitPalette {
+        enabled: true,
+        truecolor: any_tc,
+        accent: match accent_rgb { .Some(c) => ansi_fg_rgb(c), .None => base.accent },
+        green: match eff_green { .Some(c) => ansi_fg_rgb(c), .None => base.green },
+        yellow: match eff_yellow { .Some(c) => ansi_fg_rgb(c), .None => base.yellow },
+        red: match eff_red { .Some(c) => ansi_fg_rgb(c), .None => base.red },
+        muted: match eff_muted { .Some(c) => ansi_fg_rgb(c), .None => base.muted },
+        bold: base.bold,
+        reset: base.reset,
+    }
+}
+
+priv fn resolve_omarchy_colors_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, t, "omarchy/current/theme/colors.toml"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, t, ".local/state/omarchy/current/theme/colors.toml"))
+        }
+    }
+    Option.None
+}
+
+/// Loads the cockpit color palette honoring `mode`, `NO_COLOR`, `TERM=dumb`, and opportunistically
+/// syncing 24-bit theme colors from Omarchy's `colors.toml` with an ANSI-16 fallback.
+priv fn load_cockpit_palette(
+    mode: prana.term.ColorMode,
+) -> CockpitPalette needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !prana.term.should_color(mode, 1i32) {
+        return cockpit_palette_plain()
+    }
+    let path = match resolve_omarchy_colors_path() {
+        .Some(p) => p,
+        .None => return cockpit_palette_ansi16(),
+    }
+    let text_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+    }
+    match text_opt {
+        .Some(text) => parse_omarchy_colors_toml(text, true),
+        .None => cockpit_palette_ansi16(),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Cockpit state, daemon sync, and live lease TTL tracking
+// -----------------------------------------------------------------------------
+
+/// Live countdown view of an active daemon control lease rendered inside the cockpit.
+@derive(std.Eq, std.Show)
+pub struct ActiveLeaseView {
+    id: u64,
+    knob: str,
+    previous: str,
+    applied: str,
+    owner: str,
+    remaining_ms: u64,
+}
+
+/// Severity level for an inline cockpit toast banner.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ToastKind {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+/// Transient inline status toast displayed above the cockpit footer bar.
+@derive(std.Eq, std.Show)
+pub struct Toast {
+    kind: ToastKind,
+    message: str,
+    remaining_ticks: u64,
+}
+
+/// Optional modal/drawer panel rendered inside the cockpit body.
+@derive(std.Eq, std.Show)
+pub enum CockpitOverlay {
+    None,
+    Explain(prana.explain.Report),
+    ProbeBurst(prana.explain.ProbeBurstReport),
+}
+
+/// Complete mutable state of an interactive `prana watch` cockpit session.
+pub struct CockpitState {
+    req: Req,
+    watch_state: State,
+    sample_index: u64,
+    latest: Option<Sample>,
+    paused: bool,
+    cols: u64,
+    rows: u64,
+    palette: CockpitPalette,
+    toast: Option<Toast>,
+    overlay: CockpitOverlay,
+    daemon_connected: bool,
+    daemon_socket: Option<str>,
+    daemon_ticks_since_refresh: u64,
+    wake_bursts: Vec<prana.daemon.WakeBurst>,
+    active_leases: Vec<ActiveLeaseView>,
+    audio_active_mode: Option<str>,
+    audio_restart_free: bool,
+}
+
+/// Stateful ANSI escape-sequence parser state carried across stdin `read_in_max` chunks
+/// so split CSI/SS3 arrow keys never misfire single-letter hardware hotkeys.
+@derive(std.Copy, std.Eq, std.Show)
+enum EscState {
+    Normal,
+    SawEsc,
+    InCsi,
+    InSs3,
+}
+
+/// Normalizes zero terminal dimensions to `80x24` while preserving real small dimensions
+/// so narrow/short terminals render a compact notice instead of overflowing.
+priv fn normalize_term_size(raw_cols: u64, raw_rows: u64) -> (u64, u64) {
+    let c = if raw_cols == 0u64 { 80u64 } else { raw_cols }
+    let r = if raw_rows == 0u64 { 24u64 } else { raw_rows }
+    (c, r)
+}
+
+/// Constructs an initial `CockpitState` with a ring capacity defaulting to `60` when `req.ring_size == 0`.
+priv fn cockpit_state_new(req: Req, palette: CockpitPalette, cols: u64, rows: u64) -> CockpitState {
+    let ring_cap = if req.ring_size == 0u64 { DEFAULT_COCKPIT_RING_SIZE } else { req.ring_size }
+    let (norm_cols, norm_rows) = normalize_term_size(cols, rows)
+    CockpitState {
+        req: req.clone(),
+        watch_state: State.with_ring(ring_cap),
+        sample_index: 0u64,
+        latest: Option.None,
+        paused: false,
+        cols: norm_cols,
+        rows: norm_rows,
+        palette: palette.clone(),
+        toast: Option.None,
+        overlay: CockpitOverlay.None,
+        daemon_connected: false,
+        daemon_socket: Option.None,
+        daemon_ticks_since_refresh: 0u64,
+        wake_bursts: [],
+        active_leases: [],
+        audio_active_mode: Option.None,
+        audio_restart_free: false,
+    }
+}
+
+priv fn set_toast(mut cockpit: CockpitState, kind: ToastKind, message: str) {
+    cockpit.toast = Option.Some(Toast {
+        kind,
+        message: message.clone(),
+        remaining_ticks: COCKPIT_TOAST_TTL_TICKS,
+    })
+}
+
+priv fn decay_toast(mut cockpit: CockpitState) {
+    let next_toast: Option<Toast> = match cockpit.toast {
+        .Some(t) => {
+            if t.remaining_ticks <= 1u64 {
+                Option.None
+            } else {
+                Option.Some(Toast {
+                    kind: t.kind,
+                    message: t.message.clone(),
+                    remaining_ticks: t.remaining_ticks - 1u64,
+                })
+            }
+        }
+        .None => Option.None,
+    }
+    cockpit.toast = next_toast
+}
+
+/// Resolves the daemon Unix socket path from an explicit override or XDG/HOME defaults.
+priv fn resolve_cockpit_socket_path(explicit: str) -> Option<str> needs { std.sys.Env } {
+    let trimmed = explicit.trim()
+    if !trimmed.is_empty() {
+        return Option.Some(trimmed)
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(rt) {
+        let r = rt.trim()
+        if !r.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, r, "prana.sock"))
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(st) {
+        let s = st.trim()
+        if !s.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, s, "prana/prana.sock"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, h, ".local/state/prana/prana.sock"))
+        }
+    }
+    Option.None
+}
+
+/// Converts daemon `LeaseRecord`s into live countdown views relative to monotonic `now_ns`.
+priv fn lease_records_to_views(
+    records: Vec<prana.daemon.LeaseRecord>,
+    now_ns: u64,
+) -> Vec<ActiveLeaseView> {
+    let out: Vec<ActiveLeaseView> = []
+    for l in records {
+        let rem_ms = if l.expires_at_ns > now_ns {
+            (l.expires_at_ns - now_ns) / 1000000u64
+        } else {
+            0u64
+        }
+        out.push(ActiveLeaseView {
+            id: l.id,
+            knob: l.knob.clone(),
+            previous: l.previous.clone(),
+            applied: l.applied.clone(),
+            owner: l.owner.clone(),
+            remaining_ms: rem_ms,
+        })
+    }
+    out
+}
+
+/// Decrements active lease countdowns smoothly by `elapsed_ms`, saturating at `0`.
+priv fn decrement_lease_ttls(mut leases: Vec<ActiveLeaseView>, elapsed_ms: u64) {
+    let i: u64 = 0u64
+    while i < leases.len() {
+        let cur = leases[i].clone()
+        let next_ms = if cur.remaining_ms > elapsed_ms {
+            cur.remaining_ms - elapsed_ms
+        } else {
+            0u64
+        }
+        leases[i] = ActiveLeaseView { remaining_ms: next_ms, ..cur }
+        i = i + 1u64
+    }
+}
+
+priv fn query_daemon_ring_and_leases(
+    sock: str,
+) -> (Option<prana.daemon.RingResp>, Option<prana.daemon.LeasesResp>) needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let exists = try {
+        std.sys.Fs.exists(sock)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return (Option.None, Option.None)
+    }
+
+    let ring_req = "{\"cmd\":\"ring\",\"limit\":$COCKPIT_DAEMON_RING_LIMIT}"
+    let ring_opt: Option<prana.daemon.RingResp> = if (try {
+        prana.daemon.send_client_request_timeout(sock, ring_req, COCKPIT_DAEMON_TIMEOUT_NS)?
+    }) is .Ok(raw) {
+        match (try { std.json.decode<prana.daemon.RingResp>(raw.trim())? }) {
+            .Ok(resp) if resp.ok => Option.Some(resp),
+            _ => Option.None,
+        }
+    } else {
+        Option.None
+    }
+
+    let leases_opt: Option<prana.daemon.LeasesResp> = if (try {
+        prana.daemon.send_client_request_timeout(sock, "{\"cmd\":\"leases\"}", COCKPIT_DAEMON_TIMEOUT_NS)?
+    }) is .Ok(raw) {
+        match (try { std.json.decode<prana.daemon.LeasesResp>(raw.trim())? }) {
+            .Ok(resp) if resp.ok => Option.Some(resp),
+            _ => Option.None,
+        }
+    } else {
+        Option.None
+    }
+
+    (ring_opt, leases_opt)
+}
+
+/// Opportunistically hydrates `cockpit.watch_state.ring`, `wake_bursts`, and `active_leases` from
+/// a live daemon socket when `cockpit.req.daemon` is enabled, emitting a non-fatal toast on error.
+priv fn sync_daemon_initial(
+    mut cockpit: CockpitState,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !cockpit.req.daemon {
+        return
+    }
+    let sock = match resolve_cockpit_socket_path(cockpit.req.socket_path) {
+        .Some(p) => p,
+        .None => {
+            set_toast(mut cockpit, ToastKind.Warn, "daemon socket path unavailable — using local telemetry")
+            return
+        }
+    }
+    cockpit.daemon_socket = Option.Some(sock.clone())
+    let (ring_opt, leases_opt) = query_daemon_ring_and_leases(sock)
+    if ring_opt.is_none() && leases_opt.is_none() {
+        cockpit.daemon_connected = false
+        set_toast(mut cockpit, ToastKind.Warn, "daemon unreachable ($sock) — using local telemetry")
+        return
+    }
+
+    cockpit.daemon_connected = true
+    let loaded_samples: u64 = 0u64
+    if ring_opt is .Some(ring_resp) {
+        for s in ring_resp.samples {
+            push_ring(mut cockpit.watch_state, s.clone())
+            loaded_samples = loaded_samples + 1u64
+        }
+        cockpit.wake_bursts = ring_resp.wake_bursts
+    }
+    if leases_opt is .Some(leases_resp) {
+        let now_ns = std.sys.Clock.now()
+        cockpit.active_leases = lease_records_to_views(leases_resp.leases, now_ns)
+    }
+    set_toast(
+        mut cockpit,
+        ToastKind.Info,
+        "daemon synced: $loaded_samples ring samples, ${cockpit.wake_bursts.len()} bursts, ${cockpit.active_leases.len()} leases",
+    )
+}
+
+priv fn refresh_daemon_opportunistic(
+    mut cockpit: CockpitState,
+) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !cockpit.req.daemon {
+        return
+    }
+    let sock = match cockpit.daemon_socket {
+        .Some(p) => p.clone(),
+        .None => return,
+    }
+    let (ring_opt, leases_opt) = query_daemon_ring_and_leases(sock)
+    if ring_opt.is_none() && leases_opt.is_none() {
+        cockpit.daemon_connected = false
+        return
+    }
+    cockpit.daemon_connected = true
+    if ring_opt is .Some(ring_resp) {
+        cockpit.wake_bursts = ring_resp.wake_bursts
+    }
+    if leases_opt is .Some(leases_resp) {
+        let now_ns = std.sys.Clock.now()
+        cockpit.active_leases = lease_records_to_views(leases_resp.leases, now_ns)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Input decoding & Tier-1 interactive hotkey state machine
+// -----------------------------------------------------------------------------
+
+/// Normalized interactive hotkey decoded from raw terminal input bytes.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum CockpitKey {
+    PresetQuiet,
+    PresetBalanced,
+    PresetPerformance,
+    ToggleConservation,
+    CycleAudio,
+    ToggleExplain,
+    ToggleProbeBurst,
+    SaveBundle,
+    TogglePause,
+    Dismiss,
+    Quit,
+}
+
+/// Control-flow directive returned after handling a single `CockpitKey`.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum KeyOutcome {
+    Continue,
+    Redraw,
+    RefreshSample,
+    RunProbeBurst,
+    Quit,
+}
+
+priv fn map_normal_byte(b: u8) -> Option<CockpitKey> {
+    match b {
+        3u8 | 4u8 | 113u8 | 81u8 => Option.Some(CockpitKey.Quit),
+        49u8 => Option.Some(CockpitKey.PresetQuiet),
+        50u8 => Option.Some(CockpitKey.PresetBalanced),
+        51u8 => Option.Some(CockpitKey.PresetPerformance),
+        99u8 | 67u8 => Option.Some(CockpitKey.ToggleConservation),
+        97u8 | 65u8 => Option.Some(CockpitKey.CycleAudio),
+        101u8 | 69u8 => Option.Some(CockpitKey.ToggleExplain),
+        98u8 | 66u8 => Option.Some(CockpitKey.ToggleProbeBurst),
+        115u8 | 83u8 => Option.Some(CockpitKey.SaveBundle),
+        32u8 => Option.Some(CockpitKey.TogglePause),
+        _ => Option.None,
+    }
+}
+
+/// Stateful incremental decoder for raw stdin chunks that preserves escape-sequence state
+/// across chunk boundaries (so split CSI/SS3 arrow keys and Alt+<key> combos never misfire hotkeys).
+priv fn decode_input_bytes_stateful(mut esc_state: EscState, bytes: [u8]) -> Vec<CockpitKey> {
+    let out: Vec<CockpitKey> = []
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b = bytes[i]
+        match esc_state {
+            .Normal => {
+                if b == 27u8 {
+                    esc_state = EscState.SawEsc
+                } else if map_normal_byte(b) is .Some(k) {
+                    out.push(k)
+                }
+            }
+            .SawEsc => {
+                if b == 91u8 {
+                    esc_state = EscState.InCsi
+                } else if b == 79u8 {
+                    esc_state = EscState.InSs3
+                } else if b == 27u8 {
+                    out.push(CockpitKey.Dismiss)
+                    esc_state = EscState.SawEsc
+                } else {
+                    // Alt+<key> or unrecognized escape pair: consume cleanly without firing hotkey.
+                    esc_state = EscState.Normal
+                }
+            }
+            .InCsi => {
+                if b >= 64u8 && b <= 126u8 {
+                    esc_state = EscState.Normal
+                } else if b == 27u8 {
+                    esc_state = EscState.SawEsc
+                } else if b < 32u8 || b == 127u8 {
+                    esc_state = EscState.Normal
+                }
+            }
+            .InSs3 => {
+                if b == 27u8 {
+                    esc_state = EscState.SawEsc
+                } else {
+                    esc_state = EscState.Normal
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Decodes a complete buffer of raw stdin bytes into `CockpitKey` actions, flushing a bare trailing
+/// ESC as `CockpitKey.Dismiss`.
+priv fn decode_input_bytes(bytes: [u8]) -> Vec<CockpitKey> {
+    let st = EscState.Normal
+    let out = decode_input_bytes_stateful(mut st, bytes)
+    if st == EscState.SawEsc {
+        out.push(CockpitKey.Dismiss)
+    }
+    out
+}
+
+priv fn resolve_home_for_sysroot(sysroot: str) -> Option<str> needs { std.sys.Env } {
+    let t = sysroot.trim()
+    if !t.is_empty() && t != "/" {
+        return Option.None
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(ht)
+        }
+    }
+    Option.None
+}
+
+priv fn resolve_cockpit_audio_dirs(req: Req) -> (str, str) needs { std.sys.Env } {
+    let assets = if !req.assets_dir.trim().is_empty() {
+        req.assets_dir.trim()
+    } else if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        std.path.join_in(std.path.PathFlavor.Posix, xdg.trim(), "prana/audio")
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        std.path.join_in(std.path.PathFlavor.Posix, home.trim(), ".local/share/prana/audio")
+    } else {
+        ""
+    }
+    let cfg = if !req.config_dir.trim().is_empty() {
+        req.config_dir.trim()
+    } else if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        xdg.trim()
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        std.path.join_in(std.path.PathFlavor.Posix, home.trim(), ".config")
+    } else {
+        ""
+    }
+    (assets, cfg)
+}
+
+priv fn resolve_cockpit_bundle_base_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, xt, "prana/bundles"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let ht = home.trim()
+        if !ht.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, ht, ".local/state/prana/bundles"))
+        }
+    }
+    Option.None
+}
+
+priv fn pick_unique_bundle_dir(base_dir: str, ts: u64) -> str needs { std.sys.Fs } {
+    let primary = std.path.join_in(std.path.PathFlavor.Posix, base_dir, "watch-$ts")
+    let primary_exists = try { std.sys.Fs.exists(primary)? } catch { std.sys.IoError { .. } => false }
+    if !primary_exists {
+        return primary
+    }
+    let suffix: u64 = 1u64
+    while suffix < 100u64 {
+        let cand = std.path.join_in(std.path.PathFlavor.Posix, base_dir, "watch-$ts-$suffix")
+        let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return cand
+        }
+        suffix = suffix + 1u64
+    }
+    primary
+}
+
+priv fn apply_preset_hotkey(mut cockpit: CockpitState, preset: str) -> KeyOutcome needs { std.sys.Fs } {
+    let res: Result<prana.ctl.PresetActionReport, prana.ctl.CtlWriteError> = try {
+        Result.Ok(prana.ctl.set_preset_checked(prana.ctl.StrCtlReq {
+            root: cockpit.req.root.clone(),
+            value: preset.clone(),
+            dry_run: false,
+            force: false,
+            expect_previous: Option.None,
+        })?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(rep) => {
+            set_toast(
+                mut cockpit,
+                ToastKind.Ok,
+                "preset -> ${rep.preset} (profile=${rep.profile_target}, epp=${rep.epp_target})",
+            )
+            KeyOutcome.RefreshSample
+        }
+        .Err(err) => {
+            set_toast(mut cockpit, ToastKind.Error, "preset '$preset' failed: ${err.describe()}")
+            KeyOutcome.Redraw
+        }
+    }
+}
+
+priv fn toggle_conservation_hotkey(mut cockpit: CockpitState) -> KeyOutcome needs { std.sys.Fs } {
+    let status = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        prana.ctl.probe_status_at_cap(cockpit.req.root)
+    }
+    let knob_opt: Option<prana.ctl.KnobStatus> = Option.None
+    for k in status.knobs {
+        if k.name == "conservation_mode" {
+            knob_opt = Option.Some(k.clone())
+            break
+        }
+    }
+    let knob = match knob_opt {
+        .Some(k) => k,
+        .None => {
+            set_toast(mut cockpit, ToastKind.Warn, "conservation_mode unavailable on this host")
+            return KeyOutcome.Redraw
+        }
+    }
+    if knob.status == "missing" {
+        set_toast(mut cockpit, ToastKind.Warn, "conservation_mode unavailable on this host")
+        return KeyOutcome.Redraw
+    }
+    if !knob.writable {
+        set_toast(mut cockpit, ToastKind.Warn, "conservation_mode not writable (install udev rules)")
+        return KeyOutcome.Redraw
+    }
+
+    let cur_on = status.conservation_mode == Option.Some(true)
+    let next_val = if cur_on { "off" } else { "on" }
+    let res: Result<prana.ctl.ActionReport, prana.ctl.CtlWriteError> = try {
+        Result.Ok(prana.ctl.apply_knob_checked(
+            prana.ctl.Knob.ConservationMode,
+            prana.ctl.StrCtlReq {
+                root: cockpit.req.root.clone(),
+                value: next_val.clone(),
+                dry_run: false,
+                force: false,
+                expect_previous: Option.None,
+            },
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => {
+            set_toast(mut cockpit, ToastKind.Ok, "conservation_mode -> $next_val")
+            KeyOutcome.RefreshSample
+        }
+        .Err(err) => {
+            set_toast(mut cockpit, ToastKind.Error, "conservation_mode failed: ${err.describe()}")
+            KeyOutcome.Redraw
+        }
+    }
+}
+
+priv fn pick_next_audio_mode(available: Vec<str>, active: Option<str>) -> Option<str> {
+    if available.is_empty() {
+        return Option.None
+    }
+    match active {
+        .Some(cur) => {
+            let i: u64 = 0u64
+            while i < available.len() {
+                if available[i] == cur {
+                    let next_idx = (i + 1u64) % available.len()
+                    return Option.Some(available[next_idx].clone())
+                }
+                i = i + 1u64
+            }
+            Option.Some(available[0u64].clone())
+        }
+        .None => Option.Some(available[0u64].clone()),
+    }
+}
+
+priv fn cycle_audio_hotkey(
+    mut cockpit: CockpitState,
+) -> KeyOutcome needs { std.sys.Fs, std.sys.Env, prana.audio.Host } {
+    let (assets_dir, config_dir) = resolve_cockpit_audio_dirs(cockpit.req)
+    let status = prana.audio.probe_status(prana.audio.StatusReq {
+        assets_dir: assets_dir.clone(),
+        config_dir: config_dir.clone(),
+        sysroot: cockpit.req.root.clone(),
+    })
+    cockpit.audio_active_mode = status.active_mode.clone()
+    cockpit.audio_restart_free = status.restart_free
+
+    if status.available_modes.is_empty() {
+        set_toast(
+            mut cockpit,
+            ToastKind.Warn,
+            "audio: no switchable speaker presets available (${status.backend_label})",
+        )
+        return KeyOutcome.Redraw
+    }
+    if !status.restart_free {
+        set_toast(
+            mut cockpit,
+            ToastKind.Warn,
+            "audio: restart-free filter unit required (install prana-speaker-tuning.service)",
+        )
+        return KeyOutcome.Redraw
+    }
+    let next_mode = match pick_next_audio_mode(status.available_modes, status.active_mode) {
+        .Some(m) => m,
+        .None => {
+            set_toast(mut cockpit, ToastKind.Warn, "audio: no switchable speaker presets available")
+            return KeyOutcome.Redraw
+        }
+    }
+    let res: Result<prana.audio.SetReport, prana.audio.Error> = try {
+        Result.Ok(prana.audio.set_mode(prana.audio.SetReq {
+            mode: next_mode.clone(),
+            assets_dir: status.assets_dir.clone(),
+            config_dir: config_dir.clone(),
+            dry_run: false,
+            no_restart: false,
+        })?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(rep) => {
+            cockpit.audio_active_mode = Option.Some(rep.requested.clone())
+            set_toast(
+                mut cockpit,
+                ToastKind.Ok,
+                "audio -> ${rep.requested} (restart-free via ${rep.restart_target})",
+            )
+            KeyOutcome.Redraw
+        }
+        .Err(err) => {
+            set_toast(mut cockpit, ToastKind.Error, "audio switch failed: ${err.describe()}")
+            KeyOutcome.Redraw
+        }
+    }
+}
+
+priv fn toggle_explain_hotkey(mut cockpit: CockpitState) -> KeyOutcome needs { std.sys.Fs, std.sys.Env } {
+    if cockpit.overlay is .Explain(_) {
+        cockpit.overlay = CockpitOverlay.None
+        set_toast(mut cockpit, ToastKind.Info, "closed explain drawer")
+        return KeyOutcome.Redraw
+    }
+    let home_dir = resolve_home_for_sysroot(cockpit.req.root)
+    let report = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        prana.explain.explain_at_with_home_ro(cockpit.req.root, home_dir)
+    }
+    let n = report.chains.len()
+    cockpit.overlay = CockpitOverlay.Explain(report)
+    set_toast(mut cockpit, ToastKind.Info, "explain drawer: $n causal chain(s) (e/Esc to close)")
+    KeyOutcome.Redraw
+}
+
+priv fn save_bundle_hotkey(
+    mut cockpit: CockpitState,
+) -> KeyOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let base_dir = match resolve_cockpit_bundle_base_dir() {
+        .Some(d) => d,
+        .None => {
+            set_toast(mut cockpit, ToastKind.Error, "bundle failed: set XDG_STATE_HOME or HOME")
+            return KeyOutcome.Redraw
+        }
+    }
+    let raw_secs = std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000i64)
+    let ts = if raw_secs < 0i64 { 0u64 } else { raw_secs.to_u64() }
+    let out_dir = pick_unique_bundle_dir(base_dir, ts)
+    let home_dir = resolve_home_for_sysroot(cockpit.req.root)
+    let (assets_str, cfg_str) = resolve_cockpit_audio_dirs(cockpit.req)
+    let assets_opt: Option<str> = if assets_str.is_empty() { Option.None } else { Option.Some(assets_str) }
+    let cfg_opt: Option<str> = if cfg_str.is_empty() { Option.None } else { Option.Some(cfg_str) }
+
+    let res: Result<prana.snapshot.BundleReport, prana.snapshot.Error> = provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        try {
+            Result.Ok(prana.snapshot.create_bundle_ro(prana.snapshot.BundleReq {
+                root: cockpit.req.root.clone(),
+                out_dir: out_dir.clone(),
+                home_dir,
+                assets_dir: assets_opt,
+                config_dir: cfg_opt,
+                daemon_context: Option.None,
+            })?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    match res {
+        .Ok(rep) => {
+            set_toast(mut cockpit, ToastKind.Ok, "bundle saved: ${rep.out_dir} (${rep.files.len()} files)")
+        }
+        .Err(err) => {
+            set_toast(mut cockpit, ToastKind.Error, "bundle failed: ${err.describe()}")
+        }
+    }
+    KeyOutcome.Redraw
+}
+
+/// Executes a 3-second `prana probe-burst` micro-experiment and opens the burst overlay.
+priv fn execute_cockpit_probe_burst(
+    mut cockpit: CockpitState,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let home_dir = resolve_home_for_sysroot(cockpit.req.root)
+    let report = prana.explain.probe_burst(prana.explain.ProbeBurstReq {
+        root: cockpit.req.root.clone(),
+        seconds: 3u64,
+        home_dir,
+    })
+    let count = report.sample_count
+    cockpit.overlay = CockpitOverlay.ProbeBurst(report)
+    set_toast(mut cockpit, ToastKind.Info, "probe-burst complete ($count samples; b/Esc to close)")
+}
+
+/// Processes one `CockpitKey` transition on `cockpit`, updating state, toasts, and overlays.
+priv fn apply_cockpit_key_cap(
+    mut cockpit: CockpitState,
+    key: CockpitKey,
+) -> KeyOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, prana.audio.Host } {
+    match key {
+        .Quit => KeyOutcome.Quit,
+        .Dismiss => {
+            if !(cockpit.overlay is .None) {
+                cockpit.overlay = CockpitOverlay.None
+                set_toast(mut cockpit, ToastKind.Info, "overlay closed")
+                KeyOutcome.Redraw
+            } else {
+                KeyOutcome.Continue
+            }
+        }
+        .TogglePause => {
+            cockpit.paused = !cockpit.paused
+            if cockpit.paused {
+                set_toast(mut cockpit, ToastKind.Warn, "sampling paused (Space to resume)")
+            } else {
+                set_toast(mut cockpit, ToastKind.Info, "sampling resumed")
+            }
+            KeyOutcome.Redraw
+        }
+        .PresetQuiet => apply_preset_hotkey(mut cockpit, "quiet"),
+        .PresetBalanced => apply_preset_hotkey(mut cockpit, "balanced"),
+        .PresetPerformance => apply_preset_hotkey(mut cockpit, "performance"),
+        .ToggleConservation => toggle_conservation_hotkey(mut cockpit),
+        .CycleAudio => cycle_audio_hotkey(mut cockpit),
+        .ToggleExplain => toggle_explain_hotkey(mut cockpit),
+        .ToggleProbeBurst => {
+            if cockpit.overlay is .ProbeBurst(_) {
+                cockpit.overlay = CockpitOverlay.None
+                set_toast(mut cockpit, ToastKind.Info, "closed probe-burst overlay")
+                KeyOutcome.Redraw
+            } else {
+                set_toast(mut cockpit, ToastKind.Info, "running 3s probe-burst...")
+                KeyOutcome.RunProbeBurst
+            }
+        }
+        .SaveBundle => save_bundle_hotkey(mut cockpit),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Responsive cockpit frame renderer
+// -----------------------------------------------------------------------------
+
+/// Strips ASCII C0 (`< 0x20`), DEL (`0x7f`), and UTF-8 C1 (`0xc2 0x80..0x9f`) control sequences
+/// from untrusted dynamic text before emitting to a raw-mode terminal.
+priv fn sanitize_tty_text(s: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let dirty = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 || (b == 0xc2u8 && i + 1u64 < n && bytes[i + 1u64] >= 0x80u8 && bytes[i + 1u64] <= 0x9fu8) {
+            dirty = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !dirty {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b = bytes[j]
+        if b == 0xc2u8 && j + 1u64 < n && bytes[j + 1u64] >= 0x80u8 && bytes[j + 1u64] <= 0x9fu8 {
+            out.push_byte(32u8)
+            j = j + 2u64
+        } else if b < 32u8 || b == 127u8 {
+            out.push_byte(32u8)
+            j = j + 1u64
+        } else {
+            out.push_byte(b)
+            j = j + 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn truncate_utf8_chars(raw: str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    let s = sanitize_tty_text(raw)
+    let bytes: [u8] = s
+    let total_bytes = bytes.len()
+    let count: u64 = 0u64
+    let cut_byte: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total_bytes {
+        let b = bytes[i]
+        if (b & 0xc0u8) != 0x80u8 {
+            if count + 1u64 == max_chars {
+                cut_byte = i
+            }
+            count = count + 1u64
+            if count > max_chars {
+                if max_chars == 1u64 {
+                    return "~"
+                }
+                return "${s[0u64..cut_byte]}~"
+            }
+        }
+        i = i + 1u64
+    }
+    s
+}
+
+priv fn repeat_str(unit: str, count: u64) -> str {
+    let out = std.text.Builder.with_capacity(unit.len() * count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_str(unit)
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn pad_left_ascii(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let pad = width - s.len()
+    let out = std.text.Builder.with_capacity(width)
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_str(" ")
+        i = i + 1u64
+    }
+    out.push_str(s)
+    out.finish()
+}
+
+priv fn style_text(pal: CockpitPalette, code: str, text: str) -> str {
+    if !pal.enabled || code.is_empty() {
+        text.clone()
+    } else {
+        "$code$text${pal.reset}"
+    }
+}
+
+priv fn series_min_max(values: Vec<u64>) -> Option<(u64, u64)> {
+    if values.is_empty() {
+        return Option.None
+    }
+    let lo = values[0u64]
+    let hi = values[0u64]
+    let i: u64 = 1u64
+    while i < values.len() {
+        let v = values[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i = i + 1u64
+    }
+    Option.Some((lo, hi))
+}
+
+priv fn format_spark_row(
+    label: str,
+    cur_txt: str,
+    values: Vec<u64>,
+    width: u64,
+    pal: CockpitPalette,
+    bar_color: str,
+    range_suffix: str,
+) -> str {
+    let bounded_val = truncate_utf8_chars(cur_txt, 11u64)
+    let padded_val = pad_left_ascii(bounded_val, 9u64)
+    let prefix = "$label : $padded_val  "
+    let prefix_len = prefix.len()
+    let suffix_len = if width >= 100u64 && !range_suffix.is_empty() { range_suffix.len() + 2u64 } else { 0u64 }
+    let spark_w = if width > prefix_len + suffix_len {
+        let avail = width - prefix_len - suffix_len
+        if avail > 60u64 { 60u64 } else { avail }
+    } else {
+        8u64
+    }
+    let bars = if values.is_empty() {
+        style_text(pal, pal.muted, "no data")
+    } else {
+        style_text(pal, bar_color, render_sparkline(values, spark_w))
+    }
+    let tail = if width >= 100u64 && !range_suffix.is_empty() {
+        "  ${style_text(pal, pal.muted, range_suffix)}"
+    } else {
+        ""
+    }
+    "${style_text(pal, pal.muted, label)} : $padded_val  $bars$tail"
+}
+
+priv fn build_explain_lines(
+    rep: prana.explain.Report,
+    width: u64,
+    max_lines: u64,
+    pal: CockpitPalette,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    if max_lines == 0u64 {
+        return lines
+    }
+    let hdr = truncate_utf8_chars(
+        "Explain Causal Chains (${rep.chains.len()})  [e/Esc to close]",
+        width,
+    )
+    lines.push(style_text(pal, "${pal.bold}${pal.accent}", hdr))
+    if rep.chains.is_empty() {
+        if lines.len() < max_lines {
+            lines.push(style_text(pal, pal.green, "  all subsystems nominal — no causal chains active"))
+        }
+        return lines
+    }
+    for c in rep.chains {
+        if lines.len() >= max_lines {
+            break
+        }
+        let sev_color = if c.severity == "alert" || c.severity == "error" {
+            pal.red
+        } else if c.severity == "warn" {
+            pal.yellow
+        } else {
+            pal.accent
+        }
+        let head = truncate_utf8_chars("  [${c.id}] (${c.confidence_pct}%) ${c.title}", width)
+        lines.push(style_text(pal, sev_color, head))
+        if lines.len() < max_lines && !c.summary.is_empty() {
+            lines.push(truncate_utf8_chars("    ${c.summary}", width))
+        }
+        if lines.len() < max_lines && !c.evidence.is_empty() {
+            lines.push(style_text(pal, pal.muted, truncate_utf8_chars("    ev: ${c.evidence[0u64]}", width)))
+        }
+        if lines.len() < max_lines && !c.remediations.is_empty() {
+            let rem = c.remediations[0u64]
+            let cmd = std.text.join(rem.argv, " ")
+            lines.push(style_text(pal, pal.green, truncate_utf8_chars("    -> [${rem.tier}] $cmd", width)))
+        }
+    }
+    lines
+}
+
+/// Formats a remaining lease TTL in milliseconds as a compact countdown (e.g. `1h05m`, `2m05s`, `29.5s`, `750ms`).
+priv fn format_ttl_ms(ms: u64) -> str {
+    if ms >= 3600000u64 {
+        let hours = ms / 3600000u64
+        let mins = (ms % 3600000u64) / 60000u64
+        if mins < 10u64 {
+            "${hours}h0${mins}m"
+        } else {
+            "${hours}h${mins}m"
+        }
+    } else if ms >= 60000u64 {
+        let mins = ms / 60000u64
+        let secs = (ms % 60000u64) / 1000u64
+        if secs < 10u64 {
+            "${mins}m0${secs}s"
+        } else {
+            "${mins}m${secs}s"
+        }
+    } else if ms >= 1000u64 {
+        let secs = ms / 1000u64
+        let tenths = (ms % 1000u64) / 100u64
+        "${secs}.${tenths}s"
+    } else {
+        "${ms}ms"
+    }
+}
+
+/// Formats tenths of a percent (`x10`) as `"<whole>.<frac>%"` (e.g. `255` -> `"25.5%"`).
+priv fn format_tenths_pct(x10: u64) -> str {
+    let whole = x10 / 10u64
+    let frac = x10 % 10u64
+    "${whole}.${frac}%"
+}
+
+priv fn build_probe_burst_lines(
+    rep: prana.explain.ProbeBurstReport,
+    width: u64,
+    max_lines: u64,
+    pal: CockpitPalette,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    if max_lines == 0u64 {
+        return lines
+    }
+    let hdr = truncate_utf8_chars(
+        "Probe-Burst (${rep.seconds}s, ${rep.sample_count} samples)  [b/Esc to close]",
+        width,
+    )
+    lines.push(style_text(pal, "${pal.bold}${pal.accent}", hdr))
+
+    if lines.len() < max_lines {
+        let mean_w = match rep.mean_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
+        let p95_w = match rep.p95_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
+        let rapl_part = match rep.rapl_mean_power_uw {
+            .Some(rw) => " | rapl=${prana.util.format_watts_uw(rw)}",
+            .None => "",
+        }
+        lines.push(truncate_utf8_chars("  Power : mean=$mean_w  p95=$p95_w$rapl_part", width))
+    }
+    if lines.len() < max_lines {
+        let duty_color = if rep.dgpu_active_duty_pct > 0u64 { pal.yellow } else { pal.green }
+        let txt = truncate_utf8_chars(
+            "  dGPU  : active_duty=${rep.dgpu_active_duty_pct}% | persistent=${rep.persistent_gpu_clients.len()} new=${rep.new_gpu_clients.len()}",
+            width,
+        )
+        lines.push(style_text(pal, duty_color, txt))
+    }
+    if lines.len() < max_lines {
+        let parts: Vec<str> = []
+        let ci: u64 = 0u64
+        while ci < rep.top_cpu_procs.len() && ci < 2u64 {
+            let p = rep.top_cpu_procs[ci]
+            parts.push("${p.comm}(${p.pid}) ${format_tenths_pct(p.cpu_pct_x10)}")
+            ci = ci + 1u64
+        }
+        let cpu_txt = if parts.is_empty() { "none" } else { std.text.join(parts, ", ") }
+        lines.push(truncate_utf8_chars("  CPU   : $cpu_txt", width))
+    }
+    if lines.len() < max_lines {
+        let wparts: Vec<str> = []
+        let wi: u64 = 0u64
+        while wi < rep.top_ctxt_switch_procs.len() && wi < 2u64 {
+            let p = rep.top_ctxt_switch_procs[wi]
+            wparts.push("${p.comm}(${p.pid}) ${p.voluntary_ctxt_switches_per_sec}/s")
+            wi = wi + 1u64
+        }
+        if !rep.top_wakeup_deltas.is_empty() {
+            let w = rep.top_wakeup_deltas[0u64]
+            wparts.push("wakeup:${w.name} ${w.events_per_sec}/s")
+        }
+        let wake_txt = if wparts.is_empty() { "none" } else { std.text.join(wparts, ", ") }
+        lines.push(truncate_utf8_chars("  Wake  : $wake_txt", width))
+    }
+    if lines.len() < max_lines && !rep.chains.is_empty() {
+        let ids: Vec<str> = []
+        for c in rep.chains {
+            ids.push(c.id.clone())
+        }
+        lines.push(style_text(pal, pal.yellow, truncate_utf8_chars("  Chains: ${std.text.join(ids, ", ")}", width)))
+    }
+    lines
+}
+
+priv fn format_footer_bar(width: u64, pal: CockpitPalette) -> str {
+    let raw = if width >= 96u64 {
+        "[1]quiet [2]bal [3]perf  [c]conserve  [a]audio  [e]explain  [b]burst  [s]bundle  [Space]pause  [q]quit"
+    } else if width >= 78u64 {
+        "[1/2/3]preset [c]cons [a]audio [e]explain [b]burst [s]bundle [Spc]pause [q]quit"
+    } else {
+        "[1-3]set [c]cons [a]aud [e]exp [b]brst [s]bndl [Spc] [q]"
+    }
+    style_text(pal, pal.muted, truncate_utf8_chars(raw, width))
+}
+
+priv fn format_toast_line(toast: Toast, width: u64, pal: CockpitPalette) -> str {
+    let (prefix, color) = match toast.kind {
+        .Ok => ("[OK] ", pal.green.clone()),
+        .Warn => ("[WARN] ", pal.yellow.clone()),
+        .Error => ("[ERR] ", pal.red.clone()),
+        .Info => ("[INFO] ", pal.accent.clone()),
+    }
+    style_text(pal, color, truncate_utf8_chars("$prefix${toast.message}", width))
+}
+
+/// Renders one complete responsive cockpit frame (`\n`-delimited) fitting cleanly within
+/// `(cockpit.cols, cockpit.rows)` without panicking or overflowing.
+priv fn render_cockpit_frame(cockpit: CockpitState) -> str {
+    let (width, height) = normalize_term_size(cockpit.cols, cockpit.rows)
+    let pal = cockpit.palette
+    if width < MIN_COCKPIT_COLS || height < MIN_COCKPIT_ROWS {
+        let small: Vec<str> = []
+        small.push(style_text(
+            pal,
+            pal.yellow,
+            truncate_utf8_chars("Terminal too small (${width}x${height}, need ${MIN_COCKPIT_COLS}x${MIN_COCKPIT_ROWS})", width),
+        ))
+        if height >= 2u64 {
+            small.push(style_text(pal, pal.muted, truncate_utf8_chars("Resize terminal or press q to quit", width)))
+        }
+        return std.text.join(small, "\n")
+    }
+    let lines: Vec<str> = []
+
+    let s_opt = cockpit.latest
+    let time_txt = match s_opt { .Some(s) => s.local_time.clone(), .None => "--:--:--" }
+    let idx_txt = match s_opt { .Some(s) => "#${s.sample_index}", .None => "#0" }
+    let iv_txt = prana.watch.format.format_interval(cockpit.req.interval_ms)
+    let model_txt = match s_opt { .Some(s) => s.model.clone(), .None => "" }
+
+    // Row 1: Header bar
+    let paused_tag = if cockpit.paused { " [PAUSED]" } else { "" }
+    let daemon_tag = if cockpit.daemon_connected { " [daemon]" } else { "" }
+    let base_hdr = if width >= 80u64 && !model_txt.is_empty() {
+        "prana watch cockpit  [$time_txt]  $idx_txt  $iv_txt$paused_tag$daemon_tag  $model_txt"
+    } else {
+        "prana cockpit [$time_txt] $idx_txt $iv_txt$paused_tag$daemon_tag"
+    }
+    let hdr_plain = truncate_utf8_chars(base_hdr, width)
+    let hdr_color = if cockpit.paused { "${pal.bold}${pal.yellow}" } else { "${pal.bold}${pal.accent}" }
+    lines.push(style_text(pal, hdr_color, hdr_plain))
+
+    let has_overlay = !(cockpit.overlay is .None)
+    let compact_overlay_mode = has_overlay && height < 22u64
+
+    if height >= 18u64 && !compact_overlay_mode {
+        lines.push(style_text(pal, pal.muted, repeat_str("─", width)))
+    }
+
+    // Telemetry summary lines
+    match s_opt {
+        .Some(s) => {
+            let ac_txt = match s.ac_online {
+                .Some(true) => "AC online",
+                .Some(false) => "On battery",
+                .None => "AC ?",
+            }
+            let bat_pct = match s.battery_pct { .Some(p) => "$p%", .None => "?" }
+            let bat_st = prana.util.opt_str_or(s.battery_status, "?")
+            let bat_w = match s.battery_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
+            let conserve = match s.conservation_mode {
+                .Some(true) => "on",
+                .Some(false) => "off",
+                .None => "n/a",
+            }
+            let pd_uw: Option<u64> = match s.usb_pd_negotiated_max_uw {
+                .Some(uw) if uw > 0u64 => Option.Some(uw),
+                _ => match s.usb_pd_power_uw {
+                    .Some(uw) if uw > 0u64 => Option.Some(uw),
+                    _ => Option.None,
+                },
+            }
+            let pd_txt = match pd_uw {
+                .Some(uw) => " | PD:${prana.util.format_watts_uw(uw)}",
+                .None => "",
+            }
+            let power_line = truncate_utf8_chars(
+                "Power  : $ac_txt | BAT $bat_pct ($bat_st, $bat_w) | Cons:$conserve$pd_txt",
+                width,
+            )
+            lines.push(power_line)
+
+            let preset_txt = prana.util.opt_str_or(s.active_preset, "custom")
+            let prof_txt = prana.util.opt_str_or(s.platform_profile, "?")
+            let epp_txt = prana.util.opt_str_or(s.cpu_epp, "?")
+            let audio_part = match cockpit.audio_active_mode {
+                .Some(am) => " | Audio:$am",
+                .None => "",
+            }
+            let mode_line = truncate_utf8_chars(
+                "Mode   : preset=$preset_txt ($prof_txt / $epp_txt)$audio_part",
+                width,
+            )
+            lines.push(mode_line)
+
+            if !compact_overlay_mode {
+                let dgpu_st = match s.dgpu_status {
+                    .Some("suspended") => "suspended (D3cold)",
+                    .Some("active") => "ACTIVE (D0)",
+                    .Some(other) => other.clone(),
+                    .None => "n/a",
+                }
+                let ctrl_txt = prana.util.opt_str_or(s.dgpu_power_control, "?")
+                let clients_part = if s.dgpu_clients.is_empty() {
+                    "clients:0"
+                } else {
+                    let first = s.dgpu_clients[0u64]
+                    "clients:${s.dgpu_clients.len()} (${first.comm}:${first.pid})"
+                }
+                let dgpu_color = if s.dgpu_status == Option.Some("active") && s.ac_online == Option.Some(false) {
+                    pal.red
+                } else if s.dgpu_status == Option.Some("active") {
+                    pal.yellow
+                } else {
+                    pal.green
+                }
+                let dgpu_line = truncate_utf8_chars("dGPU   : $dgpu_st | ctrl=$ctrl_txt | $clients_part", width)
+                lines.push(style_text(pal, dgpu_color, dgpu_line))
+            }
+
+            // Live Unicode Sparklines (5 series)
+            if !compact_overlay_mode {
+                let series = extract_spark_series(cockpit.watch_state.ring, Option.Some(s.clone()))
+                let bat_cur = match s.battery_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
+                let bat_rng = match series_min_max(series.battery_uw) {
+                    .Some((lo, hi)) => "[${prana.util.format_watts_uw(lo)}..${prana.util.format_watts_uw(hi)}]",
+                    .None => "",
+                }
+                lines.push(format_spark_row("Bat W ", bat_cur, series.battery_uw, width, pal, pal.accent, bat_rng))
+
+                let rapl_cur = match s.rapl_pkg_power_uw {
+                    .Some(w) => prana.util.format_watts_uw(w),
+                    .None => if s.rapl_needs_root { "root" } else { "n/a" },
+                }
+                let rapl_rng = match series_min_max(series.rapl_uw) {
+                    .Some((lo, hi)) => "[${prana.util.format_watts_uw(lo)}..${prana.util.format_watts_uw(hi)}]",
+                    .None => "",
+                }
+                lines.push(format_spark_row("CPU W ", rapl_cur, series.rapl_uw, width, pal, pal.green, rapl_rng))
+
+                let temp_cur = match s.pkg_temp_mc {
+                    .Some(mc) => prana.watch.format.format_temp_mc(mc),
+                    .None => "n/a",
+                }
+                let temp_color = match s.pkg_temp_mc {
+                    .Some(mc) if mc >= 85000i64 => pal.red,
+                    .Some(mc) if mc >= 70000i64 => pal.yellow,
+                    _ => pal.green,
+                }
+                let temp_rng = match series_min_max(series.pkg_temp_mc) {
+                    .Some((lo, hi)) => "[${lo / 1000u64}..${hi / 1000u64} C]",
+                    .None => "",
+                }
+                lines.push(format_spark_row("Temp  ", temp_cur, series.pkg_temp_mc, width, pal, temp_color, temp_rng))
+
+                let fan_cur = match (s.fan1_rpm, s.fan2_rpm) {
+                    (.Some(f1), .Some(f2)) if width >= 80u64 => "$f1/$f2",
+                    (.Some(f1), .Some(f2)) => if f1 >= f2 { "${f1}RPM" } else { "${f2}RPM" },
+                    (.Some(f1), .None) => "${f1}RPM",
+                    (.None, .Some(f2)) => "${f2}RPM",
+                    (.None, .None) => "n/a",
+                }
+                let fan_rng = match series_min_max(series.fan_rpm) {
+                    .Some((lo, hi)) => "[$lo..$hi RPM]",
+                    .None => "",
+                }
+                lines.push(format_spark_row("Fans  ", fan_cur, series.fan_rpm, width, pal, pal.accent, fan_rng))
+
+                let duty_cur = match sample_dgpu_duty_pct(s) {
+                    .Some(p) => "$p%",
+                    .None => "n/a",
+                }
+                let duty_color = match sample_dgpu_duty_pct(s) {
+                    .Some(p) if p > 50u64 => pal.red,
+                    .Some(p) if p > 0u64 => pal.yellow,
+                    _ => pal.green,
+                }
+                lines.push(format_spark_row("dGPU %", duty_cur, series.dgpu_duty_pct, width, pal, duty_color, "[0..100%]"))
+            }
+        }
+        .None => {
+            lines.push(style_text(pal, pal.muted, "Collecting initial telemetry sample..."))
+        }
+    }
+
+    // Reserve bottom rows for toast (when present) and footer bar.
+    let bottom_reserved: u64 = if cockpit.toast.is_some() { 2u64 } else { 1u64 }
+    let body_limit = if height > bottom_reserved { height - bottom_reserved } else { lines.len() }
+
+    // Active overlay drawer (Explain or ProbeBurst)
+    match cockpit.overlay {
+        .Explain(rep) => {
+            if lines.len() < body_limit {
+                if lines.len() + 1u64 < body_limit {
+                    lines.push(style_text(pal, pal.muted, repeat_str("─", width)))
+                }
+                let rem = if body_limit > lines.len() { body_limit - lines.len() } else { 0u64 }
+                for l in build_explain_lines(rep, width, rem, pal) {
+                    lines.push(l.clone())
+                }
+            }
+        }
+        .ProbeBurst(rep) => {
+            if lines.len() < body_limit {
+                if lines.len() + 1u64 < body_limit {
+                    lines.push(style_text(pal, pal.muted, repeat_str("─", width)))
+                }
+                let rem = if body_limit > lines.len() { body_limit - lines.len() } else { 0u64 }
+                for l in build_probe_burst_lines(rep, width, rem, pal) {
+                    lines.push(l.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Alerts section (when space remains)
+    if s_opt is .Some(s) && !s.alerts.is_empty() && lines.len() < body_limit {
+        for a in s.alerts {
+            if lines.len() >= body_limit {
+                break
+            }
+            let a_color = match a.severity {
+                "alert" => pal.red,
+                "warn" => pal.yellow,
+                _ => pal.accent,
+            }
+            let msg = truncate_utf8_chars("! ${prana.watch.format.format_alert_line(a)}", width)
+            lines.push(style_text(pal, a_color, msg))
+        }
+    }
+
+    // Daemon active leases with live TTL countdowns
+    if !cockpit.active_leases.is_empty() && lines.len() < body_limit {
+        for lv in cockpit.active_leases {
+            if lines.len() >= body_limit {
+                break
+            }
+            let ttl_txt = format_ttl_ms(lv.remaining_ms)
+            let lease_line = truncate_utf8_chars(
+                "Lease #${lv.id}: ${lv.knob}=${lv.applied} (prev:${lv.previous}) TTL $ttl_txt [${lv.owner}]",
+                width,
+            )
+            lines.push(style_text(pal, pal.accent, lease_line))
+        }
+    }
+
+    // Daemon dGPU wake-burst timeline
+    if !cockpit.wake_bursts.is_empty() && lines.len() < body_limit {
+        let bparts: Vec<str> = []
+        let total_b = cockpit.wake_bursts.len()
+        let bstart = if total_b > 4u64 { total_b - 4u64 } else { 0u64 }
+        let bi = bstart
+        while bi < total_b {
+            let b = cockpit.wake_bursts[bi]
+            let cl = if b.clients.is_empty() { "unknown" } else { std.text.join(b.clients, ",") }
+            bparts.push("#${b.sample_index} +${b.delta_active_ms}ms[$cl]")
+            bi = bi + 1u64
+        }
+        let burst_line = truncate_utf8_chars("Bursts : ${std.text.join(bparts, " | ")}", width)
+        lines.push(style_text(pal, pal.yellow, burst_line))
+    }
+
+    // Toast banner (if active)
+    if cockpit.toast is .Some(t) {
+        lines.push(format_toast_line(t, width, pal))
+    }
+
+    // Footer hotkey bar
+    lines.push(format_footer_bar(width, pal))
+
+    let out = std.text.Builder.with_capacity(lines.len() * (width + 16u64))
+    let li: u64 = 0u64
+    while li < lines.len() {
+        out.push_str(lines[li])
+        if li + 1u64 < lines.len() {
+            out.push_str("\n")
+        }
+        li = li + 1u64
+    }
+    out.finish()
+}
+
+/// Converts a `\n`-delimited cockpit frame into a flicker-free alternate-screen update sequence
+/// using explicit `\r\n` (safe when POSIX raw mode disables `OPOST`), `\x1b[K` line clears,
+/// and trailing `\x1b[J` screen clear.
+priv fn format_terminal_frame(frame: str) -> str {
+    let out = std.text.Builder.with_capacity(frame.len() + 128u64)
+    out.push_str("\x1b[H")
+    let first = true
+    for line in frame.lines() {
+        if !first {
+            out.push_str("\r\n")
+        }
+        first = false
+        out.push_str(line)
+        out.push_str("\x1b[K")
+    }
+    out.push_str("\x1b[J")
+    out.finish()
+}
+
+// -----------------------------------------------------------------------------
+// Pure-std Tty + Poll + Signals + TimerHeap event loop
+// -----------------------------------------------------------------------------
+
+priv fn query_winsize() -> (u64, u64) needs { std.sys.Tty } {
+    let stdout_fd: std.os.Fd = std.os.from_raw(1i32)
+    defer { let _ = std.os.into_raw(move stdout_fd) }
+    let res: Result<std.sys.Winsize, std.sys.IoError> = try {
+        Result.Ok(std.sys.Tty.winsize(stdout_fd)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(ws) => normalize_term_size(ws.cols.to_u64(), ws.rows.to_u64()),
+        .Err(_) => (80u64, 24u64),
+    }
+}
+
+priv fn try_enter_raw_mode() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin_fd) }
+    try {
+        Option.Some(std.sys.Tty.raw_mode(stdin_fd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn write_cockpit_screen(cockpit: CockpitState) -> Option<u8> needs { std.sys.Stdio } {
+    let wire = format_terminal_frame(render_cockpit_frame(cockpit))
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(wire))?
+        Option.None
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .BrokenPipe => Option.Some(0u8),
+            _ => Option.Some(1u8),
+        },
+    }
+}
+
+priv fn has_pending_stop_signal(watcher_opt: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if watcher_opt is .Some(w) {
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        sig.is_some()
+    } else {
+        false
+    }
+}
+
+priv fn collect_next_cockpit_sample(mut cockpit: CockpitState) needs { std.sys.Fs, std.sys.Clock } {
+    cockpit.sample_index = cockpit.sample_index + 1u64
+    let sample = sample_once(cockpit.req.root, cockpit.sample_index, mut cockpit.watch_state)
+    cockpit.latest = Option.Some(sample)
+}
+
+/// Fully capability-injectable interactive cockpit event loop (including `prana.audio.Host`).
+/// Multiplexes stdin fd `0`, `Signals.poll_fd`, and a `std.sys.TimerHeap` tick timer via
+/// `std.sys.Poll.wait_timers`, guaranteeing raw-mode and alternate-screen restoration via LIFO
+/// `defer` blocks on every exit path.
+priv fn run_watch_cockpit_with_audio(
+    req: Req,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    prana.audio.Host,
+} {
+    if validate_interval_ms(req.interval_ms) is .Some(msg) {
+        let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+            command: "prana watch",
+            code: "INVALID_VALUE",
+            message: msg,
+            detail: "interval_ms=${req.interval_ms}, allowed=${MIN_INTERVAL_MS}..=${MAX_INTERVAL_MS}",
+        })
+        return prana.envelope.emit_error_line(env, prana.envelope.EXIT_INVALID, req.json)
+    }
+
+    let orig_mode = match try_enter_raw_mode() {
+        .Some(m) => m,
+        .None => return run_watch_signals(req),
+    }
+
+    // Borrow stdin fd 0 without closing it; LIFO defer restores raw_mode before releasing fd 0.
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin_fd) }
+    defer {
+        let _ = try {
+            std.sys.Tty.restore(stdin_fd, orig_mode)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        Option.Some(std.sys.Signals.open([
+            std.sys.Signal.Int,
+            std.sys.Signal.Term,
+            std.sys.Signal.Hup,
+            std.sys.Signal.Quit,
+        ])?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    defer close_signal_watcher(move watcher_opt)
+
+    let poller = match (try { std.sys.Poll.open()? }) {
+        .Ok(p) => p,
+        .Err(_) => return 1u8,
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let stdin_registered = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            stdin_fd.borrow(),
+            std.sys.Token { raw: COCKPIT_STDIN_TOKEN },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !stdin_registered {
+        return 1u8
+    }
+
+    if watcher_opt is .Some(w) {
+        if std.sys.Signals.poll_fd(w) is .Some(sig_fd) {
+            let _ = try {
+                std.sys.Poll.register_fd(
+                    mut poller,
+                    sig_fd,
+                    std.sys.Token { raw: COCKPIT_SIGNAL_TOKEN },
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                )?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+
+    let palette = load_cockpit_palette(req.color_mode)
+    let leave_seq = if palette.enabled { ALT_SCREEN_LEAVE } else { ALT_SCREEN_LEAVE_PLAIN }
+
+    let enter_ok = try {
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(ALT_SCREEN_ENTER))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .BrokenPipe => return 0u8,
+            _ => return 1u8,
+        },
+    }
+    if !enter_ok {
+        return 1u8
+    }
+    defer {
+        let _ = try {
+            std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(leave_seq))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let (init_cols, init_rows) = query_winsize()
+    let cockpit = cockpit_state_new(req, palette, init_cols, init_rows)
+
+    sync_daemon_initial(mut cockpit)
+    collect_next_cockpit_sample(mut cockpit)
+    if write_cockpit_screen(cockpit) is .Some(rc) {
+        return rc
+    }
+
+    let interval_ns = req.interval_ms * 1000000u64
+    let timers = std.sys.TimerHeap.new()
+    let last_tick_ns = std.sys.Clock.now()
+    let next_tick_ns = last_tick_ns + interval_ns
+    timers.set(COCKPIT_TICK_SLOT, Option.Some(next_tick_ns))
+
+    let events: Vec<std.sys.PollEvent> = []
+    let key_buf = std.bytes.Bytes.with_capacity(32u64)
+    let esc_state = EscState.Normal
+
+    while true {
+        if has_pending_stop_signal(watcher_opt) {
+            return 0u8
+        }
+
+        events.clear()
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait_timers(mut poller, mut timers, mut events, Option.Some(interval_ns))?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .Other { code } if code == std.os.EINTR => true,
+                _ => false,
+            },
+        }
+        if !wait_ok {
+            return 1u8
+        }
+
+        let saw_signal = false
+        let saw_stdin = false
+        let saw_stdin_hangup = false
+        for ev in events {
+            if ev.token.raw == COCKPIT_SIGNAL_TOKEN {
+                saw_signal = true
+            } else if ev.token.raw == COCKPIT_STDIN_TOKEN {
+                if ev.readable {
+                    saw_stdin = true
+                }
+                if ev.hangup || ev.error {
+                    saw_stdin_hangup = true
+                }
+            }
+        }
+        if saw_signal || has_pending_stop_signal(watcher_opt) {
+            return 0u8
+        }
+        // Exit immediately on pure hangup/error without attempting a potentially blocking read.
+        if saw_stdin_hangup && !saw_stdin {
+            return 0u8
+        }
+
+        let dirty = false
+        if saw_stdin {
+            key_buf.clear()
+            let read_res: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Stdio.read_in_max(mut key_buf, 32u64)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match read_res {
+                .Ok(0u64) => return 0u8,
+                .Ok(_) => {
+                    let (new_cols, new_rows) = query_winsize()
+                    cockpit.cols = new_cols
+                    cockpit.rows = new_rows
+                    let keys = decode_input_bytes_stateful(mut esc_state, key_buf.view_of())
+                    if esc_state == EscState.SawEsc {
+                        timers.set(COCKPIT_ESC_SLOT, Option.Some(std.sys.Clock.now() + COCKPIT_ESC_TIMEOUT_NS))
+                    } else {
+                        timers.set(COCKPIT_ESC_SLOT, Option.None)
+                    }
+                    for k in keys {
+                        match apply_cockpit_key_cap(mut cockpit, k) {
+                            .Quit => return 0u8,
+                            .Continue => {}
+                            .Redraw => {
+                                dirty = true
+                            }
+                            .RefreshSample => {
+                                collect_next_cockpit_sample(mut cockpit)
+                                dirty = true
+                            }
+                            .RunProbeBurst => {
+                                if write_cockpit_screen(cockpit) is .Some(rc) {
+                                    return rc
+                                }
+                                execute_cockpit_probe_burst(mut cockpit)
+                                dirty = true
+                            }
+                        }
+                    }
+                }
+                .Err(std.sys.IoError { kind, .. }) => match kind {
+                    .WouldBlock => {}
+                    .Other { code } if code == std.os.EINTR => {}
+                    _ => return 0u8,
+                },
+            }
+        }
+
+        if timers.take_fired(COCKPIT_ESC_SLOT) {
+            if esc_state == EscState.SawEsc {
+                esc_state = EscState.Normal
+                match apply_cockpit_key_cap(mut cockpit, CockpitKey.Dismiss) {
+                    .Quit => return 0u8,
+                    .Redraw => { dirty = true }
+                    _ => {}
+                }
+            }
+        }
+
+        if timers.take_fired(COCKPIT_TICK_SLOT) {
+            let now_tick = std.sys.Clock.now()
+            let elapsed_ms = if now_tick > last_tick_ns {
+                (now_tick - last_tick_ns) / 1000000u64
+            } else {
+                req.interval_ms
+            }
+            last_tick_ns = now_tick
+
+            let (new_cols, new_rows) = query_winsize()
+            cockpit.cols = new_cols
+            cockpit.rows = new_rows
+
+            decrement_lease_ttls(mut cockpit.active_leases, elapsed_ms)
+            decay_toast(mut cockpit)
+
+            if !cockpit.paused {
+                collect_next_cockpit_sample(mut cockpit)
+                if cockpit.req.daemon {
+                    cockpit.daemon_ticks_since_refresh = cockpit.daemon_ticks_since_refresh + 1u64
+                    if cockpit.daemon_ticks_since_refresh >= COCKPIT_DAEMON_REFRESH_TICKS {
+                        cockpit.daemon_ticks_since_refresh = 0u64
+                        refresh_daemon_opportunistic(mut cockpit)
+                    }
+                }
+            }
+
+            let now_after = std.sys.Clock.now()
+            let cand = next_tick_ns + interval_ns
+            next_tick_ns = if cand > now_after { cand } else { now_after + interval_ns }
+            timers.set(COCKPIT_TICK_SLOT, Option.Some(next_tick_ns))
+            dirty = true
+        }
+
+        if dirty {
+            if write_cockpit_screen(cockpit) is .Some(rc) {
+                return rc
+            }
+        }
+    }
+    0u8
+}
+
+/// Runs the interactive `std.sys.Tty` cockpit using `prana.audio.SystemdAudioHost`.
+/// Exposed for full capability-injection testing alongside `run_watch`.
+priv fn run_watch_cockpit_cap(
+    req: Req,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Tty,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+} {
+    provide { prana.audio.SystemdAudioHost } {
+        run_watch_cockpit_with_audio(req)
+    }
+}

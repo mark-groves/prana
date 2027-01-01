@@ -1,0 +1,2713 @@
+namespace prana.display
+
+/// Strict subprocess timeout (`5s`) for compositor and power-profiles-daemon queries/writes.
+pub const CMD_TIMEOUT_NS: u64 = 5000000000u64
+
+/// Maximum accepted stdout payload from a compositor subprocess (`1 MiB`).
+pub const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 1048576u64
+
+/// Minimum accepted display refresh rate in Hz.
+pub const MIN_REFRESH_HZ: u64 = 24u64
+
+/// Maximum accepted display refresh rate in Hz.
+pub const MAX_REFRESH_HZ: u64 = 500u64
+
+/// Maximum accepted Hyprland `misc:vrr` mode (`0..=3`).
+pub const MAX_VRR_MODE: u64 = 3u64
+
+/// Typed error for native display probing, AC/battery refresh switching, and low-battery hooks.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidArg { field: str, value: str, allowed: str },
+    UnsafeSetting { path: str, detail: str },
+    CommandFailed { program: str, detail: str },
+    Io { path: str, detail: str },
+}
+
+/// Formats a display `Error` into a concise human-readable message.
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        .InvalidArg { field, value, allowed } => {
+            "invalid $field '$value' (allowed: $allowed)"
+        }
+        .UnsafeSetting { path, detail } => {
+            "refusing unsafe monitor setting from $path: $detail"
+        }
+        .CommandFailed { program, detail } => "$program failed: $detail",
+        .Io { path, detail } => "I/O error on $path: $detail",
+    }
+}
+
+/// Maps `prana.display.Error` to a v2 `ErrorEnvelope` and normalized CLI exit code.
+pub fn map_display_error(command: str, err: Error) -> (prana.envelope.ErrorEnvelope, u8) {
+    let msg = err.describe()
+    match err {
+        .InvalidArg { field, value, allowed } => (
+            prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                command: command.clone(),
+                code: "INVALID_ARG",
+                message: msg,
+                detail: "field=$field, value='$value', allowed='$allowed'",
+            }),
+            prana.envelope.EXIT_INVALID,
+        ),
+        .UnsafeSetting { path, detail } => (
+            prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                command: command.clone(),
+                code: "UNSAFE_SETTING",
+                message: msg,
+                detail: "$path: $detail",
+            }),
+            prana.envelope.EXIT_INVALID,
+        ),
+        .CommandFailed { program, detail } => (
+            prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                command: command.clone(),
+                code: "COMMAND_FAILED",
+                message: msg,
+                detail: "$program: $detail",
+            }),
+            prana.envelope.EXIT_FAIL,
+        ),
+        .Io { path, detail } => (
+            prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                command: command.clone(),
+                code: "IO_ERROR",
+                message: msg,
+                detail: "$path: $detail",
+            }),
+            prana.envelope.EXIT_FAIL,
+        ),
+    }
+}
+
+/// Single advertised video mode (`width x height @ refresh`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct Mode {
+    width: u64,
+    height: u64,
+    refresh_hz_x100: u64,
+    refresh_raw: str,
+    preferred: bool = false,
+    current: bool = false,
+}
+
+/// Normalized monitor entry reported by a Wayland compositor (`hyprctl`, `kscreen-doctor`, or `wlr-randr`).
+/// Hardware serial numbers are intentionally never read or emitted.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Monitor {
+    name: str,
+    description: str,
+    make: Option<str> = Option.None,
+    model: Option<str> = Option.None,
+    width: u64,
+    height: u64,
+    refresh_hz_x100: Option<u64> = Option.None,
+    x: i64 = 0i64,
+    y: i64 = 0i64,
+    scale: str = "1",
+    transform: u64 = 0u64,
+    vrr: Option<bool> = Option.None,
+    disabled: bool = false,
+    available_modes: Vec<Mode> = [],
+}
+
+/// Live compositor monitor inventory (`compositor` is `"hyprland"`, `"kde"`, `"wlroots"`, or `"none"`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CompositorSnapshot {
+    compositor: str,
+    monitors: Vec<Monitor>,
+}
+
+/// Saved Omarchy monitor layout settings read from `$XDG_STATE_HOME/omarchy/monitors/settings`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SavedMonitorSetting {
+    pos: str,
+    scale: str,
+    transform: Option<str> = Option.None,
+}
+
+/// Discovered sysfs backlight status with computed percentage.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BacklightStatus {
+    name: str,
+    backlight_type: Option<str>,
+    brightness: Option<u64>,
+    max_brightness: Option<u64>,
+    actual_brightness: Option<u64>,
+    bl_power: Option<u64>,
+    pct: Option<u64>,
+    is_primary: bool,
+}
+
+/// Connected DRM connector EDID/DisplayID capabilities summary (`serial_number` omitted).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ConnectorInfo {
+    connector: str,
+    port_name: str,
+    is_internal: bool,
+    card: Option<str>,
+    pci_slot: Option<str>,
+    gpu_driver: Option<str>,
+    gpu_is_dgpu: Option<bool>,
+    status: Option<str>,
+    enabled: Option<str>,
+    dpms: Option<str>,
+    preferred_mode: Option<str>,
+    manufacturer: Option<str>,
+    display_name: Option<str>,
+    preferred_timing: Option<prana.hw.edid.PreferredTiming>,
+    vrr_min_hz: Option<u16>,
+    vrr_max_hz: Option<u16>,
+    hdr_static_metadata_present: bool,
+    displayid_present: bool,
+    displayid_version: Option<str>,
+    edid_error: Option<str>,
+}
+
+/// Combined display hardware, backlight, and compositor report emitted by `prana display status`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StatusReport {
+    schema_version: u64,
+    ok: bool,
+    root: str,
+    compositor: str,
+    compositor_error: Option<str>,
+    monitors: Vec<Monitor>,
+    connectors: Vec<ConnectorInfo>,
+    backlights: Vec<BacklightStatus>,
+    primary_backlight: Option<str>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Request payload for `prana display ac-switch`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AcSwitchReq {
+    root: str,
+    mode: str = "auto",
+    output: str = "auto",
+    ac_hz: str = "auto",
+    battery_hz: u64 = 60u64,
+    vrr_ac: u64 = 2u64,
+    vrr_battery: u64 = 0u64,
+    dry_run: bool = false,
+    monitor_settings_path: Option<str> = Option.None,
+}
+
+/// Outcome emitted by `prana display ac-switch`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AcSwitchReport {
+    schema_version: u64,
+    ok: bool,
+    requested_mode: str,
+    resolved_mode: str,
+    ac_online: Option<bool>,
+    compositor: str,
+    output: Option<str>,
+    target_mode: Option<str>,
+    target_hz: Option<u64>,
+    target_vrr: Option<u64>,
+    monitor_rule: Option<str>,
+    used_saved_settings: bool,
+    planned_commands: Vec<str>,
+    dry_run: bool,
+    applied: bool,
+    skipped_reason: Option<str>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Request payload for `prana hook battery-low`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BatteryLowReq {
+    root: str,
+    pct: str,
+    output: str = "auto",
+    dry_run: bool = false,
+    bundle_root: Option<str> = Option.None,
+    monitor_settings_path: Option<str> = Option.None,
+}
+
+/// Outcome emitted by `prana hook battery-low`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BatteryLowReport {
+    schema_version: u64,
+    ok: bool,
+    pct: str,
+    dry_run: bool,
+    ppd_applied: bool,
+    preset_applied: bool,
+    preset_report: Option<prana.ctl.PresetActionReport>,
+    display: Option<AcSwitchReport>,
+    bundle_dir: Option<str>,
+    bundle_created: bool,
+    bundle_report: Option<prana.snapshot.BundleReport>,
+    notify: Option<prana.snapshot.NotifyReport>,
+    applied_actions: Vec<str>,
+    planned_actions: Vec<str>,
+    warnings: Vec<str>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Mockable capability service isolating compositor IPC and `powerprofilesctl` calls.
+pub service Host {
+    fn compositor_monitors() -> Result<CompositorSnapshot, str>;
+    fn get_hyprland_vrr_option() -> Result<Option<u64>, str> {
+        Result.Ok(Option.None)
+    }
+    fn apply_hyprland_monitor(rule: str) -> Result<(), str>;
+    fn apply_hyprland_vrr(vrr: u64) -> Result<(), str>;
+    fn apply_ppd_power_saver() -> Result<bool, str>;
+}
+
+// -----------------------------------------------------------------------------
+// Pure validation, text, number, and JSON helpers
+// -----------------------------------------------------------------------------
+
+priv fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sanitize_single_line(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn is_safe_output_name(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.contains("..") {
+        return false
+    }
+    let first = s.byte(0u64)
+    if first == 45u8 || first == 46u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 // '.'
+            || b == 95u8 // '_'
+            || b == 45u8 // '-'
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_signed_int_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let digits = if s.starts_with("-") {
+        if s.len() <= 1u64 {
+            return false
+        }
+        s[1u64..s.len()]
+    } else {
+        s
+    }
+    if !prana.util.is_ascii_digits(digits) {
+        return false
+    }
+    try {
+        let _ = std.num.parse_i64(s)?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false,
+    }
+}
+
+priv fn is_safe_monitor_pos(s: str) -> bool {
+    let x_pos = try {
+        std.text.find(s, "x")?
+    } catch {
+        std.NotFound {} => return false,
+    }
+    if x_pos == 0u64 || x_pos + 1u64 >= s.len() {
+        return false
+    }
+    let left = s[0u64..x_pos]
+    let right = s[(x_pos + 1u64)..s.len()]
+    if right.contains("x") {
+        return false
+    }
+    is_signed_int_token(left) && is_signed_int_token(right)
+}
+
+priv fn is_safe_positive_scale(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let saw_dot = false
+    let saw_nonzero = false
+    let digits_before: u64 = 0u64
+    let digits_after: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if saw_dot {
+                return false
+            }
+            saw_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            if b != 48u8 {
+                saw_nonzero = true
+            }
+            if saw_dot {
+                digits_after = digits_after + 1u64
+            } else {
+                digits_before = digits_before + 1u64
+            }
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    if digits_before == 0u64 || (saw_dot && digits_after == 0u64) {
+        return false
+    }
+    saw_nonzero
+}
+
+priv fn is_safe_transform(s: str) -> bool {
+    s.len() == 1u64 && s.byte(0u64) >= 48u8 && s.byte(0u64) <= 55u8
+}
+
+priv fn normalize_positive_decimal(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if !is_safe_positive_scale(t) {
+        return Option.None
+    }
+    let dot_opt: Option<u64> = try {
+        Option.Some(std.text.find(t, ".")?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    match dot_opt {
+        .None => Option.Some(t),
+        .Some(dot) => {
+            let end = t.len()
+            while end > dot + 1u64 && t.byte(end - 1u64) == 48u8 {
+                end = end - 1u64
+            }
+            if end == dot + 1u64 {
+                Option.Some(t[0u64..dot].clone())
+            } else {
+                Option.Some(t[0u64..end].clone())
+            }
+        }
+    }
+}
+
+priv fn parse_decimal_x100(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return Option.None
+    }
+    let dot_opt: Option<u64> = try {
+        Option.Some(std.text.find(t, ".")?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    let (whole_str, frac_str): (str, str) = match dot_opt {
+        .Some(dot) => {
+            if dot == 0u64 || dot + 1u64 >= t.len() {
+                return Option.None
+            }
+            (t[0u64..dot].clone(), t[(dot + 1u64)..t.len()].clone())
+        }
+        .None => (t, ""),
+    }
+    if !prana.util.is_ascii_digits(whole_str) {
+        return Option.None
+    }
+    if !frac_str.is_empty() && !prana.util.is_ascii_digits(frac_str) {
+        return Option.None
+    }
+    let whole = match prana.util.parse_u64_opt(whole_str) {
+        .Some(w) if w <= 100000u64 => w,
+        _ => return Option.None,
+    }
+    let d1: u64 = if frac_str.len() >= 1u64 { (frac_str.byte(0u64) - 48u8).to_u64() } else { 0u64 }
+    let d2: u64 = if frac_str.len() >= 2u64 { (frac_str.byte(1u64) - 48u8).to_u64() } else { 0u64 }
+    let round_up: u64 = if frac_str.len() >= 3u64 && frac_str.byte(2u64) >= 53u8 { 1u64 } else { 0u64 }
+    Option.Some(whole * 100u64 + d1 * 10u64 + d2 + round_up)
+}
+
+priv fn format_hz_x100(hz_x100: u64) -> str {
+    let whole = hz_x100 / 100u64
+    let frac = hz_x100 % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn round_hz_x100(hz_x100: u64) -> u64 {
+    (hz_x100 + 50u64) / 100u64
+}
+
+priv fn json_obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    match val {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return Option.Some(values[i].clone())
+                }
+                i = i + 1u64
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn json_as_str(val: std.json.Value) -> Option<str> {
+    match val {
+        .Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn json_as_bool(val: std.json.Value) -> Option<bool> {
+    match val {
+        .Bool { value } => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn json_as_num_text(val: std.json.Value) -> Option<str> {
+    match val {
+        .Number { value } => Option.Some(value.text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn json_as_id_str(val: std.json.Value) -> Option<str> {
+    match val {
+        .Str { value } => Option.Some(value.trim()),
+        .Number { value } => Option.Some(value.text.trim()),
+        _ => Option.None,
+    }
+}
+
+priv fn json_as_i64(val: std.json.Value) -> Option<i64> {
+    let raw = match json_as_num_text(val) {
+        .Some(t) => t.trim(),
+        .None => return Option.None,
+    }
+    let int_part = try {
+        let dot = std.text.find(raw, ".")?
+        raw[0u64..dot].clone()
+    } catch {
+        std.NotFound {} => raw,
+    }
+    try {
+        Option.Some(std.num.parse_i64(int_part)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn json_as_u64(val: std.json.Value) -> Option<u64> {
+    let raw = match json_as_num_text(val) {
+        .Some(t) => t.trim(),
+        .None => return Option.None,
+    }
+    let int_part = try {
+        let dot = std.text.find(raw, ".")?
+        raw[0u64..dot].clone()
+    } catch {
+        std.NotFound {} => raw,
+    }
+    prana.util.parse_u64_opt(int_part)
+}
+
+priv fn json_obj_str(obj: std.json.Value, key: str) -> Option<str> {
+    match json_obj_get(obj, key) {
+        .Some(v) => json_as_str(v),
+        .None => Option.None,
+    }
+}
+
+priv fn json_obj_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match json_obj_get(obj, key) {
+        .Some(v) => json_as_bool(v),
+        .None => Option.None,
+    }
+}
+
+priv fn json_obj_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match json_obj_get(obj, key) {
+        .Some(v) => json_as_u64(v),
+        .None => Option.None,
+    }
+}
+
+priv fn json_obj_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match json_obj_get(obj, key) {
+        .Some(v) => json_as_i64(v),
+        .None => Option.None,
+    }
+}
+
+priv fn json_obj_num_text(obj: std.json.Value, key: str) -> Option<str> {
+    match json_obj_get(obj, key) {
+        .Some(v) => json_as_num_text(v),
+        .None => Option.None,
+    }
+}
+
+priv fn opt_clean_nonempty(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(raw) => {
+            let clean = sanitize_single_line(raw)
+            if clean.is_empty() { Option.None } else { Option.Some(clean) }
+        }
+        .None => Option.None,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Native pure-Blood compositor JSON parsers (Hyprland, KDE Plasma, wlroots)
+// -----------------------------------------------------------------------------
+
+priv fn parse_hyprland_mode_str(raw: str) -> Option<Mode> {
+    let t = raw.trim()
+    if !std.text.ends_with(t, "Hz") || t.len() <= 2u64 {
+        return Option.None
+    }
+    let body = t[0u64..(t.len() - 2u64)]
+    let at_pos = try {
+        std.text.find(body, "@")?
+    } catch {
+        std.NotFound {} => return Option.None,
+    }
+    if at_pos == 0u64 || at_pos + 1u64 >= body.len() {
+        return Option.None
+    }
+    let res = body[0u64..at_pos]
+    let rate = body[(at_pos + 1u64)..body.len()].clone()
+    let x_pos = try {
+        std.text.find(res, "x")?
+    } catch {
+        std.NotFound {} => return Option.None,
+    }
+    if x_pos == 0u64 || x_pos + 1u64 >= res.len() {
+        return Option.None
+    }
+    let ws = res[0u64..x_pos]
+    let hs = res[(x_pos + 1u64)..res.len()]
+    if !prana.util.is_ascii_digits(ws) || !prana.util.is_ascii_digits(hs) {
+        return Option.None
+    }
+    let width = match prana.util.parse_u64_opt(ws) {
+        .Some(v) if v > 0u64 => v,
+        _ => return Option.None,
+    }
+    let height = match prana.util.parse_u64_opt(hs) {
+        .Some(v) if v > 0u64 => v,
+        _ => return Option.None,
+    }
+    if !is_safe_positive_scale(rate) {
+        return Option.None
+    }
+    let hz_x100 = match parse_decimal_x100(rate) {
+        .Some(v) if v > 0u64 => v,
+        _ => return Option.None,
+    }
+    Option.Some(Mode {
+        width,
+        height,
+        refresh_hz_x100: hz_x100,
+        refresh_raw: rate,
+        preferred: false,
+        current: false,
+    })
+}
+
+/// Parses `hyprctl monitors -j` JSON output natively in pure Blood (omitting serial numbers).
+priv fn parse_hyprland_monitors_json(raw: str) -> Result<CompositorSnapshot, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Result.Err("empty hyprctl monitors JSON")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("malformed hyprctl monitors JSON"),
+    }
+    let items = match parsed {
+        .List { items } => items,
+        _ => return Result.Err("hyprctl monitors JSON root must be an array"),
+    }
+    let monitors: Vec<Monitor> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let obj = items[i].clone()
+        let name = sanitize_single_line(json_obj_str(obj, "name") ?? "")
+        if !name.is_empty() {
+            let description = sanitize_single_line(json_obj_str(obj, "description") ?? "")
+            let make = opt_clean_nonempty(json_obj_str(obj, "make"))
+            let model = opt_clean_nonempty(json_obj_str(obj, "model"))
+            let width = json_obj_u64(obj, "width") ?? 0u64
+            let height = json_obj_u64(obj, "height") ?? 0u64
+            let refresh_hz_x100: Option<u64> = match json_obj_num_text(obj, "refreshRate") {
+                .Some(rt) => parse_decimal_x100(rt),
+                .None => Option.None,
+            }
+            let x = json_obj_i64(obj, "x") ?? 0i64
+            let y = json_obj_i64(obj, "y") ?? 0i64
+            let scale = match json_obj_num_text(obj, "scale") {
+                .Some(sc) => normalize_positive_decimal(sc) ?? "1",
+                .None => "1",
+            }
+            let transform = json_obj_u64(obj, "transform") ?? 0u64
+            let vrr = json_obj_bool(obj, "vrr")
+            let disabled = json_obj_bool(obj, "disabled") ?? false
+
+            let modes: Vec<Mode> = []
+            if json_obj_get(obj, "availableModes") is .Some(.List { items: mode_items }) {
+                let mi: u64 = 0u64
+                while mi < mode_items.len() {
+                    if json_as_str(mode_items[mi]) is .Some(ms) {
+                        if parse_hyprland_mode_str(ms) is .Some(m) {
+                            let is_cur = m.width == width
+                                && m.height == height
+                                && match refresh_hz_x100 {
+                                    .Some(cur_hz) => round_hz_x100(m.refresh_hz_x100) == round_hz_x100(cur_hz),
+                                    .None => false,
+                                }
+                            modes.push(Mode {
+                                width: m.width,
+                                height: m.height,
+                                refresh_hz_x100: m.refresh_hz_x100,
+                                refresh_raw: m.refresh_raw,
+                                preferred: mi == 0u64,
+                                current: is_cur,
+                            })
+                        }
+                    }
+                    mi = mi + 1u64
+                }
+            }
+            monitors.push(Monitor {
+                name,
+                description,
+                make,
+                model,
+                width,
+                height,
+                refresh_hz_x100,
+                x,
+                y,
+                scale,
+                transform,
+                vrr,
+                disabled,
+                available_modes: modes,
+            })
+        }
+        i = i + 1u64
+    }
+    Result.Ok(CompositorSnapshot {
+        compositor: "hyprland",
+        monitors,
+    })
+}
+
+/// Parses `hyprctl getoption misc:vrr -j` JSON output, validating the configured `int` policy (`0..=3`).
+priv fn parse_hyprland_vrr_option_json(raw: str) -> Result<Option<u64>, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Result.Err("empty hyprctl getoption JSON")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("malformed hyprctl getoption JSON"),
+    }
+    match parsed {
+        .Object { .. } => {}
+        _ => return Result.Err("hyprctl getoption JSON root must be an object"),
+    }
+    let raw_num = match json_obj_num_text(parsed, "int") {
+        .Some(t) => t.trim(),
+        .None => return Result.Ok(Option.None),
+    }
+    if !prana.util.is_ascii_digits(raw_num) {
+        return Result.Err("invalid hyprctl misc:vrr int value '$raw_num' (expected 0..=$MAX_VRR_MODE)")
+    }
+    match prana.util.parse_u64_opt(raw_num) {
+        .Some(v) if v <= MAX_VRR_MODE => Result.Ok(Option.Some(v)),
+        _ => Result.Err("out-of-range hyprctl misc:vrr int value '$raw_num' (expected 0..=$MAX_VRR_MODE)"),
+    }
+}
+
+priv fn map_kde_rotation(rot: u64) -> u64 {
+    match rot {
+        2u64 => 1u64,
+        4u64 => 2u64,
+        8u64 => 3u64,
+        _ => 0u64,
+    }
+}
+
+/// Parses KDE Plasma `kscreen-doctor -j` JSON output natively in pure Blood (omitting serial numbers).
+priv fn parse_kscreen_doctor_json(raw: str) -> Result<CompositorSnapshot, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Result.Err("empty kscreen-doctor JSON")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("malformed kscreen-doctor JSON"),
+    }
+    let outputs = match json_obj_get(parsed, "outputs") {
+        .Some(.List { items }) => items,
+        _ => return Result.Err("kscreen-doctor JSON missing 'outputs' array"),
+    }
+    let monitors: Vec<Monitor> = []
+    let i: u64 = 0u64
+    while i < outputs.len() {
+        let obj = outputs[i].clone()
+        let connected = json_obj_bool(obj, "connected") ?? true
+        if !connected {
+            i = i + 1u64
+            continue
+        }
+        let name = sanitize_single_line(json_obj_str(obj, "name") ?? "")
+        if !name.is_empty() {
+            let enabled = json_obj_bool(obj, "enabled") ?? true
+            let x = match json_obj_get(obj, "pos") {
+                .Some(pos_obj) => json_obj_i64(pos_obj, "x") ?? 0i64,
+                .None => 0i64,
+            }
+            let y = match json_obj_get(obj, "pos") {
+                .Some(pos_obj) => json_obj_i64(pos_obj, "y") ?? 0i64,
+                .None => 0i64,
+            }
+            let width = match json_obj_get(obj, "size") {
+                .Some(sz) => json_obj_u64(sz, "width") ?? 0u64,
+                .None => 0u64,
+            }
+            let height = match json_obj_get(obj, "size") {
+                .Some(sz) => json_obj_u64(sz, "height") ?? 0u64,
+                .None => 0u64,
+            }
+            let scale = match json_obj_num_text(obj, "scale") {
+                .Some(sc) => normalize_positive_decimal(sc) ?? "1",
+                .None => "1",
+            }
+            let transform = map_kde_rotation(json_obj_u64(obj, "rotation") ?? 1u64)
+            let vrr: Option<bool> = match json_obj_u64(obj, "vrrPolicy") {
+                .Some(0u64) => Option.Some(false),
+                .Some(1u64) | .Some(2u64) => Option.Some(true),
+                _ => Option.None,
+            }
+            let cur_mode_id: Option<str> = match json_obj_get(obj, "currentModeId") {
+                .Some(v) => json_as_id_str(v),
+                .None => Option.None,
+            }
+            let pref_ids: Vec<str> = []
+            if json_obj_get(obj, "preferredModes") is .Some(.List { items: pids }) {
+                let pi: u64 = 0u64
+                while pi < pids.len() {
+                    if json_as_id_str(pids[pi]) is .Some(pid) {
+                        pref_ids.push(pid)
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            let cur_refresh_x100: Option<u64> = Option.None
+            let modes: Vec<Mode> = []
+            if json_obj_get(obj, "modes") is .Some(.List { items: mode_items }) {
+                let mi: u64 = 0u64
+                while mi < mode_items.len() {
+                    let mobj = mode_items[mi].clone()
+                    let mw = match json_obj_get(mobj, "size") {
+                        .Some(sz) => json_obj_u64(sz, "width") ?? 0u64,
+                        .None => 0u64,
+                    }
+                    let mh = match json_obj_get(mobj, "size") {
+                        .Some(sz) => json_obj_u64(sz, "height") ?? 0u64,
+                        .None => 0u64,
+                    }
+                    let mrate_txt = json_obj_num_text(mobj, "refreshRate") ?? ""
+                    if mw > 0u64 && mh > 0u64 {
+                        if parse_decimal_x100(mrate_txt) is .Some(hz_x100) && hz_x100 > 0u64 {
+                            let mid: Option<str> = match json_obj_get(mobj, "id") {
+                                .Some(v) => json_as_id_str(v),
+                                .None => Option.None,
+                            }
+                            let is_cur = mid.is_some() && mid == cur_mode_id
+                            let is_pref = match mid {
+                                .Some(id_s) => pref_ids.contains(id_s),
+                                .None => false,
+                            }
+                            if is_cur {
+                                cur_refresh_x100 = Option.Some(hz_x100)
+                                if width == 0u64 { width = mw }
+                                if height == 0u64 { height = mh }
+                            }
+                            let refresh_raw = normalize_positive_decimal(mrate_txt) ?? format_hz_x100(hz_x100)
+                            modes.push(Mode {
+                                width: mw,
+                                height: mh,
+                                refresh_hz_x100: hz_x100,
+                                refresh_raw,
+                                preferred: is_pref,
+                                current: is_cur,
+                            })
+                        }
+                    }
+                    mi = mi + 1u64
+                }
+            }
+            monitors.push(Monitor {
+                name: name.clone(),
+                description: name,
+                make: Option.None,
+                model: Option.None,
+                width,
+                height,
+                refresh_hz_x100: cur_refresh_x100,
+                x,
+                y,
+                scale,
+                transform,
+                vrr,
+                disabled: !enabled,
+                available_modes: modes,
+            })
+        }
+        i = i + 1u64
+    }
+    Result.Ok(CompositorSnapshot {
+        compositor: "kde",
+        monitors,
+    })
+}
+
+priv fn parse_wlr_transform(val: Option<std.json.Value>) -> u64 {
+    match val {
+        .Some(.Str { value }) => match std.text.ascii_lower_str(value.trim()) {
+            "90" => 1u64,
+            "180" => 2u64,
+            "270" => 3u64,
+            "flipped" => 4u64,
+            "flipped-90" => 5u64,
+            "flipped-180" => 6u64,
+            "flipped-270" => 7u64,
+            _ => 0u64,
+        },
+        .Some(v) => {
+            let n = json_as_u64(v) ?? 0u64
+            if n <= 7u64 { n } else { 0u64 }
+        }
+        .None => 0u64,
+    }
+}
+
+/// Parses wlroots `wlr-randr --json` output natively in pure Blood (omitting serial numbers).
+priv fn parse_wlr_randr_json(raw: str) -> Result<CompositorSnapshot, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Result.Err("empty wlr-randr JSON")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("malformed wlr-randr JSON"),
+    }
+    let items = match parsed {
+        .List { items } => items,
+        _ => return Result.Err("wlr-randr JSON root must be an array"),
+    }
+    let monitors: Vec<Monitor> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let obj = items[i].clone()
+        let name = sanitize_single_line(json_obj_str(obj, "name") ?? "")
+        if !name.is_empty() {
+            let description = sanitize_single_line(json_obj_str(obj, "description") ?? name)
+            let make = opt_clean_nonempty(json_obj_str(obj, "make"))
+            let model = opt_clean_nonempty(json_obj_str(obj, "model"))
+            let enabled = json_obj_bool(obj, "enabled") ?? true
+            let x = match json_obj_get(obj, "position") {
+                .Some(pos_obj) => json_obj_i64(pos_obj, "x") ?? 0i64,
+                .None => 0i64,
+            }
+            let y = match json_obj_get(obj, "position") {
+                .Some(pos_obj) => json_obj_i64(pos_obj, "y") ?? 0i64,
+                .None => 0i64,
+            }
+            let scale = match json_obj_num_text(obj, "scale") {
+                .Some(sc) => normalize_positive_decimal(sc) ?? "1",
+                .None => "1",
+            }
+            let transform = parse_wlr_transform(json_obj_get(obj, "transform"))
+            let vrr = json_obj_bool(obj, "adaptive_sync")
+
+            let width: u64 = 0u64
+            let height: u64 = 0u64
+            let cur_refresh_x100: Option<u64> = Option.None
+            let modes: Vec<Mode> = []
+            if json_obj_get(obj, "modes") is .Some(.List { items: mode_items }) {
+                let mi: u64 = 0u64
+                while mi < mode_items.len() {
+                    let mobj = mode_items[mi].clone()
+                    let mw = json_obj_u64(mobj, "width") ?? 0u64
+                    let mh = json_obj_u64(mobj, "height") ?? 0u64
+                    let rtxt = json_obj_num_text(mobj, "refresh") ?? ""
+                    if mw > 0u64 && mh > 0u64 {
+                        if parse_decimal_x100(rtxt) is .Some(hz_x100) && hz_x100 > 0u64 {
+                            let is_pref = json_obj_bool(mobj, "preferred") ?? false
+                            let is_cur = json_obj_bool(mobj, "current") ?? false
+                            if is_cur {
+                                width = mw
+                                height = mh
+                                cur_refresh_x100 = Option.Some(hz_x100)
+                            } else if width == 0u64 && is_pref {
+                                width = mw
+                                height = mh
+                                cur_refresh_x100 = Option.Some(hz_x100)
+                            }
+                            let refresh_raw = normalize_positive_decimal(rtxt) ?? format_hz_x100(hz_x100)
+                            modes.push(Mode {
+                                width: mw,
+                                height: mh,
+                                refresh_hz_x100: hz_x100,
+                                refresh_raw,
+                                preferred: is_pref,
+                                current: is_cur,
+                            })
+                        }
+                    }
+                    mi = mi + 1u64
+                }
+            }
+            if width == 0u64 && !modes.is_empty() {
+                width = modes[0u64].width
+                height = modes[0u64].height
+                cur_refresh_x100 = Option.Some(modes[0u64].refresh_hz_x100)
+            }
+            monitors.push(Monitor {
+                name,
+                description,
+                make,
+                model,
+                width,
+                height,
+                refresh_hz_x100: cur_refresh_x100,
+                x,
+                y,
+                scale,
+                transform,
+                vrr,
+                disabled: !enabled,
+                available_modes: modes,
+            })
+        }
+        i = i + 1u64
+    }
+    Result.Ok(CompositorSnapshot {
+        compositor: "wlroots",
+        monitors,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// LiveDisplayHost layer (bounded subprocess execution, zero jq/awk)
+// -----------------------------------------------------------------------------
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.File && (st.mode.to_u32() & 0x49u32) != 0u32
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn has_program_in_path(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for raw_dir in path_env.split(":") {
+            let dir = raw_dir.trim()
+            if dir.is_empty() {
+                continue
+            }
+            if is_executable_file(std.path.join_in(std.path.PathFlavor.Posix, dir, program)) {
+                return true
+            }
+        }
+    }
+    for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+        if is_executable_file(std.path.join_in(std.path.PathFlavor.Posix, dir, program)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_bounded_cmd(program: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = CMD_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            return Result.Err("$program (${std.sys.IoKind.message(kind)}): $path")
+        }
+    }
+    if out.timed_out {
+        return Result.Err("$program timed out after 5s")
+    }
+    if out.stdout.len() > MAX_SUBPROCESS_OUTPUT_BYTES {
+        return Result.Err("$program output exceeded ${MAX_SUBPROCESS_OUTPUT_BYTES} bytes")
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => Result.Ok(out.stdout),
+        _ => Result.Err(prana.util.format_exit_failure(out)),
+    }
+}
+
+priv fn env_nonempty(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+}
+
+/// Production `Host` querying Hyprland, KDE Plasma, or wlroots via bounded subprocesses
+/// with pure-Blood JSON parsing and graceful headless fallback (`compositor: "none"`).
+pub layer LiveDisplayHost: Host needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    fn compositor_monitors() -> Result<CompositorSnapshot, str> {
+        if env_nonempty("HYPRLAND_INSTANCE_SIGNATURE") {
+            if run_bounded_cmd("hyprctl", ["monitors", "-j"]) is .Ok(raw) {
+                if parse_hyprland_monitors_json(raw) is .Ok(snap) {
+                    return Result.Ok(snap)
+                }
+            }
+        }
+        let has_gui = env_nonempty("WAYLAND_DISPLAY") || env_nonempty("DISPLAY") || env_nonempty("KDE_FULL_SESSION")
+        if has_gui && has_program_in_path("kscreen-doctor") {
+            if run_bounded_cmd("kscreen-doctor", ["-j"]) is .Ok(raw) {
+                if parse_kscreen_doctor_json(raw) is .Ok(snap) {
+                    return Result.Ok(snap)
+                }
+            }
+        }
+        if env_nonempty("WAYLAND_DISPLAY") && has_program_in_path("wlr-randr") {
+            if run_bounded_cmd("wlr-randr", ["--json"]) is .Ok(raw) {
+                if parse_wlr_randr_json(raw) is .Ok(snap) {
+                    return Result.Ok(snap)
+                }
+            }
+        }
+        Result.Ok(CompositorSnapshot {
+            compositor: "none",
+            monitors: [],
+        })
+    }
+
+    fn get_hyprland_vrr_option() -> Result<Option<u64>, str> {
+        if !env_nonempty("HYPRLAND_INSTANCE_SIGNATURE") {
+            return Result.Ok(Option.None)
+        }
+        match run_bounded_cmd("hyprctl", ["getoption", "misc:vrr", "-j"]) {
+            .Ok(raw) => match parse_hyprland_vrr_option_json(raw) {
+                .Ok(v) => Result.Ok(v),
+                .Err(_) => Result.Ok(Option.None),
+            },
+            .Err(_) => Result.Ok(Option.None),
+        }
+    }
+
+    fn apply_hyprland_monitor(rule: str) -> Result<(), str> {
+        let trimmed = rule.trim()
+        if trimmed.is_empty() || trimmed.starts_with("-") || has_control_chars(trimmed) {
+            return Result.Err("invalid Hyprland monitor rule")
+        }
+        if !env_nonempty("HYPRLAND_INSTANCE_SIGNATURE") {
+            return Result.Err("HYPRLAND_INSTANCE_SIGNATURE is not set")
+        }
+        match run_bounded_cmd("hyprctl", ["keyword", "monitor", trimmed]) {
+            .Ok(_) => Result.Ok(()),
+            .Err(msg) => Result.Err("hyprctl keyword monitor failed: $msg"),
+        }
+    }
+
+    fn apply_hyprland_vrr(vrr: u64) -> Result<(), str> {
+        if vrr > MAX_VRR_MODE {
+            return Result.Err("invalid VRR mode $vrr (expected 0..=$MAX_VRR_MODE)")
+        }
+        if !env_nonempty("HYPRLAND_INSTANCE_SIGNATURE") {
+            return Result.Err("HYPRLAND_INSTANCE_SIGNATURE is not set")
+        }
+        match run_bounded_cmd("hyprctl", ["keyword", "misc:vrr", "$vrr"]) {
+            .Ok(_) => Result.Ok(()),
+            .Err(msg) => Result.Err("hyprctl keyword misc:vrr failed: $msg"),
+        }
+    }
+
+    fn apply_ppd_power_saver() -> Result<bool, str> {
+        if std.sys.Env.var("PRANA_BATTERY_HOOK_NO_PPD") == Option.Some("1") {
+            return Result.Ok(false)
+        }
+        match run_bounded_cmd("powerprofilesctl", ["get"]) {
+            .Ok(_) => {}
+            .Err(_) => return Result.Ok(false),
+        }
+        match run_bounded_cmd("powerprofilesctl", ["set", "power-saver"]) {
+            .Ok(_) => Result.Ok(true),
+            .Err(msg) => Result.Err("powerprofilesctl set power-saver failed: $msg"),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Omarchy `$XDG_STATE_HOME/omarchy/monitors/settings` pure-Blood TSV parser
+// -----------------------------------------------------------------------------
+
+priv fn split_tab_fields(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < line.len() {
+        if line.byte(i) == 9u8 {
+            fields.push(line[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    fields.push(line[start..line.len()].clone())
+    fields
+}
+
+/// Parses Omarchy `monitors/settings` TSV content for the last record matching `description`
+/// (`NF >= 4 && last_field == description`), strictly validating `pos`, `scale`, and `transform`.
+pub fn parse_omarchy_monitor_settings(
+    text: str,
+    description: str,
+    source_path: str,
+) -> Option<SavedMonitorSetting> fails { Error } {
+    let target = description.trim()
+    if target.is_empty() {
+        return Option.None
+    }
+    let matched = false
+    let pos = ""
+    let scale = ""
+    let tf = ""
+    for raw_line in text.lines() {
+        let line = if std.text.ends_with(raw_line, "\r") {
+            raw_line[0u64..(raw_line.len() - 1u64)].clone()
+        } else {
+            raw_line.clone()
+        }
+        if line.is_empty() {
+            continue
+        }
+        let cols = split_tab_fields(line)
+        if cols.len() >= 4u64 && cols[cols.len() - 1u64] == target {
+            matched = true
+            pos = cols[1u64].clone()
+            scale = cols[2u64].clone()
+            tf = if cols.len() >= 5u64 { cols[3u64].clone() } else { "" }
+        }
+    }
+    if !matched {
+        return Option.None
+    }
+    if !is_safe_monitor_pos(pos) {
+        fail Error.UnsafeSetting {
+            path: source_path.clone(),
+            detail: "unsafe monitor position '$pos'",
+        }
+    }
+    if !is_safe_positive_scale(scale) {
+        fail Error.UnsafeSetting {
+            path: source_path.clone(),
+            detail: "unsafe monitor scale '$scale'",
+        }
+    }
+    let transform: Option<str> = if tf.is_empty() {
+        Option.None
+    } else if is_safe_transform(tf) {
+        Option.Some(tf)
+    } else {
+        fail Error.UnsafeSetting {
+            path: source_path.clone(),
+            detail: "unsafe monitor transform '$tf' (expected 0..=7)",
+        }
+    }
+    Option.Some(SavedMonitorSetting {
+        pos,
+        scale,
+        transform,
+    })
+}
+
+priv fn resolve_monitor_settings_path(override_path: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if override_path is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() {
+            return Option.Some(t)
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(sh) {
+        let t = sh.trim()
+        if !t.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, t, "omarchy/monitors/settings"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, t, ".local/state/omarchy/monitors/settings"))
+        }
+    }
+    Option.None
+}
+
+// -----------------------------------------------------------------------------
+// `prana display status`
+// -----------------------------------------------------------------------------
+
+priv fn extract_connector_port_name(connector: str) -> str {
+    let dash_opt: Option<u64> = try {
+        Option.Some(std.text.find(connector, "-")?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    match dash_opt {
+        .Some(idx) if idx + 1u64 < connector.len() => connector[(idx + 1u64)..connector.len()].clone(),
+        _ => connector.clone(),
+    }
+}
+
+priv fn map_connector_edid(c: prana.hw.edid.ConnectorEdid) -> ConnectorInfo {
+    let port_name = extract_connector_port_name(c.connector)
+    match c.edid {
+        .Some(info) => ConnectorInfo {
+            connector: c.connector.clone(),
+            port_name,
+            is_internal: c.is_internal,
+            card: c.card.clone(),
+            pci_slot: c.pci_slot.clone(),
+            gpu_driver: c.gpu_driver.clone(),
+            gpu_is_dgpu: c.gpu_is_dgpu,
+            status: c.status.clone(),
+            enabled: c.enabled.clone(),
+            dpms: c.dpms.clone(),
+            preferred_mode: c.preferred_mode.clone(),
+            manufacturer: Option.Some(info.manufacturer.clone()),
+            display_name: info.display_name.clone(),
+            preferred_timing: info.preferred_timing,
+            vrr_min_hz: info.vrr_min_hz,
+            vrr_max_hz: info.vrr_max_hz,
+            hdr_static_metadata_present: info.hdr_static_metadata_present,
+            displayid_present: info.displayid_present,
+            displayid_version: info.displayid_version.clone(),
+            edid_error: c.error.clone(),
+        },
+        .None => ConnectorInfo {
+            connector: c.connector.clone(),
+            port_name,
+            is_internal: c.is_internal,
+            card: c.card.clone(),
+            pci_slot: c.pci_slot.clone(),
+            gpu_driver: c.gpu_driver.clone(),
+            gpu_is_dgpu: c.gpu_is_dgpu,
+            status: c.status.clone(),
+            enabled: c.enabled.clone(),
+            dpms: c.dpms.clone(),
+            preferred_mode: c.preferred_mode.clone(),
+            manufacturer: Option.None,
+            display_name: Option.None,
+            preferred_timing: Option.None,
+            vrr_min_hz: Option.None,
+            vrr_max_hz: Option.None,
+            hdr_static_metadata_present: false,
+            displayid_present: false,
+            displayid_version: Option.None,
+            edid_error: c.error.clone(),
+        },
+    }
+}
+
+/// Probes EDID/DisplayID connector capabilities, sysfs backlights (with computed percentages),
+/// and live compositor modes via strictly read-only `prana.sysfs.Read` and `Host`.
+pub fn probe_status_ro(root: str) -> StatusReport needs { prana.sysfs.Read, Host } {
+    let base = if root.trim().is_empty() { "/" } else { root.trim() }
+    let inv = prana.hw.discovery.probe_inventory_ro(base)
+    let raw_conns = prana.hw.edid.probe_connectors_with_inventory_ro(base, inv)
+    let connectors: Vec<ConnectorInfo> = []
+    for c in raw_conns {
+        connectors.push(map_connector_edid(c))
+    }
+
+    let primary_bl = prana.ctl.select_primary_backlight(inv.backlights)
+    let primary_name: Option<str> = match primary_bl {
+        .Some(d) => Option.Some(d.name),
+        .None => Option.None,
+    }
+    let backlights: Vec<BacklightStatus> = []
+    for d in inv.backlights {
+        let pct: Option<u64> = match (d.brightness, d.max_brightness) {
+            (.Some(cur), .Some(mb)) if mb > 0u64 => Option.Some(prana.ctl.backlight_raw_to_pct(cur, mb)),
+            _ => Option.None,
+        }
+        let is_primary = primary_name == Option.Some(d.name.clone())
+        backlights.push(BacklightStatus {
+            name: d.name.clone(),
+            backlight_type: d.backlight_type.clone(),
+            brightness: d.brightness,
+            max_brightness: d.max_brightness,
+            actual_brightness: d.actual_brightness,
+            bl_power: d.bl_power,
+            pct,
+            is_primary,
+        })
+    }
+
+    let (compositor, monitors, compositor_error): (str, Vec<Monitor>, Option<str>) =
+        match Host.compositor_monitors() {
+            .Ok(snap) => (snap.compositor, snap.monitors, Option.None),
+            .Err(msg) => ("none", [], Option.Some(msg)),
+        }
+
+    StatusReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        root: base,
+        compositor,
+        compositor_error,
+        monitors,
+        connectors,
+        backlights,
+        primary_backlight: primary_name,
+        redaction: prana.envelope.default_redaction(),
+    }
+}
+
+/// Probes EDID/DisplayID connectors, sysfs backlights, and live compositor modes against `std.sys.Fs`.
+pub fn probe_status(root: str) -> StatusReport needs { std.sys.Fs, Host } {
+    provide { prana.sysfs.Read.FromFs } {
+        probe_status_ro(root)
+    }
+}
+
+/// Formats `StatusReport` as concise human-readable terminal text.
+pub fn format_status_text(r: StatusReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana display status\n")
+    out.push_str("Compositor : ${r.compositor}")
+    if r.compositor_error is .Some(err_msg) {
+        out.push_str(" (warning: $err_msg)")
+    }
+    out.push_str("\n")
+
+    if r.monitors.is_empty() {
+        out.push_str("Monitors   : none (headless or compositor unreachable)\n")
+    } else {
+        out.push_str("Monitors:\n")
+        for m in r.monitors {
+            let hz_s = match m.refresh_hz_x100 {
+                .Some(h) => "@${format_hz_x100(h)}Hz",
+                .None => "",
+            }
+            let vrr_s = match m.vrr {
+                .Some(true) => "vrr=on",
+                .Some(false) => "vrr=off",
+                .None => "vrr=unknown",
+            }
+            let state_s = if m.disabled { " [disabled]" } else { "" }
+            out.push_str("  - ${m.name}: ${m.width}x${m.height}$hz_s pos=${m.x}x${m.y} scale=${m.scale} tf=${m.transform} $vrr_s$state_s (${m.available_modes.len()} modes)\n")
+        }
+    }
+
+    if !r.connectors.is_empty() {
+        out.push_str("Connectors (EDID/DisplayID):\n")
+        for c in r.connectors {
+            let kind = if c.is_internal { "internal" } else { "external" }
+            let label = prana.util.opt_str_or(c.display_name, prana.util.opt_str_or(c.manufacturer, "unknown"))
+            let pt_s = match c.preferred_timing {
+                .Some(pt) => "${pt.width}x${pt.height}@${format_hz_x100(pt.refresh_hz_x100.to_u64())}Hz",
+                .None => prana.util.opt_str_or(c.preferred_mode, "unknown"),
+            }
+            let vrr_range = match (c.vrr_min_hz, c.vrr_max_hz) {
+                (.Some(lo), .Some(hi)) => " vrr=${lo}..${hi}Hz",
+                _ => "",
+            }
+            let hdr_s = if c.hdr_static_metadata_present { " HDR" } else { "" }
+            let did_s = if c.displayid_present {
+                " DisplayID(${prana.util.opt_str_or(c.displayid_version, "?")})"
+            } else {
+                ""
+            }
+            out.push_str("  - ${c.connector} [$kind] $label: $pt_s$vrr_range$hdr_s$did_s\n")
+        }
+    }
+
+    if r.backlights.is_empty() {
+        out.push_str("Backlights : none\n")
+    } else {
+        out.push_str("Backlights:\n")
+        for b in r.backlights {
+            let btype = prana.util.opt_str_or(b.backlight_type, "unknown")
+            let cur_s = match b.brightness { .Some(v) => "$v", .None => "?" }
+            let max_s = match b.max_brightness { .Some(v) => "$v", .None => "?" }
+            let pct_s = match b.pct { .Some(p) => " (${p}%)", .None => "" }
+            let pri_s = if b.is_primary { " [primary]" } else { "" }
+            out.push_str("  - ${b.name} [$btype]: $cur_s / $max_s$pct_s$pri_s\n")
+        }
+    }
+    out.finish()
+}
+
+// -----------------------------------------------------------------------------
+// `prana display ac-switch`
+// -----------------------------------------------------------------------------
+
+priv fn detect_ac_online_ro(root: str) -> Option<bool> needs { prana.sysfs.Read } {
+    if prana.hw.omarchy.detect_mains_online_ro(root) is .Some(online) {
+        return Option.Some(online)
+    }
+    let ps_dir = prana.util.join_root(root, "sys/class/power_supply")
+    let names = prana.sysfs.list_sorted_names_ro(ps_dir)
+    for name in names {
+        let dir = std.path.join_in(std.path.PathFlavor.Posix, ps_dir, name)
+        let scope = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "scope"))
+        if scope == Option.Some("Device") {
+            continue
+        }
+        let stype = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "type"))
+        let is_bat = stype == Option.Some("Battery") || (stype.is_none() && name.starts_with("BAT"))
+        if is_bat {
+            if prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "status")) is .Some(st) {
+                return Option.Some(st != "Discharging")
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn select_target_monitor(monitors: Vec<Monitor>, output_req: str) -> Option<Monitor> {
+    if monitors.is_empty() {
+        return Option.None
+    }
+    if output_req != "auto" {
+        for m in monitors {
+            if m.name == output_req {
+                return Option.Some(m.clone())
+            }
+        }
+        return Option.None
+    }
+    for m in monitors {
+        if !m.disabled && (m.name.starts_with("eDP-") || m.name == "eDP") {
+            return Option.Some(m.clone())
+        }
+    }
+    for m in monitors {
+        if m.name.starts_with("eDP-") || m.name == "eDP" {
+            return Option.Some(m.clone())
+        }
+    }
+    for m in monitors {
+        if !m.disabled && (m.name.starts_with("LVDS-") || m.name == "LVDS") {
+            return Option.Some(m.clone())
+        }
+    }
+    for m in monitors {
+        if m.name.starts_with("LVDS-") || m.name == "LVDS" {
+            return Option.Some(m.clone())
+        }
+    }
+    for m in monitors {
+        if !m.disabled {
+            return Option.Some(m.clone())
+        }
+    }
+    Option.Some(monitors[0u64].clone())
+}
+
+priv fn find_matching_connector(connectors: Vec<ConnectorInfo>, output_name: str) -> Option<ConnectorInfo> {
+    for c in connectors {
+        if c.port_name == output_name {
+            return Option.Some(c.clone())
+        }
+    }
+    if output_name.starts_with("eDP") || output_name.starts_with("LVDS") {
+        for c in connectors {
+            if c.is_internal {
+                return Option.Some(c.clone())
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn select_target_mode(
+    mon: Monitor,
+    connectors: Vec<ConnectorInfo>,
+    want_auto_hz: bool,
+    explicit_hz: u64,
+) -> Option<(str, u64)> {
+    let conn_opt = find_matching_connector(connectors, mon.name)
+    let nat_w = mon.width
+    let nat_h = mon.height
+    if nat_w == 0u64 || nat_h == 0u64 {
+        if conn_opt is .Some(c) {
+            if c.preferred_timing is .Some(pt) && pt.width > 0u16 && pt.height > 0u16 {
+                nat_w = pt.width.to_u64()
+                nat_h = pt.height.to_u64()
+            }
+        }
+    }
+    if (nat_w == 0u64 || nat_h == 0u64) && !mon.available_modes.is_empty() {
+        nat_w = mon.available_modes[0u64].width
+        nat_h = mon.available_modes[0u64].height
+    }
+
+    if want_auto_hz {
+        let best: Option<Mode> = Option.None
+        for m in mon.available_modes {
+            if m.width != nat_w || m.height != nat_h {
+                continue
+            }
+            let r_hz = round_hz_x100(m.refresh_hz_x100)
+            if r_hz < MIN_REFRESH_HZ || r_hz > MAX_REFRESH_HZ {
+                continue
+            }
+            match best {
+                .None => { best = Option.Some(m.clone()) }
+                .Some(cur_best) => {
+                    if m.refresh_hz_x100 > cur_best.refresh_hz_x100 {
+                        best = Option.Some(m.clone())
+                    }
+                }
+            }
+        }
+        if best is .Some(m) {
+            let hz = round_hz_x100(m.refresh_hz_x100)
+            return Option.Some(("${m.width}x${m.height}@${m.refresh_raw}", hz))
+        }
+        // Fallback to EDID preferred_timing / vrr_max_hz when compositor did not advertise availableModes.
+        if conn_opt is .Some(c) {
+            if c.preferred_timing is .Some(pt) && pt.width > 0u16 && pt.height > 0u16 {
+                let pt_hz = round_hz_x100(pt.refresh_hz_x100.to_u64())
+                let chosen_hz = match c.vrr_max_hz {
+                    .Some(vmax) if vmax.to_u64() >= MIN_REFRESH_HZ && vmax.to_u64() <= MAX_REFRESH_HZ && vmax.to_u64() >= pt_hz => {
+                        vmax.to_u64()
+                    }
+                    _ => pt_hz,
+                }
+                if chosen_hz >= MIN_REFRESH_HZ && chosen_hz <= MAX_REFRESH_HZ {
+                    return Option.Some(("${pt.width}x${pt.height}@$chosen_hz", chosen_hz))
+                }
+            }
+        }
+        return Option.None
+    }
+
+    let target_x100 = explicit_hz * 100u64
+    let best: Option<Mode> = Option.None
+    let best_diff: u64 = 1000000u64
+    for m in mon.available_modes {
+        if m.width != nat_w || m.height != nat_h {
+            continue
+        }
+        if round_hz_x100(m.refresh_hz_x100) != explicit_hz {
+            continue
+        }
+        let diff = abs_diff_u64(m.refresh_hz_x100, target_x100)
+        if best.is_none() || diff < best_diff {
+            best = Option.Some(m.clone())
+            best_diff = diff
+        }
+    }
+    match best {
+        .Some(m) => Option.Some(("${m.width}x${m.height}@${m.refresh_raw}", explicit_hz)),
+        .None => Option.None,
+    }
+}
+
+priv fn validate_ac_switch_req(req: AcSwitchReq) -> (str, str, Option<u64>) fails { Error } {
+    let mode_norm = std.text.ascii_lower_str(req.mode.trim())
+    if mode_norm != "auto" && mode_norm != "ac" && mode_norm != "battery" {
+        fail Error.InvalidArg {
+            field: "mode",
+            value: req.mode.clone(),
+            allowed: "auto, ac, or battery",
+        }
+    }
+    let out_trimmed = req.output.trim()
+    let out_norm = if std.text.ascii_lower_str(out_trimmed) == "auto" {
+        "auto"
+    } else if is_safe_output_name(out_trimmed) {
+        out_trimmed
+    } else {
+        fail Error.InvalidArg {
+            field: "output",
+            value: req.output.clone(),
+            allowed: "auto or [A-Za-z0-9._-]+",
+        }
+    }
+    let ac_hz_trimmed = req.ac_hz.trim()
+    let ac_hz_opt: Option<u64> = if std.text.ascii_lower_str(ac_hz_trimmed) == "auto" {
+        Option.None
+    } else {
+        if !prana.util.is_ascii_digits(ac_hz_trimmed) {
+            fail Error.InvalidArg {
+                field: "ac_hz",
+                value: req.ac_hz.clone(),
+                allowed: "auto or ${MIN_REFRESH_HZ}..=${MAX_REFRESH_HZ}",
+            }
+        }
+        match prana.util.parse_u64_opt(ac_hz_trimmed) {
+            .Some(v) if v >= MIN_REFRESH_HZ && v <= MAX_REFRESH_HZ => Option.Some(v),
+            _ => fail Error.InvalidArg {
+                field: "ac_hz",
+                value: req.ac_hz.clone(),
+                allowed: "auto or ${MIN_REFRESH_HZ}..=${MAX_REFRESH_HZ}",
+            },
+        }
+    }
+    if req.battery_hz < MIN_REFRESH_HZ || req.battery_hz > MAX_REFRESH_HZ {
+        fail Error.InvalidArg {
+            field: "battery_hz",
+            value: "${req.battery_hz}",
+            allowed: "${MIN_REFRESH_HZ}..=${MAX_REFRESH_HZ}",
+        }
+    }
+    if req.vrr_ac > MAX_VRR_MODE {
+        fail Error.InvalidArg {
+            field: "vrr_ac",
+            value: "${req.vrr_ac}",
+            allowed: "0..=$MAX_VRR_MODE",
+        }
+    }
+    if req.vrr_battery > MAX_VRR_MODE {
+        fail Error.InvalidArg {
+            field: "vrr_battery",
+            value: "${req.vrr_battery}",
+            allowed: "0..=$MAX_VRR_MODE",
+        }
+    }
+    (mode_norm, out_norm, ac_hz_opt)
+}
+
+/// Switches Hyprland display refresh rate and VRR mode based on AC/battery power state
+/// via `prana.sysfs.Read`, honoring read-only Omarchy monitor settings and skipping cleanly
+/// when headless, non-Hyprland, or when the target mode is not advertised.
+pub fn ac_switch_ro(
+    req: AcSwitchReq,
+) -> AcSwitchReport needs { prana.sysfs.Read, std.sys.Fs, std.sys.Env, Host } fails { Error } {
+    let (mode_norm, out_norm, ac_hz_explicit) = validate_ac_switch_req(req)?
+    let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
+
+    let (resolved_mode, ac_online): (str, Option<bool>) = if mode_norm == "auto" {
+        let detected = detect_ac_online_ro(base)
+        let rm = match detected {
+            .Some(true) => "ac",
+            _ => "battery",
+        }
+        (rm, detected)
+    } else {
+        (mode_norm.clone(), Option.None)
+    }
+
+    let snap = match Host.compositor_monitors() {
+        .Ok(s) => s,
+        .Err(msg) => {
+            return AcSwitchReport {
+                schema_version: prana.envelope.SCHEMA_VERSION,
+                ok: true,
+                requested_mode: mode_norm,
+                resolved_mode,
+                ac_online,
+                compositor: "none",
+                output: Option.None,
+                target_mode: Option.None,
+                target_hz: Option.None,
+                target_vrr: Option.None,
+                monitor_rule: Option.None,
+                used_saved_settings: false,
+                planned_commands: [],
+                dry_run: req.dry_run,
+                applied: false,
+                skipped_reason: Option.Some("compositor unreachable: $msg"),
+                redaction: prana.envelope.default_redaction(),
+            }
+        }
+    }
+
+    if snap.compositor != "hyprland" {
+        return AcSwitchReport {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            ok: true,
+            requested_mode: mode_norm,
+            resolved_mode,
+            ac_online,
+            compositor: snap.compositor.clone(),
+            output: Option.None,
+            target_mode: Option.None,
+            target_hz: Option.None,
+            target_vrr: Option.None,
+            monitor_rule: Option.None,
+            used_saved_settings: false,
+            planned_commands: [],
+            dry_run: req.dry_run,
+            applied: false,
+            skipped_reason: Option.Some("compositor '${snap.compositor}' is not Hyprland (headless or unsupported for hyprctl apply)"),
+            redaction: prana.envelope.default_redaction(),
+        }
+    }
+
+    let mon = match select_target_monitor(snap.monitors, out_norm) {
+        .Some(m) => m,
+        .None => {
+            return AcSwitchReport {
+                schema_version: prana.envelope.SCHEMA_VERSION,
+                ok: true,
+                requested_mode: mode_norm,
+                resolved_mode,
+                ac_online,
+                compositor: snap.compositor,
+                output: Option.None,
+                target_mode: Option.None,
+                target_hz: Option.None,
+                target_vrr: Option.None,
+                monitor_rule: Option.None,
+                used_saved_settings: false,
+                planned_commands: [],
+                dry_run: req.dry_run,
+                applied: false,
+                skipped_reason: Option.Some("display output '$out_norm' not found in Hyprland monitors"),
+                redaction: prana.envelope.default_redaction(),
+            }
+        }
+    }
+
+    if !is_safe_output_name(mon.name) {
+        fail Error.UnsafeSetting {
+            path: "hyprctl monitors",
+            detail: "unsafe monitor output name '${mon.name}'",
+        }
+    }
+
+    let inv = prana.hw.discovery.probe_inventory_ro(base)
+    let raw_conns = prana.hw.edid.probe_connectors_with_inventory_ro(base, inv)
+    let connectors: Vec<ConnectorInfo> = []
+    for c in raw_conns {
+        connectors.push(map_connector_edid(c))
+    }
+
+    let want_auto_hz = resolved_mode == "ac" && ac_hz_explicit.is_none()
+    let explicit_hz = if resolved_mode == "ac" {
+        ac_hz_explicit ?? req.battery_hz
+    } else {
+        req.battery_hz
+    }
+    let (target_mode, target_hz) = match select_target_mode(mon, connectors, want_auto_hz, explicit_hz) {
+        .Some(pair) => pair,
+        .None => {
+            let want_label = if want_auto_hz { "auto" } else { "${explicit_hz}Hz" }
+            return AcSwitchReport {
+                schema_version: prana.envelope.SCHEMA_VERSION,
+                ok: true,
+                requested_mode: mode_norm,
+                resolved_mode,
+                ac_online,
+                compositor: snap.compositor,
+                output: Option.Some(mon.name.clone()),
+                target_mode: Option.None,
+                target_hz: Option.None,
+                target_vrr: Option.None,
+                monitor_rule: Option.None,
+                used_saved_settings: false,
+                planned_commands: [],
+                dry_run: req.dry_run,
+                applied: false,
+                skipped_reason: Option.Some("target mode ($want_label) not advertised for ${mon.name}"),
+                redaction: prana.envelope.default_redaction(),
+            }
+        }
+    }
+
+    let saved_opt: Option<SavedMonitorSetting> = Option.None
+    if !mon.description.is_empty() {
+        if resolve_monitor_settings_path(req.monitor_settings_path) is .Some(settings_path) {
+            let settings_text_opt: Option<str> = try {
+                Option.Some(std.sys.Fs.read_text(settings_path)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+            }
+            if settings_text_opt is .Some(txt) {
+                saved_opt = parse_omarchy_monitor_settings(txt, mon.description, settings_path)?
+            }
+        }
+    }
+
+    let used_saved_settings = saved_opt.is_some()
+    let final_pos = match saved_opt {
+        .Some(s) => s.pos.clone(),
+        .None => "${mon.x}x${mon.y}",
+    }
+    let final_scale = match saved_opt {
+        .Some(s) => s.scale.clone(),
+        .None => mon.scale.clone(),
+    }
+    let final_transform = match saved_opt {
+        .Some(s) => match s.transform {
+            .Some(tf) => tf,
+            .None => "${mon.transform}",
+        },
+        .None => "${mon.transform}",
+    }
+
+    if !is_safe_monitor_pos(final_pos) {
+        fail Error.UnsafeSetting {
+            path: "monitor_rule",
+            detail: "unsafe final monitor position '$final_pos'",
+        }
+    }
+    if !is_safe_positive_scale(final_scale) {
+        fail Error.UnsafeSetting {
+            path: "monitor_rule",
+            detail: "unsafe final monitor scale '$final_scale'",
+        }
+    }
+    if !is_safe_transform(final_transform) {
+        fail Error.UnsafeSetting {
+            path: "monitor_rule",
+            detail: "unsafe final monitor transform '$final_transform'",
+        }
+    }
+
+    let base_rule = "${mon.name},$target_mode,$final_pos,$final_scale"
+    let rule = if final_transform != "0" {
+        "$base_rule,transform,$final_transform"
+    } else {
+        base_rule
+    }
+    let target_vrr = if resolved_mode == "ac" { req.vrr_ac } else { req.vrr_battery }
+    let planned_commands: Vec<str> = [
+        "hyprctl keyword monitor $rule",
+        "hyprctl keyword misc:vrr $target_vrr",
+    ]
+
+    if req.dry_run {
+        return AcSwitchReport {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            ok: true,
+            requested_mode: mode_norm,
+            resolved_mode,
+            ac_online,
+            compositor: snap.compositor,
+            output: Option.Some(mon.name),
+            target_mode: Option.Some(target_mode),
+            target_hz: Option.Some(target_hz),
+            target_vrr: Option.Some(target_vrr),
+            monitor_rule: Option.Some(rule),
+            used_saved_settings,
+            planned_commands,
+            dry_run: true,
+            applied: false,
+            skipped_reason: Option.None,
+            redaction: prana.envelope.default_redaction(),
+        }
+    }
+
+    if Host.apply_hyprland_monitor(rule) is .Err(detail) {
+        fail Error.CommandFailed { program: "hyprctl", detail }
+    }
+    if Host.apply_hyprland_vrr(target_vrr) is .Err(detail) {
+        fail Error.CommandFailed { program: "hyprctl", detail }
+    }
+
+    AcSwitchReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        requested_mode: mode_norm,
+        resolved_mode,
+        ac_online,
+        compositor: snap.compositor,
+        output: Option.Some(mon.name),
+        target_mode: Option.Some(target_mode),
+        target_hz: Option.Some(target_hz),
+        target_vrr: Option.Some(target_vrr),
+        monitor_rule: Option.Some(rule),
+        used_saved_settings,
+        planned_commands,
+        dry_run: false,
+        applied: true,
+        skipped_reason: Option.None,
+        redaction: prana.envelope.default_redaction(),
+    }
+}
+
+/// Targeted scene display switch request (only applies the specified `hz` and/or `vrr`
+/// without clobbering unspecified attributes).
+@derive(std.Eq, std.Show)
+pub struct SceneDisplayReq {
+    root: str,
+    output: str = "auto",
+    hz: Option<u64> = Option.None,
+    vrr: Option<u64> = Option.None,
+    dry_run: bool = false,
+    monitor_settings_path: Option<str> = Option.None,
+}
+
+/// Result of targeted scene display switching, including pre-apply state for LIFO rollback.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SceneDisplayReport {
+    compositor: str,
+    output: Option<str>,
+    prev_rule: Option<str>,
+    prev_vrr: Option<u64>,
+    target_mode: Option<str>,
+    target_hz: Option<u64>,
+    target_vrr: Option<u64>,
+    monitor_applied: bool,
+    vrr_applied: bool,
+    dry_run: bool,
+    skipped_reason: Option<str>,
+    note: str,
+}
+
+priv fn build_current_monitor_rule(mon: Monitor) -> Option<str> {
+    if !is_safe_output_name(mon.name) || mon.width == 0u64 || mon.height == 0u64 {
+        return Option.None
+    }
+    let hz_x100 = match mon.refresh_hz_x100 {
+        .Some(v) if v > 0u64 => v,
+        _ => return Option.None,
+    }
+    let rate_str = format_hz_x100(hz_x100)
+    let pos = "${mon.x}x${mon.y}"
+    let scale = normalize_positive_decimal(mon.scale) ?? "1"
+    if !is_safe_monitor_pos(pos) || mon.transform > 7u64 {
+        return Option.None
+    }
+    let base = "${mon.name},${mon.width}x${mon.height}@$rate_str,$pos,$scale"
+    if mon.transform != 0u64 {
+        Option.Some("$base,transform,${mon.transform}")
+    } else {
+        Option.Some(base)
+    }
+}
+
+/// Applies targeted display refresh rate (`hz`) and/or `vrr` for `prana profile apply` without
+/// clobbering whichever attribute is `Option.None`, capturing previous state for LIFO rollback.
+pub fn apply_scene_display(
+    req: SceneDisplayReq,
+) -> SceneDisplayReport needs { std.sys.Fs, std.sys.Env, Host } fails { Error } {
+    let out_norm = req.output.trim()
+    let want_auto_out = out_norm.is_empty() || std.text.ascii_lower_str(out_norm) == "auto"
+    if !want_auto_out && !is_safe_output_name(out_norm) {
+        fail Error.InvalidArg {
+            field: "output",
+            value: out_norm,
+            allowed: "auto or [A-Za-z0-9._-]+",
+        }
+    }
+    if req.hz is .Some(h) {
+        if h < MIN_REFRESH_HZ || h > MAX_REFRESH_HZ {
+            fail Error.InvalidArg {
+                field: "display_hz",
+                value: "$h",
+                allowed: "${MIN_REFRESH_HZ}..=${MAX_REFRESH_HZ}",
+            }
+        }
+    }
+    if req.vrr is .Some(v) && v > MAX_VRR_MODE {
+        fail Error.InvalidArg {
+            field: "vrr",
+            value: "$v",
+            allowed: "0..=$MAX_VRR_MODE",
+        }
+    }
+    let snap = match Host.compositor_monitors() {
+        .Ok(s) => s,
+        .Err(detail) => fail Error.CommandFailed { program: "compositor", detail },
+    }
+    if snap.compositor != "hyprland" {
+        let reason = if snap.compositor == "none" {
+            "no supported compositor detected (headless or unsupported session)"
+        } else {
+            "compositor '${snap.compositor}' is read-only; live switching requires Hyprland"
+        }
+        return SceneDisplayReport {
+            compositor: snap.compositor,
+            output: Option.None,
+            prev_rule: Option.None,
+            prev_vrr: Option.None,
+            target_mode: Option.None,
+            target_hz: req.hz,
+            target_vrr: req.vrr,
+            monitor_applied: false,
+            vrr_applied: false,
+            dry_run: req.dry_run,
+            skipped_reason: Option.Some(reason.clone()),
+            note: "skipped: $reason",
+        }
+    }
+
+    let mon_opt = select_target_monitor(snap.monitors, out_norm)
+    let mon_name: Option<str> = match mon_opt {
+        .Some(m) => Option.Some(m.name.clone()),
+        .None => Option.None,
+    }
+    let prev_rule: Option<str> = match mon_opt {
+        .Some(m) => build_current_monitor_rule(m),
+        .None => Option.None,
+    }
+    let prev_vrr: Option<u64> = match Host.get_hyprland_vrr_option() {
+        .Ok(.Some(v)) if v <= MAX_VRR_MODE => Option.Some(v),
+        _ => Option.None,
+    }
+
+    let new_rule: Option<str> = Option.None
+    let chosen_mode: Option<str> = Option.None
+    let chosen_hz: Option<u64> = Option.None
+    if req.hz is .Some(want_hz) {
+        let mon = match mon_opt {
+            .Some(m) => m,
+            .None => {
+                let reason = "target monitor '${if want_auto_out { "auto" } else { out_norm }}' not found"
+                return SceneDisplayReport {
+                    compositor: snap.compositor,
+                    output: Option.None,
+                    prev_rule: Option.None,
+                    prev_vrr: Option.None,
+                    target_mode: Option.None,
+                    target_hz: req.hz,
+                    target_vrr: req.vrr,
+                    monitor_applied: false,
+                    vrr_applied: false,
+                    dry_run: req.dry_run,
+                    skipped_reason: Option.Some(reason.clone()),
+                    note: "skipped: $reason",
+                }
+            }
+        }
+        if !is_safe_output_name(mon.name) {
+            fail Error.UnsafeSetting { path: "hyprctl", detail: "unsafe monitor output name '${mon.name}'" }
+        }
+        let (mode_str, picked_hz) = match select_target_mode(mon, [], false, want_hz) {
+            .Some(pair) => pair,
+            .None => {
+                let reason = "no available native ${mon.width}x${mon.height} mode matching ${want_hz}Hz on ${mon.name}"
+                return SceneDisplayReport {
+                    compositor: snap.compositor,
+                    output: Option.Some(mon.name),
+                    prev_rule,
+                    prev_vrr,
+                    target_mode: Option.None,
+                    target_hz: req.hz,
+                    target_vrr: req.vrr,
+                    monitor_applied: false,
+                    vrr_applied: false,
+                    dry_run: req.dry_run,
+                    skipped_reason: Option.Some(reason.clone()),
+                    note: "skipped: $reason",
+                }
+            }
+        }
+        let saved: Option<SavedMonitorSetting> = match resolve_monitor_settings_path(req.monitor_settings_path) {
+            .Some(sp) => {
+                let txt_opt: Option<str> = (try { std.sys.Fs.read_text(sp)? }).ok()
+                match txt_opt {
+                    .Some(txt) => parse_omarchy_monitor_settings(txt, mon.description, sp)?,
+                    .None => Option.None,
+                }
+            }
+            .None => Option.None,
+        }
+        let final_pos = match saved { .Some(s) => s.pos.clone(), .None => "${mon.x}x${mon.y}" }
+        let final_scale = match saved { .Some(s) => s.scale.clone(), .None => normalize_positive_decimal(mon.scale) ?? "1" }
+        let final_tf = match saved {
+            .Some(s) => match s.transform { .Some(tf) => tf, .None => "${mon.transform}" },
+            .None => "${mon.transform}",
+        }
+        if !is_safe_monitor_pos(final_pos) {
+            fail Error.UnsafeSetting { path: "monitor_rule", detail: "unsafe final monitor position '$final_pos'" }
+        }
+        if normalize_positive_decimal(final_scale).is_none() {
+            fail Error.UnsafeSetting { path: "monitor_rule", detail: "unsafe final monitor scale '$final_scale'" }
+        }
+        if !is_safe_transform(final_tf) {
+            fail Error.UnsafeSetting { path: "monitor_rule", detail: "unsafe final monitor transform '$final_tf'" }
+        }
+        let base_rule = "${mon.name},$mode_str,$final_pos,$final_scale"
+        let full_rule = if final_tf != "0" { "$base_rule,transform,$final_tf" } else { base_rule }
+        new_rule = Option.Some(full_rule)
+        chosen_mode = Option.Some(mode_str)
+        chosen_hz = Option.Some(picked_hz)
+    }
+
+    let final_hz = match chosen_hz { .Some(h) => Option.Some(h), .None => req.hz }
+    if req.dry_run {
+        return SceneDisplayReport {
+            compositor: snap.compositor,
+            output: mon_name,
+            prev_rule,
+            prev_vrr,
+            target_mode: chosen_mode,
+            target_hz: final_hz,
+            target_vrr: req.vrr,
+            monitor_applied: false,
+            vrr_applied: false,
+            dry_run: true,
+            skipped_reason: Option.None,
+            note: "dry run: would apply targeted display settings",
+        }
+    }
+
+    let monitor_applied = false
+    if new_rule is .Some(rule) {
+        if Host.apply_hyprland_monitor(rule) is .Err(detail) {
+            fail Error.CommandFailed { program: "hyprctl", detail }
+        }
+        monitor_applied = true
+    }
+
+    let vrr_applied = false
+    if req.vrr is .Some(v) {
+        if Host.apply_hyprland_vrr(v) is .Err(detail) {
+            if monitor_applied {
+                if prev_rule is .Some(pr) {
+                    let _ = Host.apply_hyprland_monitor(pr)
+                }
+            }
+            fail Error.CommandFailed { program: "hyprctl", detail }
+        }
+        vrr_applied = true
+    }
+
+    SceneDisplayReport {
+        compositor: snap.compositor,
+        output: mon_name,
+        prev_rule,
+        prev_vrr,
+        target_mode: chosen_mode,
+        target_hz: final_hz,
+        target_vrr: req.vrr,
+        monitor_applied,
+        vrr_applied,
+        dry_run: false,
+        skipped_reason: Option.None,
+        note: "applied targeted display settings",
+    }
+}
+
+/// Restores previously captured Hyprland display monitor rule and/or VRR setting in LIFO order.
+pub fn restore_scene_display(
+    prev_rule: Option<str>,
+    prev_vrr: Option<u64>,
+) -> Result<(), str> needs { Host } {
+    let errs: Vec<str> = []
+    if prev_vrr is .Some(v) {
+        if Host.apply_hyprland_vrr(v) is .Err(detail) {
+            errs.push("vrr restore failed: $detail")
+        }
+    }
+    if prev_rule is .Some(rule) {
+        if Host.apply_hyprland_monitor(rule) is .Err(detail) {
+            errs.push("monitor restore failed: $detail")
+        }
+    }
+    if errs.is_empty() {
+        Result.Ok(())
+    } else {
+        Result.Err(std.text.join(errs, "; "))
+    }
+}
+
+/// Switches Hyprland display refresh rate and VRR mode against `std.sys.Fs`.
+pub fn ac_switch(
+    req: AcSwitchReq,
+) -> AcSwitchReport needs { std.sys.Fs, std.sys.Env, Host } fails { Error } {
+    provide { prana.sysfs.Read.FromFs } {
+        ac_switch_ro(req)?
+    }
+}
+
+/// Formats `AcSwitchReport` as concise human-readable terminal text.
+pub fn format_ac_switch_text(r: AcSwitchReport) -> str {
+    let out = std.text.Builder.new()
+    let tag = if r.dry_run { "dry-run" } else if r.applied { "applied" } else { "skipped" }
+    out.push_str("prana display ac-switch ($tag)\n")
+    out.push_str("Mode       : ${r.resolved_mode} (requested=${r.requested_mode})\n")
+    out.push_str("Compositor : ${r.compositor}\n")
+    if r.output is .Some(o) {
+        out.push_str("Output     : $o\n")
+    }
+    if r.target_mode is .Some(tm) {
+        let hz_s = match r.target_hz { .Some(h) => " (${h}Hz)", .None => "" }
+        let vrr_s = match r.target_vrr { .Some(v) => ", vrr=$v", .None => "" }
+        out.push_str("Target     : $tm$hz_s$vrr_s\n")
+    }
+    if r.monitor_rule is .Some(rule) {
+        out.push_str("Rule       : $rule\n")
+    }
+    if !r.planned_commands.is_empty() {
+        out.push_str("Commands:\n")
+        for c in r.planned_commands {
+            out.push_str("  $c\n")
+        }
+    }
+    if r.skipped_reason is .Some(reason) {
+        out.push_str("Skipped    : $reason\n")
+    }
+    out.finish()
+}
+
+// -----------------------------------------------------------------------------
+// `prana hook battery-low`
+// -----------------------------------------------------------------------------
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0$v" } else { "$v" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10i64 {
+        "000$v"
+    } else if v < 100i64 {
+        "00$v"
+    } else if v < 1000i64 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}
+
+/// Formats a UTC wall-clock timestamp in nanoseconds as `YYYYMMDDTHHMMSSZ`.
+pub fn format_utc_compact(wall_ns: i64) -> str {
+    let raw_secs = std.i64.div_floor(wall_ns, 1000000000i64)
+    let secs = if raw_secs < 0i64 { 0i64 } else { raw_secs }
+    let days = secs / 86400i64
+    let rem = secs % 86400i64
+    let hour = rem / 3600i64
+    let minute = (rem % 3600i64) / 60i64
+    let second = rem % 60i64
+
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian, UTC).
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if month <= 2i64 { 1i64 } else { 0i64 })
+
+    "${pad4(year)}${pad2(month)}${pad2(day)}T${pad2(hour)}${pad2(minute)}${pad2(second)}Z"
+}
+
+priv fn validate_battery_low_pct(raw: str) -> (str, Option<u64>) fails { Error } {
+    let t = raw.trim()
+    if std.text.ascii_lower_str(t) == "unknown" {
+        return ("unknown", Option.None)
+    }
+    if !prana.util.is_ascii_digits(t) {
+        fail Error.InvalidArg {
+            field: "pct",
+            value: raw.clone(),
+            allowed: "unknown or 0..=100",
+        }
+    }
+    match prana.util.parse_u64_opt(t) {
+        .Some(v) if v <= 100u64 => ("$v", Option.Some(v)),
+        _ => fail Error.InvalidArg {
+            field: "pct",
+            value: raw.clone(),
+            allowed: "unknown or 0..=100",
+        },
+    }
+}
+
+priv fn resolve_bundle_root(override_root: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if override_root is .Some(r) {
+        let t = r.trim()
+        if !t.is_empty() {
+            return Option.Some(t)
+        }
+    }
+    if std.sys.Env.var("PRANA_BUNDLE_ROOT") is .Some(r) {
+        let t = r.trim()
+        if !t.is_empty() {
+            return Option.Some(t)
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(sh) {
+        let t = sh.trim()
+        if !t.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, t, "prana/bundles"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, t, ".local/state/prana/bundles"))
+        }
+    }
+    Option.None
+}
+
+priv fn run_fallback_battery_low_notify(
+    pct_norm: str,
+    pct_num: Option<u64>,
+    bundle_dir: Option<str>,
+    actions: Vec<str>,
+    dry_run: bool,
+) -> Result<prana.snapshot.NotifyReport, str> needs { prana.snapshot.NotifyHost } {
+    let urgency = match pct_num {
+        .Some(n) if n <= 10u64 => "critical",
+        _ => "normal",
+    }
+    let title = if pct_num.is_some() {
+        "Prana low battery (${pct_norm}%)"
+    } else {
+        "Prana low battery (unknown)"
+    }
+    let summary = if actions.is_empty() {
+        "No changes applied"
+    } else {
+        std.text.join(actions, ", ")
+    }
+    let body = match bundle_dir {
+        .Some(ref_dir) => "Actions: $summary | Bundle: $ref_dir",
+        .None => "Actions: $summary",
+    }
+    let omarchy_argv: Vec<str> = [
+        "--app-name",
+        "prana",
+        "-u",
+        urgency.clone(),
+        "--body-text",
+        body.clone(),
+        title.clone(),
+        "--action",
+        "Inspect Status",
+        "prana",
+        "status",
+        "--json",
+    ]
+    let fallback_argv: Vec<str> = [
+        "--app-name=prana",
+        "-u",
+        urgency.clone(),
+        "--",
+        title.clone(),
+        body.clone(),
+    ]
+    let has_omarchy = prana.snapshot.NotifyHost.has_program(prana.snapshot.NOTIFY_PROGRAM)
+    let has_fallback = prana.snapshot.NotifyHost.has_program(prana.snapshot.NOTIFY_FALLBACK_PROGRAM)
+    let use_omarchy = has_omarchy || !has_fallback
+    let program = if use_omarchy {
+        prana.snapshot.NOTIFY_PROGRAM
+    } else {
+        prana.snapshot.NOTIFY_FALLBACK_PROGRAM
+    }
+    let argv = if use_omarchy { omarchy_argv } else { fallback_argv.clone() }
+    let action_count: u64 = if use_omarchy { 1u64 } else { 0u64 }
+    let invoked = false
+    if !dry_run {
+        match prana.snapshot.NotifyHost.exec(program, argv) {
+            .Sent => { invoked = true }
+            .ProgramNotFound => {
+                if use_omarchy {
+                    match prana.snapshot.NotifyHost.exec(prana.snapshot.NOTIFY_FALLBACK_PROGRAM, fallback_argv) {
+                        .Sent => {
+                            program = prana.snapshot.NOTIFY_FALLBACK_PROGRAM
+                            argv = fallback_argv
+                            action_count = 0u64
+                            invoked = true
+                        }
+                        .ProgramNotFound => return Result.Err("neither omarchy-notification-send nor notify-send found"),
+                        .Failed { detail } => return Result.Err(detail),
+                    }
+                } else {
+                    return Result.Err("notification backend not found")
+                }
+            }
+            .Failed { detail } => return Result.Err(detail),
+        }
+    }
+    Result.Ok(prana.snapshot.NotifyReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        bundle_dir: prana.util.opt_str_or(bundle_dir, ""),
+        dry_run,
+        invoked,
+        program,
+        argv,
+        title,
+        body,
+        urgency,
+        action_count,
+    })
+}
+
+/// Runs the native low-battery hook workflow (best-effort, zero root required, strict dry-run):
+/// 1. Applies `power-saver` via PPD (when active) and `quiet` preset via `prana.ctl.set_preset_checked`.
+/// 2. Drops display refresh rate to 60 Hz + VRR 0 via `ac_switch`.
+/// 3. Writes a redacted diagnostic bundle under `$XDG_STATE_HOME/prana/bundles/battery-low-<ts>`
+///    via `prana.snapshot.create_bundle_ro` (skipped with planned path in `--dry-run`).
+/// 4. Dispatches a desktop notification via `prana.snapshot.run_notify_with_host` (or dry-run plan).
+pub fn run_battery_low_hook(
+    req: BatteryLowReq,
+) -> BatteryLowReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host, prana.snapshot.NotifyHost } fails { Error } {
+    let (pct_norm, pct_num) = validate_battery_low_pct(req.pct)?
+    let out_trimmed = req.output.trim()
+    let out_norm = if std.text.ascii_lower_str(out_trimmed) == "auto" {
+        "auto"
+    } else if is_safe_output_name(out_trimmed) {
+        out_trimmed
+    } else {
+        fail Error.InvalidArg {
+            field: "output",
+            value: req.output.clone(),
+            allowed: "auto or [A-Za-z0-9._-]+",
+        }
+    }
+    let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
+    let applied_actions: Vec<str> = []
+    let planned_actions: Vec<str> = []
+    let warnings: Vec<str> = []
+
+    // 1. Quiet power preset respecting PPD (without clobbering Omarchy state).
+    let ppd_applied = false
+    if req.dry_run {
+        planned_actions.push("ppd=power-saver (if active)")
+    } else {
+        match Host.apply_ppd_power_saver() {
+            .Ok(true) => {
+                ppd_applied = true
+                applied_actions.push("ppd=power-saver")
+            }
+            .Ok(false) => {}
+            .Err(msg) => {
+                warnings.push("ppd: $msg")
+            }
+        }
+    }
+
+    let preset_applied = false
+    let preset_report: Option<prana.ctl.PresetActionReport> = try {
+        let rep = prana.ctl.set_preset_checked(prana.ctl.StrCtlReq {
+            root: base.clone(),
+            value: "quiet",
+            dry_run: req.dry_run,
+            force: false,
+            expect_previous: Option.None,
+        })?
+        if req.dry_run {
+            planned_actions.push("preset=quiet")
+        } else {
+            preset_applied = true
+            applied_actions.push("preset=quiet")
+        }
+        Option.Some(rep)
+    } catch {
+        e => {
+            warnings.push("preset: ${e.describe()}")
+            Option.None
+        }
+    }
+
+    // 2. Drop display refresh rate to 60 Hz + VRR 0.
+    let display_rep: Option<AcSwitchReport> = try {
+        let dr = ac_switch(AcSwitchReq {
+            root: base.clone(),
+            mode: "battery",
+            output: out_norm.clone(),
+            ac_hz: "auto",
+            battery_hz: 60u64,
+            vrr_ac: 2u64,
+            vrr_battery: 0u64,
+            dry_run: req.dry_run,
+            monitor_settings_path: req.monitor_settings_path.clone(),
+        })?
+        if dr.applied {
+            let out_label = prana.util.opt_str_or(dr.output, out_norm)
+            applied_actions.push("${out_label}=60Hz")
+            applied_actions.push("vrr=0")
+        } else if req.dry_run && dr.monitor_rule.is_some() {
+            let out_label = prana.util.opt_str_or(dr.output, out_norm)
+            planned_actions.push("${out_label}=60Hz,vrr=0")
+        }
+        Option.Some(dr)
+    } catch {
+        e => {
+            warnings.push("display: ${e.describe()}")
+            Option.None
+        }
+    }
+
+    // 3. Write redacted diagnostic bundle under <bundle_root>/battery-low-<ts>.
+    let bundle_dir: Option<str> = Option.None
+    let bundle_created = false
+    let bundle_report: Option<prana.snapshot.BundleReport> = Option.None
+    let env_home = std.sys.Env.var("HOME")
+    if resolve_bundle_root(req.bundle_root) is .Some(broot) {
+        let ts = format_utc_compact(std.sys.Clock.wall().ns)
+        let candidate = std.path.join_in(std.path.PathFlavor.Posix, broot, "battery-low-$ts")
+        bundle_dir = Option.Some(candidate.clone())
+        if req.dry_run {
+            planned_actions.push("bundle=$candidate")
+        } else {
+            let created: Option<prana.snapshot.BundleReport> = provide {
+                prana.sysfs.Read.FromFs,
+                prana.sysfs.AccessProbe.FromFs,
+            } {
+                try {
+                    let live_home: Option<str> = if base == "/" { env_home.clone() } else { Option.None }
+                    let brep = prana.snapshot.create_bundle_ro(prana.snapshot.BundleReq {
+                        root: base.clone(),
+                        out_dir: candidate,
+                        home_dir: live_home,
+                    })?
+                    Option.Some(brep)
+                } catch {
+                    e => {
+                        warnings.push("bundle: ${e.describe()}")
+                        Option.None
+                    }
+                }
+            }
+            if created is .Some(brep) {
+                bundle_dir = Option.Some(brep.out_dir.clone())
+                bundle_created = true
+                bundle_report = Option.Some(brep)
+                applied_actions.push("bundle=saved")
+            }
+        }
+    } else {
+        warnings.push("bundle: skipped (bundle_root, XDG_STATE_HOME, and HOME are unset)")
+    }
+
+    // 4. Send desktop notification via `prana.snapshot.run_notify_with_host` when bundle exists,
+    //    or build/send a strict-argv low-battery notification plan when dry-running or bundle was skipped.
+    let notify_report: Option<prana.snapshot.NotifyReport> = if bundle_created {
+        match bundle_dir {
+            .Some(bdir) => try {
+                let nrep = prana.snapshot.run_notify_with_host(prana.snapshot.NotifyReq {
+                    bundle_dir: bdir.clone(),
+                    dry_run: req.dry_run,
+                })?
+                if nrep.invoked {
+                    applied_actions.push("notify=sent")
+                }
+                Option.Some(nrep)
+            } catch {
+                e => {
+                    warnings.push("notify: ${e.describe()}")
+                    Option.None
+                }
+            },
+            .None => Option.None,
+        }
+    } else {
+        let act_summary = if req.dry_run { planned_actions.clone() } else { applied_actions.clone() }
+        match run_fallback_battery_low_notify(pct_norm, pct_num, bundle_dir, act_summary, req.dry_run) {
+            .Ok(nrep) => {
+                if nrep.invoked {
+                    applied_actions.push("notify=sent")
+                } else if req.dry_run {
+                    planned_actions.push("notify=${nrep.program}")
+                }
+                Option.Some(nrep)
+            }
+            .Err(msg) => {
+                warnings.push("notify: $msg")
+                Option.None
+            }
+        }
+    }
+
+    BatteryLowReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        pct: pct_norm,
+        dry_run: req.dry_run,
+        ppd_applied,
+        preset_applied,
+        preset_report,
+        display: display_rep,
+        bundle_dir,
+        bundle_created,
+        bundle_report,
+        notify: notify_report,
+        applied_actions,
+        planned_actions,
+        warnings,
+        redaction: prana.envelope.default_redaction(),
+    }
+}
+
+/// Formats `BatteryLowReport` as concise human-readable terminal text.
+pub fn format_battery_low_text(r: BatteryLowReport) -> str {
+    let out = std.text.Builder.new()
+    let mode = if r.dry_run { "dry-run" } else { "applied" }
+    out.push_str("prana hook battery-low ($mode, pct=${r.pct})\n")
+    if !r.applied_actions.is_empty() {
+        out.push_str("Applied : ${std.text.join(r.applied_actions, ", ")}\n")
+    }
+    if !r.planned_actions.is_empty() {
+        out.push_str("Planned : ${std.text.join(r.planned_actions, ", ")}\n")
+    }
+    if r.bundle_dir is .Some(bdir) {
+        let bstate = if r.bundle_created { "saved" } else if r.dry_run { "planned" } else { "not created" }
+        out.push_str("Bundle  : $bdir ($bstate)\n")
+    }
+    if r.notify is .Some(nrep) {
+        let nstate = if nrep.invoked { "sent" } else if nrep.dry_run { "planned" } else { "skipped" }
+        out.push_str("Notify  : ${nrep.program} [$nstate, urgency=${nrep.urgency}]\n")
+    }
+    if !r.warnings.is_empty() {
+        out.push_str("Warnings:\n")
+        for w in r.warnings {
+            out.push_str("  - $w\n")
+        }
+    }
+    out.finish()
+}

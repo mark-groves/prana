@@ -828,3 +828,608 @@ test "probe_status and detect_backend_ro cleanly detect GenericPipewire on non-Y
         assert !yoga_st.ready
     }
 }
+
+test "is_valid_preset_name enforces strict allowlist and rejects hostile or reserved names" {
+    assert is_valid_preset_name("studio")
+    assert is_valid_preset_name("Bass-Boost_v1.2")
+    assert is_valid_preset_name("laptop01")
+
+    for bad in [
+        "",
+        ".hidden",
+        "-leading-dash",
+        "foo..bar",
+        "../escape",
+        "sub/preset",
+        "has space",
+        "semi;colon",
+        "music",
+        "MUSIC",
+        "dynamic",
+        "dolby-music",
+        "dolby-dynamic",
+        "off",
+        "OFF",
+        "mixed",
+    ] {
+        assert !is_valid_preset_name(bad)
+    }
+}
+
+test "generic user presets work restart-free on non-Yoga hosts with list, set, off, and rollback" {
+    provide { std.sys.MemFs } {
+        // Generic ThinkPad/Framework PipeWire host (NO Dolby assets, NO TAS2781).
+        std.sys.Fs.make_dir_all("/gen_sys/usr/bin")?
+        write_text_mem("/gen_sys/usr/bin/pipewire", "elf")?
+        write_text_mem("/gen_sys/usr/bin/wireplumber", "elf")?
+
+        let assets = "/home/u/.local/share/prana/audio"
+        let cfg = "/home/u/.config"
+        std.sys.Fs.make_dir_all("$assets/presets")?
+        write_text_mem("$assets/presets/studio.conf", "# studio eq\n")?
+        write_text_mem("$assets/presets/warm-bass.conf", "# warm bass eq\n")?
+        // Plant invalid/reserved preset files to confirm discovery ignores them.
+        write_text_mem("$assets/presets/.hidden.conf", "# ignore\n")?
+        write_text_mem("$assets/presets/music.conf", "# reserved\n")?
+        std.sys.Fs.make_dir_all("$assets/presets/dir-entry.conf")?
+
+        // Install dedicated restart-free filter unit.
+        std.sys.Fs.make_dir_all("$cfg/systemd/user")?
+        write_text_mem("$cfg/systemd/user/$PRANA_FILTER_UNIT", filter_unit_text())?
+
+        let req = StatusReq {
+            assets_dir: assets.clone(),
+            config_dir: cfg.clone(),
+            sysroot: "/gen_sys",
+        }
+        let l0 = list_presets(req)
+        assert l0.active == Option.Some("off")
+        assert l0.restart_free
+        assert l0.presets.len() == 3u64
+        assert l0.presets[0u64] == PresetEntry {
+            name: "studio",
+            kind: "user",
+            path: Option.Some("$assets/presets/studio.conf"),
+            active: false,
+        }
+        assert l0.presets[1u64].name == "warm-bass"
+        assert l0.presets[2u64] == PresetEntry {
+            name: "off",
+            kind: "bypass",
+            path: Option.None,
+            active: true,
+        }
+        let l0_json = std.json.encode<ListReport>(l0)
+        assert std.json.decode<ListReport>(l0_json)? == l0
+        let l0_txt = prana.audio.format.format_list_text(l0)
+        assert l0_txt.contains("prana audio list")
+        assert l0_txt.contains("* off [bypass]")
+        assert l0_txt.contains("studio [user]")
+
+        let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+
+        // Activate custom user preset 'studio' via restart-free filter unit.
+        provide { RecordingAudioHost(log) } {
+            let applied = set_mode(SetReq {
+                mode: "studio",
+                assets_dir: assets.clone(),
+                config_dir: cfg.clone(),
+                dry_run: false,
+                no_restart: false,
+            })?
+            assert applied.verified
+            assert applied.restart_free
+            assert applied.restarted
+            assert applied.requested == "studio"
+            assert applied.active == Option.Some("studio")
+            assert applied.symlink_path == "$cfg/pipewire/${DEFAULT_FILTER_CONF}.d/${PRESET_LINK_PREFIX}studio.conf"
+            assert applied.target_path == "$assets/presets/studio.conf"
+            assert std.sys.Fs.read_link(applied.symlink_path)? == "$assets/presets/studio.conf"
+        }
+
+        // Host remains GenericPipewire even with active user preset!
+        let st = probe_status(req)
+        assert st.backend == ProfileBackend.GenericPipewire
+        assert st.active_mode == Option.Some("studio")
+        assert st.available_modes == ["studio", "warm-bass"]
+        assert st.restart_free
+        assert st.ready
+        let st_txt = prana.audio.format.format_status_text(st)
+        assert st_txt.contains("Backend    : generic_pipewire")
+        assert st_txt.contains("Mode       : studio (available: studio warm-bass)")
+
+        // Failed restart when switching studio -> warm-bass rolls back cleanly to studio!
+        provide { MockAudioHost(false) } {
+            let err = try {
+                let _ = set_mode(SetReq {
+                    mode: "warm-bass",
+                    assets_dir: assets.clone(),
+                    config_dir: cfg.clone(),
+                    dry_run: false,
+                    no_restart: false,
+                })?
+                Error.Io { path: "", detail: "" }
+            } catch {
+                e => e,
+            }
+            assert err is Error.CommandFailed { .. }
+        }
+        assert std.sys.Fs.read_link("$cfg/pipewire/${DEFAULT_FILTER_CONF}.d/${PRESET_LINK_PREFIX}studio.conf")? == "$assets/presets/studio.conf"
+        assert !path_exists_quiet("$cfg/pipewire/${DEFAULT_FILTER_CONF}.d/${PRESET_LINK_PREFIX}warm-bass.conf")
+
+        // Switch to 'off' failing on restart rolls back and restores active user preset!
+        provide { MockAudioHost(false) } {
+            let off_fail = try {
+                let _ = set_mode(SetReq {
+                    mode: "off",
+                    assets_dir: assets.clone(),
+                    config_dir: cfg.clone(),
+                    dry_run: false,
+                    no_restart: false,
+                })?
+                Error.Io { path: "", detail: "" }
+            } catch {
+                e => e,
+            }
+            assert off_fail is Error.CommandFailed { .. }
+        }
+        assert std.sys.Fs.read_link("$cfg/pipewire/${DEFAULT_FILTER_CONF}.d/${PRESET_LINK_PREFIX}studio.conf")? == "$assets/presets/studio.conf"
+
+        // Switch to 'off' (dry-run first, then applied) cleanly bypasses filters.
+        provide { RecordingAudioHost(log) } {
+            let off_dry = set_mode(SetReq {
+                mode: "off",
+                assets_dir: assets.clone(),
+                config_dir: cfg.clone(),
+                dry_run: true,
+                no_restart: false,
+            })?
+            assert off_dry.dry_run
+            assert off_dry.requested == "off"
+            assert !off_dry.restarted
+            assert path_exists_quiet("$cfg/pipewire/${DEFAULT_FILTER_CONF}.d/${PRESET_LINK_PREFIX}studio.conf")
+
+            let off_applied = set_mode(SetReq {
+                mode: "off",
+                assets_dir: assets.clone(),
+                config_dir: cfg.clone(),
+                dry_run: false,
+                no_restart: false,
+            })?
+            assert off_applied.verified
+            assert off_applied.restarted
+            assert off_applied.restart_free
+            assert off_applied.requested == "off"
+            assert off_applied.active == Option.Some("off")
+            assert !path_exists_quiet("$cfg/pipewire/${DEFAULT_FILTER_CONF}.d/${PRESET_LINK_PREFIX}studio.conf")
+        }
+
+        let l_after = list_presets(req)
+        assert l_after.active == Option.Some("off")
+        let st_after = probe_status(req)
+        assert st_after.active_mode == Option.None
+
+        // Hostile preset names are strictly rejected.
+        provide { MockAudioHost(true) } {
+            for hostile in ["../evil", ".hidden", "-bad", "foo/bar", "mixed"] {
+                let rej = try {
+                    let _ = set_mode(SetReq {
+                        mode: hostile.clone(),
+                        assets_dir: assets.clone(),
+                        config_dir: cfg.clone(),
+                        dry_run: false,
+                        no_restart: true,
+                    })?
+                    false
+                } catch {
+                    Error.InvalidMode { .. } => true,
+                    other => fail other,
+                }
+                assert rej
+            }
+        }
+
+        let calls = std.sync.Shared.with_mutex(log) { (mut xs: Vec<str>) -> Vec<str> => xs.clone() }
+        assert calls == ["unit:prana-speaker-tuning.service", "unit:prana-speaker-tuning.service"]
+    }
+}
+
+test "user presets coexist seamlessly with Lenovo Dolby music/dynamic and off" {
+    provide { std.sys.MemFs, MockAudioHost(true) } {
+        let assets = "/yoga_assets"
+        let cfg = "/yoga_cfg"
+        populate_audio_assets(assets, "/yoga_sys")?
+        std.sys.Fs.make_dir_all("$assets/presets")?
+        write_text_mem("$assets/presets/flat-ref.conf", "# flat reference\n")?
+        std.sys.Fs.make_dir_all("$cfg/systemd/user")?
+        write_text_mem("$cfg/systemd/user/$PRANA_FILTER_UNIT", filter_unit_text())?
+
+        let req = StatusReq { assets_dir: assets.clone(), config_dir: cfg.clone(), sysroot: "/yoga_sys" }
+        let st0 = probe_status(req)
+        assert st0.backend == ProfileBackend.LenovoYogaDolby
+        assert st0.available_modes == ["music", "dynamic", "flat-ref"]
+
+        // Activate Dolby music -> switch to user flat-ref (clears Dolby_Music_Balanced.conf) -> switch back to dynamic -> off.
+        let _ = set_mode(SetReq { mode: "music", assets_dir: assets.clone(), config_dir: cfg.clone(), dry_run: false, no_restart: false })?
+        let pw_dir = "$cfg/pipewire/${DEFAULT_FILTER_CONF}.d"
+        assert path_exists_quiet("$pw_dir/$MUSIC_CONF")
+
+        let _ = set_mode(SetReq { mode: "flat-ref", assets_dir: assets.clone(), config_dir: cfg.clone(), dry_run: false, no_restart: false })?
+        assert !path_exists_quiet("$pw_dir/$MUSIC_CONF")
+        assert std.sys.Fs.read_link("$pw_dir/${PRESET_LINK_PREFIX}flat-ref.conf")? == "$assets/presets/flat-ref.conf"
+        assert list_presets(req).active == Option.Some("flat-ref")
+
+        let _ = set_mode(SetReq { mode: "dynamic", assets_dir: assets.clone(), config_dir: cfg.clone(), dry_run: false, no_restart: false })?
+        assert !path_exists_quiet("$pw_dir/${PRESET_LINK_PREFIX}flat-ref.conf")
+        assert std.sys.Fs.read_link("$pw_dir/$DYNAMIC_CONF")? == "$assets/$DYNAMIC_CONF"
+
+        let off_rep = set_mode(SetReq { mode: "off", assets_dir: assets.clone(), config_dir: cfg.clone(), dry_run: false, no_restart: false })?
+        assert off_rep.active == Option.Some("off")
+        assert !path_exists_quiet("$pw_dir/$DYNAMIC_CONF")
+        assert probe_status(req).active_mode == Option.None
+    }
+}
+
+struct MockPwState {
+    dump_json: str,
+    switched_dump_json: str,
+    wpctl_calls: Vec<Vec<str>>,
+    pw_cli_calls: Vec<Vec<str>>,
+    wpctl_fails: bool,
+}
+
+layer StatefulMockPwRuntime(state: std.sync.Shared<std.sync.Mutex<MockPwState>>): PipewireRuntimeHost {
+    fn pw_dump_json() -> str fails { Error } {
+        std.sync.Shared.with_mutex<MockPwState, str>(state, |mut st: MockPwState| {
+            if !st.wpctl_calls.is_empty() && !st.switched_dump_json.is_empty() {
+                st.switched_dump_json.clone()
+            } else {
+                st.dump_json.clone()
+            }
+        })
+    }
+    fn run_wpctl(args: Vec<str>) -> str fails { Error } {
+        let fail_now = std.sync.Shared.with_mutex<MockPwState, bool>(state, |mut st: MockPwState| {
+            st.wpctl_calls.push(args.clone())
+            st.wpctl_fails
+        })
+        if fail_now {
+            fail Error.CommandFailed { program: "wpctl", detail: "mock wpctl failure" }
+        }
+        ""
+    }
+    fn run_pw_cli(args: Vec<str>) -> str fails { Error } {
+        std.sync.Shared.with_mutex<MockPwState, ()>(state, |mut st: MockPwState| {
+            st.pw_cli_calls.push(args.clone())
+        })
+        "ok"
+    }
+}
+
+fn fixture_pw_dump_healthy() -> str {
+    "[{\"id\":0,\"type\":\"PipeWire:Interface:Core\",\"info\":{\"props\":{\"default.clock.rate\":48000,\"default.clock.quantum\":1024}}},{\"id\":36,\"type\":\"PipeWire:Interface:Metadata\",\"props\":{\"metadata.name\":\"default\"},\"metadata\":[{\"subject\":0,\"key\":\"default.audio.sink\",\"value\":{\"name\":\"alsa_output.pci-0000_00_1f.3.analog-stereo\"}},{\"subject\":0,\"key\":\"default.audio.source\",\"value\":{\"name\":\"alsa_input.pci-0000_00_1f.3.analog-stereo\"}}]},{\"id\":54,\"type\":\"PipeWire:Interface:Node\",\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Audio/Sink\",\"node.name\":\"alsa_output.pci-0000_00_1f.3.analog-stereo\",\"node.description\":\"Built-in Audio Analog Stereo\",\"node.latency\":\"1024/48000\"}}},{\"id\":55,\"type\":\"PipeWire:Interface:Node\",\"info\":{\"state\":\"idle\",\"props\":{\"media.class\":\"Audio/Source\",\"node.name\":\"alsa_input.pci-0000_00_1f.3.analog-stereo\",\"node.description\":\"Internal Microphone\",\"audio.rate\":48000,\"clock.quantum\":512}}},{\"id\":62,\"type\":\"PipeWire:Interface:Device\",\"info\":{\"props\":{\"device.api\":\"bluez5\",\"device.name\":\"bluez_card.AA_BB_CC_DD_EE_FF\",\"device.description\":\"Sony WH-1000XM5\"},\"params\":{\"Profile\":[{\"index\":2,\"name\":\"a2dp-sink-ldac\",\"description\":\"High Fidelity Playback (A2DP Sink, codec LDAC)\"}],\"EnumProfile\":[{\"index\":0,\"name\":\"off\",\"description\":\"Off\",\"available\":\"yes\"},{\"index\":1,\"name\":\"a2dp-sink\",\"description\":\"High Fidelity Playback (A2DP Sink, codec SBC)\",\"available\":\"yes\"},{\"index\":2,\"name\":\"a2dp-sink-ldac\",\"description\":\"High Fidelity Playback (A2DP Sink, codec LDAC)\",\"available\":\"yes\"},{\"index\":3,\"name\":\"a2dp-sink-aac\",\"description\":\"High Fidelity Playback (A2DP Sink, codec AAC)\",\"available\":\"yes\"},{\"index\":4,\"name\":\"headset-head-unit\",\"description\":\"Headset Head Unit (HSP/HFP, codec mSBC)\",\"available\":\"yes\"}]}}},{\"id\":78,\"type\":\"PipeWire:Interface:Node\",\"info\":{\"state\":\"suspended\",\"props\":{\"media.class\":\"Audio/Sink\",\"device.id\":62,\"node.name\":\"bluez_output.AA_BB_CC_DD_EE_FF.1\",\"node.description\":\"Sony WH-1000XM5\",\"api.bluez5.codec\":\"ldac\"}}}]"
+}
+
+fn fixture_pw_dump_bt_hfp_stuck() -> str {
+    "[{\"id\":0,\"type\":\"PipeWire:Interface:Core\",\"info\":{\"props\":{\"default.clock.rate\":48000,\"default.clock.quantum\":512}}},{\"id\":36,\"type\":\"PipeWire:Interface:Metadata\",\"metadata\":[{\"key\":\"default.audio.sink\",\"value\":{\"name\":\"bluez_output.AA_BB_CC_DD_EE_FF.1\"}}]},{\"id\":62,\"type\":\"PipeWire:Interface:Device\",\"info\":{\"props\":{\"device.api\":\"bluez5\",\"device.name\":\"bluez_card.AA_BB_CC_DD_EE_FF\",\"device.description\":\"Sony WH-1000XM5\"},\"params\":{\"Profile\":[{\"index\":5,\"name\":\"headset-head-unit\",\"description\":\"Headset Head Unit (HSP/HFP, codec mSBC)\"}],\"EnumProfile\":[{\"index\":1,\"name\":\"a2dp-sink-sbc\",\"description\":\"High Fidelity Playback (A2DP Sink, codec SBC)\",\"available\":\"yes\"},{\"index\":2,\"name\":\"a2dp-sink-ldac\",\"description\":\"High Fidelity Playback (A2DP Sink, codec LDAC)\",\"available\":\"yes\"},{\"index\":3,\"name\":\"a2dp-sink-aptx_hd\",\"description\":\"High Fidelity Playback (A2DP Sink, codec aptX HD)\",\"available\":\"yes\"},{\"index\":4,\"name\":\"a2dp-sink-sbc_xq\",\"description\":\"High Fidelity Playback (A2DP Sink, codec SBC-XQ)\",\"available\":\"yes\"},{\"index\":5,\"name\":\"headset-head-unit\",\"description\":\"Headset Head Unit (HSP/HFP, codec mSBC)\",\"available\":\"yes\"},{\"index\":6,\"name\":\"a2dp-sink-lc3\",\"description\":\"BAP Sink (codec LC3)\",\"available\":\"no\"}]}}},{\"id\":78,\"type\":\"PipeWire:Interface:Node\",\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Audio/Sink\",\"device.id\":62,\"node.name\":\"bluez_output.AA_BB_CC_DD_EE_FF.1\",\"node.description\":\"Sony WH-1000XM5\",\"xrun.count\":3}}}]"
+}
+
+fn fixture_pw_dump_dummy_output() -> str {
+    "[{\"id\":0,\"type\":\"PipeWire:Interface:Core\",\"info\":{\"props\":{\"default.clock.rate\":48000,\"default.clock.quantum\":1024}}},{\"id\":36,\"type\":\"PipeWire:Interface:Metadata\",\"metadata\":[{\"key\":\"default.audio.sink\",\"value\":{\"name\":\"auto_null\"}}]},{\"id\":40,\"type\":\"PipeWire:Interface:Node\",\"info\":{\"state\":\"error\",\"error\":\"ALSA device busy\",\"props\":{\"media.class\":\"Audio/Sink\",\"node.name\":\"auto_null\",\"node.description\":\"Dummy Output\",\"xrun.count\":4}}}]"
+}
+
+test "probe_sinks, probe_health, and probe_bt parse pw-dump fixtures cleanly (healthy, Dummy Output, xruns, stuck HFP)" {
+    // 1. Healthy desktop/laptop fixture
+    let st_ok = std.sync.Shared.new_mutex<MockPwState>(MockPwState {
+        dump_json: fixture_pw_dump_healthy(),
+        switched_dump_json: "",
+        wpctl_calls: [],
+        pw_cli_calls: [],
+        wpctl_fails: false,
+    })
+    defer std.sync.Shared.release_mutex(move st_ok)
+    provide { StatefulMockPwRuntime(st_ok) } {
+        let sinks = probe_sinks()?
+        assert sinks.default_clock_rate == Option.Some(48000u64)
+        assert sinks.default_clock_quantum == Option.Some(1024u64)
+        assert sinks.default_sink == Option.Some("alsa_output.pci-0000_00_1f.3.analog-stereo")
+        assert sinks.default_source == Option.Some("alsa_input.pci-0000_00_1f.3.analog-stereo")
+        assert !sinks.dummy_output_active
+        assert sinks.sinks.len() == 2u64
+        assert sinks.sources.len() == 1u64
+        assert sinks.sinks[0u64].is_default
+        assert !sinks.sinks[0u64].is_bluetooth
+        assert sinks.sinks[0u64].sample_rate == Option.Some(48000u64)
+        assert sinks.sinks[0u64].quantum == Option.Some(1024u64)
+        assert sinks.sinks[1u64].is_bluetooth
+        assert std.json.decode<SinksReport>(std.json.encode<SinksReport>(sinks))? == sinks
+        let s_txt = prana.audio.format.format_sinks_text(sinks)
+        assert s_txt.contains("prana audio sinks")
+        assert s_txt.contains("48000Hz")
+        assert s_txt.contains("[bt]")
+
+        let health = probe_health()?
+        assert health.healthy
+        assert !health.dummy_output_active
+        assert health.total_xruns == 0u64
+        assert health.total_errors == 0u64
+        assert health.bt_device_count == 1u64
+        assert health.bt_hfp_stuck_count == 0u64
+        assert health.issues.is_empty()
+        assert std.json.decode<HealthReport>(std.json.encode<HealthReport>(health))? == health
+        let h_txt = prana.audio.format.format_health_text(health)
+        assert h_txt.contains("prana audio health (healthy)")
+        assert h_txt.contains("Issues        : none")
+
+        let bt = probe_bt()?
+        assert bt.devices.len() == 1u64
+        assert bt.hfp_stuck_count == 0u64
+        assert bt.devices[0u64].device_id == 62u64
+        assert bt.devices[0u64].active_profile == Option.Some("a2dp-sink-ldac")
+        assert bt.devices[0u64].active_codec == Option.Some("LDAC")
+        assert bt.devices[0u64].node_name == Option.Some("bluez_output.AA_BB_CC_DD_EE_FF.1")
+        assert !bt.devices[0u64].hfp_stuck_warning
+        assert std.json.decode<BtReport>(std.json.encode<BtReport>(bt))? == bt
+        let b_txt = prana.audio.format.format_bt_text(bt)
+        assert b_txt.contains("Sony WH-1000XM5")
+        assert b_txt.contains("codec: LDAC")
+    }
+
+    // 2. Dummy Output + errors + xruns fixture
+    let st_dum = std.sync.Shared.new_mutex<MockPwState>(MockPwState {
+        dump_json: fixture_pw_dump_dummy_output(),
+        switched_dump_json: "",
+        wpctl_calls: [],
+        pw_cli_calls: [],
+        wpctl_fails: false,
+    })
+    defer std.sync.Shared.release_mutex(move st_dum)
+    provide { StatefulMockPwRuntime(st_dum) } {
+        let sinks_d = probe_sinks()?
+        assert sinks_d.dummy_output_active
+        assert prana.audio.format.format_sinks_text(sinks_d).contains("Dummy Output (auto_null) is active")
+
+        let health_d = probe_health()?
+        assert !health_d.healthy
+        assert health_d.dummy_output_active
+        assert health_d.total_xruns == 4u64
+        assert health_d.total_errors == 1u64
+        assert health_d.issues.len() == 3u64
+        let h_txt_d = prana.audio.format.format_health_text(health_d)
+        assert h_txt_d.contains("prana audio health (degraded)")
+        assert h_txt_d.contains("Dummy Output")
+    }
+
+    // 3. Stuck Bluetooth HFP + xruns fixture
+    let st_hfp = std.sync.Shared.new_mutex<MockPwState>(MockPwState {
+        dump_json: fixture_pw_dump_bt_hfp_stuck(),
+        switched_dump_json: "",
+        wpctl_calls: [],
+        pw_cli_calls: [],
+        wpctl_fails: false,
+    })
+    defer std.sync.Shared.release_mutex(move st_hfp)
+    provide { StatefulMockPwRuntime(st_hfp) } {
+        let bt_hfp = probe_bt()?
+        assert bt_hfp.hfp_stuck_count == 1u64
+        assert bt_hfp.devices[0u64].hfp_stuck_warning
+        assert bt_hfp.devices[0u64].active_codec == Option.Some("mSBC")
+        let bt_txt = prana.audio.format.format_bt_text(bt_hfp)
+        assert bt_txt.contains("stuck in HFP/HSP")
+
+        let health_hfp = probe_health()?
+        assert !health_hfp.healthy
+        assert health_hfp.bt_hfp_stuck_count == 1u64
+        assert health_hfp.total_xruns == 3u64
+    }
+
+    // 4. Malformed / empty JSON fails cleanly with typed Error.CommandFailed
+    for bad_json in ["", "   ", "{not json", "{\"not\":\"an-array\"}"] {
+        let st_bad = std.sync.Shared.new_mutex<MockPwState>(MockPwState {
+            dump_json: bad_json.clone(),
+            switched_dump_json: "",
+            wpctl_calls: [],
+            pw_cli_calls: [],
+            wpctl_fails: false,
+        })
+        defer std.sync.Shared.release_mutex(move st_bad)
+        provide { StatefulMockPwRuntime(st_bad) } {
+            let err = try {
+                let _ = probe_sinks()?
+                Error.Io { path: "", detail: "" }
+            } catch {
+                e => e,
+            }
+            assert err is Error.CommandFailed { program: "pw-dump", .. }
+        }
+    }
+}
+
+test "set_bt_codec handles dry-run, live wpctl profile switch + verification, and codec/device validation" {
+    let st = std.sync.Shared.new_mutex<MockPwState>(MockPwState {
+        dump_json: fixture_pw_dump_bt_hfp_stuck(),
+        switched_dump_json: fixture_pw_dump_healthy(),
+        wpctl_calls: [],
+        pw_cli_calls: [],
+        wpctl_fails: false,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { StatefulMockPwRuntime(st) } {
+        // 1. Dry-run for aptx_hd resolves profile index 3 without executing wpctl.
+        let dry = set_bt_codec(BtCodecReq {
+            codec: "aptx_hd",
+            device_id: Option.None,
+            dry_run: true,
+        })?
+        assert dry.dry_run
+        assert !dry.applied
+        assert !dry.verified
+        assert dry.device_id == 62u64
+        assert dry.requested_codec == "aptX HD"
+        assert dry.target_profile == "a2dp-sink-aptx_hd"
+        assert dry.target_profile_index == 3u64
+        assert dry.command_argv == ["wpctl", "set-profile", "62", "3"]
+        let dry_txt = prana.audio.format.format_bt_codec_text(dry)
+        assert dry_txt.contains("prana audio bt codec aptX HD (dry-run)")
+        assert dry_txt.contains("wpctl set-profile 62 3")
+
+        // 2. Unsupported codec name and unavailable device codec (lc3 has available=no) are rejected.
+        let bad_codec = try {
+            let _ = set_bt_codec(BtCodecReq { codec: "opus", device_id: Option.None, dry_run: true })?
+            Error.Io { path: "", detail: "" }
+        } catch {
+            e => e,
+        }
+        assert bad_codec is Error.InvalidMode { .. }
+
+        let unavail_lc3 = try {
+            let _ = set_bt_codec(BtCodecReq { codec: "LC3", device_id: Option.Some(62u64), dry_run: true })?
+            Error.Io { path: "", detail: "" }
+        } catch {
+            e => e,
+        }
+        assert unavail_lc3 is Error.InvalidMode { .. }
+
+        let missing_dev = try {
+            let _ = set_bt_codec(BtCodecReq { codec: "ldac", device_id: Option.Some(999u64), dry_run: true })?
+            Error.Io { path: "", detail: "" }
+        } catch {
+            e => e,
+        }
+        assert missing_dev is Error.MissingAsset { .. }
+
+        // 3. Live switch to 'a2dp' picks highest-ranked available A2DP codec (LDAC index 2), invokes wpctl, verifies!
+        let applied = set_bt_codec(BtCodecReq {
+            codec: "a2dp",
+            device_id: Option.Some(62u64),
+            dry_run: false,
+        })?
+        assert !applied.dry_run
+        assert applied.applied
+        assert applied.verified
+        assert applied.previous_profile == Option.Some("headset-head-unit")
+        assert applied.target_profile == "a2dp-sink-ldac"
+        assert applied.target_profile_index == 2u64
+        assert applied.active_profile == Option.Some("a2dp-sink-ldac")
+        assert applied.active_codec == Option.Some("LDAC")
+        assert applied.command_argv == ["wpctl", "set-profile", "62", "2"]
+        assert std.json.decode<BtCodecReport>(std.json.encode<BtCodecReport>(applied))? == applied
+        let app_txt = prana.audio.format.format_bt_codec_text(applied)
+        assert app_txt.contains("[verified]")
+        assert app_txt.contains("wpctl set-profile 62 2")
+    }
+
+    let calls = std.sync.Shared.with_mutex<MockPwState, Vec<Vec<str>>>(st, |mut s: MockPwState| s.wpctl_calls.clone())
+    assert calls.len() == 1u64
+    assert calls[0u64] == ["set-profile", "62", "2"]
+}
+
+struct MockLiveProcMode {
+    timed_out: bool,
+    exit_code: u8,
+    pw_dump_out: str,
+    seen_programs: Vec<str>,
+    seen_timeouts: Vec<u64>,
+}
+
+layer MockPipewireProcess(cfg: std.sync.Shared<std.sync.Mutex<MockLiveProcMode>>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let (to, code, dump_txt) = std.sync.Shared.with_mutex<MockLiveProcMode, (bool, u8, str)>(
+            cfg,
+            |mut m: MockLiveProcMode| {
+                m.seen_programs.push(cmd.program.clone())
+                m.seen_timeouts.push(cmd.timeout_ns)
+                (m.timed_out, m.exit_code, m.pw_dump_out.clone())
+            },
+        )
+        let stdout = if cmd.program == "pw-dump" { dump_txt } else { "ok\n" }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code },
+            stdout,
+            stderr: if code == 0u8 { "" } else { "mock error" },
+            timed_out: to,
+            elapsed_ms: 1u64,
+        }
+    }
+    ..
+}
+
+test "LivePipewireRuntimeHost enforces strict 5s timeout, argv execution, and 8 MiB pw-dump cap" {
+    let cfg = std.sync.Shared.new_mutex<MockLiveProcMode>(MockLiveProcMode {
+        timed_out: false,
+        exit_code: 0u8,
+        pw_dump_out: fixture_pw_dump_healthy(),
+        seen_programs: [],
+        seen_timeouts: [],
+    })
+    defer std.sync.Shared.release_mutex(move cfg)
+
+    provide { std.sys.Process.Test, MockPipewireProcess(cfg), LivePipewireRuntimeHost } {
+        let raw = PipewireRuntimeHost.pw_dump_json()?
+        assert raw.starts_with("[")
+        let wp_out = PipewireRuntimeHost.run_wpctl(["status"])?
+        assert wp_out.trim() == "ok"
+        let cli_out = PipewireRuntimeHost.run_pw_cli(["info", "0"])?
+        assert cli_out.trim() == "ok"
+
+        // Simulate timeout -> rejected with Error.CommandFailed.
+        std.sync.Shared.with_mutex<MockLiveProcMode, ()>(cfg, |mut m: MockLiveProcMode| {
+            m.timed_out = true
+        })
+        let to_err = try {
+            let _ = PipewireRuntimeHost.pw_dump_json()?
+            Error.Io { path: "", detail: "" }
+        } catch {
+            e => e,
+        }
+        assert to_err is Error.CommandFailed { program: "pw-dump", .. }
+
+        // Simulate oversized pw-dump stdout (> 8 MiB) -> rejected with Error.CommandFailed.
+        let chunk = std.text.repeat(" ", 65536u64)
+        let oversized = std.text.repeat(chunk, 129u64)
+        assert oversized.len() > MAX_PW_DUMP_BYTES
+        std.sync.Shared.with_mutex<MockLiveProcMode, ()>(cfg, |mut m: MockLiveProcMode| {
+            m.timed_out = false
+            m.pw_dump_out = oversized.clone()
+        })
+        let cap_err = try {
+            let _ = PipewireRuntimeHost.pw_dump_json()?
+            Error.Io { path: "", detail: "" }
+        } catch {
+            e => e,
+        }
+        assert cap_err is Error.CommandFailed { program: "pw-dump", .. }
+        assert cap_err.describe().contains("exceeds limit")
+    }
+
+    let (progs, timeouts) = std.sync.Shared.with_mutex<MockLiveProcMode, (Vec<str>, Vec<u64>)>(
+        cfg,
+        |mut m: MockLiveProcMode| (m.seen_programs.clone(), m.seen_timeouts.clone()),
+    )
+    assert progs == ["pw-dump", "wpctl", "pw-cli", "pw-dump", "pw-dump"]
+    for t in timeouts {
+        assert t == AUDIO_RUNTIME_TIMEOUT_NS
+    }
+}
+
+test "adversarial: pw-dump parser skips BlueZ devices with missing/zero/negative id and profiles with missing/negative index" {
+    let hostile_dump = "[{\"id\":-5,\"type\":\"PipeWire:Interface:Device\",\"info\":{\"props\":{\"device.api\":\"bluez5\",\"device.name\":\"bluez_card.bad1\"}}},{\"id\":0,\"type\":\"PipeWire:Interface:Device\",\"info\":{\"props\":{\"device.api\":\"bluez5\",\"device.name\":\"bluez_card.bad0\"}}},{\"id\":77,\"type\":\"PipeWire:Interface:Device\",\"info\":{\"props\":{\"device.api\":\"bluez5\",\"device.name\":\"bluez_card.good\"},\"params\":{\"EnumProfile\":[{\"index\":-1,\"name\":\"a2dp-sink-ldac\",\"available\":\"yes\"},{\"name\":\"a2dp-sink-sbc\",\"available\":\"yes\"},{\"index\":9,\"name\":\"a2dp-sink-aac\",\"available\":\"yes\"}]}}}]"
+    let st = std.sync.Shared.new_mutex<MockPwState>(MockPwState {
+        dump_json: hostile_dump,
+        switched_dump_json: "",
+        wpctl_calls: [],
+        pw_cli_calls: [],
+        wpctl_fails: false,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatefulMockPwRuntime(st) } {
+        let bt = probe_bt()?
+        assert bt.devices.len() == 1u64
+        assert bt.devices[0u64].device_id == 77u64
+        assert bt.devices[0u64].available_profiles.len() == 1u64
+        assert bt.devices[0u64].available_profiles[0u64].index == 9u64
+        assert bt.devices[0u64].available_profiles[0u64].name == "a2dp-sink-aac"
+    }
+}

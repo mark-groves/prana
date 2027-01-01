@@ -52,7 +52,20 @@ pub struct ModuleStatus {
     holders_count: u64,
 }
 
-/// Combined audio controller, ALSA card, TAS2781 ACPI/I2C, firmware, and module snapshot.
+/// Cirrus Logic smart-amplifier (`CS35L41` / `CS35L56`) ACPI, bus, driver, and firmware status.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CirrusAmpInfo {
+    acpi_device: str,
+    hid: Option<str>,
+    model: str,
+    status: Option<u64>,
+    bus: Option<str>,
+    driver: Option<str>,
+    driver_bound: bool,
+    firmware_present: bool,
+}
+
+/// Combined audio controller, ALSA card, TAS2781/Cirrus smart-amp, SOF topology, Realtek codec, firmware, and module snapshot.
 @derive(std.Json, std.Eq, std.Show)
 pub struct Report {
     cards: Vec<AlsaCard>,
@@ -68,6 +81,9 @@ pub struct Report {
     bypass_script_present: bool,
     bypass_script_quad_amp: bool,
     cali_amp_count: Option<u64>,
+    cirrus_amps: Vec<CirrusAmpInfo> = [],
+    sof_topology_present: bool = false,
+    realtek_codec_present: bool = false,
 }
 
 fn parse_card_header(line: str) -> Option<AlsaCard> {
@@ -381,6 +397,372 @@ priv fn resolve_pci_driver_from_inventory_ro(
     }
 }
 
+fn cirrus_hid_from_name(name: str) -> Option<str> {
+    let up = std.text.ascii_upper_str(name)
+    if std.text.contains(up, "CSC3551") {
+        Option.Some("CSC3551")
+    } else if std.text.contains(up, "CSC3554") {
+        Option.Some("CSC3554")
+    } else if std.text.contains(up, "CSC3556") {
+        Option.Some("CSC3556")
+    } else {
+        Option.None
+    }
+}
+
+fn cirrus_model_for_hid(hid: str) -> Option<str> {
+    match std.text.ascii_upper_str(hid.trim()) {
+        "CSC3551" => Option.Some("CS35L41"),
+        "CSC3554" | "CSC3556" => Option.Some("CS35L56"),
+        _ => Option.None,
+    }
+}
+
+fn is_cirrus_fw_blob(name: str, model: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    let ext_ok = std.text.ends_with(low, ".wmfw")
+        || std.text.ends_with(low, ".wmfw.zst")
+        || std.text.ends_with(low, ".bin")
+        || std.text.ends_with(low, ".bin.zst")
+    if !ext_ok {
+        return false
+    }
+    if model == "CS35L41" {
+        low.starts_with("cs35l41-dsp1-spk-prot")
+    } else if model == "CS35L56" {
+        low.starts_with("cs35l56")
+    } else {
+        false
+    }
+}
+
+fn probe_cirrus_firmware_present(root: str, model: str) -> bool needs { prana.sysfs.Read } {
+    let dirs: Vec<str> = ["usr/lib/firmware/cirrus", "lib/firmware/cirrus"]
+    for rel in dirs {
+        let full = std.path.join(root, rel)
+        let entries: Vec<std.sys.DirEntry> = match (try { prana.sysfs.list_dir_ro(full)? }) {
+            .Ok(es) => es,
+            .Err(_) => continue,
+        }
+        for e in entries {
+            if (e.kind == std.sys.FileKind.File || e.kind == std.sys.FileKind.Symlink)
+                && is_cirrus_fw_blob(e.name, model)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn inspect_bus_matches(
+    root: str,
+    bus_rel: str,
+    bus_name: str,
+    names: Vec<str>,
+    needle_upper: str,
+) -> Option<(Option<str>, Option<str>, bool)> needs { prana.sysfs.Read } {
+    let matched: Vec<str> = []
+    for n in names {
+        if std.text.contains(std.text.ascii_upper_str(n), needle_upper) {
+            matched.push(n.clone())
+        }
+    }
+    if matched.is_empty() {
+        return Option.None
+    }
+    let all_bound = true
+    let first_driver: Option<str> = Option.None
+    for dev_name in matched {
+        let drv_path = std.path.join(
+            std.path.join(std.path.join(root, bus_rel), dev_name),
+            "driver",
+        )
+        match prana.sysfs.opt_link_basename_ro(drv_path) {
+            .Some(d) => {
+                if first_driver.is_none() {
+                    first_driver = Option.Some(d)
+                }
+            }
+            .None => {
+                all_bound = false
+            }
+        }
+    }
+    Option.Some((Option.Some(bus_name.clone()), first_driver, all_bound))
+}
+
+fn find_cirrus_bus_binding(
+    root: str,
+    acpi_device: str,
+    hid: str,
+    single_for_hid: bool,
+    i2c_names: Vec<str>,
+    spi_names: Vec<str>,
+) -> (Option<str>, Option<str>, bool) needs { prana.sysfs.Read } {
+    let dev_upper = std.text.ascii_upper_str(acpi_device)
+    if inspect_bus_matches(root, "sys/bus/i2c/devices", "i2c", i2c_names, dev_upper) is .Some(res) {
+        return res
+    }
+    if inspect_bus_matches(root, "sys/bus/spi/devices", "spi", spi_names, dev_upper) is .Some(res) {
+        return res
+    }
+    if single_for_hid {
+        let hid_upper = std.text.ascii_upper_str(hid)
+        if inspect_bus_matches(root, "sys/bus/i2c/devices", "i2c", i2c_names, hid_upper) is .Some(res) {
+            return res
+        }
+        if inspect_bus_matches(root, "sys/bus/spi/devices", "spi", spi_names, hid_upper) is .Some(res) {
+            return res
+        }
+    }
+    (Option.None, Option.None, false)
+}
+
+fn strip_bus_prefix(name: str, prefix: str) -> str {
+    if name.starts_with(prefix) && name.len() > prefix.len() {
+        name[prefix.len()..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+fn probe_cirrus_amps(root: str) -> Vec<CirrusAmpInfo> needs { prana.sysfs.Read } {
+    let out: Vec<CirrusAmpInfo> = []
+    let acpi_names = prana.sysfs.list_sorted_names_ro(std.path.join(root, "sys/bus/acpi/devices"))
+    let i2c_names = prana.sysfs.list_sorted_names_ro(std.path.join(root, "sys/bus/i2c/devices"))
+    let spi_names = prana.sysfs.list_sorted_names_ro(std.path.join(root, "sys/bus/spi/devices"))
+
+    let acpi_matches: Vec<(str, str)> = []
+    for name in acpi_names {
+        if cirrus_hid_from_name(name) is .Some(inferred_hid) {
+            acpi_matches.push((name.clone(), inferred_hid))
+        }
+    }
+
+    let fw_cs35l41: Option<bool> = Option.None
+    let fw_cs35l56: Option<bool> = Option.None
+    let seen_devices: Vec<str> = []
+
+    for (acpi_dev, inferred_hid) in acpi_matches {
+        let acpi_dir = std.path.join(std.path.join(root, "sys/bus/acpi/devices"), acpi_dev)
+        let hid_raw = match prana.sysfs.opt_nonempty_ro(std.path.join(acpi_dir, "hid")) {
+            .Some(h) => h,
+            .None => inferred_hid.clone(),
+        }
+        let model = match cirrus_model_for_hid(hid_raw) {
+            .Some(m) => m,
+            .None => match cirrus_model_for_hid(inferred_hid) {
+                .Some(m2) => m2,
+                .None => continue,
+            },
+        }
+        let same_hid_count: u64 = 0u64
+        for (_, h2) in acpi_matches {
+            if h2 == inferred_hid {
+                same_hid_count = same_hid_count + 1u64
+            }
+        }
+        let status = prana.sysfs.opt_u64_ro(std.path.join(acpi_dir, "status"))
+        let (bus, driver, driver_bound) = find_cirrus_bus_binding(
+            root,
+            acpi_dev,
+            hid_raw,
+            same_hid_count == 1u64,
+            i2c_names,
+            spi_names,
+        )
+        let firmware_present = if model == "CS35L41" {
+            match fw_cs35l41 {
+                .Some(v) => v,
+                .None => {
+                    let v = probe_cirrus_firmware_present(root, "CS35L41")
+                    fw_cs35l41 = Option.Some(v)
+                    v
+                }
+            }
+        } else {
+            match fw_cs35l56 {
+                .Some(v) => v,
+                .None => {
+                    let v = probe_cirrus_firmware_present(root, "CS35L56")
+                    fw_cs35l56 = Option.Some(v)
+                    v
+                }
+            }
+        }
+        seen_devices.push(std.text.ascii_upper_str(acpi_dev))
+        out.push(CirrusAmpInfo {
+            acpi_device: acpi_dev.clone(),
+            hid: Option.Some(hid_raw),
+            model,
+            status,
+            bus,
+            driver,
+            driver_bound,
+            firmware_present,
+        })
+    }
+
+    // Catch bus-enumerated Cirrus devices even when sys/bus/acpi/devices entry is absent.
+    let bus_sources: Vec<(str, str, str, Vec<str>)> = [
+        ("sys/bus/i2c/devices", "i2c", "i2c-", i2c_names),
+        ("sys/bus/spi/devices", "spi", "spi-", spi_names),
+    ]
+    for (bus_rel, bus_name, prefix, dev_names) in bus_sources {
+        for dev_name in dev_names {
+            let inferred_hid = match cirrus_hid_from_name(dev_name) {
+                .Some(h) => h,
+                .None => continue,
+            }
+            let acpi_dev = strip_bus_prefix(dev_name, prefix)
+            let acpi_up = std.text.ascii_upper_str(acpi_dev)
+            let already_seen = vec_contains_str(seen_devices, acpi_up)
+            if !already_seen {
+                for s in seen_devices {
+                    if std.text.contains(acpi_up, s) {
+                        already_seen = true
+                        break
+                    }
+                }
+            }
+            if already_seen {
+                continue
+            }
+            let model = match cirrus_model_for_hid(inferred_hid) {
+                .Some(m) => m,
+                .None => continue,
+            }
+            let drv_path = std.path.join(
+                std.path.join(std.path.join(root, bus_rel), dev_name),
+                "driver",
+            )
+            let driver = prana.sysfs.opt_link_basename_ro(drv_path)
+            let driver_bound = driver.is_some()
+            let firmware_present = if model == "CS35L41" {
+                match fw_cs35l41 {
+                    .Some(v) => v,
+                    .None => {
+                        let v = probe_cirrus_firmware_present(root, "CS35L41")
+                        fw_cs35l41 = Option.Some(v)
+                        v
+                    }
+                }
+            } else {
+                match fw_cs35l56 {
+                    .Some(v) => v,
+                    .None => {
+                        let v = probe_cirrus_firmware_present(root, "CS35L56")
+                        fw_cs35l56 = Option.Some(v)
+                        v
+                    }
+                }
+            }
+            seen_devices.push(acpi_up)
+            out.push(CirrusAmpInfo {
+                acpi_device: acpi_dev,
+                hid: Option.Some(inferred_hid),
+                model,
+                status: Option.None,
+                bus: Option.Some(bus_name.clone()),
+                driver,
+                driver_bound,
+                firmware_present,
+            })
+        }
+    }
+
+    out
+}
+
+fn probe_sof_topology_present(root: str, sof_driver_present: bool) -> bool needs { prana.sysfs.Read } {
+    if !sof_driver_present {
+        return false
+    }
+    let dirs: Vec<str> = [
+        "usr/lib/firmware/intel/sof-tplg",
+        "usr/lib/firmware/intel/sof-ipc4-tplg",
+        "lib/firmware/intel/sof-tplg",
+        "lib/firmware/intel/sof-ipc4-tplg",
+    ]
+    for rel in dirs {
+        let full = std.path.join(root, rel)
+        let entries: Vec<std.sys.DirEntry> = match (try { prana.sysfs.list_dir_ro(full)? }) {
+            .Ok(es) => es,
+            .Err(_) => continue,
+        }
+        for e in entries {
+            if e.kind == std.sys.FileKind.File || e.kind == std.sys.FileKind.Symlink {
+                let low = std.text.ascii_lower_str(e.name)
+                if std.text.ends_with(low, ".tplg") || std.text.ends_with(low, ".tplg.zst") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn codec_line_has_realtek_alc(text: str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        let low = std.text.ascii_lower_str(trimmed)
+        if !low.starts_with("codec:") {
+            continue
+        }
+        let val = std.text.ascii_upper_str(trimmed[6u64..trimmed.len()].trim())
+        let bytes: [u8] = val
+        let i: u64 = 0u64
+        while i + 3u64 < bytes.len() {
+            if bytes[i] == 65u8
+                && bytes[i + 1u64] == 76u8
+                && bytes[i + 2u64] == 67u8
+                && bytes[i + 3u64] >= 48u8
+                && bytes[i + 3u64] <= 57u8
+            {
+                return true
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+fn probe_realtek_codec_present(root: str) -> bool needs { prana.sysfs.Read } {
+    let asound_dir = std.path.join(root, "proc/asound")
+    let entries = prana.sysfs.list_sorted_names_ro(asound_dir)
+    for card_name in entries {
+        if !card_name.starts_with("card") || card_name.len() <= 4u64 {
+            continue
+        }
+        if !prana.util.is_ascii_digits(card_name[4u64..card_name.len()]) {
+            continue
+        }
+        let card_dir = std.path.join(asound_dir, card_name)
+        let files = prana.sysfs.list_sorted_names_ro(card_dir)
+        for fname in files {
+            if !fname.starts_with("codec#") {
+                continue
+            }
+            if prana.sysfs.opt_text_ro(std.path.join(card_dir, fname)) is .Some(txt) {
+                if codec_line_has_realtek_alc(txt) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn probe_tail_ro(
     root: str,
     move cards: Vec<AlsaCard>,
@@ -408,6 +790,13 @@ priv fn probe_tail_ro(
     } else {
         Option.None
     }
+    let sof_driver_present = sof_hda_dsp_present || match pci_driver {
+        .Some(d) => d.starts_with("sof-audio-pci"),
+        .None => false,
+    }
+    let cirrus_amps = probe_cirrus_amps(root)
+    let sof_topology_present = probe_sof_topology_present(root, sof_driver_present)
+    let realtek_codec_present = probe_realtek_codec_present(root)
     Report {
         cards,
         sof_hda_dsp_present,
@@ -422,6 +811,9 @@ priv fn probe_tail_ro(
         bypass_script_present: bypass.present,
         bypass_script_quad_amp: bypass.quad_amp,
         cali_amp_count,
+        cirrus_amps,
+        sof_topology_present,
+        realtek_codec_present,
     }
 }
 

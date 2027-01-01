@@ -13,6 +13,7 @@ pub enum Knob {
     PlatformProfile,
     CpuEpp,
     KbdBacklight,
+    BacklightBrightness,
     ChargeType,
     ChargeControlStartThreshold,
     ChargeControlEndThreshold,
@@ -28,6 +29,7 @@ pub fn Knob.parse(raw: str) -> Option<Knob> {
         "platform_profile" | "profile" => Option.Some(Knob.PlatformProfile),
         "cpu_epp" | "epp" => Option.Some(Knob.CpuEpp),
         "kbd_backlight" | "kbd" => Option.Some(Knob.KbdBacklight),
+        "backlight_brightness" | "brightness" => Option.Some(Knob.BacklightBrightness),
         "charge_type" | "charge-type" => Option.Some(Knob.ChargeType),
         "charge_control_start_threshold" | "charge-start-threshold" => Option.Some(Knob.ChargeControlStartThreshold),
         "charge_control_end_threshold" | "charge-end-threshold" => Option.Some(Knob.ChargeControlEndThreshold),
@@ -45,6 +47,7 @@ pub fn Knob.canonical_name(k: Knob) -> str {
         .PlatformProfile => "platform_profile",
         .CpuEpp => "cpu_epp",
         .KbdBacklight => "kbd_backlight",
+        .BacklightBrightness => "backlight_brightness",
         .ChargeType => "charge_type",
         .ChargeControlStartThreshold => "charge_control_start_threshold",
         .ChargeControlEndThreshold => "charge_control_end_threshold",
@@ -61,6 +64,7 @@ pub fn Knob.cli_name(k: Knob) -> str {
         .PlatformProfile => "profile",
         .CpuEpp => "epp",
         .KbdBacklight => "kbd",
+        .BacklightBrightness => "brightness",
         .ChargeType => "charge-type",
         .ChargeControlStartThreshold => "charge-start-threshold",
         .ChargeControlEndThreshold => "charge-end-threshold",
@@ -80,6 +84,7 @@ pub fn Knob.uses_raw_journal_rollback(k: Knob) -> bool {
         | .PlatformProfile
         | .CpuEpp
         | .KbdBacklight
+        | .BacklightBrightness
         | .ChargeControlStartThreshold
         | .ChargeControlEndThreshold => true,
     }
@@ -1057,6 +1062,283 @@ priv fn set_kbd_backlight(req: U64CtlReq) -> ActionReport needs { std.sys.Fs } f
     }
 }
 
+@derive(Copy)
+enum BacklightSpec {
+    Raw(u64),
+    AbsPct(u64),
+    DeltaUpPct(u64),
+    DeltaDownPct(u64),
+}
+
+fn parse_backlight_spec(raw: str, max_b: u64) -> BacklightSpec fails { Error } {
+    let t = raw.trim()
+    let allowed = "<0..=100>%, +<N>%, -<N>%, or 0..=$max_b"
+    if t.is_empty() {
+        fail Error.InvalidValue {
+            knob: "backlight_brightness",
+            value: raw.clone(),
+            allowed,
+        }
+    }
+    if t.starts_with("+") || t.starts_with("-") {
+        if !std.text.ends_with(t, "%") || t.len() < 3u64 {
+            fail Error.InvalidValue {
+                knob: "backlight_brightness",
+                value: raw.clone(),
+                allowed,
+            }
+        }
+        let num_str = t[1u64..(t.len() - 1u64)]
+        if !prana.util.is_ascii_digits(num_str) {
+            fail Error.InvalidValue {
+                knob: "backlight_brightness",
+                value: raw.clone(),
+                allowed,
+            }
+        }
+        let pct = match prana.util.parse_u64_opt(num_str) {
+            .Some(v) => v,
+            .None => fail Error.InvalidValue {
+                knob: "backlight_brightness",
+                value: raw.clone(),
+                allowed,
+            },
+        }
+        if t.starts_with("+") {
+            return BacklightSpec.DeltaUpPct(pct)
+        }
+        return BacklightSpec.DeltaDownPct(pct)
+    }
+    if std.text.ends_with(t, "%") {
+        if t.len() < 2u64 {
+            fail Error.InvalidValue {
+                knob: "backlight_brightness",
+                value: raw.clone(),
+                allowed,
+            }
+        }
+        let num_str = t[0u64..(t.len() - 1u64)]
+        if !prana.util.is_ascii_digits(num_str) {
+            fail Error.InvalidValue {
+                knob: "backlight_brightness",
+                value: raw.clone(),
+                allowed,
+            }
+        }
+        let pct = match prana.util.parse_u64_opt(num_str) {
+            .Some(v) if v <= 100u64 => v,
+            _ => fail Error.InvalidValue {
+                knob: "backlight_brightness",
+                value: raw.clone(),
+                allowed,
+            },
+        }
+        return BacklightSpec.AbsPct(pct)
+    }
+    if !prana.util.is_ascii_digits(t) {
+        fail Error.InvalidValue {
+            knob: "backlight_brightness",
+            value: raw.clone(),
+            allowed,
+        }
+    }
+    let raw_val = match prana.util.parse_u64_opt(t) {
+        .Some(v) => v,
+        .None => fail Error.InvalidValue {
+            knob: "backlight_brightness",
+            value: raw.clone(),
+            allowed,
+        },
+    }
+    if raw_val > max_b {
+        fail Error.OutOfRange {
+            knob: "backlight_brightness",
+            value: raw_val,
+            max: max_b,
+        }
+    }
+    BacklightSpec.Raw(raw_val)
+}
+
+fn resolve_backlight_target(spec: BacklightSpec, cur: u64, max_b: u64) -> u64 {
+    match spec {
+        .Raw(v) => v,
+        .AbsPct(pct) => backlight_pct_to_raw(pct, max_b),
+        .DeltaUpPct(pct) => {
+            if pct >= 100u64 || cur >= max_b {
+                max_b
+            } else {
+                let delta = backlight_pct_to_raw(pct, max_b)
+                if delta >= max_b - cur { max_b } else { cur + delta }
+            }
+        }
+        .DeltaDownPct(pct) => {
+            if pct >= 100u64 {
+                0u64
+            } else {
+                let delta = backlight_pct_to_raw(pct, max_b)
+                if delta >= cur {
+                    0u64
+                } else {
+                    let cand = cur - delta
+                    if cand > max_b { max_b } else { cand }
+                }
+            }
+        }
+    }
+}
+
+fn check_backlight_expect_previous(
+    expected_opt: Option<str>,
+    cur: u64,
+    max_b: u64,
+    previous: str,
+) -> () fails { CtlWriteError } {
+    if expected_opt is .Some(raw_exp) {
+        let exp = raw_exp.trim()
+        if std.text.ends_with(exp, "%") && exp.len() >= 2u64 {
+            let num_str = exp[0u64..(exp.len() - 1u64)]
+            if prana.util.is_ascii_digits(num_str) {
+                if prana.util.parse_u64_opt(num_str) is .Some(exp_pct) && exp_pct <= 100u64 {
+                    let cur_pct = backlight_raw_to_pct(cur, max_b)
+                    if cur_pct == exp_pct || cur == backlight_pct_to_raw(exp_pct, max_b) {
+                        return
+                    }
+                    fail CtlWriteError.StateConflict {
+                        knob: "backlight_brightness",
+                        expected: "${exp_pct}%",
+                        actual: "${cur_pct}%",
+                    }
+                }
+            }
+            fail CtlWriteError.StateConflict {
+                knob: "backlight_brightness",
+                expected: exp,
+                actual: previous.clone(),
+            }
+        }
+        if exp == previous {
+            return
+        }
+        if prana.util.is_ascii_digits(exp) && prana.util.parse_u64_opt(exp) == Option.Some(cur) {
+            return
+        }
+        fail CtlWriteError.StateConflict {
+            knob: "backlight_brightness",
+            expected: exp,
+            actual: previous.clone(),
+        }
+    }
+}
+
+/// Capability-parameterized CAS-checked control for standard Linux display backlight brightness
+/// (`<root>/sys/class/backlight/*`), preferring `raw` > `platform` > `firmware` > other without
+/// requiring `--force`. Accepts raw values (`0..=max_brightness`), absolute percentages (`0..=100%`),
+/// or relative percentage deltas (`+N%`, `-N%`) clamped cleanly to `0..=max_brightness`.
+pub fn set_backlight_brightness_checked_cap(
+    req: StrCtlReq,
+) -> ActionReport needs { prana.sysfs.Read, prana.sysfs.Write } fails { CtlWriteError } {
+    let bl_name = match discover_primary_backlight_name_ro(req.root) {
+        .Some(name) => name,
+        .None => fail CtlWriteError.Ctl(Error.Missing {
+            path: prana.util.join_root(req.root, "sys/class/backlight"),
+        }),
+    }
+    let dir_rel = "sys/class/backlight/$bl_name"
+    let (max_b, cur_u64, path, previous, target_u64) = try {
+        let max_path = prana.util.join_root(req.root, "$dir_rel/max_brightness")
+        let mb = try {
+            prana.sysfs.read_u64_ro(max_path)?
+        } catch {
+            e => fail map_sysfs_error(e),
+        }
+        if mb == 0u64 {
+            fail Error.Malformed {
+                path: max_path,
+                detail: "max_brightness must be > 0",
+            }
+        }
+        let p = prana.util.join_root(req.root, "$dir_rel/brightness")
+        let cur = try {
+            prana.sysfs.read_u64_ro(p)?
+        } catch {
+            e => fail map_sysfs_error(e),
+        }
+        let spec = parse_backlight_spec(req.value, mb)?
+        let target = resolve_backlight_target(spec, cur, mb)
+        (mb, cur, p, "$cur", target)
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+
+    check_backlight_expect_previous(req.expect_previous, cur_u64, max_b, previous)?
+    let requested = "$target_u64"
+    let target_pct = backlight_raw_to_pct(target_u64, max_b)
+
+    if req.dry_run {
+        return provide { prana.sysfs.Write.DryRun } {
+            try {
+                write_sysfs_for_ctl(path, requested)?
+            } catch {
+                e => fail wrap_ctl_err(e),
+            }
+            let target_paths = collect_planned_paths(prana.sysfs.Write.DryRun.planned())
+            prana.sysfs.Write.DryRun.clear()
+            ActionReport {
+                knob: "backlight_brightness",
+                path,
+                previous: Option.Some(previous),
+                requested,
+                actual: Option.None,
+                dry_run: true,
+                verified: false,
+                cpus_updated: 0u64,
+                target_paths,
+                note: "dry run: would write '$requested' (${target_pct}% of max $max_b on $bl_name)",
+            }
+        }
+    }
+
+    let target_paths: Vec<str> = [path.clone()]
+    try {
+        write_sysfs_for_ctl(path, requested)?
+        let actual_u64 = try {
+            prana.sysfs.read_u64_ro(path)?
+        } catch {
+            e => fail map_sysfs_error(e),
+        }
+        let actual = "$actual_u64"
+        if actual_u64 != target_u64 {
+            fail Error.VerifyMismatch {
+                path: path.clone(),
+                expected: requested.clone(),
+                actual,
+            }
+        }
+        ActionReport {
+            knob: "backlight_brightness",
+            path,
+            previous: Option.Some(previous),
+            requested,
+            actual: Option.Some(actual),
+            dry_run: false,
+            verified: true,
+            cpus_updated: 0u64,
+            target_paths,
+            note: "updated and verified (${target_pct}% of max $max_b on $bl_name)",
+        }
+    } catch {
+        e => fail wrap_ctl_err(e),
+    }
+}
+
+/// CAS-checked display backlight brightness control against `std.sys.Fs` (works without `--force`).
+priv fn set_backlight_brightness_checked(req: StrCtlReq) -> ActionReport needs { std.sys.Fs } fails { CtlWriteError } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.Write.FromFs } {
+        set_backlight_brightness_checked_cap(req)?
+    }
+}
+
 fn parse_bool_for_knob(knob: Knob, raw: str) -> bool fails { CtlWriteError } {
     match prana.util.parse_bool_val(raw) {
         .Some(b) => b,
@@ -1168,6 +1450,7 @@ pub fn apply_knob_checked_in_journal_cap(
                 expect_previous: req.expect_previous.clone(),
             })?
         }
+        .BacklightBrightness => set_backlight_brightness_checked_cap(req)?,
     }
 }
 

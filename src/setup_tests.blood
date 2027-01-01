@@ -1,0 +1,829 @@
+namespace prana.setup
+
+priv fn write_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/"
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn find_component(comps: Vec<ComponentStatus>, id: str) -> Option<ComponentStatus> {
+    for c in comps {
+        if c.id == id {
+            return Option.Some(c.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn find_action(actions: Vec<FixActionResult>, id: str) -> Option<FixActionResult> {
+    for a in actions {
+        if a.id == id {
+            return Option.Some(a.clone())
+        }
+    }
+    Option.None
+}
+
+priv layer SysfsWriteSemantics(): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+priv layer ChargeTypesWriteSemantics(): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(bytes)
+        let wanted = buf.into_str_lossy().trim()
+        let rendered = match wanted {
+            "Fast" => "[Fast] Standard Long_Life\n",
+            "Standard" => "Fast [Standard] Long_Life\n",
+            "Long_Life" => "Fast Standard [Long_Life]\n",
+            _ => "$wanted\n",
+        }
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(rendered))?
+    }
+    ..
+}
+
+priv layer DenyWritePath(target_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == std.sys.OpenHow.WriteOnly && path == target_path {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer MockSelfPathProcess(exe_path: str): std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str fails { std.sys.IoError } {
+        exe_path.clone()
+    }
+    ..
+}
+
+priv layer SpikePowerAfterProfileChange(
+    root: str,
+    baseline_profile: str,
+    spike_uw: u64,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == "$root/sys/class/power_supply/BAT0/power_now" {
+            let prof = try {
+                std.sys.Fs.read_text("$root/sys/firmware/acpi/platform_profile")?.trim()
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => baseline_profile.clone(),
+            }
+            if prof != baseline_profile {
+                return "$spike_uw\n"
+            }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+priv layer WakeDgpuAfterProfileChange(
+    root: str,
+    baseline_profile: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == "$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status" {
+            let prof = try {
+                std.sys.Fs.read_text("$root/sys/firmware/acpi/platform_profile")?.trim()
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => baseline_profile.clone(),
+            }
+            if prof != baseline_profile {
+                return "active\n"
+            }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+priv fn seed_high_power_battery_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+    write_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+    write_mem("$root/sys/class/dmi/id/product_family", "Yoga Pro 9 16IMH9\n")?
+    write_mem("$root/sys/class/dmi/id/bios_version", "NKCN32WW\n")?
+
+    write_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+    write_mem("$root/sys/class/power_supply/ADP0/online", "0\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/capacity", "65\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/power_now", "26000000\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/energy_full", "79000000\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/energy_full_design", "84000000\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/cycle_count", "110\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/charge_types", "[Fast] Standard Long_Life\n")?
+
+    write_mem("$root/sys/firmware/acpi/platform_profile", "performance\n")?
+    write_mem("$root/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "intel_pstate\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+    write_mem(
+        "$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences",
+        "default performance balance_performance balance_power power\n",
+    )?
+    write_mem("$root/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "performance\n")?
+
+    // Thermal PL1 clamp so REM_LOWER_PRESET_FROM_PERF (with --expect-previous performance) is emitted.
+    write_mem("$root/sys/class/hwmon/hwmon8/name", "coretemp\n")?
+    write_mem("$root/sys/class/hwmon/hwmon8/temp1_label", "Package id 0\n")?
+    write_mem("$root/sys/class/hwmon/hwmon8/temp1_input", "92000\n")?
+    write_mem("$root/sys/class/powercap/intel-rapl:0/name", "package-0\n")?
+    write_mem("$root/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw", "15000000\n")?
+    write_mem("$root/sys/class/powercap/intel-rapl-mmio:0/name", "package-0\n")?
+    write_mem("$root/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw", "80000000\n")?
+    write_mem("$root/sys/devices/system/cpu/intel_pstate/max_perf_pct", "80\n")?
+
+    // Audio TAS2781 I2C PM not pinned -> triggers human-gated REM_REVIEW_TAS2781_SYSTEM_FIX.
+    write_mem("$root/sys/bus/pci/devices/0000:00:15.2/power/control", "auto\n")?
+    write_mem("$root/proc/asound/cards", " 0 [sofhdadsp]: sof-hda-dsp - sof-hda-dsp\n")?
+    write_mem("$root/sys/bus/acpi/devices/TIAS2781:00/status", "15\n")?
+    write_mem("$root/usr/lib/firmware/TIAS2781RCA2.bin.zst", "fw")?
+    write_mem("$root/usr/lib/firmware/TIAS2781RCA4.bin.zst", "fw")?
+    write_mem("$root/usr/lib/firmware/TAS2XXX38D6.bin.zst", "fw")?
+    write_mem("$root/etc/modprobe.d/tas2781.conf", "blacklist snd_hda_scodec_tas2781_i2c\n")?
+    write_mem("$root/usr/local/bin/2pa-byps.sh", "addrs=(0x3f 0x38 0x3e 0x3d)\n")?
+}
+
+test "run_setup dry-run and apply on generic non-Omarchy laptop installs only Tier-1 and never touches Tier-2" {
+    let env = std.sys.EnvMap.from([
+        ("HOME", "/home/alice"),
+        ("SHELL", "/bin/bash"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Process.Test } {
+        write_mem("/gen/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("/gen/sys/class/dmi/id/product_name", "ThinkPad X1\n")?
+
+        // Dry-run first: zero files created.
+        let dry = run_setup(Req {
+            root: "/gen",
+            apply: false,
+        })?
+        assert dry.schema_version == 2u64
+        assert dry.ok
+        assert !dry.apply
+        assert !dry.is_omarchy
+        assert !dry.is_yoga_dolby
+        assert dry.components.len() == 8u64
+        assert dry.tier1_applied_count == 0u64
+        assert dry.tier1_missing_count == 4u64
+        assert dry.tier2_missing_count == 2u64
+        assert dry.tier2_manual_commands.len() == 5u64
+        assert dry.tier2_manual_commands.contains(UDEV_RULES_INSTALL_CMD)
+        assert dry.tier2_manual_commands.contains(UDEV_RULES_RELOAD_TRIGGER_CMD)
+        assert dry.tier2_manual_commands.contains(AUTO_POWER_BIN_INSTALL_CMD)
+        assert dry.tier2_manual_commands.contains(AUTO_POWER_RULES_INSTALL_CMD)
+        assert dry.tier2_manual_commands.contains(UDEV_RULES_RELOAD_ONLY_CMD)
+        assert dry.mcp_config_snippet == "{\"mcpServers\":{\"prana\":{\"command\":\"prana\",\"args\":[\"mcp\"]}}}"
+
+        assert find_component(dry.components, "omarchy-hooks") is .Some(oh) && oh.status == "not_applicable"
+        assert find_component(dry.components, "audio-unit") is .Some(au) && au.status == "not_applicable"
+        assert find_component(dry.components, "daemon-unit") is .Some(du) && du.status == "missing" && !du.applied
+        assert find_component(dry.components, "completions") is .Some(cm)
+            && cm.status == "missing"
+            && cm.target_path == "/home/alice/.local/share/bash-completion/completions/prana"
+        assert !std.sys.Fs.exists("/home/alice/.config/systemd/user/prana-daemon.service")?
+        assert !std.sys.Fs.exists("/home/alice/.local/share/bash-completion/completions/prana")?
+
+        let dry_txt = format_setup_text(dry)
+        assert dry_txt.contains("prana setup (dry-run)")
+        assert dry_txt.contains("[Tier 1 user]")
+        assert dry_txt.contains("[Tier 2 root (manual only)]")
+        assert dry_txt.contains("prana ctl udev-rules | sudo tee /etc/udev/rules.d/90-prana.rules")
+        assert dry_txt.contains("prana setup --apply")
+
+        // Apply: installs daemon-unit and bash completions atomically, skips non-applicable
+        // omarchy-hooks/audio-unit, reports missing skill gracefully without failing, and
+        // NEVER writes /etc/udev/rules.d/*, /usr/local/bin/prana, or /usr/share/omarchy.
+        let applied = run_setup(Req {
+            root: "/gen",
+            apply: true,
+        })?
+        assert applied.ok
+        assert applied.apply
+        assert applied.tier1_applied_count == 2u64
+        assert applied.tier1_missing_count == 2u64 // skill (no source) + mcp-config (read-only)
+        assert applied.tier2_missing_count == 2u64
+
+        assert find_component(applied.components, "daemon-unit") is .Some(du2) && du2.status == "installed" && du2.applied
+        assert find_component(applied.components, "completions") is .Some(cm2) && cm2.status == "installed" && cm2.applied
+        assert find_component(applied.components, "skill") is .Some(sk2) && sk2.status == "missing" && !sk2.applied
+        assert find_component(applied.components, "omarchy-hooks") is .Some(oh2) && oh2.status == "not_applicable" && !oh2.applied
+        assert find_component(applied.components, "audio-unit") is .Some(au2) && au2.status == "not_applicable" && !au2.applied
+        assert find_component(applied.components, "udev-rules") is .Some(ur2) && ur2.status == "missing" && !ur2.applied
+        assert find_component(applied.components, "auto-power-rules") is .Some(ap2) && ap2.status == "missing" && !ap2.applied
+        assert find_component(applied.components, "mcp-config") is .Some(mc2) && mc2.status == "missing" && !mc2.applied
+
+        assert std.sys.Fs.read_text("/home/alice/.config/systemd/user/prana-daemon.service")? == prana.daemon.daemon_unit_text()
+        assert std.sys.Fs.read_text("/home/alice/.local/share/bash-completion/completions/prana")?
+            == prana.cli.generate_completions(cli.Shell.Bash)
+        assert !std.sys.Fs.exists("/home/alice/.config/omarchy/hooks/battery-low.d/prana.sh")?
+        assert !std.sys.Fs.exists("/home/alice/.config/systemd/user/prana-speaker-tuning.service")?
+        assert !std.sys.Fs.exists("/home/alice/.config/pipewire/prana-speaker-tuning.conf")?
+        assert !std.sys.Fs.exists("/gen/etc/udev/rules.d/90-prana.rules")?
+        assert !std.sys.Fs.exists("/gen/etc/udev/rules.d/91-prana-auto-power.rules")?
+        assert !std.sys.Fs.exists("/gen/usr/local/bin/prana")?
+        assert !std.sys.Fs.exists("/gen/usr/share/omarchy")?
+
+        // Idempotent second --apply writes nothing new.
+        let second = run_setup(Req {
+            root: "/gen",
+            apply: true,
+        })?
+        assert second.tier1_applied_count == 0u64
+
+        // JSON round-trip.
+        let encoded = std.json.encode<Report>(applied)
+        let decoded = std.json.decode<Report>(encoded)?
+        assert decoded == applied
+    }
+}
+
+test "run_setup on Omarchy + Yoga TAS2781 host installs hooks shim, audio-unit, zsh/fish completions, and skill symlink while keeping protected paths untouched" {
+    let env = std.sys.EnvMap.from([
+        ("HOME", "/home/yoga"),
+        ("XDG_CONFIG_HOME", "/home/yoga/.config"),
+        ("XDG_DATA_HOME", "/home/yoga/.local/share"),
+        ("XDG_STATE_HOME", "/home/yoga/.local/state"),
+        ("SHELL", "/usr/bin/fish"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Process.Test } {
+        // Seed Omarchy system directory + sentinel (must NEVER be modified) + TAS2781 hardware.
+        write_mem("/yoga/usr/share/omarchy/sentinel", "keep-untouched\n")?
+        write_mem("/yoga/sys/bus/acpi/devices/TIAS2781:00/status", "15\n")?
+        write_mem("/repo/prana/skill/SKILL.md", "---\nname: prana\n---\n")?
+        write_mem("/home/yoga/.claude.json", "{\"mcpServers\":{\"prana\":{\"command\":\"prana\",\"args\":[\"mcp\"]}}}\n")?
+
+        // Dry-run detects both Omarchy and Yoga Dolby, writes nothing.
+        let dry = run_setup(Req {
+            root: "/yoga",
+            apply: false,
+            skill_source_dir: Option.Some("/repo/prana/skill"),
+        })?
+        assert dry.is_omarchy
+        assert dry.is_yoga_dolby
+        assert find_component(dry.components, "omarchy-hooks") is .Some(oh) && oh.status == "missing"
+        assert find_component(dry.components, "audio-unit") is .Some(au) && au.status == "missing"
+        assert find_component(dry.components, "skill") is .Some(sk) && sk.status == "missing"
+        assert find_component(dry.components, "mcp-config") is .Some(mc) && mc.status == "installed"
+        assert find_component(dry.components, "completions") is .Some(cm)
+            && cm.target_path == "/home/yoga/.config/fish/completions/prana.fish"
+        assert !std.sys.Fs.exists("/home/yoga/.config/omarchy/hooks/battery-low.d/prana.sh")?
+
+        // Apply installs all 5 writable Tier-1 components (daemon-unit, completions, skill, omarchy-hooks, audio-unit).
+        let applied = run_setup(Req {
+            root: "/yoga",
+            apply: true,
+            skill_source_dir: Option.Some("/repo/prana/skill"),
+        })?
+        assert applied.tier1_applied_count == 5u64
+        assert applied.tier1_missing_count == 0u64
+        assert applied.tier2_missing_count == 2u64
+        assert applied.tier2_manual_commands.len() == 5u64
+
+        // Verify Omarchy user hook shim written as regular file and /usr/share/omarchy untouched!
+        let hook_path = "/home/yoga/.config/omarchy/hooks/battery-low.d/prana.sh"
+        let hook_text = std.sys.Fs.read_text(hook_path)?
+        assert hook_text == "#!/usr/bin/env bash\nset -euo pipefail\nexec \"$${PRANA_BIN:-prana}\" hook battery-low \"$$@\"\n"
+        let hook_stat = std.sys.Fs.lstat(hook_path)?
+        assert hook_stat.kind == std.sys.FileKind.File
+        let hook_perm = hook_stat.mode.to_u32() & 0o777u32
+        assert hook_perm == 0u32 || hook_perm == 0o755u32
+        assert std.sys.Fs.read_text("/yoga/usr/share/omarchy/sentinel")? == "keep-untouched\n"
+        assert std.sys.Fs.list("/yoga/usr/share/omarchy")?.len() == 1u64
+
+        // Verify audio-unit installed both systemd unit and pipewire host conf.
+        assert std.sys.Fs.read_text("/home/yoga/.config/systemd/user/prana-speaker-tuning.service")?
+            == prana.audio.filter_unit_text()
+        assert std.sys.Fs.read_text("/home/yoga/.config/pipewire/prana-speaker-tuning.conf")?
+            == prana.audio.filter_host_conf_text()
+
+        // Verify skill symlink and fish completions.
+        assert std.sys.Fs.read_link("/home/yoga/.agents/skills/prana")? == "/repo/prana/skill"
+        assert std.sys.Fs.read_text("/home/yoga/.config/fish/completions/prana.fish")?
+            == prana.cli.generate_completions(cli.Shell.Fish)
+
+        // Verify Tier-2 root targets were NEVER created.
+        assert !std.sys.Fs.exists("/yoga/etc/udev/rules.d/90-prana.rules")?
+        assert !std.sys.Fs.exists("/yoga/etc/udev/rules.d/91-prana-auto-power.rules")?
+        assert !std.sys.Fs.exists("/yoga/usr/local/bin/prana")?
+
+        // Explicit zsh shell override + component filtering.
+        let zsh_only = run_setup(Req {
+            root: "/yoga",
+            apply: true,
+            components: ["completions"],
+            shell: Option.Some("/bin/zsh"),
+        })?
+        assert zsh_only.components.len() == 1u64
+        assert zsh_only.tier1_applied_count == 1u64
+        assert std.sys.Fs.read_text("/home/yoga/.local/share/zsh/site-functions/_prana")?
+            == prana.cli.generate_completions(cli.Shell.Zsh)
+
+        // Security audit: symlink at /usr/local/bin/prana must NOT count as installed auto-power binary.
+        write_mem("/yoga/etc/udev/rules.d/90-prana.rules", "# rules\n")?
+        write_mem("/yoga/etc/udev/rules.d/91-prana-auto-power.rules", "# rules\n")?
+        std.sys.Fs.make_dir_all("/yoga/usr/local/bin")?
+        std.sys.Fs.symlink("/home/yoga/.local/bin/prana", "/yoga/usr/local/bin/prana")?
+        let sym_audit = run_setup(Req {
+            root: "/yoga",
+            apply: false,
+            components: ["udev-rules", "auto-power-rules"],
+        })?
+        assert find_component(sym_audit.components, "udev-rules") is .Some(u_ok) && u_ok.status == "installed"
+        assert find_component(sym_audit.components, "auto-power-rules") is .Some(a_bad) && a_bad.status == "missing"
+
+        // Replacing symlink with regular file makes both Tier-2 rules report installed with zero manual commands.
+        std.sys.Fs.remove("/yoga/usr/local/bin/prana")?
+        write_mem("/yoga/usr/local/bin/prana", "ELF")?
+        let full_audit = run_setup(Req {
+            root: "/yoga",
+            apply: false,
+            components: ["udev-rules", "auto-power-rules"],
+        })?
+        assert full_audit.tier2_missing_count == 0u64
+        assert full_audit.tier2_manual_commands.is_empty()
+        let txt = format_setup_text(full_audit)
+        assert txt.contains("tier2_missing=0")
+        assert txt.contains("(none selected)")
+    }
+}
+
+test "run_setup resolves skill via Process.self_path sibling and XDG_DATA_HOME, repairs broken symlinks, and detects Dolby assets" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/dev")])?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Process.Test,
+        MockSelfPathProcess("/opt/prana/bin/prana"),
+    } {
+        write_mem("/opt/prana/skill/SKILL.md", "---\nname: prana\n---\n")?
+        // Dolby asset in XDG_DATA_HOME also enables audio-unit even without TAS2781 ACPI node.
+        write_mem("/home/dev/.local/share/prana/audio/Dolby_Music_Balanced.conf", "# eq\n")?
+
+        // Seed broken skill symlink first to test atomic repair.
+        std.sys.Fs.make_dir_all("/home/dev/.agents/skills")?
+        std.sys.Fs.symlink("/nonexistent/old/skill", "/home/dev/.agents/skills/prana")?
+
+        let dry = run_setup(Req {
+            root: "/host",
+            apply: false,
+            components: ["skill", "audio-unit"],
+        })?
+        assert dry.is_yoga_dolby
+        assert find_component(dry.components, "skill") is .Some(sk) && sk.status == "missing" && sk.detail.contains("broken")
+
+        let repaired = run_setup(Req {
+            root: "/host",
+            apply: true,
+            components: ["skill"],
+        })?
+        assert repaired.tier1_applied_count == 1u64
+        assert std.sys.Fs.read_link("/home/dev/.agents/skills/prana")? == "/opt/prana/skill"
+
+        // Updating symlink target when a new explicit skill_source_dir is given.
+        write_mem("/home/dev/.local/share/prana/skill/SKILL.md", "---\nname: prana\n---\n")?
+        let relinked = run_setup(Req {
+            root: "/host",
+            apply: true,
+            components: ["skill"],
+            skill_source_dir: Option.Some("/home/dev/.local/share/prana/skill"),
+        })?
+        assert relinked.tier1_applied_count == 1u64
+        assert std.sys.Fs.read_link("/home/dev/.agents/skills/prana")? == "/home/dev/.local/share/prana/skill"
+    }
+}
+
+test "run_setup validates components, missing HOME, and refuses Tier-1 writes into protected system directories" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        let bad_comp = try {
+            let _ = run_setup(Req {
+                root: "/r",
+                components: ["daemon-unit", "bogus-comp"],
+                home_dir: Option.Some("/home/u"),
+            })?
+            Error.MissingEnv { detail: "" }
+        } catch {
+            e => e
+        }
+        assert bad_comp == Error.InvalidComponent {
+            name: "bogus-comp",
+            allowed: ALLOWED_COMPONENTS,
+        }
+        assert bad_comp.describe().contains("bogus-comp")
+
+        let missing_env = try {
+            let _ = run_setup(Req { root: "/r" })?
+            Error.InvalidComponent { name: "", allowed: "" }
+        } catch {
+            e => e
+        }
+        assert missing_env is Error.MissingEnv { .. }
+        assert missing_env.describe().contains("HOME")
+
+        // Misconfigured config_dir pointing into /usr/share/omarchy must fail closed!
+        let protected_err = try {
+            let _ = run_setup(Req {
+                root: "/r",
+                apply: true,
+                components: ["daemon-unit"],
+                home_dir: Option.Some("/home/u"),
+                config_dir: Option.Some("/usr/share/omarchy"),
+            })?
+            Error.MissingEnv { detail: "" }
+        } catch {
+            e => e
+        }
+        assert protected_err is Error.Io { .. }
+        assert protected_err.describe().contains("protected system path")
+    }
+}
+
+test "run_fix dry-run and apply-safe executes only autonomous_safe remediations with CAS and strictly refuses human_gated" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test, std.sys.Env.Empty } {
+        seed_high_power_battery_fixture("/fixhost")?
+
+        // Deny writes to opt-in BAT0/charge_types so explain emits REM_SET_CHARGE_TYPE_LONG_LIFE_ROOT (human_gated),
+        // alongside REM_REVIEW_TAS2781_SYSTEM_FIX (human_gated) and REM_LOWER_PRESET_FROM_PERF /
+        // REM_PRESET_QUIET_ON_BATTERY (autonomous_safe).
+        provide { DenyWritePath("/fixhost/sys/class/power_supply/BAT0/charge_types") } {
+            // 1. Dry-run makes zero sysfs writes and groups Tier 1 safe vs Tier 2 human-gated vs Observe.
+            let plan = run_fix(FixReq {
+                root: "/fixhost",
+                apply_safe: false,
+            })
+            assert plan.schema_version == 2u64
+            assert plan.ok
+            assert !plan.apply_safe
+            assert plan.chain_count >= 3u64
+            assert plan.applied_count == 0u64
+            assert plan.refused_count == 0u64
+            assert plan.failed_count == 0u64
+            assert find_action(plan.tier1_safe, "REM_LOWER_PRESET_FROM_PERF") is .Some(a1) && a1.status == "planned"
+            assert find_action(plan.tier1_safe, "REM_PRESET_QUIET_ON_BATTERY") is .Some(a2) && a2.status == "planned"
+            assert find_action(plan.tier2_human_gated, "REM_SET_CHARGE_TYPE_LONG_LIFE_ROOT") is .Some(h1)
+                && h1.status == "planned"
+                && h1.polkit_reason.is_some()
+            assert find_action(plan.tier2_human_gated, "REM_REVIEW_TAS2781_SYSTEM_FIX") is .Some(h2)
+                && h2.status == "planned"
+                && h2.polkit_reason.is_some()
+            assert !plan.observe.is_empty()
+
+            // Verify dry-run performed ZERO sysfs mutations.
+            assert std.sys.Fs.read_text("/fixhost/sys/firmware/acpi/platform_profile")?.trim() == "performance"
+            assert std.sys.Fs.read_text("/fixhost/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "performance"
+            assert std.sys.Fs.read_text("/fixhost/sys/class/power_supply/BAT0/charge_types")?.trim() == "[Fast] Standard Long_Life"
+
+            let plan_txt = format_fix_text(plan)
+            assert plan_txt.contains("[Tier 1 safe]")
+            assert plan_txt.contains("[Tier 2 human-gated]")
+            assert plan_txt.contains("[Observe]")
+            assert plan_txt.contains("polkit_reason:")
+            assert plan_txt.contains("manual command:")
+            assert plan_txt.contains("prana fix --apply-safe")
+
+            // 2. Explicit request for a human_gated remediation even with yes=true MUST STILL BE REFUSED!
+            let refused_only = run_fix(FixReq {
+                root: "/fixhost",
+                apply_safe: true,
+                ids: ["REM_SET_CHARGE_TYPE_LONG_LIFE_ROOT"],
+                yes: true,
+                verify_seconds: Option.Some(0u64),
+            })
+            assert !refused_only.ok
+            assert refused_only.applied_count == 0u64
+            assert refused_only.refused_count == 1u64
+            assert refused_only.tier1_safe.is_empty()
+            assert refused_only.tier2_human_gated.len() == 1u64
+            assert refused_only.tier2_human_gated[0u64].status == "refused_human_gated"
+            assert refused_only.tier2_human_gated[0u64].polkit_reason.is_some()
+            assert refused_only.tier2_human_gated[0u64].detail.contains("pkexec prana ctl charge-type Long_Life")
+            assert std.sys.Fs.read_text("/fixhost/sys/class/power_supply/BAT0/charge_types")?.trim() == "[Fast] Standard Long_Life"
+
+            // 3. Unknown ID sets ok=false and populates unknown_ids.
+            let bad_id = run_fix(FixReq {
+                root: "/fixhost",
+                apply_safe: false,
+                ids: ["REM_NONEXISTENT_ID"],
+            })
+            assert !bad_id.ok
+            assert bad_id.unknown_ids == ["REM_NONEXISTENT_ID"]
+            assert format_fix_text(bad_id).contains("unknown_ids: REM_NONEXISTENT_ID")
+
+            // 4. --apply-safe applies ONLY autonomous_safe items with CAS + VerifyGuard and refuses ALL human_gated!
+            let applied = run_fix(FixReq {
+                root: "/fixhost",
+                apply_safe: true,
+                verify_seconds: Option.Some(0u64),
+            })
+            assert applied.ok
+            assert applied.apply_safe
+            assert applied.applied_count == 2u64
+            assert applied.rolled_back_count == 0u64
+            assert applied.refused_count >= 2u64
+            assert applied.failed_count == 0u64
+            assert find_action(applied.tier1_safe, "REM_LOWER_PRESET_FROM_PERF") is .Some(ap1) && ap1.status == "applied"
+            assert find_action(applied.tier1_safe, "REM_PRESET_QUIET_ON_BATTERY") is .Some(ap2) && ap2.status == "applied"
+            for h in applied.tier2_human_gated {
+                assert h.status == "refused_human_gated"
+                assert h.polkit_reason.is_some()
+            }
+            for o in applied.observe {
+                assert o.status == "skipped_observe"
+            }
+
+            // Sysfs updated to quiet preset (low-power + power EPP), charge_types untouched!
+            assert std.sys.Fs.read_text("/fixhost/sys/firmware/acpi/platform_profile")?.trim() == "low-power"
+            assert std.sys.Fs.read_text("/fixhost/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "power"
+            assert std.sys.Fs.read_text("/fixhost/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")?.trim() == "power"
+            assert std.sys.Fs.read_text("/fixhost/sys/class/power_supply/BAT0/charge_types")?.trim() == "[Fast] Standard Long_Life"
+
+            // JSON round-trip and formatted text check.
+            let encoded = std.json.encode<FixReport>(applied)
+            let decoded = std.json.decode<FixReport>(encoded)?
+            assert decoded == applied
+            let txt = format_fix_text(applied)
+            assert txt.contains("prana fix (apply-safe)")
+            assert txt.contains("[applied]")
+            assert txt.contains("[refused_human_gated]")
+            assert txt.contains("[skipped_observe]")
+        }
+    }
+}
+
+test "run_fix applies single-knob autonomous_safe remediations (epp and charge-type) and enforces VerifyGuard rollback on power spike or dGPU wake" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test, std.sys.Env.Empty } {
+        // Part 1: Single-knob autonomous_safe remediations (REM_UNIFY_CPU_EPP + REM_SET_CHARGE_TYPE_LONG_LIFE).
+        seed_high_power_battery_fixture("/knobs")?
+        // Make CPUs mixed EPP so REM_UNIFY_CPU_EPP fires alongside writable BAT0/charge_types.
+        write_mem("/knobs/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+
+        provide { ChargeTypesWriteSemantics() } {
+            let knob_res = run_fix(FixReq {
+                root: "/knobs",
+                apply_safe: true,
+                ids: ["REM_UNIFY_CPU_EPP", "REM_SET_CHARGE_TYPE_LONG_LIFE"],
+                verify_seconds: Option.Some(0u64),
+            })
+            assert knob_res.ok
+            assert knob_res.applied_count == 2u64
+            assert find_action(knob_res.tier1_safe, "REM_UNIFY_CPU_EPP") is .Some(ke) && ke.status == "applied"
+            assert find_action(knob_res.tier1_safe, "REM_SET_CHARGE_TYPE_LONG_LIFE") is .Some(kc) && kc.status == "applied"
+            assert std.sys.Fs.read_text("/knobs/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "performance"
+            assert std.sys.Fs.read_text("/knobs/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")?.trim() == "performance"
+            assert std.sys.Fs.read_text("/knobs/sys/class/power_supply/BAT0/charge_types")?.trim() == "Fast Standard [Long_Life]"
+        }
+
+        // Part 2: Power spike during VerifyGuard window triggers automatic rollback!
+        seed_high_power_battery_fixture("/rb_pwr")?
+        provide { SpikePowerAfterProfileChange("/rb_pwr", "performance", 38000000u64) } {
+            let rb = run_fix(FixReq {
+                root: "/rb_pwr",
+                apply_safe: true,
+                ids: ["REM_LOWER_PRESET_FROM_PERF"],
+                verify_seconds: Option.Some(1u64),
+            })
+            assert !rb.ok
+            assert rb.applied_count == 0u64
+            assert rb.rolled_back_count == 1u64
+            assert rb.failed_count == 0u64
+            assert find_action(rb.tier1_safe, "REM_LOWER_PRESET_FROM_PERF") is .Some(ra)
+                && ra.status == "rolled_back"
+                && ra.rolled_back
+                && ra.detail.contains("rollback verified")
+            assert std.sys.Fs.read_text("/rb_pwr/sys/firmware/acpi/platform_profile")?.trim() == "performance"
+            assert std.sys.Fs.read_text("/rb_pwr/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")?.trim() == "performance"
+            assert format_fix_text(rb).contains("(rolled back)")
+        }
+
+        // Part 3: dGPU starts suspended on battery -> VerifyGuard sets forbid_dgpu_active=true -> wake triggers rollback!
+        seed_high_power_battery_fixture("/rb_gpu")?
+        write_mem("/rb_gpu/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_mem("/rb_gpu/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        write_mem("/rb_gpu/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+        provide { WakeDgpuAfterProfileChange("/rb_gpu", "performance") } {
+            let rb_gpu = run_fix(FixReq {
+                root: "/rb_gpu",
+                apply_safe: true,
+                ids: ["REM_LOWER_PRESET_FROM_PERF"],
+                verify_seconds: Option.Some(1u64),
+            })
+            assert !rb_gpu.ok
+            assert rb_gpu.rolled_back_count == 1u64
+            assert find_action(rb_gpu.tier1_safe, "REM_LOWER_PRESET_FROM_PERF") is .Some(rg)
+                && rg.status == "rolled_back"
+                && rg.detail.contains("dGPU woke active")
+            assert std.sys.Fs.read_text("/rb_gpu/sys/firmware/acpi/platform_profile")?.trim() == "performance"
+        }
+    }
+}
+
+test "parse_safe_ctl_argv accepts strict Tier-1 commands and fails closed on --force, root tools, firmware, and unknown flags" {
+    assert parse_safe_ctl_argv([
+        "prana", "ctl", "preset", "quiet", "--expect-previous", "performance", "--verify-seconds", "3", "--json",
+    ]) is ParseSafeResult.Supported(_)
+    assert parse_safe_ctl_argv([
+        "prana", "ctl", "epp", "power", "--expect-previous=performance", "--verify-seconds=2",
+    ]) is ParseSafeResult.Supported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "charge-type", "Long_Life", "--expect-previous", "Fast"])
+        is ParseSafeResult.Supported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "charge-end-threshold", "80"])
+        is ParseSafeResult.Supported(_)
+
+    // Forbidden tokens and malformed commands MUST be rejected fail-closed!
+    assert parse_safe_ctl_argv(["prana", "ctl", "preset", "quiet", "--force"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "conservation", "on", "-f"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["sudo", "prana", "ctl", "preset", "quiet"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["pkexec", "prana", "ctl", "charge-type", "Long_Life"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "fw", "unstage", "--apply"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "udev-rules", "install"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "auto-power-rules", "install"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["systemctl", "disable", "--now", "tlp.service"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "preset", "turbo"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "preset", "quiet", "--unknown-flag"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "preset", "quiet", "--verify-seconds", "abc"]) is ParseSafeResult.Unsupported(_)
+    assert parse_safe_ctl_argv(["prana", "ctl", "preset"]) is ParseSafeResult.Unsupported(_)
+
+    // Verify safe verify_seconds capping.
+    assert cap_verify_seconds(Option.None, Option.None) == DEFAULT_FIX_VERIFY_SECONDS
+    assert cap_verify_seconds(Option.None, Option.Some(999u64)) == MAX_FIX_VERIFY_SECONDS
+    assert cap_verify_seconds(Option.Some(0u64), Option.Some(3u64)) == 0u64
+}
+
+test "run_setup discovers XDG_DATA_HOME skill fallback, refreshes outdated daemon-unit, and detects config_dir omarchy" {
+    let env = std.sys.EnvMap.from([
+        ("HOME", "/home/xdg"),
+        ("XDG_CONFIG_HOME", "/home/xdg/.cfg"),
+        ("XDG_DATA_HOME", "/home/xdg/.data"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/xdg/.cfg/omarchy")?
+        write_mem("/home/xdg/.data/prana/skill/SKILL.md", "---\nname: prana\n---\n")?
+        write_mem("/home/xdg/.cfg/systemd/user/prana-daemon.service", "# outdated unit\n")?
+
+        let dry = run_setup(Req {
+            root: "/emptyhost",
+            apply: false,
+            components: ["daemon-unit", "skill", "omarchy-hooks"],
+        })?
+        assert dry.is_omarchy
+        assert !dry.is_yoga_dolby
+        assert find_component(dry.components, "daemon-unit") is .Some(du)
+            && du.status == "installed"
+            && du.detail.contains("differs")
+        assert find_component(dry.components, "skill") is .Some(sk) && sk.status == "missing"
+        assert find_component(dry.components, "omarchy-hooks") is .Some(oh) && oh.status == "missing"
+
+        let applied = run_setup(Req {
+            root: "/emptyhost",
+            apply: true,
+            components: ["daemon-unit", "skill", "omarchy-hooks"],
+        })?
+        assert applied.tier1_applied_count == 3u64
+        assert std.sys.Fs.read_text("/home/xdg/.cfg/systemd/user/prana-daemon.service")? == prana.daemon.daemon_unit_text()
+        assert std.sys.Fs.read_link("/home/xdg/.agents/skills/prana")? == "/home/xdg/.data/prana/skill"
+        assert std.sys.Fs.exists("/home/xdg/.cfg/omarchy/hooks/battery-low.d/prana.sh")?
+    }
+}
+
+test "run_fix handles healthy host with zero chains and reports failed status on unwritable Tier-1 sysfs" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test, std.sys.Env.Empty } {
+        // Healthy host: zero causal chains.
+        write_mem("/healthy/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("/healthy/sys/class/dmi/id/product_name", "ThinkPad T14\n")?
+        write_mem("/healthy/sys/class/power_supply/AC/type", "Mains\n")?
+        write_mem("/healthy/sys/class/power_supply/AC/online", "1\n")?
+        write_mem("/healthy/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_mem("/healthy/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+        let clean = run_fix(FixReq { root: "/healthy", apply_safe: true, verify_seconds: Option.Some(0u64) })
+        assert clean.ok
+        assert clean.chain_count == 0u64
+        assert clean.tier1_safe.is_empty()
+        assert clean.tier2_human_gated.is_empty()
+        assert clean.observe.is_empty()
+        let clean_txt = format_fix_text(clean)
+        assert clean_txt.contains("(none)")
+
+        // Unwritable platform_profile on high-power fixture -> autonomous_safe fails cleanly with ok=false.
+        seed_high_power_battery_fixture("/ro_fix")?
+        provide { DenyWritePath("/ro_fix/sys/firmware/acpi/platform_profile") } {
+            let failed = run_fix(FixReq {
+                root: "/ro_fix",
+                apply_safe: true,
+                ids: ["REM_LOWER_PRESET_FROM_PERF"],
+                verify_seconds: Option.Some(0u64),
+            })
+            assert !failed.ok
+            assert failed.failed_count == 1u64
+            assert failed.applied_count == 0u64
+            assert find_action(failed.tier1_safe, "REM_LOWER_PRESET_FROM_PERF") is .Some(fa)
+                && fa.status == "failed"
+                && fa.detail.contains("needs root")
+        }
+    }
+}
+
+test "adversarial: setup blocks traversal, redundant slashes, relative HOME, and parent-directory symlinks to protected paths" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/etc/udev/rules.d")?
+        std.sys.Fs.make_dir_all("/usr/share/omarchy")?
+        std.sys.Fs.make_dir_all("/home/evil/.config/systemd")?
+        std.sys.Fs.symlink("/etc/udev/rules.d", "/home/evil/.config/systemd/user")?
+
+        // 1. Parent-directory symlink escaping into /etc/udev/rules.d is refused!
+        let sym_err: Option<Error> = try {
+            let _ = run_setup(Req {
+                root: "/",
+                apply: true,
+                components: ["daemon-unit"],
+                home_dir: Option.Some("/home/evil"),
+                config_dir: Option.Some("/home/evil/.config"),
+            })?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert sym_err is .Some(Error.Io { .. })
+        assert !std.sys.Fs.exists("/etc/udev/rules.d/prana-daemon.service")?
+
+        // 2. Traversal via XDG_CONFIG_HOME=/tmp/../etc/udev/rules.d is refused!
+        let trav_err: Option<Error> = try {
+            let _ = run_setup(Req {
+                root: "/",
+                apply: true,
+                components: ["daemon-unit"],
+                home_dir: Option.Some("/home/safe"),
+                config_dir: Option.Some("/tmp/../etc/udev/rules.d"),
+            })?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert trav_err is .Some(Error.Io { .. })
+
+        // 3. Double-slash bypass //usr/share/omarchy is refused!
+        let slash_err: Option<Error> = try {
+            let _ = run_setup(Req {
+                root: "/",
+                apply: true,
+                components: ["daemon-unit"],
+                home_dir: Option.Some("/home/safe"),
+                config_dir: Option.Some("//usr/share/omarchy"),
+            })?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert slash_err is .Some(Error.Io { .. })
+
+        // 4. Relative HOME is refused!
+        let rel_err: Option<Error> = try {
+            let _ = run_setup(Req {
+                root: "/",
+                apply: false,
+                components: ["daemon-unit"],
+                home_dir: Option.Some("omarchy"),
+            })?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert rel_err is .Some(Error.Io { .. })
+    }
+}
+
+test "adversarial: run_fix --apply-safe returns ok=false when explicit --id targets only refused human_gated remediation" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test, std.sys.Env.Empty } {
+        seed_high_power_battery_fixture("/hgate_ok")?
+        let plan = run_fix(FixReq { root: "/hgate_ok", apply_safe: false })
+        assert !plan.tier2_human_gated.is_empty()
+        let hg_id = plan.tier2_human_gated[0u64].id.clone()
+        let res = run_fix(FixReq {
+            root: "/hgate_ok",
+            apply_safe: true,
+            ids: [hg_id],
+            yes: true,
+            verify_seconds: Option.Some(0u64),
+        })
+        assert !res.ok
+        assert res.applied_count == 0u64
+        assert res.refused_count == 1u64
+    }
+}
