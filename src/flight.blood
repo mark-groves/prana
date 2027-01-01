@@ -5,10 +5,14 @@ pub const TRACE_MAGIC_1: u8 = 0x52u8 // 'R'
 pub const TRACE_MAGIC_2: u8 = 0x4eu8 // 'N'
 pub const TRACE_MAGIC_3: u8 = 0x54u8 // 'T'
 pub const TRACE_HEADER_LEN: u64 = 12u64
-pub const TRACE_VERSION: u32 = 1u32
+pub const TRACE_VERSION_V1: u32 = 1u32
+pub const TRACE_VERSION_V2: u32 = 2u32
+pub const TRACE_VERSION: u32 = 2u32
 pub const MAX_UNCOMPRESSED_TRACE_BYTES: u64 = 16777216u64 // 16 MiB
 pub const MAX_COMPRESSED_TRACE_BYTES: u64 = 16777216u64 // 16 MiB
 pub const TRACE_HOME_PLACEHOLDER: str = "/home/<redacted>"
+const SENTINEL_MAC_ADDR: str = "00:00:00:00:00:00"
+const SENTINEL_ZERO_UUID: str = "00000000-0000-0000-0000-000000000000"
 
 /// Typed error for flight-recorder encoding, zstd framing, file I/O, and decode validation.
 @derive(std.Eq, std.Show)
@@ -28,7 +32,7 @@ pub fn Error.describe(err: Error) -> str {
     match err {
         .Truncated => "trace data truncated (<12 byte PRNT header)",
         .BadMagic => "invalid trace magic header (expected PRNT)",
-        .UnsupportedVersion { version } => "unsupported trace version $version (expected $TRACE_VERSION)",
+        .UnsupportedVersion { version } => "unsupported trace version $version (expected $TRACE_VERSION_V1 or $TRACE_VERSION_V2)",
         .TooLarge { size, max } => "trace size $size exceeds maximum $max bytes",
         .CorruptCompression { detail } => "zstd decompression failed: $detail",
         .LengthMismatch { expected, actual } => "decompressed trace length mismatch: expected $expected, got $actual",
@@ -54,7 +58,7 @@ pub enum TraceError {
     Io { path: str, detail: str },
 }
 
-/// Serializable result payload for a single recorded `SysfsRead` or `std.sys.Fs` call.
+/// Serializable result payload for a single recorded `SysfsRead`, `AccessProbe`, `Clock`, or legacy `std.sys.Fs` call.
 @derive(bind.Pack, std.Eq, std.Show, std.Json)
 pub enum TraceOutcome {
     Text { value: str },
@@ -65,9 +69,11 @@ pub enum TraceOutcome {
     Err { error: TraceError },
     Stat { kind: u8, len: u64, mode: u16 },
     OpenOk,
+    Writable { value: bool },
+    ClockTick { mono_ns: u64, wall_ns: i64 },
 }
 
-/// One recorded `prana.sysfs.SysfsRead` operation and its exact outcome.
+/// One recorded `prana.sysfs.SysfsRead`, `AccessProbe`, or `std.sys.Clock` operation and its exact outcome.
 @derive(bind.Pack, std.Eq, std.Show, std.Json)
 pub struct TraceEvent {
     op: str,
@@ -81,6 +87,198 @@ pub struct TraceBundle {
     version: u32,
     model: str,
     events: Vec<TraceEvent>,
+    kernel_release: str = "",
+    cmdline_redacted: str = "",
+    mode: str = "doctor",
+    captured_at_ns: i64 = 0i64,
+    redaction_policy: str = "",
+    redaction_omitted: Vec<str> = [],
+    sysroot: str = "/",
+}
+
+/// Private wire-compatible PRNT v1 `TraceOutcome` layout (matches Blood v0.0.26 `bind.Pack` tags 0..=7).
+@derive(bind.Pack)
+enum TraceOutcomeV1 {
+    Text { value: str },
+    Bytes { value: Vec<u8> },
+    Link { target: str },
+    Dir { entries: Vec<TraceDirEntry> },
+    Exists { value: bool },
+    Err { error: TraceError },
+    Stat { kind: u8, len: u64, mode: u16 },
+    OpenOk,
+}
+
+@derive(bind.Pack)
+struct TraceEventV1 {
+    op: str,
+    path: str,
+    outcome: TraceOutcomeV1,
+}
+
+@derive(bind.Pack)
+struct TraceBundleV1 {
+    version: u32,
+    model: str,
+    events: Vec<TraceEventV1>,
+}
+
+fn outcome_to_v1(outcome: TraceOutcome) -> TraceOutcomeV1 fails { Error } {
+    match outcome {
+        .Text { value } => TraceOutcomeV1.Text { value: value.clone() },
+        .Bytes { value } => TraceOutcomeV1.Bytes { value: value.clone() },
+        .Link { target } => TraceOutcomeV1.Link { target: target.clone() },
+        .Dir { entries } => TraceOutcomeV1.Dir { entries: entries.clone() },
+        .Exists { value } => TraceOutcomeV1.Exists { value },
+        .Err { error } => TraceOutcomeV1.Err { error: error.clone() },
+        .Stat { kind, len, mode } => TraceOutcomeV1.Stat { kind, len, mode },
+        .OpenOk => TraceOutcomeV1.OpenOk,
+        .Writable { .. } => fail Error.MalformedPayload { detail: "PRNT v1 cannot encode v2 Writable outcome" },
+        .ClockTick { .. } => fail Error.MalformedPayload { detail: "PRNT v1 cannot encode v2 ClockTick outcome" },
+    }
+}
+
+fn outcome_from_v1(outcome: TraceOutcomeV1) -> TraceOutcome {
+    match outcome {
+        .Text { value } => TraceOutcome.Text { value: value.clone() },
+        .Bytes { value } => TraceOutcome.Bytes { value: value.clone() },
+        .Link { target } => TraceOutcome.Link { target: target.clone() },
+        .Dir { entries } => TraceOutcome.Dir { entries: entries.clone() },
+        .Exists { value } => TraceOutcome.Exists { value },
+        .Err { error } => TraceOutcome.Err { error: error.clone() },
+        .Stat { kind, len, mode } => TraceOutcome.Stat { kind, len, mode },
+        .OpenOk => TraceOutcome.OpenOk,
+    }
+}
+
+fn bundle_to_v1(bundle: TraceBundle) -> TraceBundleV1 fails { Error } {
+    let evs: Vec<TraceEventV1> = []
+    for ev in bundle.events {
+        evs.push(TraceEventV1 {
+            op: ev.op.clone(),
+            path: ev.path.clone(),
+            outcome: outcome_to_v1(ev.outcome)?,
+        })
+    }
+    TraceBundleV1 {
+        version: bundle.version,
+        model: bundle.model.clone(),
+        events: evs,
+    }
+}
+
+fn bundle_from_v1(v1: TraceBundleV1) -> TraceBundle {
+    let evs: Vec<TraceEvent> = []
+    for ev in v1.events {
+        evs.push(TraceEvent {
+            op: ev.op.clone(),
+            path: ev.path.clone(),
+            outcome: outcome_from_v1(ev.outcome),
+        })
+    }
+    TraceBundle {
+        version: v1.version,
+        model: v1.model.clone(),
+        events: evs,
+    }
+}
+
+fn extract_sysroot_prefix_from_path(path: str, markers: Vec<str>) -> Option<str> {
+    let best: Option<u64> = Option.None
+    for m in markers {
+        let idx_opt: Option<u64> = try {
+            Option.Some(std.text.find(path, m)?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if idx_opt is .Some(idx) && idx > 0u64 {
+            match best {
+                .None => { best = Option.Some(idx) }
+                .Some(prev) => if idx < prev { best = Option.Some(idx) }
+            }
+        }
+    }
+    match best {
+        .Some(idx) => Option.Some(path[0u64..idx].clone()),
+        .None => Option.None,
+    }
+}
+
+/// Infers the sysroot prefix to replay `bundle` against.
+///
+/// For `PRNT v2+` bundles carrying an explicit non-root `sysroot` header, returns that header.
+/// For `PRNT v1` bundles (which have no `sysroot` header field, so `bundle.sysroot` defaults to
+/// `"/"`) or bundles with an empty/`"/"` header, inspects recorded sysfs/access-probe event paths:
+/// if any path starts directly with `"/sys/"` or `"/proc/"`, returns `"/"`; otherwise, if recorded
+/// paths share a consistent non-root prefix before a Linux `/sys/` or `/proc/` path, returns that
+/// inferred prefix.
+pub fn infer_replay_sysroot(bundle: TraceBundle) -> str {
+    let explicit = bundle.sysroot.trim()
+    if bundle.version != TRACE_VERSION_V1 && !explicit.is_empty() && explicit != "/" {
+        return explicit
+    }
+    let specific_markers: Vec<str> = [
+        "/sys/class/",
+        "/sys/bus/",
+        "/sys/firmware/",
+        "/sys/devices/",
+        "/sys/power/",
+        "/sys/kernel/",
+        "/sys/module/",
+        "/sys/fs/",
+        "/proc/sys/",
+        "/proc/cmdline",
+        "/proc/cpuinfo",
+        "/proc/acpi/",
+        "/proc/driver/",
+        "/proc/modules",
+        "/proc/asound/",
+        "/proc/uptime",
+        "/proc/stat",
+        "/proc/interrupts",
+    ]
+    let generic_markers: Vec<str> = ["/sys/", "/proc/"]
+    let inferred: Option<str> = Option.None
+    let saw_conflict = false
+    for ev in bundle.events {
+        if !is_sysfs_replay_op(ev.op) && ev.op != "can_write_sysfs" {
+            continue
+        }
+        let p = ev.path
+        if p == "/sys"
+            || p.starts_with("/sys/")
+            || p == "/proc"
+            || p.starts_with("/proc/")
+        {
+            return "/"
+        }
+        let cand: Option<str> = match extract_sysroot_prefix_from_path(p, specific_markers) {
+            .Some(c) => Option.Some(c),
+            .None => if p.starts_with(TRACE_HOME_PLACEHOLDER) {
+                Option.None
+            } else {
+                extract_sysroot_prefix_from_path(p, generic_markers)
+            },
+        }
+        if cand is .Some(prefix) {
+            match inferred {
+                .None => {
+                    inferred = Option.Some(prefix)
+                }
+                .Some(prev) => {
+                    if prev != prefix {
+                        saw_conflict = true
+                    }
+                }
+            }
+        }
+    }
+    if !saw_conflict {
+        if inferred is .Some(prefix) {
+            return prefix
+        }
+    }
+    if !explicit.is_empty() { explicit } else { "/" }
 }
 
 fn file_kind_to_u8(kind: std.sys.FileKind) -> u8 {
@@ -129,8 +327,14 @@ fn sysfs_err_to_trace(err: prana.sysfs.Error, home_dir: Option<str>) -> TraceErr
     match err {
         .Missing { path } => TraceError.Missing { path: normalize_trace_path(path, home_dir) },
         .NeedsRoot { path } => TraceError.NeedsRoot { path: normalize_trace_path(path, home_dir) },
-        .Malformed { path, detail } => TraceError.Malformed { path: normalize_trace_path(path, home_dir), detail: detail.clone() },
-        .Io { path, detail } => TraceError.Io { path: normalize_trace_path(path, home_dir), detail: detail.clone() },
+        .Malformed { path, detail } => TraceError.Malformed {
+            path: normalize_trace_path(path, home_dir),
+            detail: redact_text_with_home(detail, home_dir),
+        },
+        .Io { path, detail } => TraceError.Io {
+            path: normalize_trace_path(path, home_dir),
+            detail: redact_text_with_home(detail, home_dir),
+        },
     }
 }
 
@@ -229,7 +433,7 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
             st.home_dir.clone()
         })
         let outcome = match res {
-            .Ok(v) => TraceOutcome.Link { target: normalize_trace_path(v, home_dir) },
+            .Ok(v) => TraceOutcome.Link { target: redact_recorded_link(path, v, home_dir) },
             .Err(e) => TraceOutcome.Err { error: sysfs_err_to_trace(e, home_dir) },
         }
         let ev = TraceEvent { op: "read_link", path: normalize_trace_path(path, home_dir), outcome }
@@ -310,11 +514,6 @@ pub layer prana.sysfs.Read.Record: prana.sysfs.Read, prana.sysfs.Read.RecordCont
             st.home_dir = home.clone()
         })
     }
-}
-
-/// Returns the number of events recorded so far by the active `SysfsRead.Record` layer.
-pub fn prana.sysfs.Read.Record.count() -> u64 needs { prana.sysfs.Read.RecordControl } {
-    prana.sysfs.Read.RecordControl.count()
 }
 
 /// Snapshots the active `SysfsRead.Record` event log into a versioned `TraceBundle`.
@@ -553,6 +752,577 @@ pub fn prana.sysfs.Read.Replay.set_home(home: Option<str>) needs { prana.sysfs.R
     prana.sysfs.Read.ReplayControl.set_home(home)
 }
 
+// -----------------------------------------------------------------------------
+// Recording & Replay middleware layers over `prana.sysfs.AccessProbe`
+// -----------------------------------------------------------------------------
+
+/// Recorded outcome of a single `prana.sysfs.AccessProbe.can_write_sysfs` call.
+@derive(std.Eq, std.Show)
+pub enum AccessProbeOutcome {
+    Ok { writable: bool },
+    Err { error: prana.sysfs.Error },
+}
+
+/// Single recorded `prana.sysfs.AccessProbe` invocation with normalized path.
+@derive(std.Eq, std.Show)
+pub struct AccessProbeRecord {
+    path: str,
+    outcome: AccessProbeOutcome,
+}
+
+fn normalize_sysfs_error(err: prana.sysfs.Error, home_dir: Option<str>) -> prana.sysfs.Error {
+    match err {
+        .Missing { path } => prana.sysfs.Error.Missing { path: normalize_trace_path(path, home_dir) },
+        .NeedsRoot { path } => prana.sysfs.Error.NeedsRoot { path: normalize_trace_path(path, home_dir) },
+        .Malformed { path, detail } => prana.sysfs.Error.Malformed {
+            path: normalize_trace_path(path, home_dir),
+            detail: redact_text_with_home(detail, home_dir),
+        },
+        .Io { path, detail } => prana.sysfs.Error.Io {
+            path: normalize_trace_path(path, home_dir),
+            detail: redact_text_with_home(detail, home_dir),
+        },
+    }
+}
+
+struct AccessRecordState {
+    records: Vec<AccessProbeRecord>,
+    home_dir: Option<str>,
+}
+
+priv fn empty_access_record_state() -> AccessRecordState {
+    AccessRecordState {
+        records: [],
+        home_dir: Option.None,
+    }
+}
+
+/// Control service paired with `prana.sysfs.AccessProbe.Record`.
+pub service prana.sysfs.AccessProbe.RecordControl {
+    fn records() -> Vec<AccessProbeRecord>;
+    fn count() -> u64;
+    fn clear();
+    fn set_home(home: Option<str>);
+    fn trace_events() -> Vec<TraceEvent>;
+}
+
+/// Forwarding middleware layer over `prana.sysfs.AccessProbe` that records every
+/// `can_write_sysfs` call and its normalized outcome.
+pub layer prana.sysfs.AccessProbe.Record: prana.sysfs.AccessProbe, prana.sysfs.AccessProbe.RecordControl needs { prana.sysfs.AccessProbe } {
+    let state: std.sync.Shared<std.sync.Mutex<AccessRecordState>> =
+        std.sync.Shared.new_mutex<AccessRecordState>(empty_access_record_state())
+
+    fn can_write_sysfs(path: str) -> bool fails { prana.sysfs.Error } {
+        let res: Result<bool, prana.sysfs.Error> = try {
+            Result.Ok(prana.sysfs.AccessProbe.can_write_sysfs(path)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let home_dir = std.sync.Shared.with_mutex<AccessRecordState, Option<str>>(state, |mut st: AccessRecordState| {
+            st.home_dir.clone()
+        })
+        let outcome = match res {
+            .Ok(writable) => AccessProbeOutcome.Ok { writable },
+            .Err(error) => AccessProbeOutcome.Err { error: normalize_sysfs_error(error, home_dir) },
+        }
+        let rec = AccessProbeRecord {
+            path: normalize_trace_path(path, home_dir),
+            outcome,
+        }
+        std.sync.Shared.with_mutex<AccessRecordState, ()>(state, |mut st: AccessRecordState| {
+            st.records.push(move rec)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn records() -> Vec<AccessProbeRecord> {
+        std.sync.Shared.with_mutex<AccessRecordState, Vec<AccessProbeRecord>>(state, |mut st: AccessRecordState| {
+            st.records.clone()
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<AccessRecordState, u64>(state, |mut st: AccessRecordState| {
+            st.records.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<AccessRecordState, ()>(state, |mut st: AccessRecordState| {
+            st.records.clear()
+        })
+    }
+
+    fn set_home(home: Option<str>) {
+        std.sync.Shared.with_mutex<AccessRecordState, ()>(state, |mut st: AccessRecordState| {
+            st.home_dir = home.clone()
+        })
+    }
+
+    fn trace_events() -> Vec<TraceEvent> {
+        let (recs, home_dir) = std.sync.Shared.with_mutex<AccessRecordState, (Vec<AccessProbeRecord>, Option<str>)>(
+            state,
+            |mut st: AccessRecordState| {
+                (st.records.clone(), st.home_dir.clone())
+            },
+        )
+        let out: Vec<TraceEvent> = []
+        for rec in recs {
+            let outcome = match rec.outcome {
+                .Ok { writable } => TraceOutcome.Writable { value: writable },
+                .Err { error } => TraceOutcome.Err { error: sysfs_err_to_trace(error, home_dir) },
+            }
+            out.push(TraceEvent {
+                op: "can_write_sysfs",
+                path: normalize_trace_path(rec.path, home_dir),
+                outcome,
+            })
+        }
+        out
+    }
+}
+
+/// Configures the `$HOME` prefix normalized to `TRACE_HOME_PLACEHOLDER` by the active `AccessProbe.Record` layer.
+pub fn prana.sysfs.AccessProbe.Record.set_home(home: Option<str>) needs { prana.sysfs.AccessProbe.RecordControl } {
+    prana.sysfs.AccessProbe.RecordControl.set_home(home)
+}
+
+/// Exports recorded `can_write_sysfs` probes as PRNT v2 `TraceEvent` items.
+pub fn prana.sysfs.AccessProbe.Record.trace_events() -> Vec<TraceEvent> needs { prana.sysfs.AccessProbe.RecordControl } {
+    prana.sysfs.AccessProbe.RecordControl.trace_events()
+}
+
+struct AccessReplayState {
+    records: Vec<AccessProbeRecord>,
+    queues: std.Map<str, std.VecDeque<u64>>,
+    last_idx: std.Map<str, u64>,
+    remaining: u64,
+    home_dir: Option<str>,
+}
+
+priv fn empty_access_replay_state() -> AccessReplayState {
+    AccessReplayState {
+        records: [],
+        queues: std.Map.new(),
+        last_idx: std.Map.new(),
+        remaining: 0u64,
+        home_dir: Option.None,
+    }
+}
+
+priv fn rebuild_access_replay_index(mut st: AccessReplayState) {
+    st.queues.clear()
+    st.last_idx.clear()
+    st.remaining = st.records.len()
+    let i: u64 = 0u64
+    while i < st.records.len() {
+        let idx = i
+        let norm_path = normalize_trace_path(st.records[i].path, st.home_dir)
+        let _ = st.queues.update_or_insert(
+            norm_path.clone(),
+            || {
+                let q = std.VecDeque.new<u64>()
+                q.push_back(idx)
+                q
+            },
+            |mut q: std.VecDeque<u64>| {
+                q.push_back(idx)
+            },
+        )
+        st.last_idx.insert(norm_path, idx)
+        i = i + 1u64
+    }
+}
+
+priv fn take_access_replay_outcome(mut st: AccessReplayState, raw_path: str) -> Option<AccessProbeOutcome> {
+    let norm_path = normalize_trace_path(raw_path, st.home_dir)
+    let popped: Option<u64> = Option.None
+    let _ = st.queues.modify(norm_path, |mut q: std.VecDeque<u64>| {
+        popped = q.pop_front()
+    })
+    if popped is .Some(idx) {
+        if st.remaining > 0u64 {
+            st.remaining = st.remaining - 1u64
+        }
+        return Option.Some(st.records[idx].outcome.clone())
+    }
+    if st.last_idx.lookup(norm_path) is .Some(idx) {
+        return Option.Some(st.records[idx].outcome.clone())
+    }
+    Option.None
+}
+
+priv fn extract_access_records_from_bundle(bundle: TraceBundle) -> Vec<AccessProbeRecord> {
+    let out: Vec<AccessProbeRecord> = []
+    for ev in bundle.events {
+        if ev.op != "can_write_sysfs" {
+            continue
+        }
+        let outcome = match ev.outcome {
+            .Writable { value } => AccessProbeOutcome.Ok { writable: value },
+            .Err { error } => AccessProbeOutcome.Err { error: trace_err_to_sysfs(error) },
+            _ => AccessProbeOutcome.Err {
+                error: prana.sysfs.Error.Malformed {
+                    path: ev.path.clone(),
+                    detail: "replay outcome type mismatch for can_write_sysfs",
+                },
+            },
+        }
+        out.push(AccessProbeRecord {
+            path: ev.path.clone(),
+            outcome,
+        })
+    }
+    out
+}
+
+/// Control service paired with `prana.sysfs.AccessProbe.Replay`.
+pub service prana.sysfs.AccessProbe.ReplayControl {
+    fn load(records: Vec<AccessProbeRecord>);
+    fn load_bundle(bundle: TraceBundle);
+    fn reset();
+    fn remaining() -> u64;
+    fn set_home(home: Option<str>);
+}
+
+/// Deterministic offline replay layer for `prana.sysfs.AccessProbe`.
+pub layer prana.sysfs.AccessProbe.Replay: prana.sysfs.AccessProbe, prana.sysfs.AccessProbe.ReplayControl {
+    let state: std.sync.Shared<std.sync.Mutex<AccessReplayState>> =
+        std.sync.Shared.new_mutex<AccessReplayState>(empty_access_replay_state())
+
+    fn load(records: Vec<AccessProbeRecord>) {
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            st.records = records.clone()
+            rebuild_access_replay_index(mut st)
+        })
+    }
+
+    fn load_bundle(bundle: TraceBundle) {
+        let extracted = extract_access_records_from_bundle(bundle)
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            st.records = extracted.clone()
+            rebuild_access_replay_index(mut st)
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            rebuild_access_replay_index(mut st)
+        })
+    }
+
+    fn remaining() -> u64 {
+        std.sync.Shared.with_mutex<AccessReplayState, u64>(state, |mut st: AccessReplayState| {
+            st.remaining
+        })
+    }
+
+    fn set_home(home: Option<str>) {
+        std.sync.Shared.with_mutex<AccessReplayState, ()>(state, |mut st: AccessReplayState| {
+            st.home_dir = home.clone()
+            if !st.records.is_empty() {
+                rebuild_access_replay_index(mut st)
+            }
+        })
+    }
+
+    fn can_write_sysfs(path: str) -> bool fails { prana.sysfs.Error } {
+        let opt = std.sync.Shared.with_mutex<AccessReplayState, Option<AccessProbeOutcome>>(state, |mut st: AccessReplayState| {
+            take_access_replay_outcome(mut st, path)
+        })
+        match opt {
+            .Some(.Ok { writable }) => writable,
+            .Some(.Err { error }) => fail error,
+            .None => fail prana.sysfs.Error.Missing { path: path.clone() },
+        }
+    }
+}
+
+/// Extracts all `can_write_sysfs` events from `bundle` and loads them into the active `AccessProbe.Replay` layer.
+pub fn prana.sysfs.AccessProbe.Replay.load_bundle(bundle: TraceBundle) needs { prana.sysfs.AccessProbe.ReplayControl } {
+    prana.sysfs.AccessProbe.ReplayControl.load_bundle(bundle)
+}
+
+/// Configures the `$HOME` prefix normalized to `TRACE_HOME_PLACEHOLDER` by the active `AccessProbe.Replay` layer.
+pub fn prana.sysfs.AccessProbe.Replay.set_home(home: Option<str>) needs { prana.sysfs.AccessProbe.ReplayControl } {
+    prana.sysfs.AccessProbe.ReplayControl.set_home(home)
+}
+
+// -----------------------------------------------------------------------------
+// Recording & Replay middleware layers over `std.sys.Clock`
+// -----------------------------------------------------------------------------
+
+fn is_clock_replay_op(op: str) -> bool {
+    match op {
+        "clock_now" | "clock_wall" | "clock_sleep" | "clock_zone_offset" => true,
+        _ => false,
+    }
+}
+
+/// Control service paired with `ClockTrace.Record`.
+pub service ClockTrace.RecordControl {
+    fn events() -> Vec<TraceEvent>;
+    fn count() -> u64;
+    fn clear();
+}
+
+/// Forwarding middleware layer over `std.sys.Clock` that captures monotonic ticks,
+/// wall-clock timestamps, sleep intervals, and timezone offsets for deterministic replay.
+pub layer ClockTrace.Record: std.sys.Clock, ClockTrace.RecordControl needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<TraceEvent>>> =
+        std.sync.Shared.new_mutex<Vec<TraceEvent>>([])
+
+    fn now() -> u64 {
+        let mono = std.sys.Clock.now()
+        let ev = TraceEvent {
+            op: "clock_now",
+            path: "",
+            outcome: TraceOutcome.ClockTick { mono_ns: mono, wall_ns: 0i64 },
+        }
+        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
+            log.push(move ev)
+        })
+        mono
+    }
+
+    fn wall() -> std.time.Timestamp {
+        let ts = std.sys.Clock.wall()
+        let ev = TraceEvent {
+            op: "clock_wall",
+            path: "",
+            outcome: TraceOutcome.ClockTick { mono_ns: 0u64, wall_ns: ts.ns },
+        }
+        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
+            log.push(move ev)
+        })
+        ts
+    }
+
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        let after_mono = std.sys.Clock.now()
+        let ev = TraceEvent {
+            op: "clock_sleep",
+            path: "",
+            outcome: TraceOutcome.ClockTick { mono_ns: after_mono, wall_ns: d.ns },
+        }
+        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
+            log.push(move ev)
+        })
+    }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let off = std.sys.Clock.zone_offset(t)?
+        let ev = TraceEvent {
+            op: "clock_zone_offset",
+            path: "",
+            outcome: TraceOutcome.ClockTick { mono_ns: 0u64, wall_ns: off },
+        }
+        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
+            log.push(move ev)
+        })
+        off
+    }
+
+    fn events() -> Vec<TraceEvent> {
+        std.sync.Shared.with_mutex<Vec<TraceEvent>, Vec<TraceEvent>>(state, |mut log: Vec<TraceEvent>| {
+            log.clone()
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<Vec<TraceEvent>, u64>(state, |mut log: Vec<TraceEvent>| {
+            log.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<TraceEvent>, ()>(state, |mut log: Vec<TraceEvent>| {
+            log.clear()
+        })
+    }
+}
+
+/// Returns all clock `TraceEvent` items recorded by the active `ClockTrace.Record` layer.
+pub fn ClockTrace.Record.events() -> Vec<TraceEvent> needs { ClockTrace.RecordControl } {
+    ClockTrace.RecordControl.events()
+}
+
+struct ClockReplayState {
+    events: Vec<TraceEvent>,
+    now_q: std.VecDeque<u64>,
+    wall_q: std.VecDeque<u64>,
+    sleep_q: std.VecDeque<u64>,
+    zone_q: std.VecDeque<u64>,
+    last_mono_ns: u64,
+    last_wall_ns: i64,
+    last_zone_offset: i64,
+    remaining: u64,
+}
+
+priv fn empty_clock_replay_state() -> ClockReplayState {
+    ClockReplayState {
+        events: [],
+        now_q: std.VecDeque.new<u64>(),
+        wall_q: std.VecDeque.new<u64>(),
+        sleep_q: std.VecDeque.new<u64>(),
+        zone_q: std.VecDeque.new<u64>(),
+        last_mono_ns: 0u64,
+        last_wall_ns: 0i64,
+        last_zone_offset: 0i64,
+        remaining: 0u64,
+    }
+}
+
+priv fn rebuild_clock_replay_index(mut st: ClockReplayState) {
+    st.now_q.clear()
+    st.wall_q.clear()
+    st.sleep_q.clear()
+    st.zone_q.clear()
+    st.last_mono_ns = 0u64
+    st.last_wall_ns = 0i64
+    st.last_zone_offset = 0i64
+    st.remaining = 0u64
+    let i: u64 = 0u64
+    while i < st.events.len() {
+        let idx = i
+        match st.events[i].op {
+            "clock_now" => {
+                st.now_q.push_back(idx)
+                st.remaining = st.remaining + 1u64
+            }
+            "clock_wall" => {
+                st.wall_q.push_back(idx)
+                st.remaining = st.remaining + 1u64
+            }
+            "clock_sleep" => {
+                st.sleep_q.push_back(idx)
+                st.remaining = st.remaining + 1u64
+            }
+            "clock_zone_offset" => {
+                st.zone_q.push_back(idx)
+                st.remaining = st.remaining + 1u64
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+}
+
+/// Control service paired with `ClockTrace.Replay`.
+pub service ClockTrace.ReplayControl {
+    fn load_bundle(bundle: TraceBundle);
+    fn reset();
+    fn remaining() -> u64;
+}
+
+/// Deterministic offline replay layer for `std.sys.Clock`.
+/// Replays recorded `ClockTick` values without sleeping (`sleep` advances state instantaneously).
+pub layer ClockTrace.Replay: std.sys.Clock, ClockTrace.ReplayControl {
+    let state: std.sync.Shared<std.sync.Mutex<ClockReplayState>> =
+        std.sync.Shared.new_mutex<ClockReplayState>(empty_clock_replay_state())
+
+    fn load_bundle(bundle: TraceBundle) {
+        let clock_evs: Vec<TraceEvent> = []
+        for ev in bundle.events {
+            if is_clock_replay_op(ev.op) {
+                clock_evs.push(ev.clone())
+            }
+        }
+        std.sync.Shared.with_mutex<ClockReplayState, ()>(state, |mut st: ClockReplayState| {
+            st.events = clock_evs.clone()
+            rebuild_clock_replay_index(mut st)
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<ClockReplayState, ()>(state, |mut st: ClockReplayState| {
+            rebuild_clock_replay_index(mut st)
+        })
+    }
+
+    fn remaining() -> u64 {
+        std.sync.Shared.with_mutex<ClockReplayState, u64>(state, |mut st: ClockReplayState| {
+            st.remaining
+        })
+    }
+
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<ClockReplayState, u64>(state, |mut st: ClockReplayState| {
+            if st.now_q.pop_front() is .Some(idx) {
+                if st.remaining > 0u64 {
+                    st.remaining = st.remaining - 1u64
+                }
+                if st.events[idx].outcome is .ClockTick { mono_ns, .. } {
+                    st.last_mono_ns = mono_ns
+                    return mono_ns
+                }
+            }
+            st.last_mono_ns
+        })
+    }
+
+    fn wall() -> std.time.Timestamp {
+        let ns = std.sync.Shared.with_mutex<ClockReplayState, i64>(state, |mut st: ClockReplayState| {
+            if st.wall_q.pop_front() is .Some(idx) {
+                if st.remaining > 0u64 {
+                    st.remaining = st.remaining - 1u64
+                }
+                if st.events[idx].outcome is .ClockTick { wall_ns, .. } {
+                    st.last_wall_ns = wall_ns
+                    return wall_ns
+                }
+            }
+            st.last_wall_ns
+        })
+        std.time.Timestamp { ns }
+    }
+
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex<ClockReplayState, ()>(state, |mut st: ClockReplayState| {
+            if st.sleep_q.pop_front() is .Some(idx) {
+                if st.remaining > 0u64 {
+                    st.remaining = st.remaining - 1u64
+                }
+                if st.events[idx].outcome is .ClockTick { mono_ns, .. } {
+                    st.last_mono_ns = mono_ns
+                }
+            } else if d.ns > 0i64 {
+                let add = d.ns.to_u64()
+                if std.u64.MAX - st.last_mono_ns >= add {
+                    st.last_mono_ns = st.last_mono_ns + add
+                } else {
+                    st.last_mono_ns = std.u64.MAX
+                }
+            }
+        })
+    }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        std.sync.Shared.with_mutex<ClockReplayState, i64>(state, |mut st: ClockReplayState| {
+            if st.zone_q.pop_front() is .Some(idx) {
+                if st.remaining > 0u64 {
+                    st.remaining = st.remaining - 1u64
+                }
+                if st.events[idx].outcome is .ClockTick { wall_ns, .. } {
+                    st.last_zone_offset = wall_ns
+                    return wall_ns
+                }
+            }
+            st.last_zone_offset
+        })
+    }
+}
+
+/// Extracts all clock events from `bundle` and loads them into the active `ClockTrace.Replay` layer.
+pub fn ClockTrace.Replay.load_bundle(bundle: TraceBundle) needs { ClockTrace.ReplayControl } {
+    ClockTrace.ReplayControl.load_bundle(bundle)
+}
+
 priv fn trim_trailing_slashes(s: str) -> str {
     let end = s.len()
     while end > 0u64 && s.byte(end - 1u64) == 47u8 {
@@ -640,24 +1410,76 @@ fn path_basename_lower(path: str) -> str {
     std.text.ascii_lower_str(base_name)
 }
 
-fn is_sensitive_dmi_path(path: str) -> bool {
+fn is_sensitive_dmi_uuid_path(path: str) -> bool {
+    if !std.text.contains(path, "/sys/class/dmi/id/") {
+        return false
+    }
+    let base = path_basename_lower(path)
+    std.text.contains(base, "uuid")
+}
+
+fn is_sensitive_dmi_serial_path(path: str) -> bool {
     if !std.text.contains(path, "/sys/class/dmi/id/") {
         return false
     }
     let base = path_basename_lower(path)
     std.text.contains(base, "serial")
-        || std.text.contains(base, "uuid")
         || std.text.contains(base, "asset_tag")
         || std.text.contains(base, "sku")
 }
 
-fn is_battery_serial_path(path: str) -> bool {
-    let low = std.text.ascii_lower_str(path)
-    low.ends_with("/serial_number")
+fn is_sensitive_dmi_path(path: str) -> bool {
+    is_sensitive_dmi_serial_path(path) || is_sensitive_dmi_uuid_path(path)
 }
 
-fn is_proc_cmdline_path(path: str) -> bool {
-    std.text.contains(path, "/proc/") && path.ends_with("/cmdline")
+fn is_battery_serial_path(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with("/serial_number") || low.ends_with("/serial")
+}
+
+fn is_proc_pid_fd_path(path: str) -> bool {
+    let parts: Vec<str> = []
+    for seg in std.text.split(path, "/") {
+        if !seg.is_empty() {
+            parts.push(seg.clone())
+        }
+    }
+    let n = parts.len()
+    if n < 4u64 {
+        return false
+    }
+    parts[n - 4u64] == "proc"
+        && prana.util.is_ascii_digits(parts[n - 3u64])
+        && parts[n - 2u64] == "fd"
+        && prana.util.is_ascii_digits(parts[n - 1u64])
+}
+
+fn is_allowed_proc_fd_target(target: str) -> bool {
+    if std.text.contains(target, "..") {
+        return false
+    }
+    if !(target.starts_with("/dev/dri/") || target.starts_with("/dev/nvidia")) {
+        return false
+    }
+    find_unredacted_username(target).is_none()
+}
+
+fn redact_recorded_link(path: str, target: str, home_dir: Option<str>) -> str {
+    if is_proc_pid_fd_path(path) {
+        if is_allowed_proc_fd_target(target) {
+            return normalize_trace_path(target, home_dir)
+        }
+        return "[REDACTED]"
+    }
+    normalize_trace_path(target, home_dir)
+}
+
+fn is_kernel_proc_cmdline_path(path: str) -> bool {
+    path == "/proc/cmdline" || path.ends_with("/proc/cmdline")
+}
+
+fn is_proc_pid_cmdline_path(path: str) -> bool {
+    std.text.contains(path, "/proc/") && path.ends_with("/cmdline") && !is_kernel_proc_cmdline_path(path)
 }
 
 fn is_proc_cpuinfo_path(path: str) -> bool {
@@ -666,6 +1488,580 @@ fn is_proc_cpuinfo_path(path: str) -> bool {
 
 fn is_smbios_dmi_table_path(path: str) -> bool {
     path == "/sys/firmware/dmi/tables/DMI" || path.ends_with("/sys/firmware/dmi/tables/DMI")
+}
+
+fn is_net_address_path(path: str) -> bool {
+    let marker = "/sys/class/net/"
+    let idx = try {
+        std.text.find(path, marker)?
+    } catch {
+        std.NotFound {} => return false,
+    }
+    let rest = path[(idx + marker.len())..path.len()].clone()
+    let parts: Vec<str> = []
+    for seg in std.text.split(rest, "/") {
+        if !seg.is_empty() {
+            parts.push(seg.clone())
+        }
+    }
+    parts.len() == 2u64 && (parts[1u64] == "address" || parts[1u64] == "perm_addr")
+}
+
+fn is_thunderbolt_unique_id_path(path: str) -> bool {
+    std.text.contains(path, "/sys/bus/thunderbolt/devices/") && path.ends_with("/unique_id")
+}
+
+fn is_boot_id_path(path: str) -> bool {
+    path == "/proc/sys/kernel/random/boot_id" || path.ends_with("/proc/sys/kernel/random/boot_id")
+}
+
+fn is_machine_id_path(path: str) -> bool {
+    path == "/etc/machine-id"
+        || path.ends_with("/etc/machine-id")
+        || path == "/var/lib/dbus/machine-id"
+        || path.ends_with("/var/lib/dbus/machine-id")
+}
+
+fn is_esrt_path(path: str) -> bool {
+    std.text.contains(path, "/sys/firmware/efi/esrt/") || path.ends_with("/sys/firmware/efi/esrt")
+}
+
+fn is_efivars_path(path: str) -> bool {
+    std.text.contains(path, "/sys/firmware/efi/efivars/") || path.ends_with("/sys/firmware/efi/efivars")
+}
+
+fn is_wmi_path(path: str) -> bool {
+    std.text.contains(path, "/sys/bus/wmi/") || path.ends_with("/sys/bus/wmi")
+}
+
+fn is_uuid_at(bytes: [u8], pos: u64) -> bool {
+    if pos + 36u64 > bytes.len() {
+        return false
+    }
+    if pos > 0u64 && std.text.is_ascii_hexdigit(bytes[pos - 1u64]) {
+        return false
+    }
+    if pos + 36u64 < bytes.len() && std.text.is_ascii_hexdigit(bytes[pos + 36u64]) {
+        return false
+    }
+    if bytes[pos + 8u64] != 45u8
+        || bytes[pos + 13u64] != 45u8
+        || bytes[pos + 18u64] != 45u8
+        || bytes[pos + 23u64] != 45u8
+    {
+        return false
+    }
+    let any_nonzero = false
+    let k: u64 = 0u64
+    while k < 36u64 {
+        if k == 8u64 || k == 13u64 || k == 18u64 || k == 23u64 {
+            k = k + 1u64
+            continue
+        }
+        let b = bytes[pos + k]
+        if !std.text.is_ascii_hexdigit(b) {
+            return false
+        }
+        if b != 48u8 {
+            any_nonzero = true
+        }
+        k = k + 1u64
+    }
+    any_nonzero
+}
+
+fn contains_nonzero_uuid(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() < 36u64 {
+        return false
+    }
+    let limit = bytes.len() - 36u64
+    let i: u64 = 0u64
+    while i <= limit {
+        if is_uuid_at(bytes, i) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn is_mac_at(bytes: [u8], pos: u64) -> bool {
+    if pos + 17u64 > bytes.len() {
+        return false
+    }
+    if pos > 0u64 {
+        let prev = bytes[pos - 1u64]
+        if std.text.is_ascii_hexdigit(prev) || prev == 58u8 {
+            return false
+        }
+    }
+    if pos + 17u64 < bytes.len() {
+        let next = bytes[pos + 17u64]
+        if std.text.is_ascii_hexdigit(next) || next == 58u8 || next == 46u8 {
+            return false
+        }
+    }
+    let any_nonzero = false
+    let k: u64 = 0u64
+    while k < 17u64 {
+        let b = bytes[pos + k]
+        if k == 2u64 || k == 5u64 || k == 8u64 || k == 11u64 || k == 14u64 {
+            if b != 58u8 {
+                return false
+            }
+        } else {
+            if !std.text.is_ascii_hexdigit(b) {
+                return false
+            }
+            if b != 48u8 {
+                any_nonzero = true
+            }
+        }
+        k = k + 1u64
+    }
+    any_nonzero
+}
+
+fn contains_nonzero_mac(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() < 17u64 {
+        return false
+    }
+    let limit = bytes.len() - 17u64
+    let i: u64 = 0u64
+    while i <= limit {
+        if is_mac_at(bytes, i) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn is_root_boundary_before(b: u8) -> bool {
+    b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 61u8
+        || b == 58u8
+        || b == 34u8
+        || b == 39u8
+        || b == 40u8
+        || b == 91u8
+        || b == 123u8
+        || b == 44u8
+        || b == 59u8
+}
+
+fn is_root_boundary_after(b: u8) -> bool {
+    b == 47u8
+        || b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 34u8
+        || b == 39u8
+        || b == 41u8
+        || b == 93u8
+        || b == 125u8
+        || b == 44u8
+        || b == 59u8
+        || b == 58u8
+        || b == 61u8
+}
+
+fn is_user_delim(b: u8) -> bool {
+    b == 47u8
+        || b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 34u8
+        || b == 39u8
+        || b == 41u8
+        || b == 93u8
+        || b == 125u8
+        || b == 44u8
+        || b == 59u8
+        || b == 58u8
+        || b == 61u8
+}
+
+fn find_unredacted_username(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    // 1. Scan for `/home/<user>` where `<user>` is not `<redacted>` / `[REDACTED]`.
+    let pos: u64 = 0u64
+    while pos + 6u64 <= n {
+        if bytes[pos] == 47u8
+            && bytes[pos + 1u64] == 104u8
+            && bytes[pos + 2u64] == 111u8
+            && bytes[pos + 3u64] == 109u8
+            && bytes[pos + 4u64] == 101u8
+            && bytes[pos + 5u64] == 47u8
+        {
+            let u = pos + 6u64
+            loop {
+                while u < n && bytes[u] == 47u8 {
+                    u = u + 1u64
+                }
+                if u + 1u64 < n && bytes[u] == 46u8 && bytes[u + 1u64] == 47u8 {
+                    u = u + 2u64
+                    continue
+                }
+                break
+            }
+            let u_end = u
+            while u_end < n && !is_user_delim(bytes[u_end]) {
+                u_end = u_end + 1u64
+            }
+            if u_end > u {
+                let seg = text[u..u_end]
+                if seg != "<redacted>" && seg != "[REDACTED]" {
+                    return Option.Some("unredacted /home/<user> path segment")
+                }
+            }
+            pos = if u_end > pos + 6u64 { u_end } else { pos + 6u64 }
+            continue
+        }
+        pos = pos + 1u64
+    }
+
+    // 2. Scan for `/root` or `/root/...` on a path/token boundary (never matching `/rootfs` or `/sysroot`).
+    let rpos: u64 = 0u64
+    while rpos + 5u64 <= n {
+        if bytes[rpos] == 47u8
+            && bytes[rpos + 1u64] == 114u8
+            && bytes[rpos + 2u64] == 111u8
+            && bytes[rpos + 3u64] == 111u8
+            && bytes[rpos + 4u64] == 116u8
+        {
+            let before_ok = rpos == 0u64 || is_root_boundary_before(bytes[rpos - 1u64])
+            let after_ok = rpos + 5u64 == n || is_root_boundary_after(bytes[rpos + 5u64])
+            if before_ok && after_ok {
+                return Option.Some("unredacted /root home path")
+            }
+        }
+        rpos = rpos + 1u64
+    }
+    Option.None
+}
+
+fn redact_home_in_text(text: str) -> str {
+    let first = try {
+        std.text.find(text, "/home/")?
+    } catch {
+        std.NotFound {} => return text.clone(),
+    }
+    let out = std.text.Builder.with_capacity(text.len() + 16u64)
+    let rest = text
+    let idx = first
+    loop {
+        let slash_end = idx + 6u64
+        let user_start = slash_end
+        loop {
+            while user_start < rest.len() && rest.byte(user_start) == 47u8 {
+                user_start = user_start + 1u64
+            }
+            if user_start < rest.len() && rest.byte(user_start) == 46u8 {
+                let after_dot = user_start + 1u64
+                if after_dot < rest.len() && rest.byte(after_dot) == 47u8 {
+                    user_start = after_dot + 1u64
+                    continue
+                }
+            }
+            break
+        }
+        if user_start >= rest.len() {
+            out.push_str(rest)
+            break
+        }
+        let user_end = user_start
+        while user_end < rest.len() && !is_user_delim(rest.byte(user_end)) {
+            user_end = user_end + 1u64
+        }
+        if user_end == user_start {
+            out.push_str(rest[0u64..user_start])
+            rest = rest[user_start..rest.len()]
+        } else {
+            out.push_str(rest[0u64..slash_end])
+            out.push_str("<redacted>")
+            rest = rest[user_end..rest.len()]
+        }
+        idx = try {
+            std.text.find(rest, "/home/")?
+        } catch {
+            std.NotFound {} => {
+                out.push_str(rest)
+                break
+            }
+        }
+    }
+    out.finish()
+}
+
+fn redact_home_and_root_in_str(text: str) -> str {
+    let step1 = redact_home_in_text(text)
+    if !std.text.contains(step1, "/root") {
+        return step1
+    }
+    let bytes: [u8] = step1
+    let n = bytes.len()
+    let out = std.text.Builder.with_capacity(n + 16u64)
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 5u64 <= n {
+        if bytes[i] == 47u8
+            && bytes[i + 1u64] == 114u8
+            && bytes[i + 2u64] == 111u8
+            && bytes[i + 3u64] == 111u8
+            && bytes[i + 4u64] == 116u8
+        {
+            let before_ok = i == 0u64 || is_root_boundary_before(bytes[i - 1u64])
+            let after_ok = i + 5u64 == n || is_root_boundary_after(bytes[i + 5u64])
+            if before_ok && after_ok {
+                out.push_str(step1[last..i])
+                out.push_str(TRACE_HOME_PLACEHOLDER)
+                i = i + 5u64
+                last = i
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if last == 0u64 {
+        return step1
+    }
+    out.push_str(step1[last..n])
+    out.finish()
+}
+
+fn redact_text_with_home(text: str, home_dir: Option<str>) -> str {
+    let cur = text.clone()
+    if home_dir is .Some(raw_h) {
+        let h = trim_trailing_slashes(raw_h)
+        if !h.is_empty() && h != "/" && std.text.contains(cur, h) {
+            let hlen = h.len()
+            let bytes: [u8] = cur
+            let n = bytes.len()
+            let out = std.text.Builder.with_capacity(n + 16u64)
+            let last: u64 = 0u64
+            let i: u64 = 0u64
+            while i + hlen <= n {
+                if cur[i..(i + hlen)] == h {
+                    let before_ok = i == 0u64 || is_root_boundary_before(bytes[i - 1u64])
+                    let after_ok = i + hlen == n || is_root_boundary_after(bytes[i + hlen])
+                    if before_ok && after_ok {
+                        out.push_str(cur[last..i])
+                        out.push_str(TRACE_HOME_PLACEHOLDER)
+                        i = i + hlen
+                        last = i
+                        continue
+                    }
+                }
+                i = i + 1u64
+            }
+            if last > 0u64 {
+                out.push_str(cur[last..n])
+                cur = out.finish()
+            }
+        }
+    }
+    redact_home_and_root_in_str(cur)
+}
+
+fn split_cmdline_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let in_quote = false
+        while i < n {
+            let b = bytes[i]
+            if in_quote {
+                if b == 34u8 {
+                    in_quote = false
+                }
+            } else {
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                    break
+                }
+                if b == 34u8 {
+                    in_quote = true
+                }
+            }
+            i = i + 1u64
+        }
+        out.push(raw[start..i].clone())
+    }
+    out
+}
+
+fn unquote_cmdline_part(s: str) -> str {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    let end = bytes.len()
+    while start < end && (bytes[start] == 34u8 || bytes[start] == 39u8) {
+        start = start + 1u64
+    }
+    while end > start && (bytes[end - 1u64] == 34u8 || bytes[end - 1u64] == 39u8) {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+fn classify_cmdline_key(key_low: str) -> Option<str> {
+    if key_low == "uuid"
+        || key_low == "partuuid"
+        || key_low.ends_with(".uuid")
+        || key_low.ends_with("_uuid")
+        || key_low.ends_with(".partuuid")
+        || key_low.ends_with("_partuuid")
+    {
+        return Option.Some("uuid")
+    }
+    if key_low == "serial" || key_low.ends_with(".serial") || key_low.ends_with("_serial") {
+        return Option.Some("serial")
+    }
+    if key_low == "mac" || key_low.ends_with(".mac") || key_low.ends_with("_mac") {
+        return Option.Some("mac")
+    }
+    match key_low {
+        "cryptdevice"
+        | "cryptopts"
+        | "resume"
+        | "resume_offset"
+        | "ip"
+        | "nfsroot"
+        | "netroot"
+        | "systemd.machine_id"
+        | "token"
+        | "password"
+        | "passphrase"
+        | "secret"
+        | "key"
+        | "keyfile"
+        | "cryptkey"
+        | "luks" => return Option.Some("secret"),
+        _ => {}
+    }
+    if key_low.starts_with("rd.luks") || key_low.starts_with("luks.") || key_low.starts_with("luks_") {
+        return Option.Some("secret")
+    }
+    let secret_suffixes: Vec<str> = [
+        ".password", "_password",
+        ".passphrase", "_passphrase",
+        ".secret", "_secret",
+        ".token", "_token",
+        ".key", "_key",
+        ".keyfile", "_keyfile",
+        ".cryptkey", "_cryptkey",
+    ]
+    for suf in secret_suffixes {
+        if key_low.ends_with(suf) {
+            return Option.Some("secret")
+        }
+    }
+    Option.None
+}
+
+fn is_sensitive_cmdline_key(key_low: str) -> bool {
+    classify_cmdline_key(key_low).is_some()
+}
+
+fn is_cmdline_kv_sensitive(key_low: str, clean_val: str, allow_setenv: bool) -> bool {
+    if is_sensitive_cmdline_key(key_low) {
+        return true
+    }
+    let val_low = std.text.ascii_lower_str(clean_val)
+    if key_low == "root"
+        && (val_low.starts_with("uuid=")
+            || val_low.starts_with("partuuid=")
+            || val_low.starts_with("/dev/mapper/"))
+    {
+        return true
+    }
+    if std.text.contains(val_low, "uuid=")
+        || std.text.contains(val_low, "partuuid=")
+        || contains_nonzero_uuid(clean_val)
+        || contains_nonzero_mac(clean_val)
+    {
+        return true
+    }
+    if allow_setenv && key_low == "systemd.setenv" {
+        let inner_eq: Option<u64> = try {
+            Option.Some(std.text.find(clean_val, "=")?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if inner_eq is .Some(ieq) {
+            let ikey = unquote_cmdline_part(clean_val[0u64..ieq].clone())
+            let ival = unquote_cmdline_part(clean_val[(ieq + 1u64)..clean_val.len()].clone())
+            let ikey_low = std.text.ascii_lower_str(ikey)
+            if is_cmdline_kv_sensitive(ikey_low, ival, false) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Sanitizes Linux `/proc/cmdline` boot arguments for safe, shareable traces.
+/// Preserves safe kernel flags (`quiet`, `mem_sleep_default=*`, `pcie_aspm=*`, `i915.*`, `amdgpu.*`,
+/// `nvidia*`, `mitigations=*`, `iommu=*`, `lockdown=*`, `lsm=*`, `acpi*`, etc.) while redacting
+/// disk/LUKS UUIDs, `cryptdevice`, `cryptopts`, `resume`/`resume_offset`, `ip`/`nfsroot`/`netroot`,
+/// `systemd.machine_id`, sensitive `systemd.setenv`, passwords/tokens/keys/secrets, serials, MAC
+/// addresses, and `/home/<user>` or `/root` paths.
+pub fn sanitize_proc_cmdline(raw: str) -> str {
+    let toks = split_cmdline_tokens(raw)
+    if toks.is_empty() {
+        return ""
+    }
+    let cleaned: Vec<str> = []
+    for tok in toks {
+        let eq_opt: Option<u64> = try {
+            Option.Some(std.text.find(tok, "=")?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        match eq_opt {
+            .Some(eq) => {
+                let key = tok[0u64..eq].clone()
+                let val = tok[(eq + 1u64)..tok.len()].clone()
+                let clean_key = unquote_cmdline_part(key)
+                let clean_val = unquote_cmdline_part(val)
+                let key_low = std.text.ascii_lower_str(clean_key)
+                if is_cmdline_kv_sensitive(key_low, clean_val, true) {
+                    cleaned.push("$clean_key=[REDACTED]")
+                } else if find_unredacted_username(val).is_some() {
+                    let red_val = redact_home_and_root_in_str(val)
+                    cleaned.push("$key=$red_val")
+                } else {
+                    cleaned.push(tok.clone())
+                }
+            }
+            .None => {
+                if contains_nonzero_uuid(tok) || contains_nonzero_mac(tok) {
+                    cleaned.push("[REDACTED]")
+                } else if find_unredacted_username(tok).is_some() {
+                    cleaned.push(redact_home_and_root_in_str(tok))
+                } else {
+                    cleaned.push(tok.clone())
+                }
+            }
+        }
+    }
+    std.text.join(cleaned, " ")
 }
 
 fn is_nvidia_proc_path(path: str) -> bool {
@@ -786,6 +2182,27 @@ fn redact_smbios_str_idx(mut copy: Vec<u8>, str_start: u64, str_end: u64, target
     }
 }
 
+fn redact_smbios_fixed_fields(mut copy: Vec<u8>, off: u64, stype: u8, slen: u64) {
+    if stype == 1u8 && slen >= 24u64 {
+        let u: u64 = 8u64
+        while u < 24u64 {
+            copy[off + u] = 0u8
+            u = u + 1u64
+        }
+    } else if stype == 22u8 && slen >= 18u64 {
+        copy[off + 16u64] = 0u8
+        copy[off + 17u64] = 0u8
+    }
+}
+
+fn zero_byte_range(mut copy: Vec<u8>, start: u64, end: u64) {
+    let k = start
+    while k < end {
+        copy[k] = 0u8
+        k = k + 1u64
+    }
+}
+
 fn redact_smbios_bytes(bytes: Vec<u8>) -> Vec<u8> {
     let copy = bytes.clone()
     let total = copy.len()
@@ -794,10 +2211,13 @@ fn redact_smbios_bytes(bytes: Vec<u8>) -> Vec<u8> {
         let stype = copy[off]
         let slen = copy[off + 1u64].to_u64()
         if slen < 4u64 || off + slen > total {
+            zero_byte_range(mut copy, off, total)
             break
         }
         let str_start = off + slen
         if str_start + 2u64 > total {
+            redact_smbios_fixed_fields(mut copy, off, stype, slen)
+            zero_byte_range(mut copy, str_start, total)
             break
         }
         // Locate double-NUL end of unformatted string section.
@@ -819,6 +2239,8 @@ fn redact_smbios_bytes(bytes: Vec<u8>) -> Vec<u8> {
                 p = p + 1u64
             }
             if !found {
+                redact_smbios_fixed_fields(mut copy, off, stype, slen)
+                zero_byte_range(mut copy, str_start, total)
                 break
             }
         }
@@ -828,13 +2250,7 @@ fn redact_smbios_bytes(bytes: Vec<u8>) -> Vec<u8> {
             if slen > 7u64 {
                 redact_smbios_str_idx(mut copy, str_start, str_end, copy[off + 7u64])
             }
-            if slen >= 24u64 {
-                let u: u64 = 8u64
-                while u < 24u64 {
-                    copy[off + u] = 0u8
-                    u = u + 1u64
-                }
-            }
+            redact_smbios_fixed_fields(mut copy, off, stype, slen)
             if slen > 25u64 {
                 redact_smbios_str_idx(mut copy, str_start, str_end, copy[off + 25u64])
             }
@@ -871,9 +2287,18 @@ fn redact_smbios_bytes(bytes: Vec<u8>) -> Vec<u8> {
             if slen > 7u64 {
                 redact_smbios_str_idx(mut copy, str_start, str_end, copy[off + 7u64])
             }
-            if slen >= 18u64 {
-                copy[off + 16u64] = 0u8
-                copy[off + 17u64] = 0u8
+            redact_smbios_fixed_fields(mut copy, off, stype, slen)
+        } else if stype == 39u8 {
+            // Type 39 System Power Supply (DMTF DSP0134): Serial Number (off+8),
+            // Asset Tag (off+9), Model Part Number (off+10).
+            if slen > 8u64 {
+                redact_smbios_str_idx(mut copy, str_start, str_end, copy[off + 8u64])
+            }
+            if slen > 9u64 {
+                redact_smbios_str_idx(mut copy, str_start, str_end, copy[off + 9u64])
+            }
+            if slen > 10u64 {
+                redact_smbios_str_idx(mut copy, str_start, str_end, copy[off + 10u64])
             }
         } else if stype == 127u8 {
             break
@@ -894,8 +2319,20 @@ fn recompute_edid_block_checksum(mut copy: Vec<u8>, base: u64) {
     copy[base + 127u64] = ((256u32 - sum) & 0xffu32).to_u8()
 }
 
-fn redact_edid_bytes(bytes: Vec<u8>) -> Vec<u8> {
-    let copy = bytes.clone()
+/// Redacts Block 0 serial fields/descriptors, CTA-861 serial descriptors, and DisplayID
+/// Product ID serials / ContainerID UUIDs in-place and recomputes valid EDID checksums.
+/// Truncates partial trailing bytes beyond complete 128-byte blocks and returns `[]` for `< 128` bytes.
+pub fn redact_edid_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() < 128u64 {
+        return []
+    }
+    let full_len = (bytes.len() / 128u64) * 128u64
+    let copy = std.Vec.with_capacity<u8>(full_len)
+    let ci: u64 = 0u64
+    while ci < full_len {
+        copy.push(bytes[ci])
+        ci = ci + 1u64
+    }
     // Block 0: zero 32-bit EDID serial number (bytes 12..16).
     copy[12] = 0u8
     copy[13] = 0u8
@@ -995,8 +2432,23 @@ fn redact_edid_bytes(bytes: Vec<u8>) -> Vec<u8> {
 }
 
 fn redact_recorded_text(path: str, text: str) -> str {
-    if is_sensitive_dmi_path(path) || is_battery_serial_path(path) || is_proc_cmdline_path(path) {
+    if is_sensitive_dmi_path(path)
+        || is_battery_serial_path(path)
+        || is_proc_pid_cmdline_path(path)
+        || is_thunderbolt_unique_id_path(path)
+        || is_machine_id_path(path)
+    {
         return "[REDACTED]\n"
+    }
+    if is_kernel_proc_cmdline_path(path) {
+        let cleaned = sanitize_proc_cmdline(text)
+        return if text.ends_with("\n") { "$cleaned\n" } else { cleaned }
+    }
+    if is_net_address_path(path) {
+        return "$SENTINEL_MAC_ADDR\n"
+    }
+    if is_boot_id_path(path) {
+        return "$SENTINEL_ZERO_UUID\n"
     }
     if is_efi_sig_list_path(path) {
         return "[REDACTED]\n"
@@ -1008,17 +2460,28 @@ fn redact_recorded_text(path: str, text: str) -> str {
         return ""
     }
     if is_proc_cpuinfo_path(path) {
-        return prana.snapshot.sanitize_cpuinfo_text(text)
+        return redact_home_and_root_in_str(prana.snapshot.sanitize_cpuinfo_text(text))
     }
     if is_nvidia_proc_path(path) {
-        return prana.snapshot.sanitize_nvidia_text(text)
+        return redact_home_and_root_in_str(prana.snapshot.sanitize_nvidia_text(text))
     }
-    text.clone()
+    redact_home_and_root_in_str(text)
 }
 
 fn redact_recorded_bytes(path: str, bytes: Vec<u8>) -> Vec<u8> {
-    if is_sensitive_dmi_path(path) || is_battery_serial_path(path) || is_proc_cmdline_path(path) {
+    if is_sensitive_dmi_path(path)
+        || is_battery_serial_path(path)
+        || is_proc_pid_cmdline_path(path)
+        || is_thunderbolt_unique_id_path(path)
+        || is_machine_id_path(path)
+    {
         return std.bytes.of_str("[REDACTED]\n")
+    }
+    if is_net_address_path(path) {
+        return std.bytes.of_str("$SENTINEL_MAC_ADDR\n")
+    }
+    if is_boot_id_path(path) {
+        return std.bytes.of_str("$SENTINEL_ZERO_UUID\n")
     }
     if is_efi_sig_list_path(path) {
         return redact_efi_sig_list_bytes(bytes)
@@ -1037,16 +2500,29 @@ fn redact_recorded_bytes(path: str, bytes: Vec<u8>) -> Vec<u8> {
     if is_smbios_dmi_table_path(path) {
         return redact_smbios_bytes(bytes)
     }
-    if path.ends_with("/edid") && bytes.len() >= 128u64 {
+    if path.ends_with("/edid") {
         return redact_edid_bytes(bytes)
     }
-    if is_proc_cpuinfo_path(path) || is_nvidia_proc_path(path) {
+    if is_kernel_proc_cmdline_path(path) || is_proc_cpuinfo_path(path) || is_nvidia_proc_path(path) {
         let txt = try {
             std.text.from_utf8(bytes)?
         } catch {
             std.Malformed { .. } => return std.bytes.of_str("[REDACTED]\n"),
         }
         return std.bytes.of_str(redact_recorded_text(path, txt))
+    }
+    let utf8_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    if utf8_opt is .Some(txt) {
+        if std.text.contains(txt, "/home/") || std.text.contains(txt, "/root") {
+            let red = redact_home_and_root_in_str(txt)
+            if red != txt {
+                return std.bytes.of_str(red)
+            }
+        }
     }
     bytes.clone()
 }
@@ -1068,20 +2544,35 @@ fn zstd_err_label(err: std.compress.zstd.Error) -> str {
     }
 }
 
+/// Returns `true` when `bytes` starts with the 4-byte `PRNT` flight-recorder magic header.
+pub fn is_prnt_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0] == TRACE_MAGIC_0
+        && bytes[1] == TRACE_MAGIC_1
+        && bytes[2] == TRACE_MAGIC_2
+        && bytes[3] == TRACE_MAGIC_3
+}
+
 /// Encodes a `TraceBundle` via `bind.Pack` + `std.compress.zstd.compress_with_scratch_into` wrapped in a
 /// 12-byte `PRNT` frame header (`magic[4] || version_le[4] || uncompressed_len_le[4] || zstd`).
+/// Supports both `PRNT v1` (`TRACE_VERSION_V1`) and `PRNT v2` (`TRACE_VERSION_V2`).
 pub fn encode_trace_zstd(bundle: TraceBundle) -> Vec<u8> fails { Error } {
-    if bundle.version != TRACE_VERSION {
+    if bundle.version != TRACE_VERSION_V1 && bundle.version != TRACE_VERSION_V2 {
         fail Error.UnsupportedVersion { version: bundle.version }
     }
-    let est_packed = 32u64 + bundle.events.len() * 64u64
+    let est_packed = 64u64 + bundle.events.len() * 64u64
     let packed_cap = if est_packed > MAX_UNCOMPRESSED_TRACE_BYTES {
         MAX_UNCOMPRESSED_TRACE_BYTES
     } else {
         est_packed
     }
     let packed = std.Vec.with_capacity<u8>(packed_cap)
-    bind.Pack.pack(bundle, mut packed.items)
+    if bundle.version == TRACE_VERSION_V1 {
+        let v1 = bundle_to_v1(bundle)?
+        bind.Pack.pack(v1, mut packed.items)
+    } else {
+        bind.Pack.pack(bundle, mut packed.items)
+    }
     let raw_len = packed.len()
     if raw_len > MAX_UNCOMPRESSED_TRACE_BYTES {
         fail Error.TooLarge { size: raw_len, max: MAX_UNCOMPRESSED_TRACE_BYTES }
@@ -1098,7 +2589,7 @@ pub fn encode_trace_zstd(bundle: TraceBundle) -> Vec<u8> fails { Error } {
     frame
 }
 
-/// Validates the `PRNT` magic header, version, and size bounds, decompresses the zstd payload,
+/// Validates the `PRNT` magic header, version (`1` or `2`), and size bounds, decompresses the zstd payload,
 /// and decodes the `TraceBundle` with trailing-byte rejection.
 pub fn decode_trace_zstd(raw: [u8]) -> TraceBundle fails { Error } {
     if raw.len() < TRACE_HEADER_LEN {
@@ -1107,23 +2598,19 @@ pub fn decode_trace_zstd(raw: [u8]) -> TraceBundle fails { Error } {
     if raw.len() > MAX_COMPRESSED_TRACE_BYTES {
         fail Error.TooLarge { size: raw.len(), max: MAX_COMPRESSED_TRACE_BYTES }
     }
+    if !is_prnt_magic(raw) {
+        fail Error.BadMagic
+    }
     let hdr = std.bytes.Reader.new(raw)
-    let magic = match hdr.take(4u64) {
+    let _ = match hdr.take(4u64) {
         .Some(m) => m,
         .None => fail Error.Truncated,
-    }
-    if magic[0] != TRACE_MAGIC_0
-        || magic[1] != TRACE_MAGIC_1
-        || magic[2] != TRACE_MAGIC_2
-        || magic[3] != TRACE_MAGIC_3
-    {
-        fail Error.BadMagic
     }
     let version = match hdr.u32_le() {
         .Some(v) => v,
         .None => fail Error.Truncated,
     }
-    if version != TRACE_VERSION {
+    if version != TRACE_VERSION_V1 && version != TRACE_VERSION_V2 {
         fail Error.UnsupportedVersion { version }
     }
     let expected_uncompressed = match hdr.u32_le() {
@@ -1160,12 +2647,25 @@ pub fn decode_trace_zstd(raw: [u8]) -> TraceBundle fails { Error } {
             max: MAX_UNCOMPRESSED_TRACE_BYTES,
         },
     }
+    if version == TRACE_VERSION_V1 {
+        let v1 = try {
+            let b = TraceBundleV1.unpack(decompressed.view_of(), mut r)?
+            bind.finished(decompressed.view_of(), r)?
+            b
+        } catch {
+            std.Malformed { at } => fail Error.MalformedPayload { detail: "malformed packed v1 bundle at byte $at" },
+        }
+        if v1.version != TRACE_VERSION_V1 {
+            fail Error.UnsupportedVersion { version: v1.version }
+        }
+        return bundle_from_v1(v1)
+    }
     let bundle = try {
         let b = TraceBundle.unpack(decompressed.view_of(), mut r)?
         bind.finished(decompressed.view_of(), r)?
         b
     } catch {
-        std.Malformed { at } => fail Error.MalformedPayload { detail: "malformed packed bundle at byte $at" },
+        std.Malformed { at } => fail Error.MalformedPayload { detail: "malformed packed v2 bundle at byte $at" },
     }
     if bundle.version != version {
         fail Error.UnsupportedVersion { version: bundle.version }
@@ -1173,14 +2673,122 @@ pub fn decode_trace_zstd(raw: [u8]) -> TraceBundle fails { Error } {
     bundle
 }
 
-/// Encodes `bundle` and writes it to `path` via `std.sys.Fs`, returning the written byte count.
+fn ensure_trace_ancestors_no_symlinks(path: str) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() {
+        fail Error.Io { path: "", detail: "trace output path is empty" }
+    }
+    if path.ends_with("/") {
+        fail Error.Io { path: path.clone(), detail: "trace output path must be a regular file" }
+    }
+    let segs: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    if segs.len() <= 1u64 {
+        return
+    }
+    let cur = if path.starts_with("/") { "/" } else { "" }
+    let last_anc = segs.len() - 1u64
+    let i: u64 = 0u64
+    while i < last_anc {
+        cur = if cur.is_empty() {
+            segs[i].clone()
+        } else {
+            std.path.join_in(std.path.PathFlavor.Posix, cur, segs[i])
+        }
+        let st = try {
+            std.sys.Fs.lstat(cur)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail Error.Io {
+                path: if ep.is_empty() { cur } else { ep },
+                detail: "failed to inspect trace ancestor directory: ${std.sys.IoKind.message(kind)}",
+            },
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io {
+                path: cur,
+                detail: "refusing to follow symlink in trace output path",
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            fail Error.Io {
+                path: cur,
+                detail: "trace ancestor path exists and is not a directory",
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn ensure_trace_target_not_symlink(path: str) needs { std.sys.Fs } fails { Error } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => Option.None,
+            other => fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to inspect trace output path: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "refusing to follow symlink at trace output path",
+            }
+        }
+        if st.kind != std.sys.FileKind.File {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "trace output path exists and is not a regular file",
+            }
+        }
+    }
+}
+
+/// Encodes `bundle` and writes it atomically with mode `0600` to `path` via `std.sys.AtomicFile`,
+/// refusing symlinks at target or ancestor directories, returning the written byte count.
 pub fn save_trace_file(path: str, bundle: TraceBundle) -> u64 needs { std.sys.Fs } fails { Error } {
     let encoded = encode_trace_zstd(bundle)?
     let n = encoded.len()
-    try {
-        std.sys.Fs.write(path, encoded)?
+    ensure_trace_ancestors_no_symlinks(path)?
+    ensure_trace_target_not_symlink(path)?
+    let af = try {
+        std.sys.AtomicFile.create(path, 0o600u32)?
     } catch {
-        std.sys.IoError { path: ep, .. } => fail Error.Io { path: ep, detail: "failed to write trace file" },
+        std.sys.IoError { kind, path: ep } => fail Error.Io {
+            path: if ep.is_empty() { path.clone() } else { ep },
+            detail: "failed to create atomic trace file: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(encoded.view_of())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match write_res {
+        .Ok(_) => {}
+        .Err(std.sys.IoError { kind, path: ep }) => {
+            af.abort()
+            fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to write atomic trace file: ${std.sys.IoKind.message(kind)}",
+            }
+        }
+    }
+    try {
+        af.commit_durable(std.os.SyncMode.Ordered)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io {
+            path: if ep.is_empty() { path.clone() } else { ep },
+            detail: "failed to commit atomic trace file: ${std.sys.IoKind.message(kind)}",
+        },
     }
     n
 }
@@ -1214,4 +2822,1554 @@ pub fn load_trace_file(path: str) -> TraceBundle needs { std.sys.Fs } fails { Er
         },
     }
     decode_trace_zstd(raw.view_of())?
+}
+
+/// Reads and validates a `PRNT` zstd-compressed flight trace via `prana.sysfs.Read`,
+/// enforcing `MAX_COMPRESSED_TRACE_BYTES`.
+priv fn load_trace_ro(path: str) -> TraceBundle needs { prana.sysfs.Read } fails { Error } {
+    let raw = try {
+        prana.sysfs.Read.read_bytes(path)?
+    } catch {
+        e => fail Error.Io { path: path.clone(), detail: e.describe() },
+    }
+    if raw.len() > MAX_COMPRESSED_TRACE_BYTES {
+        fail Error.TooLarge { size: raw.len(), max: MAX_COMPRESSED_TRACE_BYTES }
+    }
+    decode_trace_zstd(raw.view_of())?
+}
+
+// -----------------------------------------------------------------------------
+// Bus-wide PCIe PM capture + Multi-mode recording (`doctor|status|explain|probe-burst|watch`)
+// -----------------------------------------------------------------------------
+
+/// Captures strictly read-only runtime PM state (`power/runtime_status`, `power/control`,
+/// `class`, and `driver` symlink) across every PCIe device under `<root>/sys/bus/pci/devices`
+/// in sorted BDF order without touching PCI config space or waking suspended devices.
+pub fn capture_pcie_runtime_status_ro(root: str) needs { prana.sysfs.Read } {
+    let pci_dir = prana.util.join_root(root, "sys/bus/pci/devices")
+    let bdfs = prana.sysfs.list_sorted_names_ro(pci_dir)
+    for bdf in bdfs {
+        let dev_dir = std.path.join_in(std.path.PathFlavor.Posix, pci_dir, bdf)
+        let _ = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dev_dir, "power/runtime_status"))
+        let _ = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dev_dir, "power/control"))
+        let _ = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dev_dir, "class"))
+        let _ = prana.sysfs.opt_link_basename_ro(std.path.join_in(std.path.PathFlavor.Posix, dev_dir, "driver"))
+    }
+}
+
+/// Returns `true` when `mode` is a valid flight-recorder capture mode.
+pub fn is_valid_record_mode(mode: str) -> bool {
+    match mode {
+        "doctor" | "status" | "explain" | "probe-burst" | "watch" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `view` is a valid offline trace replay view.
+pub fn is_valid_replay_view(view: str) -> bool {
+    match view {
+        "doctor" | "status" | "explain" | "probe-burst" | "tables" | "edid" | "security" => true,
+        _ => false,
+    }
+}
+
+fn default_trace_redaction() -> prana.envelope.RedactionAttestation {
+    let base = prana.envelope.default_redaction()
+    let fields = base.omitted_fields.clone()
+    fields.push("dmi_product_sku")
+    fields.push("smbios_serials_and_uuid")
+    fields.push("proc_pid_cmdline")
+    fields.push("proc_cmdline_secrets")
+    fields.push("net_mac_address")
+    fields.push("thunderbolt_unique_id")
+    fields.push("boot_id_and_machine_id")
+    fields.push("efi_sig_list_certs")
+    fields.push("tpm_pcr_digests_and_event_log")
+    fields.push("home_username")
+    prana.envelope.RedactionAttestation {
+        omitted_fields: fields,
+        policy: "hardware serial numbers, UUIDs, MAC addresses, usernames, boot secrets, EFI certs, TPM digests, and raw EDID/SMBIOS serials are redacted",
+    }
+}
+
+fn bundle_redaction(bundle: TraceBundle) -> prana.envelope.RedactionAttestation {
+    if !bundle.redaction_policy.is_empty() {
+        prana.envelope.RedactionAttestation {
+            omitted_fields: bundle.redaction_omitted.clone(),
+            policy: bundle.redaction_policy.clone(),
+        }
+    } else {
+        default_trace_redaction()
+    }
+}
+
+/// Options controlling multi-mode flight-recorder capture via `record_trace_ro`.
+@derive(std.Eq, std.Show)
+pub struct TraceRecordOptions {
+    root: str,
+    mode: str = "doctor",
+    seconds: u64 = 3u64,
+    count: u64 = 3u64,
+    home_dir: Option<str> = Option.None,
+}
+
+/// Result of a multi-mode flight-recorder capture.
+@derive(std.Eq, std.Show)
+pub struct TraceRecordResult {
+    bundle: TraceBundle,
+    event_count: u64,
+    summary: Option<prana.doctor.Summary>,
+}
+
+/// Records a redacted `PRNT v2` flight trace across `prana.sysfs.Read`, `prana.sysfs.AccessProbe`,
+/// and `std.sys.Clock` in the requested `options.mode` (`doctor|status|explain|probe-burst|watch`),
+/// always capturing bus-wide PCIe runtime PM status, kernel release, and sanitized `/proc/cmdline`.
+pub fn record_trace_ro(
+    options: TraceRecordOptions,
+) -> TraceRecordResult needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Clock } fails { Error } {
+    if !is_valid_record_mode(options.mode) {
+        fail Error.MalformedPayload {
+            detail: "unsupported record mode '${options.mode}' (expected doctor|status|explain|probe-burst|watch)",
+        }
+    }
+    if options.mode == "probe-burst" {
+        if prana.explain.validate_probe_burst_seconds(options.seconds) is .Some(msg) {
+            fail Error.MalformedPayload { detail: msg }
+        }
+    }
+    if options.mode == "watch" {
+        if options.count < 1u64 || options.count > 60u64 {
+            fail Error.MalformedPayload {
+                detail: "invalid --count ${options.count} (expected 1..=60)",
+            }
+        }
+    }
+    let base = if options.root.is_empty() { "/" } else { options.root.clone() }
+    let captured_at_ns = std.sys.Clock.wall().ns
+
+    provide {
+        prana.sysfs.Read.Record,
+        prana.sysfs.AccessProbe.Record,
+        ClockTrace.Record,
+    } {
+        prana.sysfs.Read.Record.set_home(options.home_dir)
+        prana.sysfs.AccessProbe.Record.set_home(options.home_dir)
+
+        let kernel_release = prana.sysfs.opt_trimmed_ro(
+            prana.util.join_root(base, "proc/sys/kernel/osrelease"),
+        ) ?? ""
+        let raw_cmdline = prana.sysfs.opt_trimmed_ro(
+            prana.util.join_root(base, "proc/cmdline"),
+        ) ?? ""
+        let cmdline_redacted = sanitize_proc_cmdline(raw_cmdline)
+
+        let model = "unknown"
+        let summary: Option<prana.doctor.Summary> = Option.None
+
+        match options.mode {
+            "doctor" => {
+                let doc = prana.doctor.probe_at_with_home_ro(base, options.home_dir)
+                if !doc.dmi.product_name.is_empty() {
+                    model = doc.dmi.product_name.clone()
+                }
+                summary = Option.Some(doc.summary)
+            }
+            "status" => {
+                let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(base, options.home_dir)
+                let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
+                    base,
+                    inv,
+                    false,
+                    Option.None,
+                    doc.gpu.dgpu.runtime_status,
+                )
+                let s_rep = prana.status.from_doctor_with_inv_and_clients_ro(
+                    doc,
+                    inv,
+                    gpu_clients,
+                    prana.status.ProbeOptions { root: base.clone(), home_dir: options.home_dir.clone() },
+                )
+                if !doc.dmi.product_name.is_empty() {
+                    model = doc.dmi.product_name.clone()
+                } else if !s_rep.model.is_empty() {
+                    model = s_rep.model.clone()
+                }
+                summary = Option.Some(s_rep.summary)
+            }
+            "explain" => {
+                let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(base, options.home_dir)
+                if !doc.dmi.product_name.is_empty() {
+                    model = doc.dmi.product_name.clone()
+                }
+                summary = Option.Some(doc.summary)
+                let _ = prana.explain.from_doctor_with_inv_ro(base, doc, inv)
+            }
+            "probe-burst" => {
+                let dmi = prana.hw.dmi.probe_at_ro(base)
+                if !dmi.product_name.is_empty() {
+                    model = dmi.product_name.clone()
+                }
+                let _ = prana.explain.probe_burst_ro(prana.explain.ProbeBurstReq {
+                    root: base.clone(),
+                    seconds: options.seconds,
+                    home_dir: options.home_dir.clone(),
+                })
+            }
+            "watch" => {
+                let dmi = prana.hw.dmi.probe_at_ro(base)
+                if !dmi.product_name.is_empty() {
+                    model = dmi.product_name.clone()
+                }
+                let watch_count = options.count
+                let st = prana.watch.State.with_ring(0u64)
+                let idx: u64 = 1u64
+                while idx <= watch_count {
+                    let _ = prana.watch.sample_once_ro(base, idx, mut st)
+                    if idx < watch_count {
+                        std.sys.Clock.sleep(std.time.millis(500i64))
+                    }
+                    idx = idx + 1u64
+                }
+            }
+            _ => {}
+        }
+
+        capture_pcie_runtime_status_ro(base)
+
+        let base_bundle = prana.sysfs.Read.Record.bundle(model)
+        let combined = base_bundle.events.clone()
+        for ev in prana.sysfs.AccessProbe.Record.trace_events() {
+            combined.push(ev.clone())
+        }
+        for ev in ClockTrace.Record.events() {
+            combined.push(ev.clone())
+        }
+        let redaction = default_trace_redaction()
+        let event_count = combined.len()
+        let norm_sysroot = normalize_trace_path(base, options.home_dir)
+        let bundle = TraceBundle {
+            version: TRACE_VERSION,
+            model: base_bundle.model,
+            events: combined,
+            kernel_release,
+            cmdline_redacted,
+            mode: options.mode.clone(),
+            captured_at_ns,
+            redaction_policy: redaction.policy,
+            redaction_omitted: redaction.omitted_fields,
+            sysroot: norm_sysroot,
+        }
+        TraceRecordResult {
+            bundle,
+            event_count,
+            summary,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Trace Inspection (`inspect_bundle` / `format_inspect_text`)
+// -----------------------------------------------------------------------------
+
+/// Structured inspection summary for a `PRNT` v1 or v2 trace bundle.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TraceInspectReport {
+    schema_version: u64,
+    ok: bool,
+    file: str,
+    format_version: u32,
+    model: str,
+    kernel_release: str,
+    cmdline_redacted: str,
+    mode: str,
+    sysroot: str,
+    captured_at_ns: i64,
+    event_count: u64,
+    sysfs_event_count: u64,
+    access_probe_event_count: u64,
+    clock_event_count: u64,
+    bytes_compressed: u64,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Inspects metadata and event counts of a decoded `TraceBundle`.
+pub fn inspect_bundle(file: str, bundle: TraceBundle, bytes_compressed: u64) -> TraceInspectReport {
+    let sysfs_count: u64 = 0u64
+    let access_count: u64 = 0u64
+    let clock_count: u64 = 0u64
+    for ev in bundle.events {
+        if is_sysfs_replay_op(ev.op) {
+            sysfs_count = sysfs_count + 1u64
+        } else if ev.op == "can_write_sysfs" {
+            access_count = access_count + 1u64
+        } else if is_clock_replay_op(ev.op) {
+            clock_count = clock_count + 1u64
+        }
+    }
+    TraceInspectReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        file: normalize_trace_path(file, Option.None),
+        format_version: bundle.version,
+        model: bundle.model.clone(),
+        kernel_release: bundle.kernel_release.clone(),
+        cmdline_redacted: bundle.cmdline_redacted.clone(),
+        mode: if bundle.mode.is_empty() { "doctor" } else { bundle.mode.clone() },
+        sysroot: if bundle.sysroot.is_empty() { "/" } else { bundle.sysroot.clone() },
+        captured_at_ns: bundle.captured_at_ns,
+        event_count: bundle.events.len(),
+        sysfs_event_count: sysfs_count,
+        access_probe_event_count: access_count,
+        clock_event_count: clock_count,
+        bytes_compressed,
+        redaction: bundle_redaction(bundle),
+    }
+}
+
+/// Formats a `TraceInspectReport` into concise human-readable text.
+pub fn format_inspect_text(r: TraceInspectReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("Trace: ${r.file}")
+    out.push_line("  format:        PRNT v${r.format_version}")
+    out.push_line("  mode:          ${r.mode}")
+    out.push_line("  model:         ${r.model}")
+    if !r.kernel_release.is_empty() {
+        out.push_line("  kernel:        ${r.kernel_release}")
+    }
+    out.push_line("  sysroot:       ${r.sysroot}")
+    out.push_line("  captured_at:   ${r.captured_at_ns} ns")
+    out.push_line("  compressed:    ${r.bytes_compressed} bytes")
+    out.push_line("  events:        ${r.event_count} total (sysfs=${r.sysfs_event_count}, access_probe=${r.access_probe_event_count}, clock=${r.clock_event_count})")
+    if !r.cmdline_redacted.is_empty() {
+        out.push_line("  cmdline:       ${r.cmdline_redacted}")
+    }
+    out.push_line("  redaction:     ${r.redaction.policy}")
+    out.finish()
+}
+
+// -----------------------------------------------------------------------------
+// Trace Privacy Audit (`audit_bundle` / `format_audit_text`)
+// -----------------------------------------------------------------------------
+
+/// One privacy leak detected inside a `TraceBundle`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TraceAuditFinding {
+    event_index: u64,
+    category: str,
+    path: str,
+    detail: str,
+}
+
+/// Privacy and redaction audit report for a `TraceBundle`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TraceAuditReport {
+    schema_version: u64,
+    ok: bool,
+    file: str,
+    format_version: u32,
+    events_scanned: u64,
+    serial_hits: u64,
+    uuid_hits: u64,
+    mac_hits: u64,
+    username_hits: u64,
+    secret_hits: u64,
+    findings: Vec<TraceAuditFinding>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+struct AuditAcc {
+    serial_hits: u64 = 0u64,
+    uuid_hits: u64 = 0u64,
+    mac_hits: u64 = 0u64,
+    username_hits: u64 = 0u64,
+    secret_hits: u64 = 0u64,
+    findings: Vec<TraceAuditFinding> = [],
+}
+
+fn push_audit_hit(mut acc: AuditAcc, event_index: u64, category: str, path: str, detail: str) {
+    match category {
+        "serial" => acc.serial_hits = acc.serial_hits + 1u64,
+        "uuid" => acc.uuid_hits = acc.uuid_hits + 1u64,
+        "mac" => acc.mac_hits = acc.mac_hits + 1u64,
+        "username" => acc.username_hits = acc.username_hits + 1u64,
+        "secret" => acc.secret_hits = acc.secret_hits + 1u64,
+        _ => {}
+    }
+    acc.findings.push(TraceAuditFinding {
+        event_index,
+        category: category.clone(),
+        path: path.clone(),
+        detail: detail.clone(),
+    })
+}
+
+fn is_redacted_marker(s: str) -> bool {
+    let t = s.trim()
+    t == "[REDACTED]" || t == "<redacted>"
+}
+
+fn is_redacted_or_empty(s: str) -> bool {
+    let t = s.trim()
+    t.is_empty() || is_redacted_marker(t)
+}
+
+fn is_ascii_alnum_or_dash(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+}
+
+fn contains_gpu_uuid(text: str) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let is_g = bytes[i] == 71u8 || bytes[i] == 103u8
+        let is_p = bytes[i + 1u64] == 80u8 || bytes[i + 1u64] == 112u8
+        let is_u = bytes[i + 2u64] == 85u8 || bytes[i + 2u64] == 117u8
+        let is_dash = bytes[i + 3u64] == 45u8
+        if is_g && is_p && is_u && is_dash {
+            let before_ok = i == 0u64 || !is_ascii_alnum_or_dash(bytes[i - 1u64])
+            if before_ok {
+                let tail_start = i + 4u64
+                let tail_end = tail_start
+                while tail_end < n && is_ascii_alnum_or_dash(bytes[tail_end]) {
+                    tail_end = tail_end + 1u64
+                }
+                if tail_end - tail_start >= 4u64 {
+                    let tail = text[tail_start..tail_end]
+                    if tail != "REDACTED" && tail != "redacted" {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn audit_cmdline_kv(
+    mut acc: AuditAcc,
+    event_index: u64,
+    path: str,
+    key_raw: str,
+    val_raw: str,
+    allow_setenv: bool,
+) -> (bool, bool) {
+    let clean_key = unquote_cmdline_part(key_raw)
+    let clean_val = unquote_cmdline_part(val_raw)
+    let key_low = std.text.ascii_lower_str(clean_key)
+    let val_low = std.text.ascii_lower_str(clean_val)
+    if is_redacted_or_empty(clean_val) {
+        return (false, false)
+    }
+    let uuid_hit = false
+    let mac_hit = false
+    match classify_cmdline_key(key_low) {
+        .Some("uuid") => {
+            uuid_hit = true
+            push_audit_hit(mut acc, event_index, "uuid", path, "unredacted cmdline UUID parameter '$clean_key='")
+        }
+        .Some("serial") => {
+            push_audit_hit(mut acc, event_index, "serial", path, "unredacted cmdline serial parameter '$clean_key='")
+        }
+        .Some("mac") => {
+            mac_hit = true
+            push_audit_hit(mut acc, event_index, "mac", path, "unredacted cmdline MAC parameter '$clean_key='")
+        }
+        .Some("secret") => {
+            push_audit_hit(mut acc, event_index, "secret", path, "unredacted cmdline secret parameter '$clean_key='")
+        }
+        _ => {
+            if key_low == "root" && val_low.starts_with("/dev/mapper/") {
+                push_audit_hit(mut acc, event_index, "secret", path, "unredacted cmdline secret parameter '$clean_key='")
+            }
+            if allow_setenv && key_low == "systemd.setenv" {
+                let inner_eq: Option<u64> = try {
+                    Option.Some(std.text.find(clean_val, "=")?)
+                } catch {
+                    std.NotFound {} => Option.None,
+                }
+                if inner_eq is .Some(ieq) {
+                    let ikey = clean_val[0u64..ieq].clone()
+                    let ival = clean_val[(ieq + 1u64)..clean_val.len()].clone()
+                    let (iu, im) = audit_cmdline_kv(mut acc, event_index, path, ikey, ival, false)
+                    if iu {
+                        uuid_hit = true
+                    }
+                    if im {
+                        mac_hit = true
+                    }
+                }
+            }
+        }
+    }
+    if !uuid_hit
+        && ((key_low == "root" && (val_low.starts_with("uuid=") || val_low.starts_with("partuuid=")))
+            || std.text.contains(val_low, "uuid=")
+            || std.text.contains(val_low, "partuuid="))
+    {
+        uuid_hit = true
+        push_audit_hit(mut acc, event_index, "uuid", path, "unredacted cmdline UUID parameter '$clean_key='")
+    }
+    (uuid_hit, mac_hit)
+}
+
+fn audit_cmdline_text(mut acc: AuditAcc, event_index: u64, path: str, text: str) {
+    for tok in split_cmdline_tokens(text) {
+        if find_unredacted_username(tok) is .Some(detail) {
+            push_audit_hit(mut acc, event_index, "username", path, detail)
+        }
+        let tok_uuid_hit = false
+        let tok_mac_hit = false
+
+        let eq_opt: Option<u64> = try {
+            Option.Some(std.text.find(tok, "=")?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if eq_opt is .Some(eq) {
+            let key = tok[0u64..eq].clone()
+            let val = tok[(eq + 1u64)..tok.len()].clone()
+            let (u_hit, m_hit) = audit_cmdline_kv(mut acc, event_index, path, key, val, true)
+            tok_uuid_hit = u_hit
+            tok_mac_hit = m_hit
+        }
+        if !tok_uuid_hit && contains_nonzero_uuid(tok) {
+            push_audit_hit(mut acc, event_index, "uuid", path, "raw UUID in cmdline")
+        }
+        if !tok_mac_hit && contains_nonzero_mac(tok) {
+            push_audit_hit(mut acc, event_index, "mac", path, "raw MAC address in cmdline")
+        }
+    }
+}
+
+fn smbios_str_is_unredacted(bytes: [u8], str_start: u64, str_end: u64, target_idx: u8) -> bool {
+    if target_idx == 0u8 || str_start >= str_end {
+        return false
+    }
+    let cur_idx: u64 = 1u64
+    let want = target_idx.to_u64()
+    let p = str_start
+    while p < str_end {
+        if bytes[p] == 0u8 {
+            break
+        }
+        let s = p
+        while p < str_end && bytes[p] != 0u8 {
+            p = p + 1u64
+        }
+        if cur_idx == want {
+            if s == p {
+                return false
+            }
+            let k = s
+            while k < p {
+                if bytes[k] != 0x58u8 {
+                    return true
+                }
+                k = k + 1u64
+            }
+            return false
+        }
+        if p < str_end {
+            p = p + 1u64
+        }
+        cur_idx = cur_idx + 1u64
+    }
+    false
+}
+
+fn bytes_range_has_nonzero(bytes: [u8], start: u64, end: u64) -> bool {
+    let k = start
+    while k < end {
+        if bytes[k] != 0u8 {
+            return true
+        }
+        k = k + 1u64
+    }
+    false
+}
+
+fn audit_smbios_fixed_fields(mut acc: AuditAcc, event_index: u64, path: str, bytes: [u8], off: u64, stype: u8, slen: u64) {
+    if stype == 1u8 && slen >= 24u64 {
+        if bytes_range_has_nonzero(bytes, off + 8u64, off + 24u64) {
+            push_audit_hit(mut acc, event_index, "uuid", path, "unredacted SMBIOS Type 1 system UUID")
+        }
+    } else if stype == 22u8 && slen >= 18u64 {
+        if bytes[off + 16u64] != 0u8 || bytes[off + 17u64] != 0u8 {
+            push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 22 SBDS serial")
+        }
+    }
+}
+
+fn audit_smbios_bytes(mut acc: AuditAcc, event_index: u64, path: str, bytes: [u8]) {
+    let total = bytes.len()
+    let off: u64 = 0u64
+    while off + 4u64 <= total {
+        let stype = bytes[off]
+        let slen = bytes[off + 1u64].to_u64()
+        if slen < 4u64 || off + slen > total {
+            if bytes_range_has_nonzero(bytes, off, total) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted truncated SMBIOS structure")
+            }
+            break
+        }
+        let str_start = off + slen
+        if str_start + 2u64 > total {
+            audit_smbios_fixed_fields(mut acc, event_index, path, bytes, off, stype, slen)
+            if bytes_range_has_nonzero(bytes, str_start, total) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted trailing bytes in truncated SMBIOS structure")
+            }
+            break
+        }
+        let str_end = str_start
+        let next_off = total
+        if bytes[str_start] == 0u8 && bytes[str_start + 1u64] == 0u8 {
+            str_end = str_start
+            next_off = str_start + 2u64
+        } else {
+            let p = str_start
+            let found = false
+            while p + 1u64 < total {
+                if bytes[p] == 0u8 && bytes[p + 1u64] == 0u8 {
+                    str_end = p + 1u64
+                    next_off = p + 2u64
+                    found = true
+                    break
+                }
+                p = p + 1u64
+            }
+            if !found {
+                audit_smbios_fixed_fields(mut acc, event_index, path, bytes, off, stype, slen)
+                if bytes_range_has_nonzero(bytes, str_start, total) {
+                    push_audit_hit(mut acc, event_index, "serial", path, "unredacted trailing bytes in truncated SMBIOS structure")
+                }
+                break
+            }
+        }
+        if stype == 1u8 {
+            if slen > 7u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 7u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 1 system serial")
+            }
+            audit_smbios_fixed_fields(mut acc, event_index, path, bytes, off, stype, slen)
+            if slen > 25u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 25u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 1 SKU")
+            }
+        } else if stype == 2u8 || stype == 3u8 {
+            if slen > 7u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 7u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type $stype serial")
+            }
+            if slen > 8u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 8u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type $stype asset tag")
+            }
+        } else if stype == 4u8 {
+            if slen > 32u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 32u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 4 processor serial")
+            }
+            if slen > 33u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 33u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 4 processor asset tag")
+            }
+            if slen > 34u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 34u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 4 processor part number")
+            }
+        } else if stype == 17u8 {
+            if slen > 24u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 24u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 17 memory serial")
+            }
+            if slen > 25u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 25u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 17 memory asset tag")
+            }
+        } else if stype == 22u8 {
+            if slen > 7u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 7u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 22 battery serial")
+            }
+            audit_smbios_fixed_fields(mut acc, event_index, path, bytes, off, stype, slen)
+        } else if stype == 39u8 {
+            if slen > 8u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 8u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 39 power supply serial")
+            }
+            if slen > 9u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 9u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 39 power supply asset tag")
+            }
+            if slen > 10u64 && smbios_str_is_unredacted(bytes, str_start, str_end, bytes[off + 10u64]) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted SMBIOS Type 39 power supply model part number")
+            }
+        } else if stype == 127u8 {
+            break
+        }
+        off = next_off
+    }
+}
+
+fn edid_descriptor_has_nonblank_serial(bytes: [u8], off: u64) -> bool {
+    let k: u64 = 5u64
+    while k < 18u64 {
+        let b = bytes[off + k]
+        if b != 32u8 && b != 10u8 && b != 0u8 {
+            return true
+        }
+        k = k + 1u64
+    }
+    false
+}
+
+fn audit_edid_bytes(mut acc: AuditAcc, event_index: u64, path: str, bytes: [u8]) {
+    if bytes.is_empty() {
+        return
+    }
+    if bytes.len() < 128u64 {
+        if bytes_range_has_nonzero(bytes, 0u64, bytes.len()) {
+            push_audit_hit(mut acc, event_index, "serial", path, "unredacted truncated EDID (<128 bytes)")
+        }
+        return
+    }
+    let full_len = (bytes.len() / 128u64) * 128u64
+    if bytes[12] != 0u8 || bytes[13] != 0u8 || bytes[14] != 0u8 || bytes[15] != 0u8 {
+        push_audit_hit(mut acc, event_index, "serial", path, "unredacted EDID block 0 32-bit serial number")
+    }
+    let off: u64 = 54u64
+    while off + 18u64 <= 126u64 {
+        if bytes[off] == 0u8 && bytes[off + 1u64] == 0u8 && bytes[off + 2u64] == 0u8 && bytes[off + 3u64] == 0xffu8 {
+            if edid_descriptor_has_nonblank_serial(bytes, off) {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted EDID block 0 0xff serial descriptor")
+            }
+        }
+        off = off + 18u64
+    }
+    let base: u64 = 128u64
+    while base + 128u64 <= full_len {
+        let ext_tag = bytes[base]
+        if ext_tag == 0x02u8 {
+            let dtd_off = bytes[base + 2u64].to_u64()
+            if dtd_off >= 4u64 && dtd_off <= 126u64 {
+                let d_off = base + dtd_off
+                while d_off + 18u64 <= base + 127u64 {
+                    if bytes[d_off] == 0u8
+                        && bytes[d_off + 1u64] == 0u8
+                        && bytes[d_off + 2u64] == 0u8
+                        && bytes[d_off + 3u64] == 0xffu8
+                    {
+                        if edid_descriptor_has_nonblank_serial(bytes, d_off) {
+                            push_audit_hit(mut acc, event_index, "serial", path, "unredacted CTA-861 0xff serial descriptor")
+                        }
+                    }
+                    d_off = d_off + 18u64
+                }
+            }
+        } else if ext_tag == 0x70u8 {
+            let sec_len = bytes[base + 2u64].to_u64()
+            if sec_len <= 121u64 {
+                let sec_end = base + 5u64 + sec_len
+                let p = base + 5u64
+                while p + 3u64 <= sec_end {
+                    let btag = bytes[p]
+                    let blen = bytes[p + 2u64].to_u64()
+                    let payload = p + 3u64
+                    if payload + blen > sec_end {
+                        break
+                    }
+                    if (btag == 0x00u8 || btag == 0x20u8) && blen >= 9u64 {
+                        if bytes[payload + 5u64] != 0u8
+                            || bytes[payload + 6u64] != 0u8
+                            || bytes[payload + 7u64] != 0u8
+                            || bytes[payload + 8u64] != 0u8
+                        {
+                            push_audit_hit(mut acc, event_index, "serial", path, "unredacted DisplayID Product ID serial")
+                        }
+                    } else if btag == 0x29u8 && blen >= 16u64 {
+                        if bytes_range_has_nonzero(bytes, payload, payload + 16u64) {
+                            push_audit_hit(mut acc, event_index, "uuid", path, "unredacted DisplayID ContainerID UUID")
+                        }
+                    } else if btag == 0x0bu8 || btag == 0xfeu8 {
+                        let any_s = false
+                        let s: u64 = 0u64
+                        while s < blen {
+                            if bytes[payload + s] != 32u8 && bytes[payload + s] != 0u8 {
+                                any_s = true
+                                break
+                            }
+                            s = s + 1u64
+                        }
+                        if any_s {
+                            push_audit_hit(mut acc, event_index, "serial", path, "unredacted DisplayID ASCII serial block")
+                        }
+                    }
+                    p = payload + blen
+                }
+            }
+        }
+        base = base + 128u64
+    }
+    if bytes.len() > full_len && bytes_range_has_nonzero(bytes, full_len, bytes.len()) {
+        push_audit_hit(mut acc, event_index, "serial", path, "unredacted trailing bytes in unaligned EDID")
+    }
+}
+
+fn audit_efi_sig_list_bytes(mut acc: AuditAcc, event_index: u64, path: str, bytes: [u8]) {
+    if bytes.is_empty() {
+        return
+    }
+    if bytes.len() < 4u64 {
+        push_audit_hit(mut acc, event_index, "secret", path, "unredacted raw EFI signature list bytes")
+        return
+    }
+    let total = bytes.len()
+    let off: u64 = 4u64
+    while off < total {
+        if total - off < 28u64 {
+            push_audit_hit(mut acc, event_index, "secret", path, "unredacted trailing EFI signature list bytes")
+            return
+        }
+        let lo = off + 16u64
+        let list_size = (bytes[lo].to_u32()
+            | (bytes[lo + 1u64].to_u32() << 8u32)
+            | (bytes[lo + 2u64].to_u32() << 16u32)
+            | (bytes[lo + 3u64].to_u32() << 24u32)).to_u64()
+        if list_size < 28u64 || list_size > total - off {
+            push_audit_hit(mut acc, event_index, "secret", path, "malformed unredacted EFI signature list")
+            return
+        }
+        let k: u64 = 28u64
+        while k < list_size {
+            if bytes[off + k] != 0u8 {
+                push_audit_hit(mut acc, event_index, "secret", path, "unredacted EFI signature data past 28-byte header")
+                return
+            }
+            k = k + 1u64
+        }
+        off = off + list_size
+    }
+}
+
+fn is_redacted_tpm_pcr_sentinel(text: str) -> bool {
+    let t = text.trim()
+    t.is_empty()
+        || is_redacted_marker(t)
+        || t == "0000000000000000000000000000000000000000000000000000000000000000"
+        || t == "0000000000000000000000000000000000000000000000000000000000000001"
+}
+
+fn audit_text_payload(mut acc: AuditAcc, event_index: u64, path: str, text: str) {
+    if find_unredacted_username(text) is .Some(detail) {
+        push_audit_hit(mut acc, event_index, "username", path, detail)
+    }
+    if is_sensitive_dmi_serial_path(path) || is_battery_serial_path(path) {
+        if !is_redacted_or_empty(text) {
+            push_audit_hit(mut acc, event_index, "serial", path, "unredacted hardware serial value")
+        }
+        return
+    }
+    if is_sensitive_dmi_uuid_path(path) || is_boot_id_path(path) {
+        let t = text.trim()
+        if !t.is_empty() && !is_redacted_marker(t) && t != SENTINEL_ZERO_UUID {
+            push_audit_hit(mut acc, event_index, "uuid", path, "unredacted hardware/boot UUID")
+        }
+        return
+    }
+    if is_net_address_path(path) {
+        let t = text.trim()
+        if !t.is_empty() && !is_redacted_marker(t) && t != SENTINEL_MAC_ADDR {
+            push_audit_hit(mut acc, event_index, "mac", path, "unredacted network MAC address")
+        }
+        return
+    }
+    if is_thunderbolt_unique_id_path(path) || is_machine_id_path(path) {
+        if !is_redacted_or_empty(text) {
+            push_audit_hit(mut acc, event_index, "secret", path, "unredacted device/machine unique identifier")
+        }
+        return
+    }
+    if is_proc_pid_cmdline_path(path) {
+        if !is_redacted_or_empty(text) {
+            push_audit_hit(mut acc, event_index, "secret", path, "unredacted process cmdline")
+        }
+        return
+    }
+    if is_kernel_proc_cmdline_path(path) {
+        audit_cmdline_text(mut acc, event_index, path, text)
+        return
+    }
+    if is_efi_sig_list_path(path) {
+        if !is_redacted_or_empty(text) {
+            push_audit_hit(mut acc, event_index, "secret", path, "unredacted EFI signature list text")
+        }
+        return
+    }
+    if is_tpm_pcr_path(path) {
+        if !is_redacted_tpm_pcr_sentinel(text) {
+            push_audit_hit(mut acc, event_index, "secret", path, "unredacted TPM PCR digest")
+        }
+        return
+    }
+    if is_tpm_event_log_path(path) {
+        if !is_redacted_or_empty(text) {
+            push_audit_hit(mut acc, event_index, "secret", path, "unredacted TPM binary_bios_measurements")
+        }
+        return
+    }
+    if is_proc_cpuinfo_path(path) {
+        for line in text.lines() {
+            let low = std.text.ascii_lower_str(line.trim())
+            if low.starts_with("serial") {
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted /proc/cpuinfo Serial line")
+                break
+            }
+        }
+    }
+    if is_nvidia_proc_path(path) {
+        let saw_nv_uuid = false
+        let saw_nv_ser = false
+        for line in text.lines() {
+            let low = std.text.ascii_lower_str(line)
+            if !saw_nv_uuid && std.text.contains(low, "uuid") {
+                saw_nv_uuid = true
+                push_audit_hit(mut acc, event_index, "uuid", path, "unredacted NVIDIA GPU UUID line")
+            }
+            if !saw_nv_ser && std.text.contains(low, "serial") {
+                saw_nv_ser = true
+                push_audit_hit(mut acc, event_index, "serial", path, "unredacted NVIDIA serial line")
+            }
+        }
+        if !saw_nv_uuid && contains_gpu_uuid(text) {
+            push_audit_hit(mut acc, event_index, "uuid", path, "unredacted GPU- UUID")
+        }
+        if contains_nonzero_mac(text) {
+            push_audit_hit(mut acc, event_index, "mac", path, "unredacted MAC address in NVIDIA text")
+        }
+        return
+    }
+    if contains_gpu_uuid(text) {
+        push_audit_hit(mut acc, event_index, "uuid", path, "unredacted GPU- UUID")
+    }
+    let allow_public_guid = is_esrt_path(path)
+        || is_wmi_path(path)
+        || (std.text.contains(path, "/sys/class/dmi/id/") && !is_sensitive_dmi_uuid_path(path))
+    if !allow_public_guid && contains_nonzero_uuid(text) {
+        push_audit_hit(mut acc, event_index, "uuid", path, "unredacted UUID string")
+    }
+    if contains_nonzero_mac(text) {
+        push_audit_hit(mut acc, event_index, "mac", path, "unredacted MAC address")
+    }
+}
+
+fn is_mac_iface_name(name: str) -> bool {
+    if name.len() != 15u64 {
+        return false
+    }
+    let low = std.text.ascii_lower_str(name)
+    if !low.starts_with("wlx") && !low.starts_with("enx") {
+        return false
+    }
+    let bytes: [u8] = low
+    let any_nonzero = false
+    let i: u64 = 3u64
+    while i < 15u64 {
+        let b = bytes[i]
+        if !std.text.is_ascii_hexdigit(b) {
+            return false
+        }
+        if b != 48u8 {
+            any_nonzero = true
+        }
+        i = i + 1u64
+    }
+    any_nonzero
+}
+
+fn audit_path_or_meta(mut acc: AuditAcc, event_index: u64, label: str, val: str, check_uuid: bool) {
+    if val.is_empty() {
+        return
+    }
+    if find_unredacted_username(val) is .Some(detail) {
+        push_audit_hit(mut acc, event_index, "username", label, detail)
+    }
+    if check_uuid && !is_efivars_path(val) && !is_esrt_path(val) && !is_wmi_path(val) {
+        if contains_nonzero_uuid(val) || contains_gpu_uuid(val) {
+            push_audit_hit(mut acc, event_index, "uuid", label, "unredacted UUID in path/metadata")
+        }
+    }
+    if contains_nonzero_mac(val) {
+        push_audit_hit(mut acc, event_index, "mac", label, "unredacted MAC address in path/metadata")
+    }
+}
+
+/// Scans `bundle` metadata and every `TraceEvent` path and payload for unredacted usernames,
+/// hardware serials, UUIDs, MAC addresses, and secrets. `ok` is `true` iff all 5 counters are `0`.
+pub fn audit_bundle(file: str, bundle: TraceBundle) -> TraceAuditReport {
+    let acc = AuditAcc {}
+    audit_path_or_meta(mut acc, 0u64, "<bundle.model>", bundle.model, true)
+    audit_path_or_meta(mut acc, 0u64, "<bundle.kernel_release>", bundle.kernel_release, true)
+    audit_path_or_meta(mut acc, 0u64, "<bundle.sysroot>", bundle.sysroot, true)
+    if !bundle.cmdline_redacted.is_empty() {
+        audit_cmdline_text(mut acc, 0u64, "<bundle.cmdline_redacted>", bundle.cmdline_redacted)
+    }
+
+    let idx: u64 = 0u64
+    while idx < bundle.events.len() {
+        let ev = bundle.events[idx]
+        audit_path_or_meta(mut acc, idx, ev.path, ev.path, true)
+        match ev.outcome {
+            .Text { value } => {
+                audit_text_payload(mut acc, idx, ev.path, value)
+            }
+            .Link { target } => {
+                audit_path_or_meta(mut acc, idx, ev.path, target, true)
+                if is_proc_pid_fd_path(ev.path)
+                    && !is_redacted_or_empty(target)
+                    && !is_allowed_proc_fd_target(target)
+                {
+                    push_audit_hit(mut acc, idx, "secret", ev.path, "unredacted /proc/<pid>/fd/<n> symlink target")
+                }
+            }
+            .Dir { entries } => {
+                let norm_dir = trim_trailing_slashes(ev.path)
+                let is_home_dir = norm_dir == "/home" || norm_dir.ends_with("/home")
+                let allow_public_guid = is_efivars_path(ev.path) || is_esrt_path(ev.path) || is_wmi_path(ev.path)
+                for e in entries {
+                    if is_home_dir
+                        && e.name != "<redacted>"
+                        && e.name != "[REDACTED]"
+                        && e.name != "."
+                        && e.name != ".."
+                    {
+                        push_audit_hit(mut acc, idx, "username", ev.path, "unredacted username directory entry '${e.name}'")
+                    }
+                    if find_unredacted_username(e.name) is .Some(detail) {
+                        push_audit_hit(mut acc, idx, "username", ev.path, detail)
+                    }
+                    if is_mac_iface_name(e.name) || contains_nonzero_mac(e.name) {
+                        push_audit_hit(mut acc, idx, "mac", ev.path, "unredacted MAC-bearing directory entry '${e.name}'")
+                    }
+                    if !allow_public_guid && (contains_nonzero_uuid(e.name) || contains_gpu_uuid(e.name)) {
+                        push_audit_hit(mut acc, idx, "uuid", ev.path, "unredacted UUID directory entry '${e.name}'")
+                    }
+                }
+            }
+            .Err { error } => {
+                let (epath, edetail) = match error {
+                    .Missing { path } => (path.clone(), ""),
+                    .NeedsRoot { path } => (path.clone(), ""),
+                    .Malformed { path, detail } => (path.clone(), detail.clone()),
+                    .Io { path, detail } => (path.clone(), detail.clone()),
+                }
+                audit_path_or_meta(mut acc, idx, ev.path, epath, true)
+                audit_path_or_meta(mut acc, idx, ev.path, edetail, true)
+            }
+            .Bytes { value } => {
+                if is_efi_sig_list_path(ev.path) {
+                    audit_efi_sig_list_bytes(mut acc, idx, ev.path, value.view_of())
+                } else if is_tpm_event_log_path(ev.path) {
+                    if !value.is_empty() {
+                        push_audit_hit(mut acc, idx, "secret", ev.path, "non-empty TPM binary_bios_measurements")
+                    }
+                } else if is_smbios_dmi_table_path(ev.path) {
+                    audit_smbios_bytes(mut acc, idx, ev.path, value.view_of())
+                } else if ev.path.ends_with("/edid") {
+                    audit_edid_bytes(mut acc, idx, ev.path, value.view_of())
+                } else if is_sensitive_dmi_serial_path(ev.path)
+                    || is_sensitive_dmi_uuid_path(ev.path)
+                    || is_battery_serial_path(ev.path)
+                    || is_proc_pid_cmdline_path(ev.path)
+                    || is_kernel_proc_cmdline_path(ev.path)
+                    || is_tpm_pcr_path(ev.path)
+                    || is_net_address_path(ev.path)
+                    || is_thunderbolt_unique_id_path(ev.path)
+                    || is_boot_id_path(ev.path)
+                    || is_machine_id_path(ev.path)
+                    || is_proc_cpuinfo_path(ev.path)
+                    || is_nvidia_proc_path(ev.path)
+                {
+                    let lossy = std.bytes.Bytes.from_vec(value.clone()).into_str_lossy()
+                    audit_text_payload(mut acc, idx, ev.path, lossy)
+                } else if !value.is_empty() {
+                    let lossy = std.bytes.Bytes.from_vec(value.clone()).into_str_lossy()
+                    if find_unredacted_username(lossy) is .Some(detail) {
+                        push_audit_hit(mut acc, idx, "username", ev.path, detail)
+                    }
+                    if contains_gpu_uuid(lossy) {
+                        push_audit_hit(mut acc, idx, "uuid", ev.path, "unredacted GPU- UUID in bytes payload")
+                    }
+                    let allow_public_guid = is_esrt_path(ev.path)
+                        || is_wmi_path(ev.path)
+                        || is_efivars_path(ev.path)
+                        || (std.text.contains(ev.path, "/sys/class/dmi/id/") && !is_sensitive_dmi_uuid_path(ev.path))
+                    if !allow_public_guid && contains_nonzero_uuid(lossy) {
+                        push_audit_hit(mut acc, idx, "uuid", ev.path, "unredacted UUID in bytes payload")
+                    }
+                    if contains_nonzero_mac(lossy) {
+                        push_audit_hit(mut acc, idx, "mac", ev.path, "unredacted MAC address in bytes payload")
+                    }
+                }
+            }
+            _ => {}
+        }
+        idx = idx + 1u64
+    }
+
+    let ok = acc.serial_hits == 0u64
+        && acc.uuid_hits == 0u64
+        && acc.mac_hits == 0u64
+        && acc.username_hits == 0u64
+        && acc.secret_hits == 0u64
+    TraceAuditReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok,
+        file: normalize_trace_path(file, Option.None),
+        format_version: bundle.version,
+        events_scanned: bundle.events.len(),
+        serial_hits: acc.serial_hits,
+        uuid_hits: acc.uuid_hits,
+        mac_hits: acc.mac_hits,
+        username_hits: acc.username_hits,
+        secret_hits: acc.secret_hits,
+        findings: acc.findings,
+        redaction: bundle_redaction(bundle),
+    }
+}
+
+/// Formats a `TraceAuditReport` into concise human-readable text.
+pub fn format_audit_text(r: TraceAuditReport) -> str {
+    let out = std.text.Builder.new()
+    let verdict = if r.ok { "PASS" } else { "FAIL" }
+    out.push_line("Trace Audit [$verdict]: ${r.file} (PRNT v${r.format_version}, ${r.events_scanned} events)")
+    out.push_line("  hits: serial=${r.serial_hits} uuid=${r.uuid_hits} mac=${r.mac_hits} username=${r.username_hits} secret=${r.secret_hits}")
+    for f in r.findings {
+        out.push_line("  [${f.category}] event#${f.event_index} ${f.path}: ${f.detail}")
+    }
+    out.finish()
+}
+
+// -----------------------------------------------------------------------------
+// Offline Profile Draft Generator (`profile_draft_from_bundle`)
+// -----------------------------------------------------------------------------
+
+/// Auto-generated hardware quirk profile candidate and scoped udev preview from a recorded trace.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileDraftReport {
+    schema_version: u64,
+    ok: bool,
+    file: str,
+    sys_vendor: str,
+    product_name: str,
+    product_family: str,
+    board_name: str,
+    bios_version: str,
+    ec_firmware_release: str,
+    suggested_profile_id: str,
+    existing_profile_id: str,
+    cpu_vendor: str,
+    platform_backend: str,
+    fan_hwmons: Vec<str>,
+    gpus: Vec<prana.hw.discovery.DiscoveredGpu>,
+    batteries: Vec<str>,
+    charge_control: str,
+    broken_thermal_zones: Vec<str>,
+    quirks_skeleton_blood: str,
+    udev_rules_preview: str,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+fn cpu_vendor_label(v: prana.hw.discovery.CpuVendor) -> str {
+    match v {
+        .Intel => "intel",
+        .Amd => "amd",
+        .Other => "other",
+    }
+}
+
+fn platform_backend_label(k: prana.hw.discovery.PlatformBackendKind) -> str {
+    match k {
+        .IdeapadAcpi => "ideapad_acpi",
+        .ThinkpadAcpi => "thinkpad_acpi",
+        .LenovoLegion => "lenovo_legion",
+        .AsusWmi => "asus_wmi",
+        .DellLaptop => "dell_laptop",
+        .HpWmi => "hp_wmi",
+        .System76Acpi => "system76_acpi",
+        .MsiEc => "msi_ec",
+        .AcerWmi => "acer_wmi",
+        .LgLaptop => "lg_laptop",
+        .SamsungGalaxybook => "samsung_galaxybook",
+        .FrameworkLaptop => "framework_laptop",
+        .TuxedoClevo => "tuxedo_clevo",
+        .CrosEc => "cros_ec",
+        .SteamDeck => "steam_deck",
+        .GenericAcpi => "generic_acpi",
+        .None => "none",
+    }
+}
+
+fn platform_backend_variant_name(k: prana.hw.discovery.PlatformBackendKind) -> Option<str> {
+    match k {
+        .IdeapadAcpi => Option.Some("IdeapadAcpi"),
+        .ThinkpadAcpi => Option.Some("ThinkpadAcpi"),
+        .LenovoLegion => Option.Some("LenovoLegion"),
+        .AsusWmi => Option.Some("AsusWmi"),
+        .DellLaptop => Option.Some("DellLaptop"),
+        .HpWmi => Option.Some("HpWmi"),
+        .System76Acpi => Option.Some("System76Acpi"),
+        .MsiEc => Option.Some("MsiEc"),
+        .AcerWmi => Option.Some("AcerWmi"),
+        .LgLaptop => Option.Some("LgLaptop"),
+        .SamsungGalaxybook => Option.Some("SamsungGalaxybook"),
+        .FrameworkLaptop => Option.Some("FrameworkLaptop"),
+        .TuxedoClevo => Option.Some("TuxedoClevo"),
+        .CrosEc => Option.Some("CrosEc"),
+        .SteamDeck => Option.Some("SteamDeck"),
+        .GenericAcpi | .None => Option.None,
+    }
+}
+
+fn charge_control_label(caps: prana.hw.discovery.DeviceCapabilities) -> str {
+    match caps.charge_threshold_kind {
+        .ChargeTypes => "charge_types",
+        .StartEndThresholds => "charge_control_thresholds",
+        .None => if caps.has_charge_types {
+            "charge_types"
+        } else if caps.has_charge_thresholds {
+            "charge_control_thresholds"
+        } else {
+            "none"
+        },
+    }
+}
+
+fn slugify_ascii(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let bytes: [u8] = low
+    let out = std.text.Builder.with_capacity(bytes.len())
+    let prev_dash = true
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        i = i + 1u64
+    }
+    let s = out.finish()
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 45u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+fn normalize_vendor_slug(sys_vendor: str) -> str {
+    if is_generic_dmi_placeholder(sys_vendor) {
+        return ""
+    }
+    let low = std.text.ascii_lower_str(sys_vendor.trim())
+    if std.text.contains(low, "lenovo") {
+        return "lenovo"
+    }
+    if std.text.contains(low, "framework") {
+        return "framework"
+    }
+    if std.text.contains(low, "asus") {
+        return "asus"
+    }
+    if std.text.contains(low, "dell") {
+        return "dell"
+    }
+    if low == "hp" || std.text.contains(low, "hewlett-packard") || std.text.contains(low, "hp inc") {
+        return "hp"
+    }
+    if std.text.contains(low, "system76") {
+        return "system76"
+    }
+    if std.text.contains(low, "tuxedo") {
+        return "tuxedo"
+    }
+    if std.text.contains(low, "acer") {
+        return "acer"
+    }
+    if std.text.contains(low, "micro-star") || low == "msi" || low.starts_with("msi ") {
+        return "msi"
+    }
+    if std.text.contains(low, "samsung") {
+        return "samsung"
+    }
+    if low == "lg" || std.text.contains(low, "lg electronics") {
+        return "lg"
+    }
+    if std.text.contains(low, "razer") {
+        return "razer"
+    }
+    if std.text.contains(low, "valve") {
+        return "valve"
+    }
+    slugify_ascii(sys_vendor)
+}
+
+fn is_generic_dmi_placeholder(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    low.is_empty()
+        || low == "not specified"
+        || low == "default string"
+        || low == "to be filled by o.e.m."
+        || low == "none"
+        || low == "unknown"
+}
+
+fn suggest_profile_id(dmi: prana.hw.dmi.Report) -> str {
+    let vendor_slug = normalize_vendor_slug(dmi.sys_vendor)
+    let model_raw = if !is_generic_dmi_placeholder(dmi.product_family) {
+        dmi.product_family.clone()
+    } else if !is_generic_dmi_placeholder(dmi.product_name) {
+        dmi.product_name.clone()
+    } else {
+        ""
+    }
+    let model_slug = slugify_ascii(model_raw)
+    if vendor_slug.is_empty() && model_slug.is_empty() {
+        return "generic-linux"
+    }
+    if vendor_slug.is_empty() {
+        return model_slug
+    }
+    if model_slug.is_empty() {
+        return "$vendor_slug-device"
+    }
+    if model_slug == vendor_slug || model_slug.starts_with("$vendor_slug-") {
+        model_slug
+    } else {
+        "$vendor_slug-$model_slug"
+    }
+}
+
+fn escape_blood_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.text.Builder.with_capacity(bytes.len() + 8u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 36u8 {
+            out.push_str("\\$")
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+fn dedup_strings_preserve_order(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !out.contains(item) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+struct ThermalDraftScan {
+    broken_zones: Vec<str>,
+    suggest_skip_acpitz: bool,
+    suggest_sen4_sentinel: bool,
+}
+
+fn detect_broken_thermal_zones_ro(root: str) -> ThermalDraftScan needs { prana.sysfs.Read } {
+    let tz_dir = prana.util.join_root(root, "sys/class/thermal")
+    let names = prana.sysfs.list_sorted_names_ro(tz_dir)
+    let broken: Vec<str> = []
+    let suggest_skip_acpitz = false
+    let suggest_sen4_sentinel = false
+    for zone in names {
+        if !zone.starts_with("thermal_zone") {
+            continue
+        }
+        let dir = std.path.join_in(std.path.PathFlavor.Posix, tz_dir, zone)
+        let ztype = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "type")) ?? ""
+        let temp_opt = prana.sysfs.opt_i64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "temp"))
+        if ztype == "acpitz" {
+            match temp_opt {
+                .Some(t) if t <= -50000i64 || t >= 125000i64 => {
+                    broken.push("$zone:acpitz=${t}mC")
+                    suggest_skip_acpitz = true
+                }
+                .None => {
+                    broken.push("$zone:acpitz(unreadable)")
+                    suggest_skip_acpitz = true
+                }
+                .Some(t) => {
+                    broken.push("$zone:acpitz=${t}mC")
+                }
+            }
+            continue
+        }
+        if temp_opt is .Some(t) {
+            if t <= -50000i64 || t >= 125000i64 {
+                broken.push("$zone:$ztype=${t}mC")
+            } else if ztype == "SEN4" && t < 1000i64 {
+                broken.push("$zone:SEN4=${t}mC")
+                suggest_sen4_sentinel = true
+            }
+        }
+    }
+    ThermalDraftScan {
+        broken_zones: broken,
+        suggest_skip_acpitz,
+        suggest_sen4_sentinel,
+    }
+}
+
+priv fn build_quirks_skeleton_blood(
+    suggested_id: str,
+    dmi: prana.hw.dmi.Report,
+    caps: prana.hw.discovery.DeviceCapabilities,
+    charge_control: str,
+    skip_acpitz: bool,
+    sen4_sentinel: bool,
+) -> str {
+    let vendor_family = normalize_vendor_slug(dmi.sys_vendor)
+    let vf = if vendor_family.is_empty() { "generic" } else { vendor_family }
+    let vendor_low = escape_blood_str(std.text.ascii_lower_str(dmi.sys_vendor.trim()))
+    let prod_low = escape_blood_str(std.text.ascii_lower_str(dmi.product_name.trim()))
+    let fam_low = escape_blood_str(std.text.ascii_lower_str(dmi.product_family.trim()))
+    let note_label = escape_blood_str("${dmi.sys_vendor.trim()} ${dmi.product_name.trim()}".trim())
+    let id_esc = escape_blood_str(suggested_id)
+    let vf_esc = escape_blood_str(vf)
+    let cc_esc = escape_blood_str(charge_control)
+
+    let out = std.text.Builder.new()
+    out.push_line("QuirkProfileRule {")
+    out.push_line("    profile_id: \"$id_esc\",")
+    out.push_line("    vendor_family: \"$vf_esc\",")
+    out.push_line("    preferred_charge_control: \"$cc_esc\",")
+    if !is_generic_dmi_placeholder(dmi.sys_vendor) && !vendor_low.is_empty() {
+        out.push_line("    vendor_contains_ci: [\"$vendor_low\"],")
+    }
+    if !is_generic_dmi_placeholder(dmi.product_name) && !prod_low.is_empty() {
+        out.push_line("    product_contains_ci: [\"$prod_low\"],")
+    }
+    if !is_generic_dmi_placeholder(dmi.product_family) && !fam_low.is_empty() {
+        out.push_line("    family_contains_ci: [\"$fam_low\"],")
+    }
+    if platform_backend_variant_name(caps.platform_backend) is .Some(vname) {
+        out.push_line("    platform_match: Option.Some(prana.hw.discovery.PlatformBackendKind.$vname),")
+    }
+    if !caps.is_desktop {
+        out.push_line("    require_non_desktop_or_platform: true,")
+    }
+    if skip_acpitz {
+        out.push_line("    skip_acpitz_hang: true,")
+    }
+    if sen4_sentinel {
+        out.push_line("    dptf_sen4_sentinel: true,")
+    }
+    out.push_line("    notes: [")
+    out.push_line("        \"$note_label: drafted from PRNT flight trace\",")
+    out.push_line("    ],")
+    out.push_str("}")
+    out.finish()
+}
+
+/// Replays `bundle` strictly offline on `std.sys.Fs.Empty` to extract DMI, capabilities,
+/// broken thermal zones, a Blood `QuirkProfileRule` candidate, and scoped `90-prana.rules`.
+pub fn profile_draft_from_bundle(
+    file: str,
+    bundle: TraceBundle,
+    sysroot_override: Option<str>,
+) -> ProfileDraftReport {
+    let sysroot = match sysroot_override {
+        .Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => infer_replay_sysroot(bundle),
+    }
+    let redaction = bundle_redaction(bundle)
+    provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+        prana.sysfs.Read.Replay.load(bundle)
+        let dmi = prana.hw.dmi.probe_at_ro(sysroot)
+        let inv = prana.hw.discovery.probe_inventory_ro(sysroot)
+        let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+        let quirks = prana.hw.quirks.resolve_quirks(dmi, inv)
+        let tz_scan = detect_broken_thermal_zones_ro(sysroot)
+        let udev_rules_preview = prana.ctl.generate_udev_rules_for_inventory(inv)
+
+        let suggested_profile_id = suggest_profile_id(dmi)
+        let charge_control = charge_control_label(caps)
+        let quirks_skeleton_blood = build_quirks_skeleton_blood(
+            suggested_profile_id,
+            dmi,
+            caps,
+            charge_control,
+            quirks.skip_acpitz_hang || tz_scan.suggest_skip_acpitz,
+            quirks.dptf_sen4_sentinel || tz_scan.suggest_sen4_sentinel,
+        )
+
+        ProfileDraftReport {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            ok: true,
+            file: normalize_trace_path(file, Option.None),
+            sys_vendor: dmi.sys_vendor,
+            product_name: dmi.product_name,
+            product_family: dmi.product_family,
+            board_name: dmi.board_name,
+            bios_version: dmi.bios_version,
+            ec_firmware_release: dmi.ec_firmware_release,
+            suggested_profile_id,
+            existing_profile_id: quirks.profile_id,
+            cpu_vendor: cpu_vendor_label(caps.cpu_vendor),
+            platform_backend: platform_backend_label(caps.platform_backend),
+            fan_hwmons: dedup_strings_preserve_order(caps.fan_hwmons),
+            gpus: caps.gpus,
+            batteries: caps.batteries,
+            charge_control,
+            broken_thermal_zones: tz_scan.broken_zones,
+            quirks_skeleton_blood,
+            udev_rules_preview,
+            redaction,
+        }
+    }
+}
+
+/// Formats a `ProfileDraftReport` into concise human-readable text.
+pub fn format_profile_draft_text(r: ProfileDraftReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("Profile Draft: ${r.file}")
+    out.push_line("  vendor/product:    ${r.sys_vendor} / ${r.product_name}")
+    if !r.product_family.is_empty() {
+        out.push_line("  family:            ${r.product_family}")
+    }
+    if !r.board_name.is_empty() {
+        out.push_line("  board:             ${r.board_name}")
+    }
+    if !r.bios_version.is_empty() {
+        out.push_line("  bios / ec:         ${r.bios_version} / ${r.ec_firmware_release}")
+    }
+    out.push_line("  suggested_profile: ${r.suggested_profile_id} (existing: ${r.existing_profile_id})")
+    out.push_line("  cpu / platform:    ${r.cpu_vendor} / ${r.platform_backend}")
+    out.push_line("  charge_control:    ${r.charge_control}")
+    if !r.batteries.is_empty() {
+        out.push_line("  batteries:         ${std.text.join(r.batteries, ", ")}")
+    }
+    if !r.fan_hwmons.is_empty() {
+        out.push_line("  fan_hwmons:        ${std.text.join(r.fan_hwmons, ", ")}")
+    }
+    if !r.broken_thermal_zones.is_empty() {
+        out.push_line("  broken_thermals:   ${std.text.join(r.broken_thermal_zones, ", ")}")
+    }
+    out.push_line("\n--- QuirkProfileRule candidate ---")
+    out.push_line(r.quirks_skeleton_blood)
+    out.push_line("\n--- 90-prana.rules preview ---")
+    out.push_str(r.udev_rules_preview)
+    out.finish()
 }

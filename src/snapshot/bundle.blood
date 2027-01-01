@@ -140,15 +140,60 @@ priv fn empty_gpu_clients_report() -> prana.hw.gpu_clients.GpuClientsReport {
     }
 }
 
-priv fn write_bundle_outputs_ro(
+priv fn capture_bundle_trace_extras_ro(
     base: str,
-    out_dir: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (str, str) needs { prana.sysfs.Read } {
+    let kernel_release = prana.sysfs.opt_trimmed_ro(join_p(base, "proc/sys/kernel/osrelease")) ?? ""
+    let raw_cmdline = prana.sysfs.opt_text_ro(join_p(base, "proc/cmdline")) ?? ""
+    let cmdline_redacted = prana.flight.sanitize_proc_cmdline(raw_cmdline)
+    // Capture bus-wide PCIe runtime PM status & control reusing `inv.pci_devices` (zero duplicate
+    // `/sys/bus/pci/devices` walk; pure read-only kernel struct reads — never wakes D3cold GPUs).
+    let pci_dir = prana.util.join_root(base, "sys/bus/pci/devices")
+    for p in inv.pci_devices {
+        let dev_dir = join_p(pci_dir, p.bdf)
+        let _ = prana.sysfs.opt_trimmed_ro(join_p(dev_dir, "power/runtime_status"))
+        let _ = prana.sysfs.opt_trimmed_ro(join_p(dev_dir, "power/control"))
+    }
+    (kernel_release, cmdline_redacted)
+}
+
+priv fn assemble_bundle_trace(
+    base: str,
+    home_dir: Option<str>,
+    model: str,
+    read_events: Vec<prana.flight.TraceEvent>,
+    access_events: Vec<prana.flight.TraceEvent>,
+    kernel_release: str,
+    cmdline_redacted: str,
+    captured_at_ns: i64,
+) -> prana.flight.TraceBundle {
+    let events = read_events.clone()
+    for ap_ev in access_events {
+        events.push(ap_ev.clone())
+    }
+    let redaction = prana.envelope.default_redaction()
+    prana.flight.TraceBundle {
+        version: prana.flight.TRACE_VERSION_V2,
+        model: model.clone(),
+        events,
+        kernel_release: kernel_release.clone(),
+        cmdline_redacted: cmdline_redacted.clone(),
+        mode: "bundle",
+        captured_at_ns,
+        redaction_policy: redaction.policy.clone(),
+        redaction_omitted: redaction.omitted_fields.clone(),
+        sysroot: prana.flight.normalize_trace_path(base, home_dir),
+    }
+}
+
+priv fn build_bundle_reports_ro(
+    base: str,
     req: BundleReq,
     doc: prana.doctor.Report,
     inv: prana.hw.discovery.SysfsInventory,
     gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
-) -> BundleReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock } fails { Error } {
-    let issues_rep = prana.doctor.to_issues_report(doc)
+) -> (prana.status.Report, prana.explain.Report) needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
     let status_rep = prana.status.from_doctor_with_inv_and_clients_ro(
         doc,
         inv,
@@ -165,7 +210,20 @@ priv fn write_bundle_outputs_ro(
     } else {
         prana.explain.from_doctor_with_inv_and_clients_ro(base, doc, empty_gpu_clients_report())
     }
+    (status_rep, explain_rep)
+}
 
+priv fn write_bundle_outputs_ro(
+    base: str,
+    out_dir: str,
+    req: BundleReq,
+    doc: prana.doctor.Report,
+    inv: prana.hw.discovery.SysfsInventory,
+    status_rep: prana.status.Report,
+    explain_rep: prana.explain.Report,
+    trace_bundle: prana.flight.TraceBundle,
+) -> BundleReport needs { prana.sysfs.Read, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let issues_rep = prana.doctor.to_issues_report(doc)
     let snap_dir = join_p(out_dir, "snapshot")
     let _ = create_snapshot_internal_ro(base, snap_dir, inv, Option.Some(doc.dmi.clone()))?
 
@@ -192,12 +250,22 @@ priv fn write_bundle_outputs_ro(
         human_gated,
     }
 
+    let trace_bytes = try {
+        prana.flight.encode_trace_zstd(trace_bundle)?
+    } catch {
+        e => fail Error.Io {
+            path: join_p(out_dir, "trace.prana-trace"),
+            detail: "failed to encode bundle trace: ${e.describe()}",
+        },
+    }
+
     let artifacts: Vec<str> = [
         "status.json",
         "doctor_issues.json",
         "explain.json",
         "snapshot/meta.json",
         "remediation_plan.json",
+        "trace.prana-trace",
         "redaction.json",
     ]
     if req.daemon_context.is_some() {
@@ -215,6 +283,7 @@ priv fn write_bundle_outputs_ro(
     write_text_file(out_dir, "doctor_issues.json", encode_pretty<prana.doctor.IssuesReport>(issues_rep))?
     write_text_file(out_dir, "explain.json", encode_pretty<prana.explain.Report>(explain_rep))?
     write_text_file(out_dir, "remediation_plan.json", encode_pretty<RemediationPlan>(plan))?
+    write_atomic_bytes_file(out_dir, "trace.prana-trace", trace_bytes.view_of())?
     if req.daemon_context is .Some(dctx) {
         write_text_file(out_dir, "daemon_context.json", encode_pretty<DaemonContext>(dctx))?
     }
@@ -234,8 +303,9 @@ priv fn write_bundle_outputs_ro(
 }
 
 /// Writes a redacted incident bundle (`status.json`, `doctor_issues.json`, `explain.json`,
-/// `snapshot/`, `remediation_plan.json`, `redaction.json`) to `req.out_dir` via `prana.sysfs.Read`
-/// and `AccessProbe`, walking sysfs and `/proc` once and reusing `doc`, `inv`, and `gpu_clients`.
+/// `snapshot/`, `remediation_plan.json`, `trace.prana-trace`, `redaction.json`) to `req.out_dir`
+/// via `prana.sysfs.Read` and `AccessProbe`, walking sysfs and `/proc` once and recording a
+/// compact redacted PRNT v2 flight trace in the same pass.
 pub fn create_bundle_ro(
     req: BundleReq,
 ) -> BundleReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock } fails { Error } {
@@ -243,20 +313,44 @@ pub fn create_bundle_ro(
     let out_dir = validate_dir_arg("--out", req.out_dir, true)?
     create_root_dir_0700(out_dir)?
 
-    let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(base, req.home_dir)
-    let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
-        base,
-        inv,
-        false,
-        Option.None,
-        doc.gpu.dgpu.runtime_status,
-    )
-    write_bundle_outputs_ro(base, out_dir, req, doc, inv, gpu_clients)?
+    let (doc, inv, status_rep, explain_rep, trace_bundle) = provide {
+        prana.sysfs.Read.Record,
+        prana.sysfs.AccessProbe.Record,
+    } {
+        prana.sysfs.Read.Record.set_home(req.home_dir)
+        prana.sysfs.AccessProbe.Record.set_home(req.home_dir)
+        let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(base, req.home_dir)
+        let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
+            base,
+            inv,
+            false,
+            Option.None,
+            doc.gpu.dgpu.runtime_status,
+        )
+        let (status_rep, explain_rep) = build_bundle_reports_ro(base, req, doc, inv, gpu_clients)
+        let (kernel_release, cmdline_redacted) = capture_bundle_trace_extras_ro(base, inv)
+        let model = format_dmi_model(doc.dmi)
+        let rec = prana.sysfs.Read.Record.bundle(model)
+        let access_events = prana.sysfs.AccessProbe.Record.trace_events()
+        let trace_bundle = assemble_bundle_trace(
+            base,
+            req.home_dir,
+            model,
+            rec.events,
+            access_events,
+            kernel_release,
+            cmdline_redacted,
+            std.sys.Clock.wall().ns,
+        )
+        (doc, inv, status_rep, explain_rep, trace_bundle)
+    }
+    write_bundle_outputs_ro(base, out_dir, req, doc, inv, status_rep, explain_rep, trace_bundle)?
 }
 
 /// Writes a redacted incident bundle concurrently to `req.out_dir` via `prana.sysfs.Read`,
-/// `AccessProbe`, and `std.tasks.Tasks`, walking fast sysfs inventory once and overlapping
-/// parallel `doctor` probing with parallel `/proc` dGPU client scanning.
+/// `AccessProbe`, and `std.tasks.Tasks`, walking fast sysfs inventory once, overlapping
+/// parallel `doctor` probing with parallel `/proc` dGPU client scanning, and recording a
+/// compact redacted PRNT v2 `trace.prana-trace` in the same pass.
 pub fn create_bundle_parallel_ro(
     req: BundleReq,
 ) -> BundleReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
@@ -264,32 +358,55 @@ pub fn create_bundle_parallel_ro(
     let out_dir = validate_dir_arg("--out", req.out_dir, true)?
     create_root_dir_0700(out_dir)?
 
-    let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro(base)
-    let (doc, inv, gpu_clients) = scope {
-        let t_doc_inv = fork {
-            prana.doctor.probe_doctor_from_fast_inv_parallel_ro(
-                base.clone(),
-                req.home_dir.clone(),
-                inv_fast.clone(),
-            )
+    let (doc, inv, status_rep, explain_rep, trace_bundle) = provide {
+        prana.sysfs.Read.Record,
+        prana.sysfs.AccessProbe.Record,
+    } {
+        prana.sysfs.Read.Record.set_home(req.home_dir)
+        prana.sysfs.AccessProbe.Record.set_home(req.home_dir)
+        let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro(base)
+        let (doc, inv, gpu_clients) = scope {
+            let t_doc_inv = fork {
+                prana.doctor.probe_doctor_from_fast_inv_parallel_ro(
+                    base.clone(),
+                    req.home_dir.clone(),
+                    inv_fast.clone(),
+                )
+            }
+            let t_clients = fork {
+                prana.hw.gpu_clients.probe_with_inventory_opts_parallel_ro(
+                    base.clone(),
+                    inv_fast.clone(),
+                    false,
+                    Option.None,
+                    Option.None,
+                )
+            }
+            let (doc, inv) = std.tasks.Task.join_ok(move t_doc_inv)
+            (doc, inv, std.tasks.Task.join_ok(move t_clients))
         }
-        let t_clients = fork {
-            prana.hw.gpu_clients.probe_with_inventory_opts_parallel_ro(
-                base.clone(),
-                inv_fast.clone(),
-                false,
-                Option.None,
-                Option.None,
-            )
-        }
-        let (doc, inv) = std.tasks.Task.join_ok(move t_doc_inv)
-        (doc, inv, std.tasks.Task.join_ok(move t_clients))
+        let (status_rep, explain_rep) = build_bundle_reports_ro(base, req, doc, inv, gpu_clients)
+        let (kernel_release, cmdline_redacted) = capture_bundle_trace_extras_ro(base, inv)
+        let model = format_dmi_model(doc.dmi)
+        let rec = prana.sysfs.Read.Record.bundle(model)
+        let access_events = prana.sysfs.AccessProbe.Record.trace_events()
+        let trace_bundle = assemble_bundle_trace(
+            base,
+            req.home_dir,
+            model,
+            rec.events,
+            access_events,
+            kernel_release,
+            cmdline_redacted,
+            std.sys.Clock.wall().ns,
+        )
+        (doc, inv, status_rep, explain_rep, trace_bundle)
     }
-    write_bundle_outputs_ro(base, out_dir, req, doc, inv, gpu_clients)?
+    write_bundle_outputs_ro(base, out_dir, req, doc, inv, status_rep, explain_rep, trace_bundle)?
 }
 
 /// Writes a redacted incident bundle (`status.json`, `doctor_issues.json`, `explain.json`,
-/// `snapshot/`, `remediation_plan.json`, `redaction.json`) to `req.out_dir`.
+/// `snapshot/`, `remediation_plan.json`, `trace.prana-trace`, `redaction.json`) to `req.out_dir`.
 priv fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
         create_bundle_ro(req)?

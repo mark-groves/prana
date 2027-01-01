@@ -1,0 +1,2142 @@
+namespace prana.history
+
+/// Schema version for records stored in `$XDG_STATE_HOME/prana/ledger.jsonl`.
+pub const LEDGER_SCHEMA_VERSION: u64 = 1u64
+/// Maximum byte budget for the longitudinal hardware ledger before auto-compaction (4 MiB).
+pub const MAX_LEDGER_BYTES: u64 = 4194304u64
+/// Maximum number of `.prana-trace` snapshots retained in the bounded timeline ring.
+pub const MAX_TIMELINE_ENTRIES: u64 = 30u64
+/// Default trailing time window (in days) summarized by `prana history`.
+pub const DEFAULT_HISTORY_DAYS: u64 = 30u64
+
+const MAX_RECENT_BOOTS: u64 = 16u64
+const MAX_RECENT_SLEEP_CYCLES: u64 = 20u64
+const MAX_RECENT_ROLLUPS: u64 = 24u64
+const TIMELINE_INDEX_SCHEMA_VERSION: u64 = 1u64
+const TIMELINE_INDEX_FILE: str = "index.json"
+const MAX_TIMELINE_INDEX_BYTES: u64 = 1048576u64
+
+/// Typed error for longitudinal ledger and timeline ring operations.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidArg { detail: str },
+    Io { path: str, detail: str },
+    Parse { path: str, detail: str },
+    NotFound { detail: str },
+    Trace { detail: str },
+}
+
+/// Formats a history `Error` into a human-readable diagnostic message.
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        .InvalidArg { detail } => "invalid history argument: $detail",
+        .Io { path, detail } => "history I/O error on $path: $detail",
+        .Parse { path, detail } => "history parse error on $path: $detail",
+        .NotFound { detail } => "history item not found: $detail",
+        .Trace { detail } => "history trace error: $detail",
+    }
+}
+
+/// Deterministically hashes a raw kernel `boot_id` UUID into a privacy-safe
+/// `"boot-<16 lowercase hex chars>"` tag (or `"boot-unknown"` when empty).
+/// Raw `/proc/sys/kernel/random/boot_id` UUIDs are never stored in ledger or timeline files.
+pub fn anonymize_boot_id(raw_boot_id: str) -> str {
+    let trimmed = raw_boot_id.trim()
+    if trimmed.is_empty() {
+        return "boot-unknown"
+    }
+    let h1: u64 = 0xcbf29ce484222325u64
+    let h2: u64 = 0x84222325cbf29ce4u64
+    let prime1: u64 = 0x100000001b3u64
+    let prime2: u64 = 0x9e3779b97f4a7c15u64
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i).to_u64()
+        h1 = (h1 ^ b).wrapping_mul(prime1)
+        h2 = (h2 ^ b.wrapping_add(i.wrapping_mul(31u64))).wrapping_mul(prime2)
+        i = i + 1u64
+    }
+    let mixed = h1 ^ (h2 >> 17u64) ^ (h2 << 13u64)
+    mixed = (mixed ^ (mixed >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    mixed = (mixed ^ (mixed >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    mixed = mixed ^ (mixed >> 31u64)
+
+    let out = std.text.Builder.with_capacity(21u64)
+    out.push_str("boot-")
+    out.push_hex(mixed, 16u64, std.enc.Case.Lower)
+    out.finish()
+}
+
+/// Resolves the default user state directory (`$XDG_STATE_HOME/prana` or `$HOME/.local/state/prana`).
+pub fn default_state_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, trimmed, "prana"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, trimmed, ".local/state/prana"))
+        }
+    }
+    Option.None
+}
+
+/// Resolves the default longitudinal hardware ledger path (`<state>/ledger.jsonl`).
+pub fn default_ledger_path() -> Option<str> needs { std.sys.Env } {
+    match default_state_dir() {
+        .Some(dir) => Option.Some(std.path.join_in(std.path.PathFlavor.Posix, dir, "ledger.jsonl")),
+        .None => Option.None,
+    }
+}
+
+/// Resolves the default bounded timeline ring directory (`<state>/timeline`).
+pub fn default_timeline_dir() -> Option<str> needs { std.sys.Env } {
+    match default_state_dir() {
+        .Some(dir) => Option.Some(std.path.join_in(std.path.PathFlavor.Posix, dir, "timeline")),
+        .None => Option.None,
+    }
+}
+
+/// Minimal ESRT entry version reference stored in a `BootFingerprint` (entry name + firmware version only).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct EsrtVersionRef {
+    name: str,
+    fw_version: Option<u64>,
+}
+
+/// Once-per-boot hardware, firmware, battery, security, and diagnostic fingerprint.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct BootFingerprint {
+    boot_tag: str,
+    kernel_release: str,
+    bios_version: str,
+    ec_firmware_release: str,
+    model: str,
+    esrt_versions: Vec<EsrtVersionRef>,
+    battery_health_pct_x10: Option<u64>,
+    cycle_count: Option<u64>,
+    energy_full_uwh: Option<u64>,
+    energy_full_design_uwh: Option<u64>,
+    security_posture: str,
+    issue_ids: Vec<str>,
+}
+
+/// Completed suspend/resume cycle captured without D-Bus via wall-vs-monotonic clock delta and sysfs.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct SleepCycleRecord {
+    boot_tag: str,
+    kernel_release: str,
+    bios_version: str,
+    duration_s: u64,
+    energy_delta_uwh: Option<u64>,
+    drain_mw: Option<u64>,
+    s0ix_residency_delta_us: Option<u64>,
+    s0ix_pct: Option<u64>,
+    suspend_count_after: u64,
+}
+
+/// Hourly aggregate telemetry rollup emitted by the hardware daemon.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct HourlyRollup {
+    boot_tag: str,
+    kernel_release: str,
+    bios_version: str,
+    sample_count: u64,
+    p50_discharge_uw: Option<u64>,
+    p95_discharge_uw: Option<u64>,
+    dgpu_wake_burst_count: u64,
+    top_dgpu_comms: Vec<str>,
+    thermal_clamp_s: u64,
+    peak_pkg_temp_mc: Option<i64>,
+}
+
+/// One newline-delimited JSON record in the longitudinal hardware ledger (`ledger.jsonl`).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct LedgerRecord {
+    schema_version: u64,
+    kind: str,
+    timestamp_s: i64,
+    boot: Option<BootFingerprint> = Option.None,
+    sleep: Option<SleepCycleRecord> = Option.None,
+    rollup: Option<HourlyRollup> = Option.None,
+}
+
+/// Concrete hardware regression detected across a chronological `(kernel_release, bios_version)` transition.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct VersionRegression {
+    boundary_kind: str,
+    before_kernel: str,
+    after_kernel: str,
+    before_bios: str,
+    after_bios: str,
+    before_timestamp_s: i64,
+    after_timestamp_s: i64,
+    sleep_drain_ratio_x10: Option<u64>,
+    s0ix_pct_drop: Option<u64>,
+    idle_draw_increase_uw: Option<u64>,
+    added_issue_ids: Vec<str>,
+    security_regressed: bool,
+    before_security_posture: str,
+    after_security_posture: str,
+    evidence: Vec<str>,
+}
+
+/// Longitudinal battery capacity health and cycle count trend derived from boot fingerprints.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct BatteryWearTrend {
+    sample_count: u64,
+    first_health_pct_x10: Option<u64>,
+    latest_health_pct_x10: Option<u64>,
+    health_delta_x10: Option<i64>,
+    first_cycles: Option<u64>,
+    latest_cycles: Option<u64>,
+    cycle_delta: Option<i64>,
+    span_days: u64,
+}
+
+/// Summarized longitudinal ledger view returned by `prana history` and MCP `prana_history`.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct Summary {
+    schema_version: u64,
+    ok: bool,
+    ledger_path: str,
+    days: u64,
+    record_count: u64,
+    boot_count: u64,
+    sleep_cycle_count: u64,
+    hourly_rollup_count: u64,
+    latest_boot: Option<BootFingerprint>,
+    recent_boots: Vec<BootFingerprint>,
+    recent_sleep_cycles: Vec<SleepCycleRecord>,
+    recent_rollups: Vec<HourlyRollup>,
+    battery_trend: BatteryWearTrend,
+    regressions: Vec<VersionRegression>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Index metadata for one `.prana-trace` snapshot stored in the bounded timeline ring.
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct TimelineEntry {
+    id: str,
+    file_name: str,
+    captured_at_s: i64,
+    boot_tag: str,
+    kernel_release: str,
+    bios_version: str,
+    model: str,
+    issue_count: u64,
+    issue_ids: Vec<str>,
+    security_posture: str,
+    s0ix_pct: Option<u64>,
+}
+
+/// Listing report returned by `prana timeline list`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TimelineListReport {
+    schema_version: u64,
+    ok: bool,
+    dir: str,
+    entry_count: u64,
+    max_entries: u64,
+    entries: Vec<TimelineEntry>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Recording report returned by `prana timeline record`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TimelineRecordReport {
+    schema_version: u64,
+    ok: bool,
+    dir: str,
+    entry: TimelineEntry,
+    bytes_written: u64,
+    evicted_count: u64,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Bisect or last-good diff report returned by `prana timeline regress` / `diff-last-good`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TimelineBisectReport {
+    schema_version: u64,
+    ok: bool,
+    dir: str,
+    regression_found: bool,
+    last_good: Option<TimelineEntry>,
+    first_bad: Option<TimelineEntry>,
+    boundary_kind: Option<str>,
+    diff: Option<prana.snapshot.DiffReport>,
+    reasons: Vec<str>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct TimelineIndex {
+    schema_version: u64,
+    entries: Vec<TimelineEntry>,
+}
+
+fn history_redaction() -> prana.envelope.RedactionAttestation {
+    let base = prana.envelope.default_redaction()
+    let omitted = base.omitted_fields.clone()
+    omitted.push("raw_boot_id")
+    prana.envelope.RedactionAttestation {
+        omitted_fields: omitted,
+        policy: "hardware serial numbers, UUIDs, raw EDID serial descriptors, and raw boot_id UUIDs are omitted or irreversibly hashed",
+    }
+}
+
+fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    path[0u64..end].clone()
+}
+
+fn is_root_equivalent(path: str) -> bool {
+    let i: u64 = 0u64
+    let saw_slash = false
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 {
+            saw_slash = true
+        } else if b == 46u8 {
+            let prev_ok = i == 0u64 || path.byte(i - 1u64) == 47u8
+            let next_ok = (i + 1u64) == path.len() || path.byte(i + 1u64) == 47u8
+            if !prev_ok || !next_ok {
+                return false
+            }
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    saw_slash
+}
+
+fn has_parent_traversal(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+fn validate_path_arg(label: str, raw: str) -> str fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail Error.InvalidArg { detail: "$label must not be empty" }
+    }
+    if has_control_chars(trimmed) {
+        fail Error.InvalidArg { detail: "$label contains control characters" }
+    }
+    if has_parent_traversal(trimmed) {
+        fail Error.InvalidArg { detail: "$label must not contain '..' traversal segments" }
+    }
+    if is_root_equivalent(trimmed) {
+        fail Error.InvalidArg { detail: "$label must not be filesystem root '/'" }
+    }
+    trim_trailing_slashes(trimmed)
+}
+
+fn is_safe_timeline_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 || name == "." || name == ".." || name.contains("..") {
+        return false
+    }
+    if !name.ends_with(".prana-trace") {
+        return false
+    }
+    let first = name.byte(0u64)
+    if first == 46u8 || first == 45u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 // '.'
+            || b == 95u8 // '_'
+            || b == 45u8 // '-'
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn ensure_ancestors_no_symlinks_ro(clean: str) needs { std.sys.Fs } fails { Error } {
+    let segs: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    if segs.len() <= 1u64 {
+        return
+    }
+    let cur = if clean.starts_with("/") { "/" } else { "" }
+    let i: u64 = 0u64
+    let last_anc = segs.len() - 1u64
+    while i < last_anc {
+        cur = if cur.is_empty() {
+            segs[i].clone()
+        } else {
+            std.path.join_in(std.path.PathFlavor.Posix, cur, segs[i])
+        }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .NotFound => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { cur.clone() } else { path },
+                    detail: "failed to inspect ancestor directory: ${std.sys.IoKind.message(other)}",
+                },
+            },
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "refusing to follow symlink in state directory path",
+                    }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "ancestor path exists and is not a directory",
+                    }
+                }
+            }
+            .None => return,
+        }
+        i = i + 1u64
+    }
+}
+
+fn ensure_ancestors_no_symlinks(clean: str) needs { std.sys.Fs } fails { Error } {
+    let segs: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    if segs.len() <= 1u64 {
+        return
+    }
+    let cur = if clean.starts_with("/") { "/" } else { "" }
+    let i: u64 = 0u64
+    let last_anc = segs.len() - 1u64
+    while i < last_anc {
+        cur = if cur.is_empty() {
+            segs[i].clone()
+        } else {
+            std.path.join_in(std.path.PathFlavor.Posix, cur, segs[i])
+        }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .NotFound => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { cur.clone() } else { path },
+                    detail: "failed to inspect ancestor directory: ${std.sys.IoKind.message(other)}",
+                },
+            },
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "refusing to follow symlink in state directory path",
+                    }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "ancestor path exists and is not a directory",
+                    }
+                }
+            }
+            .None => {
+                try {
+                    std.sys.Fs.create_dir(cur)?
+                } catch {
+                    std.sys.IoError { kind, path } => match kind {
+                        .Exists => {
+                            let st2 = try {
+                                std.sys.Fs.lstat(cur)?
+                            } catch {
+                                std.sys.IoError { kind: k2, path: p2 } => fail Error.Io {
+                                    path: if p2.is_empty() { cur.clone() } else { p2 },
+                                    detail: "failed to verify ancestor directory: ${std.sys.IoKind.message(k2)}",
+                                },
+                            }
+                            if st2.kind == std.sys.FileKind.Symlink || st2.kind != std.sys.FileKind.Dir {
+                                fail Error.Io {
+                                    path: cur,
+                                    detail: "ancestor path exists and is not a real directory",
+                                }
+                            }
+                        }
+                        other => fail Error.Io {
+                            path: if path.is_empty() { cur } else { path },
+                            detail: "failed to create ancestor directory: ${std.sys.IoKind.message(other)}",
+                        },
+                    },
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn ensure_dir_0700(dir: str) needs { std.sys.Fs } fails { Error } {
+    let clean = trim_trailing_slashes(dir)
+    if clean.is_empty() || clean == "." || clean == "/" {
+        return
+    }
+    ensure_ancestors_no_symlinks(clean)?
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(clean)?)
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => Option.None,
+            other => fail Error.Io {
+                path: if path.is_empty() { clean.clone() } else { path },
+                detail: "failed to inspect directory: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io {
+                path: clean,
+                detail: "refusing to follow symlink at directory path",
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            fail Error.Io {
+                path: clean,
+                detail: "path exists and is not a directory",
+            }
+        }
+        return
+    }
+    try {
+        std.sys.Fs.create_dir_mode(clean, 0o700u32)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .Exists => {
+                let st2 = try {
+                    std.sys.Fs.lstat(clean)?
+                } catch {
+                    std.sys.IoError { kind: k2, path: p2 } => fail Error.Io {
+                        path: if p2.is_empty() { clean.clone() } else { p2 },
+                        detail: "failed to verify directory: ${std.sys.IoKind.message(k2)}",
+                    },
+                }
+                if st2.kind == std.sys.FileKind.Symlink || st2.kind != std.sys.FileKind.Dir {
+                    fail Error.Io {
+                        path: clean,
+                        detail: "path exists and is not a real directory",
+                    }
+                }
+            }
+            other => fail Error.Io {
+                path: if path.is_empty() { clean } else { path },
+                detail: "failed to create 0700 directory: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+}
+
+fn ensure_file_not_symlink(path: str) needs { std.sys.Fs } fails { Error } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => Option.None,
+            other => fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to inspect file path: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "refusing to follow symlink at file path",
+            }
+        }
+        if st.kind != std.sys.FileKind.File {
+            fail Error.Io {
+                path: path.clone(),
+                detail: "path exists and is not a regular file",
+            }
+        }
+    }
+}
+
+fn write_atomic_0600(path: str, payload: str) needs { std.sys.Fs } fails { Error } {
+    ensure_file_not_symlink(path)?
+    let bytes = std.bytes.of_str(payload)
+    let af = try {
+        std.sys.AtomicFile.create(path, 0o600u32)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io {
+            path: if ep.is_empty() { path.clone() } else { ep },
+            detail: "failed to create atomic staging file: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(bytes.view_of())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match write_res {
+        .Ok(_) => {}
+        .Err(std.sys.IoError { kind, path: ep }) => {
+            af.abort()
+            fail Error.Io {
+                path: if ep.is_empty() { path.clone() } else { ep },
+                detail: "failed to write atomic staging file: ${std.sys.IoKind.message(kind)}",
+            }
+        }
+    }
+    try {
+        af.commit_durable(std.os.SyncMode.Ordered)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error.Io {
+            path: if ep.is_empty() { path.clone() } else { ep },
+            detail: "failed to commit durable file: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+}
+
+fn scale_div_u64(val: u64, num: u64, denom: u64) -> u64 {
+    if denom == 0u64 || val == 0u64 || num == 0u64 {
+        return 0u64
+    }
+    try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.mul_wide(val, num), denom)?
+        q
+    } catch {
+        std.DivByZero {} | std.Overflow {} => 0u64,
+    }
+}
+
+fn format_tenths(x10: u64) -> str {
+    let whole = x10 / 10u64
+    let frac = x10 % 10u64
+    "${whole}.${frac}"
+}
+
+fn format_tenths_pct(x10: u64) -> str {
+    "${format_tenths(x10)}%"
+}
+
+fn format_signed_tenths_pct(dx10: i64) -> str {
+    let sign = if dx10 < 0i64 { "-" } else { "+" }
+    let mag = std.i64.unsigned_abs(dx10)
+    "${sign}${format_tenths(mag)}%"
+}
+
+fn posture_rank(level: str) -> Option<u64> {
+    match level.trim() {
+        "basic" => Option.Some(1u64),
+        "standard" => Option.Some(2u64),
+        "hardened" => Option.Some(3u64),
+        _ => Option.None,
+    }
+}
+
+fn is_needs_root_issue_id(id: str) -> bool {
+    id.ends_with("_NEEDS_ROOT")
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+struct IndexedLedgerRecord {
+    idx: u64,
+    rec: LedgerRecord,
+}
+
+fn sort_records_chronologically(records: Vec<LedgerRecord>) -> Vec<LedgerRecord> {
+    let indexed = std.Vec.with_capacity<IndexedLedgerRecord>(records.len())
+    let i: u64 = 0u64
+    while i < records.len() {
+        indexed.push(IndexedLedgerRecord {
+            idx: i,
+            rec: records[i].clone(),
+        })
+        i = i + 1u64
+    }
+    indexed.sort_by(|a: IndexedLedgerRecord, b: IndexedLedgerRecord| {
+        match cmp_i64(a.rec.timestamp_s, b.rec.timestamp_s) {
+            .Equal => prana.util.cmp_u64(a.idx, b.idx),
+            other => other,
+        }
+    })
+    let out = std.Vec.with_capacity<LedgerRecord>(indexed.len())
+    for item in indexed {
+        out.push(item.rec.clone())
+    }
+    out
+}
+
+/// Parses newline-delimited JSON ledger text safely, skipping blank or malformed lines.
+pub fn parse_ledger_jsonl(text: str) -> Vec<LedgerRecord> {
+    let out: Vec<LedgerRecord> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let decoded: Option<LedgerRecord> = try {
+            Option.Some(std.json.decode<LedgerRecord>(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        if decoded is .Some(rec) {
+            if rec.schema_version == LEDGER_SCHEMA_VERSION && !rec.kind.trim().is_empty() {
+                out.push(rec)
+            }
+        }
+    }
+    out
+}
+
+/// Reads and parses all valid records from `path`, returning `[]` when the file does not exist
+/// and refusing symlinks (in ancestors or leaf) or non-regular files.
+pub fn read_ledger(path: str) -> Vec<LedgerRecord> needs { std.sys.Fs } fails { Error } {
+    let clean = validate_path_arg("ledger path", path)?
+    ensure_ancestors_no_symlinks_ro(clean)?
+    let st = try {
+        std.sys.Fs.lstat(clean)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => return [],
+            other => fail Error.Io {
+                path: if ep.is_empty() { clean } else { ep },
+                detail: "failed to stat ledger: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail Error.Io {
+            path: clean,
+            detail: "refusing to read symlink at ledger path",
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail Error.Io {
+            path: clean,
+            detail: "ledger path is not a regular file",
+        }
+    }
+    let max_read_bytes = MAX_LEDGER_BYTES * 4u64
+    if st.len > max_read_bytes {
+        fail Error.Io {
+            path: clean,
+            detail: "ledger file size ${st.len} exceeds safe read bound $max_read_bytes bytes",
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(clean)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => return [],
+            other => fail Error.Io {
+                path: if ep.is_empty() { clean } else { ep },
+                detail: "failed to read ledger: ${std.sys.IoKind.message(other)}",
+            },
+        },
+        std.Malformed { at } => fail Error.Parse {
+            path: clean,
+            detail: "invalid UTF-8 in ledger at byte $at",
+        },
+    }
+    parse_ledger_jsonl(raw)
+}
+
+/// Appends one `LedgerRecord` atomically (`0600`) to `path`, creating parent directories (`0700`)
+/// while refusing symlinks, deduplicating once-per-boot `boot_fingerprint` entries, and
+/// auto-compacting oldest entries whenever serialized bytes exceed `MAX_LEDGER_BYTES`.
+/// Returns `true` when the record was written, or `false` when deduplicated.
+pub fn append_ledger_record(path: str, rec: LedgerRecord) -> bool needs { std.sys.Fs } fails { Error } {
+    let clean = validate_path_arg("ledger path", path)?
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, clean)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        ensure_dir_0700(parent)?
+    }
+    ensure_file_not_symlink(clean)?
+
+    let existing = read_ledger(clean)?
+    if rec.kind == "boot_fingerprint" {
+        if rec.boot is .Some(new_boot) {
+            for r in existing {
+                if r.kind == "boot_fingerprint" {
+                    if r.boot is .Some(old_boot) {
+                        if old_boot.boot_tag == new_boot.boot_tag
+                            && old_boot.kernel_release == new_boot.kernel_release
+                            && old_boot.bios_version == new_boot.bios_version
+                        {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    existing.push(rec.clone())
+
+    let lines = std.Vec.with_capacity<str>(existing.len())
+    let total_bytes: u64 = 0u64
+    for r in existing {
+        let encoded = std.json.encode<LedgerRecord>(r)
+        let line = "$encoded\n"
+        total_bytes = total_bytes + line.len()
+        lines.push(line)
+    }
+
+    let start_idx: u64 = 0u64
+    if total_bytes > MAX_LEDGER_BYTES {
+        let target_bytes = (MAX_LEDGER_BYTES * 3u64) / 4u64
+        while total_bytes > target_bytes && start_idx + 1u64 < lines.len() {
+            total_bytes = total_bytes - lines[start_idx].len()
+            start_idx = start_idx + 1u64
+        }
+    }
+
+    let out = std.text.Builder.with_capacity(total_bytes)
+    let i = start_idx
+    while i < lines.len() {
+        out.push_str(lines[i])
+        i = i + 1u64
+    }
+    write_atomic_0600(clean, out.finish())?
+    true
+}
+
+fn build_model_from_dmi(dmi: prana.hw.dmi.Report, fallback: str) -> str {
+    let vendor = dmi.sys_vendor.trim()
+    let product = dmi.product_name.trim()
+    let family = dmi.product_family.trim()
+    if vendor.is_empty() && product.is_empty() {
+        return if fallback.trim().is_empty() { "unknown" } else { fallback.trim() }
+    }
+    let base = if vendor.is_empty() {
+        product.clone()
+    } else if product.is_empty() {
+        vendor.clone()
+    } else {
+        "$vendor $product"
+    }
+    if family.is_empty() {
+        base
+    } else {
+        "$base ($family)"
+    }
+}
+
+fn battery_is_present(b: prana.hw.power.BatteryInfo) -> bool {
+    match b.present {
+        .Some(p) => p,
+        .None => b.status.is_some()
+            || b.capacity_pct.is_some()
+            || b.power_now_uw.is_some()
+            || b.health_pct_x10.is_some()
+            || b.energy_full_uwh.is_some()
+            || b.cycle_count.is_some(),
+    }
+}
+
+fn extract_battery_fingerprint(
+    power: prana.hw.power.Report,
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let bats: Vec<prana.hw.power.BatteryInfo> = []
+    if !power.batteries.is_empty() {
+        for b in power.batteries {
+            if battery_is_present(b) {
+                bats.push(b.clone())
+            }
+        }
+    } else if battery_is_present(power.bat0) {
+        bats.push(power.bat0.clone())
+    }
+    if bats.is_empty() {
+        return (Option.None, Option.None, Option.None, Option.None)
+    }
+    if bats.len() == 1u64 {
+        let b = bats[0u64]
+        return (b.health_pct_x10, b.cycle_count, b.energy_full_uwh, b.energy_full_design_uwh)
+    }
+    let full_sum: u64 = 0u64
+    let design_sum: u64 = 0u64
+    let saw_paired = false
+    let min_health: Option<u64> = Option.None
+    let max_cycles: Option<u64> = Option.None
+    for b in bats {
+        match (b.energy_full_uwh, b.energy_full_design_uwh) {
+            (.Some(ef), .Some(ed)) if ed > 0u64 => {
+                full_sum = std.u64.saturating_add(full_sum, ef)
+                design_sum = std.u64.saturating_add(design_sum, ed)
+                saw_paired = true
+            }
+            _ => {}
+        }
+        if b.health_pct_x10 is .Some(h) {
+            min_health = match min_health {
+                .Some(prev) => Option.Some(if h < prev { h } else { prev }),
+                .None => Option.Some(h),
+            }
+        }
+        if b.cycle_count is .Some(c) {
+            max_cycles = match max_cycles {
+                .Some(prev) => Option.Some(if c > prev { c } else { prev }),
+                .None => Option.Some(c),
+            }
+        }
+    }
+    let health = if saw_paired && design_sum > 0u64 {
+        Option.Some(scale_div_u64(full_sum, 1000u64, design_sum))
+    } else {
+        min_health
+    }
+    (
+        health,
+        max_cycles,
+        if saw_paired { Option.Some(full_sum) } else { Option.None },
+        if saw_paired { Option.Some(design_sum) } else { Option.None },
+    )
+}
+
+fn extract_non_root_issue_ids(doc: prana.doctor.Report) -> Vec<str> {
+    let ids: Vec<str> = []
+    for f in prana.doctor.extract_issues(doc) {
+        if f.severity != "needs_root" && !is_needs_root_issue_id(f.id) {
+            if !ids.contains(f.id) {
+                ids.push(f.id.clone())
+            }
+        }
+    }
+    ids.sort()
+    ids
+}
+
+/// Captures a privacy-safe `BootFingerprint` under `root` via strictly read-only `prana.sysfs.Read`.
+pub fn capture_boot_fingerprint_ro(
+    root: str,
+    home_dir: Option<str>,
+) -> BootFingerprint needs { prana.sysfs.Read } {
+    let base = if root.trim().is_empty() { "/" } else { root.trim() }
+    let raw_boot_id = prana.sysfs.opt_trimmed_ro(
+        prana.util.join_root(base, "proc/sys/kernel/random/boot_id"),
+    ) ?? ""
+    let boot_tag = anonymize_boot_id(raw_boot_id)
+    let kernel_release = prana.sysfs.opt_trimmed_ro(
+        prana.util.join_root(base, "proc/sys/kernel/osrelease"),
+    ) ?? ""
+    let doc = prana.doctor.probe_at_with_home_ro(base, home_dir)
+
+    let esrt_versions: Vec<EsrtVersionRef> = []
+    for e in doc.esrt.entries {
+        if e.status != "missing" {
+            esrt_versions.push(EsrtVersionRef {
+                name: e.name.clone(),
+                fw_version: e.fw_version,
+            })
+        }
+    }
+
+    let (battery_health_pct_x10, cycle_count, energy_full_uwh, energy_full_design_uwh) =
+        extract_battery_fingerprint(doc.power)
+    let issue_ids = extract_non_root_issue_ids(doc)
+
+    BootFingerprint {
+        boot_tag,
+        kernel_release,
+        bios_version: doc.dmi.bios_version.clone(),
+        ec_firmware_release: doc.dmi.ec_firmware_release.clone(),
+        model: build_model_from_dmi(doc.dmi, "unknown"),
+        esrt_versions,
+        battery_health_pct_x10,
+        cycle_count,
+        energy_full_uwh,
+        energy_full_design_uwh,
+        security_posture: doc.security.posture_level.clone(),
+        issue_ids,
+    }
+}
+
+priv fn diff_u64_to_i64(before: u64, after: u64) -> Option<i64> {
+    let max_pos = std.i64.MAX.to_u64()
+    if after >= before {
+        let mag = after - before
+        if mag <= max_pos {
+            Option.Some(mag.to_i64())
+        } else {
+            Option.None
+        }
+    } else {
+        let mag = before - after
+        if mag <= max_pos {
+            Option.Some(-(mag.to_i64()))
+        } else if mag == max_pos + 1u64 {
+            Option.Some(std.i64.MIN)
+        } else {
+            Option.None
+        }
+    }
+}
+
+/// Computes longitudinal battery health and cycle wear trend across `boot_fingerprint` records.
+pub fn compute_battery_trend(records: Vec<LedgerRecord>) -> BatteryWearTrend {
+    let sorted = sort_records_chronologically(records)
+    let sample_count: u64 = 0u64
+    let first_health: Option<u64> = Option.None
+    let latest_health: Option<u64> = Option.None
+    let first_cycles: Option<u64> = Option.None
+    let latest_cycles: Option<u64> = Option.None
+    let first_ts: Option<i64> = Option.None
+    let latest_ts: Option<i64> = Option.None
+
+    for r in sorted {
+        if r.kind != "boot_fingerprint" {
+            continue
+        }
+        if r.boot is .Some(b) {
+            if b.battery_health_pct_x10.is_none() && b.cycle_count.is_none() {
+                continue
+            }
+            sample_count = sample_count + 1u64
+            if first_ts.is_none() {
+                first_ts = Option.Some(r.timestamp_s)
+            }
+            latest_ts = Option.Some(r.timestamp_s)
+            if b.battery_health_pct_x10 is .Some(h) {
+                if first_health.is_none() {
+                    first_health = Option.Some(h)
+                }
+                latest_health = Option.Some(h)
+            }
+            if b.cycle_count is .Some(c) {
+                if first_cycles.is_none() {
+                    first_cycles = Option.Some(c)
+                }
+                latest_cycles = Option.Some(c)
+            }
+        }
+    }
+
+    let health_delta_x10: Option<i64> = match (first_health, latest_health) {
+        (.Some(f), .Some(l)) => diff_u64_to_i64(f, l),
+        _ => Option.None,
+    }
+    let cycle_delta: Option<i64> = match (first_cycles, latest_cycles) {
+        (.Some(f), .Some(l)) => diff_u64_to_i64(f, l),
+        _ => Option.None,
+    }
+    let span_days: u64 = match (first_ts, latest_ts) {
+        (.Some(t0), .Some(t1)) if t1 > t0 => {
+            let diff_s: u64 = try {
+                std.i64.checked_sub(t1, t0)?.to_u64()
+            } catch {
+                std.Overflow {} => std.u64.saturating_add(std.i64.unsigned_abs(t0), t1.to_u64()),
+            }
+            diff_s / 86400u64
+        }
+        _ => 0u64,
+    }
+
+    BatteryWearTrend {
+        sample_count,
+        first_health_pct_x10: first_health,
+        latest_health_pct_x10: latest_health,
+        health_delta_x10,
+        first_cycles,
+        latest_cycles,
+        cycle_delta,
+        span_days,
+    }
+}
+
+/// Identifies the latest chronological `(kernel_release, bios_version)` era present in a ledger
+/// along with the timestamp of the first record in that era.
+@derive(std.Eq, std.Show)
+pub struct EraKey {
+    kernel_release: str,
+    bios_version: str,
+    first_timestamp_s: i64,
+}
+
+/// Returns the latest chronological `(kernel_release, bios_version)` era present in `records`,
+/// ignoring records whose kernel and BIOS strings are both empty.
+pub fn latest_era_key(records: Vec<LedgerRecord>) -> Option<EraKey> {
+    let sorted = sort_records_chronologically(records)
+    let cur: Option<EraKey> = Option.None
+    for rec in sorted {
+        let (kern, bios) = match record_version_key(rec) {
+            .Some(pair) => pair,
+            .None => continue,
+        }
+        if kern.is_empty() && bios.is_empty() {
+            continue
+        }
+        let need_new = match cur {
+            .None => true,
+            .Some(prev) => prev.kernel_release != kern || prev.bios_version != bios,
+        }
+        if need_new {
+            cur = Option.Some(EraKey {
+                kernel_release: kern,
+                bios_version: bios,
+                first_timestamp_s: rec.timestamp_s,
+            })
+        }
+    }
+    cur
+}
+
+struct VersionEra {
+    kernel_release: str,
+    bios_version: str,
+    first_ts: i64,
+    last_ts: i64,
+    sleep_drain_sum: u64,
+    sleep_drain_count: u64,
+    s0ix_sum: u64,
+    s0ix_count: u64,
+    p50_sum: u64,
+    p50_count: u64,
+    has_boot: bool,
+    all_issue_ids: Vec<str>,
+    latest_issue_ids: Vec<str>,
+    security_posture: str,
+}
+
+fn record_version_key(rec: LedgerRecord) -> Option<(str, str)> {
+    match rec.kind {
+        "boot_fingerprint" => match rec.boot {
+            .Some(b) => Option.Some((b.kernel_release.trim(), b.bios_version.trim())),
+            .None => Option.None,
+        },
+        "sleep_cycle" => match rec.sleep {
+            .Some(s) => Option.Some((s.kernel_release.trim(), s.bios_version.trim())),
+            .None => Option.None,
+        },
+        "hourly_rollup" => match rec.rollup {
+            .Some(u) => Option.Some((u.kernel_release.trim(), u.bios_version.trim())),
+            .None => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+fn accumulate_into_era(mut era: VersionEra, rec: LedgerRecord) {
+    era.last_ts = rec.timestamp_s
+    match rec.kind {
+        "boot_fingerprint" => {
+            if rec.boot is .Some(b) {
+                era.has_boot = true
+                let clean_ids: Vec<str> = []
+                for id in b.issue_ids {
+                    if !is_needs_root_issue_id(id) {
+                        if !clean_ids.contains(id) {
+                            clean_ids.push(id.clone())
+                        }
+                        if !era.all_issue_ids.contains(id) {
+                            era.all_issue_ids.push(id.clone())
+                        }
+                    }
+                }
+                clean_ids.sort()
+                era.latest_issue_ids = clean_ids
+                if posture_rank(b.security_posture).is_some() {
+                    era.security_posture = b.security_posture.trim()
+                }
+            }
+        }
+        "sleep_cycle" => {
+            if rec.sleep is .Some(s) {
+                if s.drain_mw is .Some(mw) {
+                    era.sleep_drain_sum = std.u64.saturating_add(era.sleep_drain_sum, mw)
+                    era.sleep_drain_count = era.sleep_drain_count + 1u64
+                }
+                if s.s0ix_pct is .Some(pct) {
+                    era.s0ix_sum = std.u64.saturating_add(era.s0ix_sum, pct)
+                    era.s0ix_count = era.s0ix_count + 1u64
+                }
+            }
+        }
+        "hourly_rollup" => {
+            if rec.rollup is .Some(u) {
+                if u.p50_discharge_uw is .Some(uw) {
+                    era.p50_sum = std.u64.saturating_add(era.p50_sum, uw)
+                    era.p50_count = era.p50_count + 1u64
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Groups ledger records into chronological `(kernel_release, bios_version)` eras and detects
+/// concrete regressions across version transitions (>2x sleep drain, >15pp S0ix drop, >3W p50
+/// idle draw increase, new non-root doctor issues, or security posture degradation).
+pub fn detect_regressions(records: Vec<LedgerRecord>) -> Vec<VersionRegression> {
+    let sorted = sort_records_chronologically(records)
+    let eras: Vec<VersionEra> = []
+
+    for rec in sorted {
+        let (kern, bios) = match record_version_key(rec) {
+            .Some(pair) => pair,
+            .None => continue,
+        }
+        if kern.is_empty() && bios.is_empty() {
+            continue
+        }
+        let need_new = if eras.is_empty() {
+            true
+        } else {
+            let last = eras[eras.len() - 1u64]
+            last.kernel_release != kern || last.bios_version != bios
+        }
+        if need_new {
+            let era = VersionEra {
+                kernel_release: kern,
+                bios_version: bios,
+                first_ts: rec.timestamp_s,
+                last_ts: rec.timestamp_s,
+                sleep_drain_sum: 0u64,
+                sleep_drain_count: 0u64,
+                s0ix_sum: 0u64,
+                s0ix_count: 0u64,
+                p50_sum: 0u64,
+                p50_count: 0u64,
+                has_boot: false,
+                all_issue_ids: [],
+                latest_issue_ids: [],
+                security_posture: "",
+            }
+            accumulate_into_era(mut era, rec)
+            eras.push(era)
+        } else {
+            let last_idx = eras.len() - 1u64
+            accumulate_into_era(mut eras[last_idx], rec)
+        }
+    }
+
+    let regressions: Vec<VersionRegression> = []
+    let i: u64 = 1u64
+    while i < eras.len() {
+        let before = eras[i - 1u64]
+        let after = eras[i]
+
+        let k_changed = before.kernel_release != after.kernel_release
+        let b_changed = before.bios_version != after.bios_version
+        let boundary_kind = if k_changed && b_changed {
+            "kernel_and_bios"
+        } else if k_changed {
+            "kernel"
+        } else {
+            "bios"
+        }
+
+        let sleep_drain_ratio_x10: Option<u64> = Option.None
+        let s0ix_pct_drop: Option<u64> = Option.None
+        let idle_draw_increase_uw: Option<u64> = Option.None
+        let added_issue_ids: Vec<str> = []
+        let security_regressed = false
+        let evidence: Vec<str> = []
+
+        if before.sleep_drain_count > 0u64 && after.sleep_drain_count > 0u64 {
+            let b_avg = before.sleep_drain_sum / before.sleep_drain_count
+            let a_avg = after.sleep_drain_sum / after.sleep_drain_count
+            if b_avg > 0u64 && a_avg > std.u64.saturating_mul(b_avg, 2u64) {
+                let ratio_x10 = scale_div_u64(a_avg, 10u64, b_avg)
+                sleep_drain_ratio_x10 = Option.Some(ratio_x10)
+                evidence.push("sleep drain increased ${format_tenths(ratio_x10)}x (${b_avg} mW -> ${a_avg} mW)")
+            }
+        }
+
+        if before.s0ix_count > 0u64 && after.s0ix_count > 0u64 {
+            let b_avg = before.s0ix_sum / before.s0ix_count
+            let a_avg = after.s0ix_sum / after.s0ix_count
+            if b_avg > std.u64.saturating_add(a_avg, 15u64) {
+                let drop = b_avg - a_avg
+                s0ix_pct_drop = Option.Some(drop)
+                evidence.push("S0ix residency dropped -${drop}pp (${b_avg}% -> ${a_avg}%)")
+            }
+        }
+
+        if before.p50_count > 0u64 && after.p50_count > 0u64 {
+            let b_avg = before.p50_sum / before.p50_count
+            let a_avg = after.p50_sum / after.p50_count
+            if a_avg > std.u64.saturating_add(b_avg, 3000000u64) {
+                let delta = a_avg - b_avg
+                idle_draw_increase_uw = Option.Some(delta)
+                evidence.push(
+                    "p50 idle draw increased +${prana.util.format_watts_uw(delta)} (${prana.util.format_watts_uw(b_avg)} -> ${prana.util.format_watts_uw(a_avg)})",
+                )
+            }
+        }
+
+        if before.has_boot && after.has_boot {
+            for id in after.latest_issue_ids {
+                if !before.all_issue_ids.contains(id) && !is_needs_root_issue_id(id) {
+                    added_issue_ids.push(id.clone())
+                }
+            }
+            if !added_issue_ids.is_empty() {
+                added_issue_ids.sort()
+                evidence.push("new doctor issue(s): ${std.text.join(added_issue_ids, ", ")}")
+            }
+        }
+
+        match (posture_rank(before.security_posture), posture_rank(after.security_posture)) {
+            (.Some(br), .Some(ar)) if ar < br => {
+                security_regressed = true
+                evidence.push("security posture degraded (${before.security_posture} -> ${after.security_posture})")
+            }
+            _ => {}
+        }
+
+        if !evidence.is_empty() {
+            regressions.push(VersionRegression {
+                boundary_kind,
+                before_kernel: before.kernel_release.clone(),
+                after_kernel: after.kernel_release.clone(),
+                before_bios: before.bios_version.clone(),
+                after_bios: after.bios_version.clone(),
+                before_timestamp_s: before.last_ts,
+                after_timestamp_s: after.first_ts,
+                sleep_drain_ratio_x10,
+                s0ix_pct_drop,
+                idle_draw_increase_uw,
+                added_issue_ids,
+                security_regressed,
+                before_security_posture: before.security_posture.clone(),
+                after_security_posture: after.security_posture.clone(),
+                evidence,
+            })
+        }
+        i = i + 1u64
+    }
+    regressions
+}
+
+fn tail_vec<T: std.Clone>(xs: Vec<T>, limit: u64) -> Vec<T> {
+    let n = xs.len()
+    let start: u64 = if n > limit { n - limit } else { 0u64 }
+    let out = std.Vec.with_capacity<T>(n - start)
+    let i = start
+    while i < n {
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Summarizes longitudinal ledger records over the trailing `days` window (or all records when
+/// `days == 0` or `now_s <= 0`).
+pub fn summarize_ledger(
+    ledger_path: str,
+    records: Vec<LedgerRecord>,
+    days: u64,
+    now_s: i64,
+) -> Summary {
+    let filtered: Vec<LedgerRecord> = []
+    if days > 0u64 && now_s > 0i64 {
+        let clamped_days = if days > 36500u64 { 36500u64 } else { days }
+        let span_s = std.i64.saturating_mul(clamped_days.to_i64(), 86400i64)
+        let cutoff_s = std.i64.saturating_sub(now_s, span_s)
+        for r in records {
+            if r.timestamp_s >= cutoff_s {
+                filtered.push(r.clone())
+            }
+        }
+    } else {
+        for r in records {
+            filtered.push(r.clone())
+        }
+    }
+
+    let sorted = sort_records_chronologically(filtered)
+    let boots: Vec<BootFingerprint> = []
+    let sleeps: Vec<SleepCycleRecord> = []
+    let rollups: Vec<HourlyRollup> = []
+    for r in sorted {
+        match r.kind {
+            "boot_fingerprint" => {
+                if r.boot is .Some(b) {
+                    boots.push(b.clone())
+                }
+            }
+            "sleep_cycle" => {
+                if r.sleep is .Some(s) {
+                    sleeps.push(s.clone())
+                }
+            }
+            "hourly_rollup" => {
+                if r.rollup is .Some(u) {
+                    rollups.push(u.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let latest_boot: Option<BootFingerprint> = if !boots.is_empty() {
+        Option.Some(boots[boots.len() - 1u64].clone())
+    } else {
+        Option.None
+    }
+    let battery_trend = compute_battery_trend(sorted)
+    let regressions = detect_regressions(sorted)
+
+    Summary {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        ledger_path: ledger_path.clone(),
+        days,
+        record_count: sorted.len(),
+        boot_count: boots.len(),
+        sleep_cycle_count: sleeps.len(),
+        hourly_rollup_count: rollups.len(),
+        latest_boot,
+        recent_boots: tail_vec<BootFingerprint>(boots, MAX_RECENT_BOOTS),
+        recent_sleep_cycles: tail_vec<SleepCycleRecord>(sleeps, MAX_RECENT_SLEEP_CYCLES),
+        recent_rollups: tail_vec<HourlyRollup>(rollups, MAX_RECENT_ROLLUPS),
+        battery_trend,
+        regressions,
+        redaction: history_redaction(),
+    }
+}
+
+/// Formats `Summary` as human-readable terminal text.
+pub fn format_history_text(s: Summary) -> str {
+    let out = std.text.Builder.new()
+    let win_label = if s.days == 0u64 { "all time" } else { "last ${s.days}d" }
+    out.push_str("prana history ($win_label)\n")
+    out.push_str("Ledger : ${s.ledger_path}\n")
+    out.push_str(
+        "Records: ${s.record_count} total (${s.boot_count} boots, ${s.sleep_cycle_count} sleep cycles, ${s.hourly_rollup_count} hourly rollups)\n",
+    )
+    if s.latest_boot is .Some(b) {
+        let kern = if b.kernel_release.is_empty() { "unknown" } else { b.kernel_release }
+        let bios = if b.bios_version.is_empty() { "unknown" } else { b.bios_version }
+        let ec = if b.ec_firmware_release.is_empty() { "unknown" } else { b.ec_firmware_release }
+        let sec = if b.security_posture.is_empty() { "unknown" } else { b.security_posture }
+        out.push_str("Latest : ${b.model} | kernel=$kern | BIOS=$bios | EC=$ec | security=$sec (${b.boot_tag})\n")
+    }
+    let bt = s.battery_trend
+    if bt.sample_count > 0u64 {
+        let h_first = match bt.first_health_pct_x10 { .Some(v) => format_tenths_pct(v), .None => "n/a" }
+        let h_latest = match bt.latest_health_pct_x10 { .Some(v) => format_tenths_pct(v), .None => "n/a" }
+        let h_delta = match bt.health_delta_x10 { .Some(d) => format_signed_tenths_pct(d), .None => "n/a" }
+        let c_first = match bt.first_cycles { .Some(v) => "$v", .None => "n/a" }
+        let c_latest = match bt.latest_cycles { .Some(v) => "$v", .None => "n/a" }
+        out.push_str(
+            "Battery: health $h_first -> $h_latest ($h_delta), cycles $c_first -> $c_latest (${bt.sample_count} samples over ${bt.span_days}d)\n",
+        )
+    }
+    if !s.recent_sleep_cycles.is_empty() {
+        out.push_str("\nRecent Sleep Cycles (${s.recent_sleep_cycles.len()}):\n")
+        for sc in s.recent_sleep_cycles {
+            let drain_txt = match sc.drain_mw { .Some(mw) => "${mw} mW", .None => "n/a" }
+            let s0ix_txt = match sc.s0ix_pct { .Some(p) => "${p}%", .None => "n/a" }
+            out.push_str(
+                "  - ${sc.duration_s}s | drain=$drain_txt | S0ix=$s0ix_txt | kernel=${sc.kernel_release} | BIOS=${sc.bios_version}\n",
+            )
+        }
+    }
+    if s.regressions.is_empty() {
+        out.push_str("\nRegressions: none detected\n")
+    } else {
+        out.push_str("\nVersion Regressions (${s.regressions.len()}):\n")
+        for reg in s.regressions {
+            out.push_str(
+                "  [!] (${reg.boundary_kind}) kernel '${reg.before_kernel}' -> '${reg.after_kernel}', BIOS '${reg.before_bios}' -> '${reg.after_bios}'\n",
+            )
+            for ev in reg.evidence {
+                out.push_str("      - $ev\n")
+            }
+        }
+    }
+    out.finish()
+}
+
+// -----------------------------------------------------------------------------
+// Bounded Timeline Ring (`$XDG_STATE_HOME/prana/timeline/`, max 30 entries)
+// -----------------------------------------------------------------------------
+
+fn read_timeline_index(dir: str) -> Vec<TimelineEntry> needs { std.sys.Fs } fails { Error } {
+    ensure_ancestors_no_symlinks_ro(dir)?
+    let st_dir: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => Option.None,
+            other => fail Error.Io {
+                path: if ep.is_empty() { dir.clone() } else { ep },
+                detail: "failed to stat timeline directory: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_dir is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io {
+                path: dir.clone(),
+                detail: "refusing to follow symlink at timeline directory",
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            fail Error.Io {
+                path: dir.clone(),
+                detail: "timeline path exists and is not a directory",
+            }
+        }
+    } else {
+        return []
+    }
+
+    let idx_path = std.path.join_in(std.path.PathFlavor.Posix, dir, TIMELINE_INDEX_FILE)
+    let st_idx = try {
+        std.sys.Fs.lstat(idx_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => return [],
+            other => fail Error.Io {
+                path: if ep.is_empty() { idx_path } else { ep },
+                detail: "failed to stat timeline index: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_idx.kind == std.sys.FileKind.Symlink {
+        fail Error.Io {
+            path: idx_path,
+            detail: "refusing to follow symlink at timeline index",
+        }
+    }
+    if st_idx.kind != std.sys.FileKind.File {
+        fail Error.Io {
+            path: idx_path,
+            detail: "timeline index is not a regular file",
+        }
+    }
+    if st_idx.len > MAX_TIMELINE_INDEX_BYTES {
+        fail Error.Io {
+            path: idx_path,
+            detail: "timeline index size ${st_idx.len} exceeds limit $MAX_TIMELINE_INDEX_BYTES",
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(idx_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => return [],
+            other => fail Error.Io {
+                path: if ep.is_empty() { idx_path } else { ep },
+                detail: "failed to read timeline index: ${std.sys.IoKind.message(other)}",
+            },
+        },
+        std.Malformed { at } => fail Error.Parse {
+            path: idx_path,
+            detail: "invalid UTF-8 in timeline index at byte $at",
+        },
+    }
+    let parsed = try {
+        std.json.decode<TimelineIndex>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Parse {
+            path: idx_path,
+            detail: "corrupt timeline index JSON",
+        },
+    }
+    if parsed.schema_version != TIMELINE_INDEX_SCHEMA_VERSION {
+        fail Error.Parse {
+            path: idx_path,
+            detail: "unsupported timeline index schema version ${parsed.schema_version}",
+        }
+    }
+    parsed.entries
+}
+
+fn write_timeline_index(dir: str, entries: Vec<TimelineEntry>) needs { std.sys.Fs } fails { Error } {
+    let idx_path = std.path.join_in(std.path.PathFlavor.Posix, dir, TIMELINE_INDEX_FILE)
+    let encoded = std.json.encode_pretty<TimelineIndex>(TimelineIndex {
+        schema_version: TIMELINE_INDEX_SCHEMA_VERSION,
+        entries: entries.clone(),
+    })
+    write_atomic_0600(idx_path, "$encoded\n")?
+}
+
+fn entry_id_exists(entries: Vec<TimelineEntry>, id: str) -> bool {
+    for e in entries {
+        if e.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn next_unique_timeline_id(entries: Vec<TimelineEntry>, captured_at_s: i64) -> str {
+    let ts_u64: u64 = if captured_at_s < 0i64 { 0u64 } else { captured_at_s.to_u64() }
+    let seq: u64 = 1u64
+    while true {
+        let candidate = "t-${ts_u64}-${seq}"
+        if !entry_id_exists(entries, candidate) {
+            return candidate
+        }
+        seq = seq + 1u64
+    }
+    "t-${ts_u64}-0"
+}
+
+fn detect_bundle_root(bundle: prana.flight.TraceBundle, fallback_root: str) -> str {
+    let explicit = bundle.sysroot.trim()
+    if bundle.version != prana.flight.TRACE_VERSION_V1 && !explicit.is_empty() && explicit != "/" {
+        return explicit
+    }
+    if bundle.events.is_empty() {
+        return if !explicit.is_empty() { explicit } else { fallback_root.clone() }
+    }
+    prana.flight.infer_replay_sysroot(bundle)
+}
+
+fn remove_evicted_trace_quiet(dir: str, file_name: str) needs { std.sys.Fs } {
+    if !is_safe_timeline_filename(file_name) {
+        return
+    }
+    let path = std.path.join_in(std.path.PathFlavor.Posix, dir, file_name)
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if st_opt is .Some(st) && st.kind == std.sys.FileKind.File {
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+fn load_timeline_entry_bundle(
+    dir: str,
+    entry: TimelineEntry,
+) -> prana.flight.TraceBundle needs { std.sys.Fs } fails { Error } {
+    if !is_safe_timeline_filename(entry.file_name) {
+        fail Error.InvalidArg { detail: "unsafe timeline trace filename '${entry.file_name}'" }
+    }
+    let trace_path = std.path.join_in(std.path.PathFlavor.Posix, dir, entry.file_name)
+    ensure_file_not_symlink(trace_path)?
+    try {
+        prana.flight.load_trace_file(trace_path)?
+    } catch {
+        e => fail Error.Trace { detail: "failed to load timeline trace '${entry.file_name}': ${e.describe()}" },
+    }
+}
+
+/// Lists all recorded `.prana-trace` snapshots in `dir`.
+pub fn timeline_list(dir: str) -> TimelineListReport needs { std.sys.Fs } fails { Error } {
+    let clean = validate_path_arg("timeline directory", dir)?
+    let entries = read_timeline_index(clean)?
+    TimelineListReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        dir: clean,
+        entry_count: entries.len(),
+        max_entries: MAX_TIMELINE_ENTRIES,
+        entries,
+        redaction: history_redaction(),
+    }
+}
+
+/// Records a new redacted `.prana-trace` doctor snapshot into the bounded timeline ring at `dir`,
+/// updates `index.json` atomically (`0600`), and evicts oldest entries beyond `MAX_TIMELINE_ENTRIES`.
+pub fn timeline_record_ro(
+    dir: str,
+    sysroot: str,
+    home_dir: Option<str>,
+) -> TimelineRecordReport needs {
+    prana.sysfs.Read,
+    prana.sysfs.AccessProbe,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { Error } {
+    let clean_dir = validate_path_arg("timeline directory", dir)?
+    ensure_dir_0700(clean_dir)?
+
+    let base_root = if sysroot.trim().is_empty() { "/" } else { sysroot.trim() }
+    let raw_boot_id = prana.sysfs.opt_trimmed_ro(
+        prana.util.join_root(base_root, "proc/sys/kernel/random/boot_id"),
+    ) ?? ""
+    let live_kernel = prana.sysfs.opt_trimmed_ro(
+        prana.util.join_root(base_root, "proc/sys/kernel/osrelease"),
+    ) ?? ""
+
+    let recorded = try {
+        prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+            root: base_root.clone(),
+            mode: "doctor",
+            seconds: 3u64,
+            count: 3u64,
+            home_dir: home_dir.clone(),
+        })?
+    } catch {
+        e => fail Error.Trace { detail: e.describe() },
+    }
+
+    let entries = read_timeline_index(clean_dir)?
+    let captured_at_s = std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000i64)
+    let id = next_unique_timeline_id(entries, captured_at_s)
+    let file_name = "${id}.prana-trace"
+    let trace_path = std.path.join_in(std.path.PathFlavor.Posix, clean_dir, file_name)
+    ensure_file_not_symlink(trace_path)?
+
+    let bytes_written = try {
+        prana.flight.save_trace_file(trace_path, recorded.bundle)?
+    } catch {
+        e => fail Error.Trace { detail: e.describe() },
+    }
+
+    // Replay the saved TraceBundle purely on Fs.Empty to extract authoritative metadata.
+    let replay_root = detect_bundle_root(recorded.bundle, base_root)
+    let replay_home: Option<str> = match home_dir {
+        .Some(_) => Option.Some(prana.flight.TRACE_HOME_PLACEHOLDER),
+        .None => Option.None,
+    }
+    let (doc, replayed_kernel) = provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+        prana.sysfs.Read.Replay.set_home(home_dir)
+        prana.sysfs.Read.Replay.load(recorded.bundle)
+        let d = prana.doctor.probe_at_with_home_ro(replay_root, replay_home)
+        let rk = prana.sysfs.opt_trimmed_ro(
+            prana.util.join_root(replay_root, "proc/sys/kernel/osrelease"),
+        ) ?? ""
+        (d, rk)
+    }
+
+    let kernel_release = if !replayed_kernel.is_empty() { replayed_kernel } else { live_kernel }
+    let issue_ids = extract_non_root_issue_ids(doc)
+    let s0ix_pct: Option<u64> = match doc.sleep.sleep_history {
+        .Some(sh) => sh.latest_s0ix_pct,
+        .None => Option.None,
+    }
+    let entry = TimelineEntry {
+        id,
+        file_name,
+        captured_at_s,
+        boot_tag: anonymize_boot_id(raw_boot_id),
+        kernel_release,
+        bios_version: doc.dmi.bios_version.clone(),
+        model: build_model_from_dmi(doc.dmi, recorded.bundle.model),
+        issue_count: issue_ids.len(),
+        issue_ids,
+        security_posture: doc.security.posture_level.clone(),
+        s0ix_pct,
+    }
+
+    entries.push(entry.clone())
+    let evicted: Vec<TimelineEntry> = []
+    if entries.len() > MAX_TIMELINE_ENTRIES {
+        let evict_n = entries.len() - MAX_TIMELINE_ENTRIES
+        let kept = std.Vec.with_capacity<TimelineEntry>(MAX_TIMELINE_ENTRIES)
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if i < evict_n {
+                evicted.push(entries[i].clone())
+            } else {
+                kept.push(entries[i].clone())
+            }
+            i = i + 1u64
+        }
+        entries = kept
+    }
+
+    let idx_err: Option<Error> = try {
+        write_timeline_index(clean_dir, entries)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if idx_err is .Some(err) {
+        remove_evicted_trace_quiet(clean_dir, entry.file_name)
+        fail err
+    }
+    for old in evicted {
+        remove_evicted_trace_quiet(clean_dir, old.file_name)
+    }
+
+    TimelineRecordReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        dir: clean_dir,
+        entry,
+        bytes_written,
+        evicted_count: evicted.len(),
+        redaction: history_redaction(),
+    }
+}
+
+fn collect_diff_regression_reasons(
+    base: TimelineEntry,
+    cur_opt: Option<TimelineEntry>,
+    diff: prana.snapshot.DiffReport,
+) -> Vec<str> {
+    let reasons: Vec<str> = []
+    for f in diff.added_issues {
+        if f.severity != "needs_root" && !is_needs_root_issue_id(f.id) {
+            reasons.push("added issue [${f.id}]: ${f.title}")
+        }
+    }
+    for sr in diff.security_regressions {
+        reasons.push("security regression: $sr")
+    }
+    if diff.security_regressions.is_empty() {
+        if cur_opt is .Some(cur) {
+            match (posture_rank(base.security_posture), posture_rank(cur.security_posture)) {
+                (.Some(br), .Some(cr)) if cr < br => {
+                    reasons.push("security posture degraded (${base.security_posture} -> ${cur.security_posture})")
+                }
+                _ => {}
+            }
+        }
+    }
+    for pr in diff.pcie_pm_regressions {
+        let drv = prana.util.opt_str_or(pr.driver, "unknown")
+        reasons.push("PCIe PM regression on ${pr.bdf} ($drv): ${pr.before_status} -> ${pr.after_status}")
+    }
+    let saw_s0ix_drop = false
+    if diff.sleep_s0ix_pct_delta is .Some(delta) && delta < -15i64 {
+        reasons.push("S0ix residency dropped ${delta}pp")
+        saw_s0ix_drop = true
+    }
+    if !saw_s0ix_drop {
+        if cur_opt is .Some(cur) {
+            match (base.s0ix_pct, cur.s0ix_pct) {
+                (.Some(bs), .Some(cs)) if bs > std.u64.saturating_add(cs, 15u64) => {
+                    let drop = bs - cs
+                    reasons.push("S0ix residency dropped -${drop}pp (${bs}% -> ${cs}%)")
+                }
+                _ => {}
+            }
+        }
+    }
+    reasons
+}
+
+struct VersionBoundary {
+    base_kernel: str,
+    cur_kernel: str,
+    base_bios: str,
+    cur_bios: str,
+}
+
+fn classify_boundary_kind(
+    vb: VersionBoundary,
+    diff: prana.snapshot.DiffReport,
+) -> Option<str> {
+    let k_changed = ((!vb.base_kernel.is_empty() || !vb.cur_kernel.is_empty()) && vb.base_kernel != vb.cur_kernel)
+        || diff.kernel_changed
+    let b_changed = ((!vb.base_bios.is_empty() || !vb.cur_bios.is_empty()) && vb.base_bios != vb.cur_bios)
+        || diff.bios_changed.changed
+    if k_changed && b_changed {
+        Option.Some("kernel_and_bios")
+    } else if k_changed {
+        Option.Some("kernel")
+    } else if b_changed {
+        Option.Some("bios")
+    } else {
+        Option.Some("runtime_or_config")
+    }
+}
+
+/// Walks the chronological `.prana-trace` timeline ring in `dir` backward from the current tail
+/// (`n - 1` down to `1`) to pinpoint the most recent `(last_good, first_bad)` boundary where an
+/// active hardware, power, sleep, PCIe PM, or security regression first appeared and still persists
+/// at the tail.
+pub fn timeline_bisect(dir: str) -> TimelineBisectReport needs { std.sys.Fs } fails { Error } {
+    let clean = validate_path_arg("timeline directory", dir)?
+    let entries = read_timeline_index(clean)?
+    if entries.len() < 2u64 {
+        return TimelineBisectReport {
+            schema_version: prana.envelope.SCHEMA_VERSION,
+            ok: true,
+            dir: clean,
+            regression_found: false,
+            last_good: Option.None,
+            first_bad: Option.None,
+            boundary_kind: Option.None,
+            diff: Option.None,
+            reasons: ["fewer than 2 timeline entries recorded"],
+            redaction: history_redaction(),
+        }
+    }
+
+    let n = entries.len()
+    let tail_entry = entries[n - 1u64].clone()
+    let tail_bundle = load_timeline_entry_bundle(clean, tail_entry)?
+    let cur_bundle = tail_bundle.clone()
+
+    let i = n - 1u64
+    while i > 0u64 {
+        let prev_entry = entries[i - 1u64].clone()
+        let cur_entry = entries[i].clone()
+        let prev_bundle = load_timeline_entry_bundle(clean, prev_entry)?
+
+        let adj_diff = prana.snapshot.diff_trace_bundles(
+            prev_entry.id,
+            cur_entry.id,
+            prev_bundle,
+            cur_bundle,
+        )
+        let adj_reasons = collect_diff_regression_reasons(
+            prev_entry,
+            Option.Some(cur_entry.clone()),
+            adj_diff,
+        )
+
+        if !adj_reasons.is_empty() {
+            let persists_at_tail = if i == n - 1u64 {
+                true
+            } else {
+                let tail_diff = prana.snapshot.diff_trace_bundles(
+                    prev_entry.id,
+                    tail_entry.id,
+                    prev_bundle,
+                    tail_bundle,
+                )
+                let tail_reasons = collect_diff_regression_reasons(
+                    prev_entry,
+                    Option.Some(tail_entry.clone()),
+                    tail_diff,
+                )
+                !tail_reasons.is_empty()
+            }
+
+            if persists_at_tail {
+                let bkind = classify_boundary_kind(
+                    VersionBoundary {
+                        base_kernel: prev_entry.kernel_release.clone(),
+                        cur_kernel: cur_entry.kernel_release.clone(),
+                        base_bios: prev_entry.bios_version.clone(),
+                        cur_bios: cur_entry.bios_version.clone(),
+                    },
+                    adj_diff,
+                )
+                return TimelineBisectReport {
+                    schema_version: prana.envelope.SCHEMA_VERSION,
+                    ok: true,
+                    dir: clean,
+                    regression_found: true,
+                    last_good: Option.Some(prev_entry),
+                    first_bad: Option.Some(cur_entry),
+                    boundary_kind: bkind,
+                    diff: Option.Some(adj_diff),
+                    reasons: adj_reasons,
+                    redaction: history_redaction(),
+                }
+            }
+        }
+
+        cur_bundle = prev_bundle
+        i = i - 1u64
+    }
+
+    TimelineBisectReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        dir: clean,
+        regression_found: false,
+        last_good: Option.Some(tail_entry),
+        first_bad: Option.None,
+        boundary_kind: Option.None,
+        diff: Option.None,
+        reasons: [],
+        redaction: history_redaction(),
+    }
+}
+
+/// Finds the latest clean (zero-issue, or lowest-issue) timeline entry in `dir` and diffs its
+/// `.prana-trace` directly against `sysroot` via `prana.snapshot.diff_sysroots_ro`.
+pub fn timeline_diff_last_good(
+    dir: str,
+    sysroot: str,
+    home_dir: Option<str>,
+) -> TimelineBisectReport needs { std.sys.Fs } fails { Error } {
+    let clean_dir = validate_path_arg("timeline directory", dir)?
+    let entries = read_timeline_index(clean_dir)?
+    if entries.is_empty() {
+        fail Error.NotFound { detail: "no timeline entries recorded in $clean_dir" }
+    }
+
+    // Prefer the latest clean (issue_count == 0) entry; otherwise the latest lowest-issue entry.
+    let best_idx: u64 = entries.len() - 1u64
+    let best_issues = entries[best_idx].issue_count
+    let i = entries.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if entries[i].issue_count == 0u64 {
+            best_idx = i
+            best_issues = 0u64
+            break
+        }
+        if entries[i].issue_count < best_issues {
+            best_idx = i
+            best_issues = entries[i].issue_count
+        }
+    }
+
+    let best = entries[best_idx].clone()
+    if !is_safe_timeline_filename(best.file_name) {
+        fail Error.InvalidArg { detail: "unsafe timeline trace filename '${best.file_name}'" }
+    }
+    let trace_path = std.path.join_in(std.path.PathFlavor.Posix, clean_dir, best.file_name)
+    ensure_file_not_symlink(trace_path)?
+
+    let cur_root = if sysroot.trim().is_empty() { "/" } else { sysroot.trim() }
+    let (diff, cur_kernel, cur_bios) = provide { prana.sysfs.Read.FromFs } {
+        let d = try {
+            prana.snapshot.diff_sysroots_ro(trace_path, cur_root, Option.None, home_dir)?
+        } catch {
+            e => fail Error.Trace { detail: "diff against last-good trace failed: ${e.describe()}" },
+        }
+        let ck = prana.sysfs.opt_trimmed_ro(prana.util.join_root(cur_root, "proc/sys/kernel/osrelease")) ?? ""
+        let cb = prana.sysfs.opt_trimmed_ro(prana.util.join_root(cur_root, "sys/class/dmi/id/bios_version")) ?? ""
+        (d, ck, cb)
+    }
+
+    let reasons = collect_diff_regression_reasons(best, Option.None, diff)
+    let regression_found = !reasons.is_empty()
+    let bkind: Option<str> = if regression_found {
+        classify_boundary_kind(
+            VersionBoundary {
+                base_kernel: best.kernel_release.clone(),
+                cur_kernel,
+                base_bios: best.bios_version.clone(),
+                cur_bios,
+            },
+            diff,
+        )
+    } else {
+        Option.None
+    }
+
+    TimelineBisectReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        dir: clean_dir,
+        regression_found,
+        last_good: Option.Some(best),
+        first_bad: Option.None,
+        boundary_kind: bkind,
+        diff: Option.Some(diff),
+        reasons,
+        redaction: history_redaction(),
+    }
+}
+
+/// Formats `TimelineListReport` as human-readable terminal text.
+pub fn format_timeline_list_text(r: TimelineListReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana timeline list (${r.entry_count}/${r.max_entries} entries)\n")
+    out.push_str("Dir: ${r.dir}\n")
+    if r.entries.is_empty() {
+        out.push_str("Entries: none\n")
+    } else {
+        out.push_str("\nEntries:\n")
+        for e in r.entries {
+            let kern = if e.kernel_release.is_empty() { "?" } else { e.kernel_release }
+            let bios = if e.bios_version.is_empty() { "?" } else { e.bios_version }
+            let s0ix = match e.s0ix_pct { .Some(p) => "${p}%", .None => "n/a" }
+            out.push_str(
+                "  ${e.id} | ts=${e.captured_at_s} | kernel=$kern | BIOS=$bios | issues=${e.issue_count} | sec=${e.security_posture} | S0ix=$s0ix\n",
+            )
+        }
+    }
+    out.finish()
+}
+
+/// Formats `TimelineRecordReport` as human-readable terminal text.
+pub fn format_timeline_record_text(r: TimelineRecordReport) -> str {
+    let out = std.text.Builder.new()
+    let e = r.entry
+    out.push_str("prana timeline record\n")
+    out.push_str("Entry  : ${e.id} (${e.file_name}, ${r.bytes_written} bytes zstd)\n")
+    out.push_str("Dir    : ${r.dir} (evicted=${r.evicted_count})\n")
+    out.push_str("Host   : ${e.model} | kernel=${e.kernel_release} | BIOS=${e.bios_version} | issues=${e.issue_count}\n")
+    out.finish()
+}
+
+/// Formats `TimelineBisectReport` as human-readable terminal text.
+pub fn format_timeline_bisect_text(r: TimelineBisectReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana timeline bisect\n")
+    out.push_str("Dir    : ${r.dir}\n")
+    if !r.regression_found {
+        out.push_str("Result : no regression detected\n")
+    } else {
+        let bk = prana.util.opt_str_or(r.boundary_kind, "unknown")
+        out.push_str("Result : REGRESSION DETECTED (boundary=$bk)\n")
+        if r.last_good is .Some(lg) {
+            out.push_str("Last good: ${lg.id} (kernel=${lg.kernel_release}, BIOS=${lg.bios_version}, issues=${lg.issue_count})\n")
+        }
+        if r.first_bad is .Some(fb) {
+            out.push_str("First bad: ${fb.id} (kernel=${fb.kernel_release}, BIOS=${fb.bios_version}, issues=${fb.issue_count})\n")
+        }
+        if !r.reasons.is_empty() {
+            out.push_str("\nReasons:\n")
+            for reason in r.reasons {
+                out.push_str("  - $reason\n")
+            }
+        }
+    }
+    if r.diff is .Some(d) {
+        out.push_str("\n")
+        out.push_str(prana.snapshot.format_diff_text(d))
+    }
+    out.finish()
+}

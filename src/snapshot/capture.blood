@@ -391,7 +391,12 @@ struct CopyStats {
     skipped_needs_root: u64 = 0u64,
 }
 
-fn copy_text_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
+priv fn copy_text_rel_opt_ro(
+    src_root: str,
+    dst_root: str,
+    rel: str,
+    mut stats: CopyStats,
+) -> Option<str> needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
     let src = join_p(src_root, rel)
     let text_opt: Option<str> = try {
         Option.Some(prana.sysfs.Read.read_text(src)?)
@@ -407,7 +412,83 @@ fn copy_text_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats
     if text_opt is .Some(text) {
         write_atomic_text_file(dst_root, rel, text)?
         stats.copied = stats.copied + 1u64
+        Option.Some(text)
+    } else {
+        Option.None
     }
+}
+
+fn copy_text_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
+    let _ = copy_text_rel_opt_ro(src_root, dst_root, rel, mut stats)?
+}
+
+priv fn copy_sanitized_cmdline_rel_ro(
+    src_root: str,
+    dst_root: str,
+    rel: str,
+    mut stats: CopyStats,
+) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
+    let src = join_p(src_root, rel)
+    let text_opt: Option<str> = try {
+        Option.Some(prana.sysfs.Read.read_text(src)?)
+    } catch {
+        prana.sysfs.Error.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.Error.Missing { .. }
+        | prana.sysfs.Error.Malformed { .. }
+        | prana.sysfs.Error.Io { .. } => Option.None,
+    }
+    if text_opt is .Some(text) {
+        let sanitized = prana.flight.sanitize_proc_cmdline(text)
+        let out_text = if text.ends_with("\n") { "$sanitized\n" } else { sanitized }
+        write_atomic_text_file(dst_root, rel, out_text)?
+        stats.copied = stats.copied + 1u64
+    }
+}
+
+priv fn copy_redacted_edid_rel_ro(
+    src_root: str,
+    dst_root: str,
+    rel: str,
+    mut stats: CopyStats,
+) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
+    let src = join_p(src_root, rel)
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option.Some(prana.sysfs.Read.read_bytes(src)?)
+    } catch {
+        prana.sysfs.Error.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.Error.Missing { .. }
+        | prana.sysfs.Error.Malformed { .. }
+        | prana.sysfs.Error.Io { .. } => Option.None,
+    }
+    if bytes_opt is .Some(raw) {
+        let redacted = prana.flight.redact_edid_bytes(raw)
+        let full_len = (redacted.len() / 128u64) * 128u64
+        if full_len >= 128u64 {
+            let out_bytes = if full_len == redacted.len() {
+                redacted
+            } else {
+                let trimmed = Vec.with_capacity<u8>(full_len)
+                let i: u64 = 0u64
+                while i < full_len {
+                    trimmed.push(redacted[i])
+                    i = i + 1u64
+                }
+                trimmed
+            }
+            write_atomic_bytes_file(dst_root, rel, out_bytes.view_of())?
+            stats.copied = stats.copied + 1u64
+        }
+    }
+}
+
+priv fn is_drm_connector_name(name: str) -> bool {
+    name.starts_with("card") && std.text.contains(name, "-")
 }
 
 fn copy_sanitized_nvidia_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
@@ -718,8 +799,10 @@ fn create_snapshot_internal_ro(
         }
     }
 
-    // 3. Discovered platform backend, ACPI platform_profile, CPU info/EPP/pstate, LEDs, backlights.
+    // 3. Discovered platform backend, ACPI platform_profile, kernel release/cmdline, CPU info/EPP/pstate, LEDs, backlights.
     copy_sanitized_cpuinfo_rel_ro(src_root, dst_root, "proc/cpuinfo", mut stats)?
+    copy_text_rel_ro(src_root, dst_root, "proc/sys/kernel/osrelease", mut stats)?
+    copy_sanitized_cmdline_rel_ro(src_root, dst_root, "proc/cmdline", mut stats)?
     if inv.ideapad_dir is .Some(ip_rel) {
         for attr in ["camera_power", "conservation_mode", "fan_mode", "fn_lock", "usb_charging"] {
             copy_text_rel_ro(src_root, dst_root, "$ip_rel/$attr", mut stats)?
@@ -790,10 +873,16 @@ fn create_snapshot_internal_ro(
         copy_text_rel_ro(src_root, dst_root, "$bl_rel/max_brightness", mut stats)?
     }
 
-    // 4. Discovered GPU PCI devices & sanitized NVIDIA procfs (omitting GPU UUID).
+    // 4. Bus-wide PCIe runtime PM (pure read-only kernel struct reads — never touch config space
+    // or wake D3cold GPUs), discovered GPU PCI devices & sanitized NVIDIA procfs (omitting GPU UUID).
     let gpu_bdfs: Vec<str> = []
     let nv_bdfs: Vec<str> = []
     for p in inv.pci_devices {
+        let p_rel = "sys/bus/pci/devices/${p.bdf}"
+        copy_text_rel_ro(src_root, dst_root, "$p_rel/class", mut stats)?
+        copy_text_rel_ro(src_root, dst_root, "$p_rel/power/runtime_status", mut stats)?
+        copy_text_rel_ro(src_root, dst_root, "$p_rel/power/control", mut stats)?
+        copy_symlink_rel_ro(src_root, dst_root, "$p_rel/driver", mut stats)?
         let is_disp = match p.class_code {
             .Some(c) => c.starts_with("0x03") || c.starts_with("0X03"),
             .None => p.bdf == "0000:01:00.0" || p.bdf == "0000:00:02.0",
@@ -813,18 +902,14 @@ fn create_snapshot_internal_ro(
     for bdf in gpu_bdfs {
         let p_rel = "sys/bus/pci/devices/$bdf"
         for attr in [
-            "class",
             "vendor",
             "device",
             "boot_vga",
-            "power/runtime_status",
-            "power/control",
             "power/runtime_suspended_time",
             "power/runtime_active_time",
         ] {
             copy_text_rel_ro(src_root, dst_root, "$p_rel/$attr", mut stats)?
         }
-        copy_symlink_rel_ro(src_root, dst_root, "$p_rel/driver", mut stats)?
         if !pci_device_suspended_ro(src_root, bdf) {
             copy_gpu_device_telemetry_ro(src_root, dst_root, p_rel, mut stats)?
         }
@@ -1029,7 +1114,8 @@ fn create_snapshot_internal_ro(
         copy_text_rel_ro(src_root, dst_root, "$rel_dir/temp", mut stats)?
     }
 
-    // 9. DRM GT telemetry & PCI device links (strictly omitting raw DRM EDID files).
+    // 9. DRM GT telemetry, PCI device links, and connected DRM connector metadata with redacted EDID
+    // (serials, UUIDs, and raw `0xff` serial descriptors stripped via `prana.flight.redact_edid_bytes`).
     for de in inv.drm_entries {
         if de.is_render {
             copy_symlink_rel_ro(src_root, dst_root, "sys/class/drm/${de.name}/device", mut stats)?
@@ -1069,6 +1155,19 @@ fn create_snapshot_internal_ro(
         }
         if de.pci_slot.is_none() {
             copy_gpu_device_telemetry_ro(src_root, dst_root, "sys/class/drm/${de.name}/device", mut stats)?
+        }
+    }
+    for entry_name in prana.sysfs.list_sorted_names_ro(join_p(src_root, "sys/class/drm")) {
+        if !is_drm_connector_name(entry_name) {
+            continue
+        }
+        let conn_rel = "sys/class/drm/$entry_name"
+        let status_opt = copy_text_rel_opt_ro(src_root, dst_root, "$conn_rel/status", mut stats)?
+        if status_opt is .Some(st) && st.trim() == "connected" {
+            copy_text_rel_ro(src_root, dst_root, "$conn_rel/enabled", mut stats)?
+            copy_text_rel_ro(src_root, dst_root, "$conn_rel/dpms", mut stats)?
+            copy_text_rel_ro(src_root, dst_root, "$conn_rel/modes", mut stats)?
+            copy_redacted_edid_rel_ro(src_root, dst_root, "$conn_rel/edid", mut stats)?
         }
     }
 
@@ -1133,13 +1232,7 @@ fn create_snapshot_internal_ro(
         .Some(d) => d,
         .None => prana.hw.dmi.probe_at_ro(src_root),
     }
-    let model = if dmi.product_name.is_empty() {
-        "unknown"
-    } else if dmi.product_family.is_empty() {
-        "${dmi.sys_vendor} ${dmi.product_name}"
-    } else {
-        "${dmi.sys_vendor} ${dmi.product_name} (${dmi.product_family})"
-    }
+    let model = format_dmi_model(dmi)
 
     let meta = Meta {
         schema_version: prana.envelope.SCHEMA_VERSION,
@@ -1155,6 +1248,16 @@ fn create_snapshot_internal_ro(
     }
     write_text_file(dst_root, "meta.json", encode_pretty<Meta>(meta))?
     meta
+}
+
+priv fn format_dmi_model(dmi: prana.hw.dmi.Report) -> str {
+    if dmi.product_name.is_empty() {
+        "unknown"
+    } else if dmi.product_family.is_empty() {
+        "${dmi.sys_vendor} ${dmi.product_name}"
+    } else {
+        "${dmi.sys_vendor} ${dmi.product_name} (${dmi.product_family})"
+    }
 }
 
 /// Captures a sanitized, replayable sysroot snapshot via `SysfsRead` reusing a pre-walked `SysfsInventory`.
@@ -1188,9 +1291,12 @@ pub fn create_snapshot_parallel_ro(
 }
 
 /// Captures a sanitized, replayable sysroot snapshot into `out_dir` plus `<out_dir>/meta.json`.
-/// Strictly omits GPU UUIDs, `BAT*/serial_number`, DMI serials/UUIDs, raw EDID blocks, raw UEFI
-/// key/certificate payloads (preserving only count-only zero-payload synthetic `PK`/`KEK`/`db`/`dbx`),
-/// TPM PCR digests/event logs, Thunderbolt `unique_id`, and never touches blocking `acpitz` sensors.
+/// Strictly omits GPU UUIDs, `BAT*/serial_number`, DMI serials/UUIDs, unredacted EDID serials/UUIDs,
+/// raw UEFI key/certificate payloads (preserving only count-only zero-payload synthetic
+/// `PK`/`KEK`/`db`/`dbx`), TPM PCR digests/event logs, Thunderbolt `unique_id`, and never touches
+/// blocking `acpitz` temperature sensors. Redacted EDID panel metadata is preserved for connected
+/// DRM connectors (serial numbers, ContainerID UUIDs, and raw `0xff` serial descriptors stripped via
+/// `prana.flight.redact_edid_bytes`).
 pub fn create_snapshot(root: str, out_dir: str) -> Meta needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     provide { prana.sysfs.Read.FromFs } {
         create_snapshot_ro(root, out_dir)?

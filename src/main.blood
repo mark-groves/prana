@@ -1,6 +1,8 @@
 namespace prana
 
 const DEFAULT_VERIFY_MAX_POWER_INC_UW: u64 = 5000000u64
+const TRACE_WATCH_MIN_COUNT: u64 = 1u64
+const TRACE_WATCH_MAX_COUNT: u64 = 60u64
 
 fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     try {
@@ -936,9 +938,102 @@ struct TraceRecordReport {
     ok: bool,
     file: str,
     model: str,
+    mode: str,
+    kernel_release: str,
     event_count: u64,
     bytes_written: u64,
-    summary: prana.doctor.Summary,
+    summary: Option<prana.doctor.Summary>,
+}
+
+fn format_edid_text(connectors: Vec<prana.hw.edid.ConnectorEdid>) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana edid (${connectors.len()} connector(s))\n")
+    if connectors.is_empty() {
+        out.push_str("  (no EDID connectors found)\n")
+        return out.finish()
+    }
+    for c in connectors {
+        let kind = if c.is_internal { "internal" } else { "external" }
+        let st = prana.util.opt_str_or(c.status, "unknown")
+        match c.edid {
+            .Some(info) => {
+                let mfg = if info.manufacturer.trim().is_empty() { "?" } else { info.manufacturer.trim() }
+                let name = prana.util.opt_str_or(info.display_name, "unknown")
+                let timing: Option<prana.hw.edid.PreferredTiming> = match info.preferred_timing {
+                    .Some(t) => Option.Some(t),
+                    .None => info.displayid_preferred_timing,
+                }
+                let mode_str = match timing {
+                    .Some(t) => {
+                        let hz_w = t.refresh_hz_x100 / 100u32
+                        let hz_f = t.refresh_hz_x100 % 100u32
+                        let hz_s = if hz_f < 10u32 { "${hz_w}.0${hz_f}" } else { "${hz_w}.${hz_f}" }
+                        "${t.width}x${t.height} @ ${hz_s} Hz"
+                    }
+                    .None => prana.util.opt_str_or(c.preferred_mode, "n/a"),
+                }
+                let hdr = if info.hdr_static_metadata_present { "yes" } else { "no" }
+                out.push_str("  ${c.connector} [$kind] status=$st: $mfg $name | $mode_str | HDR=$hdr\n")
+            }
+            .None => {
+                let detail = match c.error {
+                    .Some(err) => "error=$err",
+                    .None => "no EDID",
+                }
+                out.push_str("  ${c.connector} [$kind] status=$st: $detail\n")
+            }
+        }
+    }
+    out.finish()
+}
+
+fn infer_replay_probe_burst_seconds(bundle: prana.flight.TraceBundle) -> u64 {
+    if bundle.mode != "probe-burst" {
+        return 3u64
+    }
+    let sleep_count: u64 = 0u64
+    for ev in bundle.events {
+        if ev.op == "clock_sleep" {
+            sleep_count = sleep_count + 1u64
+        }
+    }
+    if sleep_count == 0u64 {
+        return 3u64
+    }
+    let secs = sleep_count / 2u64
+    if secs < prana.explain.PROBE_BURST_MIN_SECONDS {
+        prana.explain.PROBE_BURST_MIN_SECONDS
+    } else if secs > prana.explain.PROBE_BURST_MAX_SECONDS {
+        prana.explain.PROBE_BURST_MAX_SECONDS
+    } else {
+        secs
+    }
+}
+
+fn emit_history_error(cmd: str, err: prana.history.Error, json: bool) -> u8 needs { std.sys.Stdio } {
+    let msg = err.describe()
+    let (code, detail, rc) = match err {
+        .InvalidArg { detail: d } => ("INVALID_ARG", d.clone(), prana.envelope.EXIT_INVALID),
+        .Io { path, detail: d } => ("IO_ERROR", "$path: $d", prana.envelope.EXIT_FAIL),
+        .Parse { path, detail: d } => ("PARSE_ERROR", "$path: $d", prana.envelope.EXIT_FAIL),
+        .NotFound { detail: d } => ("NOT_FOUND", d.clone(), prana.envelope.EXIT_FAIL),
+        .Trace { detail: d } => ("TRACE_ERROR", d.clone(), prana.envelope.EXIT_FAIL),
+    }
+    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+        command: cmd.clone(),
+        code,
+        message: msg,
+        detail,
+    })
+    prana.envelope.emit_error(env, rc, json)
+}
+
+fn resolve_timeline_dir(raw: str) -> Option<str> needs { std.sys.Env } {
+    let trimmed = raw.trim()
+    if !trimmed.is_empty() {
+        return Option.Some(trimmed)
+    }
+    prana.history.default_timeline_dir()
 }
 
 fn format_u32_hex(v: u32) -> str {
@@ -1576,6 +1671,11 @@ fn dispatch_daemon(
             } else {
                 Option.None
             }
+            let ledger_path: Option<str> = if is_live_root(sysroot) {
+                prana.history.default_ledger_path()
+            } else {
+                Option.None
+            }
             let cfg = prana.daemon.Config {
                 socket_path: sock,
                 sysroot: sysroot.clone(),
@@ -1585,6 +1685,8 @@ fn dispatch_daemon(
                 notify_alerts,
                 policy_path,
                 bundle_base_dir,
+                ledger_path,
+                home_dir: resolve_live_home(sysroot),
             }
             if prana.daemon.validate_daemon_config(cfg) is .Some(msg) {
                 let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
@@ -1720,30 +1822,137 @@ fn dispatch_daemon(
     }
 }
 
-fn dispatch_trace(trace_cmd: prana.cli.TraceCommand, color_enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn validate_trace_output_path(raw: str) -> Result<str, str> needs { std.sys.Fs } {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Result.Err("trace output path must not be empty")
+    }
+    if has_control_chars(raw) {
+        return Result.Err("trace output path must not contain control characters")
+    }
+    if raw != raw.trim() {
+        return Result.Err("trace output path must not have leading or trailing whitespace")
+    }
+    if raw == "/" || raw.ends_with("/") {
+        return Result.Err("trace output path must not be root '/' or end with '/'")
+    }
+    for seg in raw.split("/") {
+        if seg == ".." {
+            return Result.Err("trace output path must not contain '..' segments")
+        }
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(raw)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => Option.None,
+            other => {
+                return Result.Err("cannot stat trace output path '$raw': ${std.sys.IoKind.message(other)}")
+            }
+        },
+    }
+    if st_opt is .Some(st) {
+        match st.kind {
+            .Symlink => return Result.Err("refusing to overwrite symlink at trace output path '$raw'"),
+            .Dir => return Result.Err("trace output path '$raw' is a directory"),
+            .Other => return Result.Err("trace output path '$raw' is not a regular file"),
+            .File => {}
+        }
+    }
+    Result.Ok(raw.clone())
+}
+
+fn dispatch_trace(
+    trace_cmd: prana.cli.TraceCommand,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     match trace_cmd {
-        .Record { path, json, sysroot } => {
+        .Record { path, mode, seconds, count, json, sysroot } => {
+            if !prana.flight.is_valid_record_mode(mode) {
+                let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                    command: "prana trace record",
+                    code: "INVALID_VALUE",
+                    message: "unsupported trace record mode '$mode' (expected doctor|status|explain|probe-burst|watch)",
+                    detail: "mode='$mode', allowed='doctor status explain probe-burst watch'",
+                })
+                return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+            }
+            if mode == "probe-burst" {
+                if prana.explain.validate_probe_burst_seconds(seconds) is .Some(msg) {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace record",
+                        code: "OUT_OF_RANGE",
+                        message: msg,
+                        detail: "seconds=$seconds, allowed=${prana.explain.PROBE_BURST_MIN_SECONDS}..=${prana.explain.PROBE_BURST_MAX_SECONDS}",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+                }
+            }
+            if mode == "watch" {
+                if count < TRACE_WATCH_MIN_COUNT || count > TRACE_WATCH_MAX_COUNT {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace record",
+                        code: "OUT_OF_RANGE",
+                        message: "invalid --count $count for watch trace mode (expected $TRACE_WATCH_MIN_COUNT..=$TRACE_WATCH_MAX_COUNT)",
+                        detail: "count=$count, allowed=$TRACE_WATCH_MIN_COUNT..=$TRACE_WATCH_MAX_COUNT",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+                }
+            }
+            let out_path = match validate_trace_output_path(path) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace record",
+                        code: "INVALID_ARG",
+                        message: msg.clone(),
+                        detail: "path='$path': $msg",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+                }
+            }
             let home_dir = resolve_live_home(sysroot)
-            let (report, bundle, model, event_count) = provide {
-                prana.sysfs.Read.FromFs,
-                prana.sysfs.Read.Record,
-            } {
-                prana.sysfs.Read.Record.set_home(home_dir)
-                let doc = prana.doctor.probe_at_with_home_ro(sysroot, home_dir)
-                let mdl = if doc.dmi.product_name.is_empty() { "unknown" } else { doc.dmi.product_name.clone() }
-                let count = prana.sysfs.Read.Record.count()
-                let b = prana.sysfs.Read.Record.bundle(mdl)
-                (doc, b, mdl, count)
+            let rec = try {
+                provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+                    prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+                        root: sysroot.clone(),
+                        mode: mode.clone(),
+                        seconds,
+                        count,
+                        home_dir,
+                    })?
+                }
+            } catch {
+                e => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace record",
+                        code: "TRACE_RECORD_FAILED",
+                        message: e.describe(),
+                        detail: "mode=$mode, sysroot=$sysroot",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
             }
             let bytes_written = try {
-                prana.flight.save_trace_file(path, bundle)?
+                prana.flight.save_trace_file(out_path, rec.bundle)?
             } catch {
                 e => {
                     let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
                         command: "prana trace record",
                         code: "TRACE_SAVE_FAILED",
                         message: e.describe(),
-                        detail: "path=$path",
+                        detail: "path=$out_path",
                     })
                     return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                 }
@@ -1752,17 +1961,31 @@ fn dispatch_trace(trace_cmd: prana.cli.TraceCommand, color_enabled: bool) -> u8 
                 write_stdout(encode_pretty<TraceRecordReport>(TraceRecordReport {
                     schema_version: prana.envelope.SCHEMA_VERSION,
                     ok: true,
-                    file: path.clone(),
-                    model: model.clone(),
-                    event_count,
+                    file: out_path.clone(),
+                    model: rec.bundle.model.clone(),
+                    mode: rec.bundle.mode.clone(),
+                    kernel_release: rec.bundle.kernel_release.clone(),
+                    event_count: rec.event_count,
                     bytes_written,
-                    summary: report.summary,
+                    summary: rec.summary,
                 }))
             } else {
-                write_human_stdout("recorded $event_count events ($bytes_written bytes zstd) -> $path\n", color_enabled)
+                write_human_stdout(
+                    "recorded ${rec.event_count} events ($bytes_written bytes zstd, mode=${rec.bundle.mode}) -> $out_path\n",
+                    color_enabled,
+                )
             }
         }
-        .Replay { path, json, sysroot } => {
+        .Replay { path, view, json, sysroot } => {
+            if !prana.flight.is_valid_replay_view(view) {
+                let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                    command: "prana trace replay",
+                    code: "INVALID_VALUE",
+                    message: "unsupported trace replay view '$view' (expected doctor|status|explain|probe-burst|tables|edid|security)",
+                    detail: "view='$view', allowed='doctor status explain probe-burst tables edid security'",
+                })
+                return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+            }
             let bundle = try {
                 prana.flight.load_trace_file(path)?
             } catch {
@@ -1776,30 +1999,324 @@ fn dispatch_trace(trace_cmd: prana.cli.TraceCommand, color_enabled: bool) -> u8 
                     return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
                 }
             }
-            let trimmed_root = sysroot.trim()
-            let is_live = trimmed_root.is_empty() || trimmed_root == "/"
+            let eff_root = if !sysroot.trim().is_empty() {
+                sysroot.trim()
+            } else {
+                prana.flight.infer_replay_sysroot(bundle)
+            }
+            let is_live = eff_root.is_empty() || eff_root == "/"
             let replay_home: Option<str> = if is_live {
                 Option.Some(prana.flight.TRACE_HOME_PLACEHOLDER)
             } else {
                 Option.None
             }
-            let live_env_home = resolve_live_home(sysroot)
-            let (report, remaining) = provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+            let live_env_home = resolve_live_home(eff_root)
+            provide {
+                std.sys.Fs.Empty,
+                prana.sysfs.Read.Replay,
+                prana.sysfs.AccessProbe.Replay,
+                prana.flight.ClockTrace.Replay,
+            } {
                 prana.sysfs.Read.Replay.set_home(live_env_home)
                 prana.sysfs.Read.Replay.load(bundle)
-                let doc = prana.doctor.probe_at_with_home_ro(sysroot, replay_home)
-                let rem = prana.sysfs.Read.Replay.remaining()
-                (doc, rem)
-            }
-            if !json && remaining > 0u64 {
-                std.sys.Stdio.eprintln("note: $remaining recorded trace event(s) were not consumed during replay")
-            }
-            if json {
-                write_stdout(encode_pretty<prana.doctor.Report>(report))
-            } else {
-                write_human_stdout(prana.doctor.format_doctor_text(report), color_enabled)
+                prana.sysfs.AccessProbe.Replay.set_home(live_env_home)
+                prana.sysfs.AccessProbe.Replay.load_bundle(bundle)
+                prana.flight.ClockTrace.Replay.load_bundle(bundle)
+                match view {
+                    "doctor" => {
+                        let doc = prana.doctor.probe_at_with_home_ro(eff_root, replay_home)
+                        let rem = prana.sysfs.Read.Replay.remaining()
+                        if !json && bundle.version == prana.flight.TRACE_VERSION_V1 && rem > 0u64 {
+                            std.sys.Stdio.eprintln("note: $rem recorded trace event(s) were not consumed during replay")
+                        }
+                        if json {
+                            write_stdout(encode_pretty<prana.doctor.Report>(doc))
+                        } else {
+                            write_human_stdout(prana.doctor.format_doctor_text(doc), color_enabled)
+                        }
+                    }
+                    "status" => {
+                        let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(eff_root, replay_home)
+                        let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
+                            eff_root,
+                            inv,
+                            false,
+                            Option.None,
+                            doc.gpu.dgpu.runtime_status,
+                        )
+                        let rep = prana.status.from_doctor_with_inv_and_clients_ro(
+                            doc,
+                            inv,
+                            gpu_clients,
+                            prana.status.ProbeOptions {
+                                root: eff_root.clone(),
+                                home_dir: replay_home,
+                            },
+                        )
+                        if json {
+                            write_stdout(encode_pretty<prana.status.Report>(rep))
+                        } else {
+                            write_human_stdout(prana.status.format_status_text(rep), color_enabled)
+                        }
+                    }
+                    "explain" => {
+                        let rep = prana.explain.explain_at_with_home_ro(eff_root, replay_home)
+                        if json {
+                            write_stdout(encode_pretty<prana.explain.Report>(rep))
+                        } else {
+                            write_human_stdout(prana.explain.format_explain_text(rep), color_enabled)
+                        }
+                    }
+                    "probe-burst" => {
+                        let burst_secs = infer_replay_probe_burst_seconds(bundle)
+                        let rep = prana.explain.probe_burst_ro(prana.explain.ProbeBurstReq {
+                            root: eff_root.clone(),
+                            seconds: burst_secs,
+                            home_dir: replay_home,
+                        })
+                        if json {
+                            write_stdout(encode_pretty<prana.explain.ProbeBurstReport>(rep))
+                        } else {
+                            write_human_stdout(prana.explain.format_probe_burst_text(rep), color_enabled)
+                        }
+                    }
+                    "tables" => {
+                        let rep = prana.hw.tables.probe_at_ro(eff_root)
+                        if json {
+                            write_stdout(encode_pretty<prana.hw.tables.Report>(rep))
+                        } else {
+                            write_human_stdout(format_tables_text(rep), color_enabled)
+                        }
+                    }
+                    "edid" => {
+                        let rep = prana.hw.edid.probe_connectors_at_ro(eff_root)
+                        if json {
+                            write_stdout(encode_pretty<Vec<prana.hw.edid.ConnectorEdid>>(rep))
+                        } else {
+                            write_human_stdout(format_edid_text(rep), color_enabled)
+                        }
+                    }
+                    "security" => {
+                        let rep = prana.hw.security.probe_at_ro(eff_root)
+                        if json {
+                            write_stdout(encode_pretty<prana.hw.security.Report>(rep))
+                        } else {
+                            write_human_stdout(prana.hw.security.format_security_text(rep), color_enabled)
+                        }
+                    }
+                    _ => prana.envelope.EXIT_INVALID,
+                }
             }
         }
+        .Inspect { path, json } => {
+            let bundle = try {
+                prana.flight.load_trace_file(path)?
+            } catch {
+                e => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace inspect",
+                        code: "TRACE_LOAD_FAILED",
+                        message: e.describe(),
+                        detail: "path=$path",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let bytes_compressed: u64 = match (try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }) {
+                .Ok(st) => st.len,
+                .Err(_) => match (try { prana.flight.encode_trace_zstd(bundle)? }) {
+                    .Ok(enc) => enc.len(),
+                    .Err(_) => 0u64,
+                },
+            }
+            let rep = prana.flight.inspect_bundle(path, bundle, bytes_compressed)
+            if json {
+                write_stdout(encode_pretty<prana.flight.TraceInspectReport>(rep))
+            } else {
+                write_human_stdout(prana.flight.format_inspect_text(rep), color_enabled)
+            }
+        }
+        .Audit { path, json } => {
+            let bundle = try {
+                prana.flight.load_trace_file(path)?
+            } catch {
+                e => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace audit",
+                        code: "TRACE_LOAD_FAILED",
+                        message: e.describe(),
+                        detail: "path=$path",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let rep = prana.flight.audit_bundle(path, bundle)
+            let io_rc = if json {
+                write_stdout(encode_pretty<prana.flight.TraceAuditReport>(rep))
+            } else {
+                write_human_stdout(prana.flight.format_audit_text(rep), color_enabled)
+            }
+            if io_rc != 0u8 {
+                io_rc
+            } else if rep.ok {
+                prana.envelope.EXIT_OK
+            } else {
+                prana.envelope.EXIT_FAIL
+            }
+        }
+        .ProfileDraft { path, json } => {
+            let bundle = try {
+                prana.flight.load_trace_file(path)?
+            } catch {
+                e => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana trace profile-draft",
+                        code: "TRACE_LOAD_FAILED",
+                        message: e.describe(),
+                        detail: "path=$path",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let rep = prana.flight.profile_draft_from_bundle(path, bundle, Option.None)
+            if json {
+                write_stdout(encode_pretty<prana.flight.ProfileDraftReport>(rep))
+            } else {
+                write_human_stdout(prana.flight.format_profile_draft_text(rep), color_enabled)
+            }
+        }
+    }
+}
+
+fn dispatch_timeline(
+    tl_cmd: prana.cli.TimelineCommand,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    match tl_cmd {
+        .List { dir, json } => {
+            let tdir = match resolve_timeline_dir(dir) {
+                .Some(d) => d,
+                .None => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana timeline list",
+                        code: "MISSING_ENV",
+                        message: "neither XDG_STATE_HOME nor HOME is set; pass --dir DIR",
+                        detail: "XDG_STATE_HOME and HOME are unset",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let rep = try {
+                prana.history.timeline_list(tdir)?
+            } catch {
+                e => return emit_history_error("prana timeline list", e, json),
+            }
+            if json {
+                write_stdout(encode_pretty<prana.history.TimelineListReport>(rep))
+            } else {
+                write_human_stdout(prana.history.format_timeline_list_text(rep), color_enabled)
+            }
+        }
+        .Record { dir, json, sysroot } => {
+            let tdir = match resolve_timeline_dir(dir) {
+                .Some(d) => d,
+                .None => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana timeline record",
+                        code: "MISSING_ENV",
+                        message: "neither XDG_STATE_HOME nor HOME is set; pass --dir DIR",
+                        detail: "XDG_STATE_HOME and HOME are unset",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let home_dir = resolve_live_home(sysroot)
+            let rep = try {
+                provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+                    prana.history.timeline_record_ro(tdir, sysroot, home_dir)?
+                }
+            } catch {
+                e => return emit_history_error("prana timeline record", e, json),
+            }
+            if json {
+                write_stdout(encode_pretty<prana.history.TimelineRecordReport>(rep))
+            } else {
+                write_human_stdout(prana.history.format_timeline_record_text(rep), color_enabled)
+            }
+        }
+        .Regress { dir, json } => {
+            let tdir = match resolve_timeline_dir(dir) {
+                .Some(d) => d,
+                .None => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana timeline regress",
+                        code: "MISSING_ENV",
+                        message: "neither XDG_STATE_HOME nor HOME is set; pass --dir DIR",
+                        detail: "XDG_STATE_HOME and HOME are unset",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let rep = try {
+                prana.history.timeline_bisect(tdir)?
+            } catch {
+                e => return emit_history_error("prana timeline regress", e, json),
+            }
+            if json {
+                write_stdout(encode_pretty<prana.history.TimelineBisectReport>(rep))
+            } else {
+                write_human_stdout(prana.history.format_timeline_bisect_text(rep), color_enabled)
+            }
+        }
+        .DiffLastGood { dir, json, sysroot } => {
+            let tdir = match resolve_timeline_dir(dir) {
+                .Some(d) => d,
+                .None => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana timeline diff-last-good",
+                        code: "MISSING_ENV",
+                        message: "neither XDG_STATE_HOME nor HOME is set; pass --dir DIR",
+                        detail: "XDG_STATE_HOME and HOME are unset",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                }
+            }
+            let home_dir = resolve_live_home(sysroot)
+            let rep = try {
+                prana.history.timeline_diff_last_good(tdir, sysroot, home_dir)?
+            } catch {
+                e => return emit_history_error("prana timeline diff-last-good", e, json),
+            }
+            if json {
+                write_stdout(encode_pretty<prana.history.TimelineBisectReport>(rep))
+            } else {
+                write_human_stdout(prana.history.format_timeline_bisect_text(rep), color_enabled)
+            }
+        }
+    }
+}
+
+priv fn emit_passport_report(
+    report: prana.passport.Report,
+    markdown: bool,
+    json: bool,
+    color_enabled: bool,
+) -> u8 needs { std.sys.Stdio } {
+    if !report.redaction_verified {
+        let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+            command: "prana passport",
+            code: "REDACTION_FAILED",
+            message: "refusing to emit passport: privacy redaction self-check failed",
+            detail: "passport output failed privacy redaction verification (redaction_verified=false)",
+        })
+        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+    }
+    if json {
+        write_stdout(encode_pretty<prana.passport.Report>(report))
+    } else if markdown {
+        write_stdout(prana.passport.format_passport_markdown(report))
+    } else {
+        write_human_stdout(prana.passport.format_passport_text(report), color_enabled)
     }
 }
 
@@ -1876,8 +2393,22 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
         }
         .Explain { json, sysroot } => {
             let home_dir = resolve_live_home(sysroot)
-            let report = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
-                prana.explain.explain_at_with_home_parallel_ro(sysroot, home_dir)
+            let (report, live_kernel, live_bios) = provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+                prana.explain.explain_with_live_version_parallel_ro(sysroot, home_dir)
+            }
+            if is_live_root(sysroot) {
+                if prana.history.default_ledger_path() is .Some(lp) {
+                    if (try { prana.history.read_ledger(lp)? }) is .Ok(recs) {
+                        if !recs.is_empty() {
+                            report = prana.explain.with_ledger_regressions(
+                                report,
+                                recs,
+                                live_kernel,
+                                live_bios,
+                            )
+                        }
+                    }
+                }
             }
             let io_rc = if json {
                 write_stdout(encode_pretty<prana.explain.Report>(report))
@@ -2076,6 +2607,66 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
             }
         }
         .Trace(trace_cmd) => dispatch_trace(trace_cmd, color_enabled),
+        .History { days, ledger, json } => {
+            let lpath = if !ledger.trim().is_empty() {
+                ledger.trim()
+            } else {
+                match prana.history.default_ledger_path() {
+                    .Some(p) => p,
+                    .None => {
+                        let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                            command: "prana history",
+                            code: "MISSING_ENV",
+                            message: "neither XDG_STATE_HOME nor HOME is set; pass --ledger PATH",
+                            detail: "XDG_STATE_HOME and HOME are unset",
+                        })
+                        return prana.envelope.emit_error(env, prana.envelope.EXIT_FAIL, json)
+                    }
+                }
+            }
+            let recs = try {
+                prana.history.read_ledger(lpath)?
+            } catch {
+                e => return emit_history_error("prana history", e, json),
+            }
+            let summary = prana.history.summarize_ledger(lpath, recs, days, current_unix_secs().to_i64())
+            if json {
+                write_stdout(encode_pretty<prana.history.Summary>(summary))
+            } else {
+                write_human_stdout(prana.history.format_history_text(summary), color_enabled)
+            }
+        }
+        .Timeline(tl_cmd) => dispatch_timeline(tl_cmd, color_enabled),
+        .Passport { markdown, json, trend, sysroot, ledger } => {
+            let home_dir = resolve_live_home(sysroot)
+            let explicit_ledger = ledger.trim()
+            let trend_records: Option<Vec<prana.history.LedgerRecord>> = if trend {
+                if !explicit_ledger.is_empty() {
+                    let recs = try {
+                        prana.history.read_ledger(explicit_ledger)?
+                    } catch {
+                        e => return emit_history_error("prana passport", e, json),
+                    }
+                    Option.Some(recs)
+                } else if is_live_root(sysroot) {
+                    match prana.history.default_ledger_path() {
+                        .Some(lp) => match (try { prana.history.read_ledger(lp)? }) {
+                            .Ok(recs) => Option.Some(recs),
+                            .Err(_) => Option.None,
+                        },
+                        .None => Option.None,
+                    }
+                } else {
+                    Option.None
+                }
+            } else {
+                Option.None
+            }
+            let report = provide { prana.sysfs.Read.FromFs } {
+                prana.passport.probe_passport_ro(sysroot, home_dir, trend_records)
+            }
+            emit_passport_report(report, markdown, json, color_enabled)
+        }
         .Watch { interval_ms, count, json, no_clear, ring, sysroot } => {
             prana.watch.run_watch(prana.watch.Req {
                 root: sysroot.clone(),

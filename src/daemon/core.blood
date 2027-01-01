@@ -18,8 +18,15 @@ pub const MAX_SUBSCRIBER_DROPS: u64 = 256u64
 pub const MAX_ROLLBACK_HISTORY: u64 = 64u64
 pub const ALERT_HYSTERESIS_TICKS: u64 = 2u64
 pub const ALERT_COOLDOWN_NS: u64 = 300000000000u64 // 5 minutes
+pub const HOURLY_ROLLUP_WINDOW_NS: u64 = 3600000000000u64 // 1 hour
 
 const MAX_PENDING_EVENTS: u64 = 256u64
+const MAX_PENDING_LEDGER_RECORDS: u64 = 256u64
+const MAX_ROLLUP_DISCHARGE_SAMPLES: u64 = 4096u64
+const MAX_ROLLUP_DGPU_COMMS: u64 = 5u64
+const MAX_ROLLUP_TRACKED_COMMS: u64 = 256u64
+const SLEEP_GAP_WITH_SUSPEND_NS: u64 = 1000000000u64 // 1 s
+const SLEEP_GAP_NO_SUSPEND_STATS_NS: u64 = 30000000000u64 // 30 s
 const S_IFMT_MASK: u32 = 0o170000u32
 const S_IFSOCK_BITS: u32 = 0o140000u32
 
@@ -41,6 +48,8 @@ pub struct Config {
     notify_alerts: bool = false,
     policy_path: Option<str> = Option.None,
     bundle_base_dir: Option<str> = Option.None,
+    ledger_path: Option<str> = Option.None,
+    home_dir: Option<str> = Option.None,
 }
 
 /// Typed error for daemon configuration, lease management, and socket lifecycle.
@@ -123,6 +132,7 @@ pub struct Event {
     lease: Option<LeaseRecord> = Option.None,
     rollback: Option<LeaseRollbackEvent> = Option.None,
     policy_rule: Option<str> = Option.None,
+    sleep_cycle: Option<prana.history.SleepCycleRecord> = Option.None,
 }
 
 /// No-op `NotifyHost` layer for non-alerting contexts, benchmarks, and pure in-memory tests.
@@ -179,6 +189,23 @@ pub struct Core {
     alert_last_notified_ns: std.Map<str, u64>,
     policy_engine: PolicyEngine,
     pending_bundle_slugs: Vec<str>,
+    prev_tick_mono_ns: Option<u64>,
+    prev_tick_wall_ns: Option<i64>,
+    prev_suspend_success: Option<u64>,
+    prev_battery_energy_uwh: Option<u64>,
+    prev_s0ix_residency_us: Option<u64>,
+    cached_kernel_release: Option<str>,
+    cached_bios_version: Option<str>,
+    pending_ledger_records: Vec<prana.history.LedgerRecord>,
+    rollup_window_start_ns: Option<u64>,
+    rollup_discharge_samples: Vec<u64>,
+    rollup_sample_stride: u64,
+    rollup_sample_seen: u64,
+    rollup_dgpu_wake_bursts: u64,
+    rollup_dgpu_comm_counts: std.Map<str, u64>,
+    rollup_thermal_clamp_ms: u64,
+    rollup_peak_pkg_temp_mc: Option<i64>,
+    rollup_sample_count: u64,
     shutdown_requested: bool,
 }
 
@@ -228,6 +255,23 @@ pub fn Core.new(config: Config) -> Core {
         alert_last_notified_ns: std.Map.new(),
         policy_engine: PolicyEngine.new(config.policy_path),
         pending_bundle_slugs: [],
+        prev_tick_mono_ns: Option.None,
+        prev_tick_wall_ns: Option.None,
+        prev_suspend_success: Option.None,
+        prev_battery_energy_uwh: Option.None,
+        prev_s0ix_residency_us: Option.None,
+        cached_kernel_release: Option.None,
+        cached_bios_version: Option.None,
+        pending_ledger_records: [],
+        rollup_window_start_ns: Option.None,
+        rollup_discharge_samples: [],
+        rollup_sample_stride: 1u64,
+        rollup_sample_seen: 0u64,
+        rollup_dgpu_wake_bursts: 0u64,
+        rollup_dgpu_comm_counts: std.Map.new(),
+        rollup_thermal_clamp_ms: 0u64,
+        rollup_peak_pkg_temp_mc: Option.None,
+        rollup_sample_count: 0u64,
         shutdown_requested: false,
     }
 }
@@ -281,6 +325,45 @@ pub fn Core.drain_events(mut core: Core) -> Vec<Event> {
         out.push(move ev)
     }
     out
+}
+
+/// Drains and returns all queued `prana.history.LedgerRecord`s (sleep cycles and hourly rollups)
+/// captured since the previous drain.
+pub fn Core.drain_ledger_records(mut core: Core) -> Vec<prana.history.LedgerRecord> {
+    std.mem.take(mut core.pending_ledger_records)
+}
+
+fn push_pending_ledger_record(mut core: Core, move rec: prana.history.LedgerRecord) {
+    if core.pending_ledger_records.len() >= MAX_PENDING_LEDGER_RECORDS {
+        let kept = std.Vec.with_capacity<prana.history.LedgerRecord>(MAX_PENDING_LEDGER_RECORDS)
+        let i: u64 = 1u64
+        while i < core.pending_ledger_records.len() {
+            kept.push(core.pending_ledger_records[i].clone())
+            i = i + 1u64
+        }
+        core.pending_ledger_records = kept
+    }
+    core.pending_ledger_records.push(move rec)
+}
+
+fn push_sleep_cycle_event(
+    mut core: Core,
+    monotonic_ns: u64,
+    summary: str,
+    rec: prana.history.SleepCycleRecord,
+) {
+    let seq = core.next_event_seq
+    core.next_event_seq = core.next_event_seq + 1u64
+    while core.pending_events.len() >= MAX_PENDING_EVENTS {
+        let _ = core.pending_events.pop_front()
+    }
+    core.pending_events.push_back(Event {
+        seq,
+        event_type: "sleep_cycle_completed",
+        monotonic_ns,
+        summary: summary.clone(),
+        sleep_cycle: Option.Some(rec.clone()),
+    })
 }
 
 fn push_daemon_event(
@@ -613,6 +696,370 @@ fn maybe_dispatch_alert(
     }
 }
 
+fn safe_mul_div_u64(a: u64, b: u64, denom: u64) -> Option<u64> {
+    if denom == 0u64 {
+        return Option.None
+    }
+    if a == 0u64 || b == 0u64 {
+        return Option.Some(0u64)
+    }
+    try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.mul_wide(a, b), denom)?
+        Option.Some(q)
+    } catch {
+        std.DivByZero {} | std.Overflow {} => Option.None,
+    }
+}
+
+fn wall_delta_positive_ns(prev_wall: i64, cur_wall: i64) -> u64 {
+    if cur_wall <= prev_wall {
+        return 0u64
+    }
+    try {
+        std.i64.checked_sub(cur_wall, prev_wall)?.to_u64()
+    } catch {
+        std.Overflow {} => std.i64.MAX.to_u64(),
+    }
+}
+
+fn compute_percentile_u64(values: Vec<u64>, pct: u64) -> Option<u64> {
+    if values.is_empty() {
+        return Option.None
+    }
+    let sorted = values.clone()
+    sorted.sort_by(prana.util.cmp_u64)
+    let n = sorted.len()
+    let rank = (n * pct + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    Option.Some(sorted[idx])
+}
+
+struct CommRankEntry {
+    comm: str,
+    count: u64,
+}
+
+fn top_dgpu_comms_from_counts(counts: std.Map<str, u64>, limit: u64) -> Vec<str> {
+    let pairs = std.Map.entries<str, u64>(counts)
+    let ranked = std.Vec.with_capacity<CommRankEntry>(pairs.len())
+    for (comm, count) in pairs {
+        ranked.push(CommRankEntry { comm: comm.clone(), count })
+    }
+    ranked.sort_by(|a: CommRankEntry, b: CommRankEntry| {
+        if a.count > b.count {
+            std.Ordering.Less
+        } else if a.count < b.count {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a.comm, b.comm)
+        }
+    })
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < ranked.len() && i < limit {
+        out.push(ranked[i].comm.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn ensure_ledger_identity_ro(mut core: Core) -> (str, str, str) needs { prana.sysfs.Read } {
+    let raw_boot_id = ensure_core_boot_id_ro(mut core)
+    let boot_tag = prana.history.anonymize_boot_id(raw_boot_id)
+    let kern = match core.cached_kernel_release {
+        .Some(k) => k.clone(),
+        .None => {
+            let k = prana.sysfs.opt_trimmed_ro(
+                prana.util.join_root(core.sysroot, "proc/sys/kernel/osrelease"),
+            ) ?? ""
+            core.cached_kernel_release = Option.Some(k.clone())
+            k
+        }
+    }
+    let bios = match core.cached_bios_version {
+        .Some(b) => b.clone(),
+        .None => {
+            let b = prana.sysfs.opt_trimmed_ro(
+                prana.util.join_root(core.sysroot, "sys/class/dmi/id/bios_version"),
+            ) ?? ""
+            core.cached_bios_version = Option.Some(b.clone())
+            b
+        }
+    }
+    (boot_tag, kern, bios)
+}
+
+fn probe_total_battery_energy_uwh_ro(core: Core) -> Option<u64> needs { prana.sysfs.Read } {
+    let total: u64 = 0u64
+    let saw = false
+    for bdir in core.watch_state.cached_battery_dirs {
+        let present = prana.sysfs.opt_bool_01_ro(
+            std.path.join_in(std.path.PathFlavor.Posix, bdir, "present"),
+        )
+        if present == Option.Some(false) {
+            continue
+        }
+        let energy_opt: Option<u64> = match prana.sysfs.opt_u64_ro(
+            std.path.join_in(std.path.PathFlavor.Posix, bdir, "energy_now"),
+        ) {
+            .Some(e) => Option.Some(e),
+            .None => {
+                let charge_uah = prana.sysfs.opt_u64_ro(
+                    std.path.join_in(std.path.PathFlavor.Posix, bdir, "charge_now"),
+                )
+                let volt_uv = prana.sysfs.opt_u64_ro(
+                    std.path.join_in(std.path.PathFlavor.Posix, bdir, "voltage_now"),
+                )
+                match (charge_uah, volt_uv) {
+                    (.Some(c), .Some(v)) => safe_mul_div_u64(c, v, 1000000u64),
+                    _ => Option.None,
+                }
+            }
+        }
+        if energy_opt is .Some(e) {
+            total = std.u64.saturating_add(total, e)
+            saw = true
+        }
+    }
+    if saw { Option.Some(total) } else { Option.None }
+}
+
+fn detect_sleep_cycle_ro(
+    mut core: Core,
+    mono_now_ns: u64,
+    wall_now_ns: i64,
+) needs { prana.sysfs.Read } {
+    let cur_suspend = prana.sysfs.opt_u64_ro(
+        prana.util.join_root(core.sysroot, "sys/power/suspend_stats/success"),
+    )
+    let cur_energy = probe_total_battery_energy_uwh_ro(core)
+    let cur_s0ix = prana.sysfs.opt_u64_ro(
+        prana.util.join_root(
+            core.sysroot,
+            "sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us",
+        ),
+    )
+
+    match (core.prev_tick_mono_ns, core.prev_tick_wall_ns) {
+        (.Some(prev_mono), .Some(prev_wall)) => {
+            let mono_delta_ns: u64 = if mono_now_ns >= prev_mono { mono_now_ns - prev_mono } else { 0u64 }
+            let wall_delta_ns = wall_delta_positive_ns(prev_wall, wall_now_ns)
+            let sleep_gap_ns: u64 = if wall_delta_ns > mono_delta_ns {
+                wall_delta_ns - mono_delta_ns
+            } else {
+                0u64
+            }
+            let suspend_inc = match (core.prev_suspend_success, cur_suspend) {
+                (.Some(p), .Some(c)) if c > p => true,
+                _ => false,
+            }
+            let stats_absent = core.prev_suspend_success.is_none() && cur_suspend.is_none()
+            let triggered = (suspend_inc && sleep_gap_ns >= SLEEP_GAP_WITH_SUSPEND_NS)
+                || (stats_absent && sleep_gap_ns >= SLEEP_GAP_NO_SUSPEND_STATS_NS)
+            if triggered {
+                let duration_s = sleep_gap_ns / 1000000000u64
+                if duration_s > 0u64 {
+                    let energy_delta_uwh: Option<u64> = match (core.prev_battery_energy_uwh, cur_energy) {
+                        (.Some(pe), .Some(ce)) if pe >= ce => Option.Some(pe - ce),
+                        _ => Option.None,
+                    }
+                    let drain_mw: Option<u64> = match energy_delta_uwh {
+                        .Some(de) => safe_mul_div_u64(
+                            de,
+                            3600u64,
+                            std.u64.saturating_mul(duration_s, 1000u64),
+                        ),
+                        .None => Option.None,
+                    }
+                    let s0ix_residency_delta_us: Option<u64> = match (core.prev_s0ix_residency_us, cur_s0ix) {
+                        (.Some(ps), .Some(cs)) if cs >= ps => Option.Some(cs - ps),
+                        _ => Option.None,
+                    }
+                    let s0ix_pct: Option<u64> = match s0ix_residency_delta_us {
+                        .Some(du) => match safe_mul_div_u64(
+                            du,
+                            100u64,
+                            std.u64.saturating_mul(duration_s, 1000000u64),
+                        ) {
+                            .Some(pct) => Option.Some(if pct > 100u64 { 100u64 } else { pct }),
+                            .None => Option.None,
+                        },
+                        .None => Option.None,
+                    }
+                    let (boot_tag, kernel_release, bios_version) = ensure_ledger_identity_ro(mut core)
+                    let rec = prana.history.SleepCycleRecord {
+                        boot_tag,
+                        kernel_release,
+                        bios_version,
+                        duration_s,
+                        energy_delta_uwh,
+                        drain_mw,
+                        s0ix_residency_delta_us,
+                        s0ix_pct,
+                        suspend_count_after: cur_suspend ?? 0u64,
+                    }
+                    let drain_txt = match drain_mw { .Some(mw) => "${mw}mW", .None => "n/a" }
+                    let s0ix_txt = match s0ix_pct { .Some(p) => "${p}%", .None => "n/a" }
+                    push_sleep_cycle_event(
+                        mut core,
+                        mono_now_ns,
+                        "sleep cycle completed (${duration_s}s, drain=$drain_txt, s0ix=$s0ix_txt)",
+                        rec,
+                    )
+                    push_pending_ledger_record(
+                        mut core,
+                        prana.history.LedgerRecord {
+                            schema_version: prana.history.LEDGER_SCHEMA_VERSION,
+                            kind: "sleep_cycle",
+                            timestamp_s: std.i64.div_floor(wall_now_ns, 1000000000i64),
+                            sleep: Option.Some(rec),
+                        },
+                    )
+                }
+            }
+        }
+        _ => {}
+    }
+
+    core.prev_tick_mono_ns = Option.Some(mono_now_ns)
+    core.prev_tick_wall_ns = Option.Some(wall_now_ns)
+    core.prev_suspend_success = cur_suspend
+    core.prev_battery_energy_uwh = cur_energy
+    core.prev_s0ix_residency_us = cur_s0ix
+}
+
+@derive(Copy)
+struct RollupTickFlags {
+    on_battery: bool,
+    wake_burst_now: bool,
+    thermald_clamp: bool,
+}
+
+priv fn record_rollup_discharge_sample(mut core: Core, pw: u64) {
+    let stride = if core.rollup_sample_stride == 0u64 { 1u64 } else { core.rollup_sample_stride }
+    let seen = core.rollup_sample_seen
+    core.rollup_sample_seen = std.u64.saturating_add(seen, 1u64)
+    if (seen % stride) != 0u64 {
+        return
+    }
+    if core.rollup_discharge_samples.len() >= MAX_ROLLUP_DISCHARGE_SAMPLES {
+        if stride > (std.u64.MAX / 2u64) {
+            return
+        }
+        let write_idx: u64 = 0u64
+        let read_idx: u64 = 0u64
+        while read_idx < core.rollup_discharge_samples.len() {
+            core.rollup_discharge_samples[write_idx] = core.rollup_discharge_samples[read_idx]
+            write_idx = write_idx + 1u64
+            read_idx = read_idx + 2u64
+        }
+        while core.rollup_discharge_samples.len() > write_idx {
+            let popped = try {
+                let _ = core.rollup_discharge_samples.pop()?
+                true
+            } catch {
+                std.NotFound {} => false,
+            }
+            if !popped {
+                break
+            }
+        }
+        stride = stride * 2u64
+        core.rollup_sample_stride = stride
+        if (seen % stride) != 0u64 {
+            return
+        }
+    }
+    core.rollup_discharge_samples.push(pw)
+}
+
+priv fn record_rollup_dgpu_comm(mut core: Core, raw_comm: str) {
+    let comm = raw_comm.trim()
+    if comm.is_empty() {
+        return
+    }
+    if core.rollup_dgpu_comm_counts.lookup(comm) is .Some(prev_cnt) {
+        core.rollup_dgpu_comm_counts.insert(comm.clone(), prev_cnt + 1u64)
+    } else if core.rollup_dgpu_comm_counts.len() < MAX_ROLLUP_TRACKED_COMMS {
+        core.rollup_dgpu_comm_counts.insert(comm.clone(), 1u64)
+    }
+}
+
+priv fn accumulate_hourly_rollup_ro(
+    mut core: Core,
+    sample: prana.watch.Sample,
+    flags: RollupTickFlags,
+    now_ns: u64,
+    wall_now_ns: i64,
+) needs { prana.sysfs.Read } {
+    if core.rollup_window_start_ns.is_none() {
+        core.rollup_window_start_ns = Option.Some(now_ns)
+    }
+    core.rollup_sample_count = core.rollup_sample_count + 1u64
+
+    if flags.on_battery {
+        if sample.battery_power_uw is .Some(pw) {
+            record_rollup_discharge_sample(mut core, pw)
+        }
+    }
+
+    if flags.wake_burst_now {
+        core.rollup_dgpu_wake_bursts = core.rollup_dgpu_wake_bursts + 1u64
+        for c in sample.dgpu_clients {
+            record_rollup_dgpu_comm(mut core, c.comm)
+        }
+    }
+
+    if flags.thermald_clamp {
+        let raw_dt = sample.delta_ms ?? core.interval_ms
+        let max_win_ms = HOURLY_ROLLUP_WINDOW_NS / 1000000u64
+        let clamped_dt = if raw_dt > max_win_ms { max_win_ms } else { raw_dt }
+        core.rollup_thermal_clamp_ms = std.u64.saturating_add(core.rollup_thermal_clamp_ms, clamped_dt)
+    }
+
+    if sample.pkg_temp_mc is .Some(tmc) {
+        core.rollup_peak_pkg_temp_mc = match core.rollup_peak_pkg_temp_mc {
+            .Some(prev) => Option.Some(if tmc > prev { tmc } else { prev }),
+            .None => Option.Some(tmc),
+        }
+    }
+
+    let win_start = core.rollup_window_start_ns ?? now_ns
+    if now_ns >= win_start && (now_ns - win_start) >= HOURLY_ROLLUP_WINDOW_NS {
+        let (boot_tag, kernel_release, bios_version) = ensure_ledger_identity_ro(mut core)
+        let rollup = prana.history.HourlyRollup {
+            boot_tag,
+            kernel_release,
+            bios_version,
+            sample_count: core.rollup_sample_count,
+            p50_discharge_uw: compute_percentile_u64(core.rollup_discharge_samples, 50u64),
+            p95_discharge_uw: compute_percentile_u64(core.rollup_discharge_samples, 95u64),
+            dgpu_wake_burst_count: core.rollup_dgpu_wake_bursts,
+            top_dgpu_comms: top_dgpu_comms_from_counts(core.rollup_dgpu_comm_counts, MAX_ROLLUP_DGPU_COMMS),
+            thermal_clamp_s: core.rollup_thermal_clamp_ms / 1000u64,
+            peak_pkg_temp_mc: core.rollup_peak_pkg_temp_mc,
+        }
+        push_pending_ledger_record(
+            mut core,
+            prana.history.LedgerRecord {
+                schema_version: prana.history.LEDGER_SCHEMA_VERSION,
+                kind: "hourly_rollup",
+                timestamp_s: std.i64.div_floor(wall_now_ns, 1000000000i64),
+                rollup: Option.Some(rollup),
+            },
+        )
+        core.rollup_window_start_ns = Option.Some(now_ns)
+        core.rollup_discharge_samples.clear()
+        core.rollup_sample_stride = 1u64
+        core.rollup_sample_seen = 0u64
+        core.rollup_dgpu_wake_bursts = 0u64
+        core.rollup_dgpu_comm_counts.clear()
+        core.rollup_thermal_clamp_ms = 0u64
+        core.rollup_peak_pkg_temp_mc = Option.None
+        core.rollup_sample_count = 0u64
+    }
+}
+
 /// Full daemon telemetry tick with durable WAL expiry updates, pub-sub event emission,
 /// opt-in `--notify-alerts` dispatch (2-tick hysteresis + 5-min cooldown), and declarative
 /// policy engine evaluation.
@@ -631,6 +1078,10 @@ pub fn Core.tick_daemon_cap(
     core.tick_count = core.tick_count + 1u64
     let sample = prana.watch.sample_once_ro(core.sysroot, core.tick_count, mut core.watch_state)
     let now_ns = sample.monotonic_ns
+    let wall_now_ns = std.sys.Clock.wall().ns
+
+    // Zero-D-Bus suspend/resume cycle capture via wall-vs-monotonic delta and sysfs.
+    detect_sleep_cycle_ro(mut core, now_ns, wall_now_ns)
 
     // Cheap pure-sysfs probes (zero subprocesses).
     let thermald_clamp = probe_thermald_clamp_ro(core.sysroot)
@@ -772,6 +1223,19 @@ pub fn Core.tick_daemon_cap(
     core.prev_high_draw = high_draw_now
 
     core.latest_sample = Option.Some(sample.clone())
+
+    // Accumulate hourly telemetry rollup and emit when the 1-hour window elapses.
+    accumulate_hourly_rollup_ro(
+        mut core,
+        sample,
+        RollupTickFlags {
+            on_battery,
+            wake_burst_now,
+            thermald_clamp,
+        },
+        now_ns,
+        wall_now_ns,
+    )
 
     // Opt-in desktop alert notifications (off by default).
     if core.notify_alerts {
