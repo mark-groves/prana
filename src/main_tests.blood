@@ -79,81 +79,6 @@ test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty
     }
 }
 
-fn sample_preset_action(prev_prof: Option<str>, prev_epp: Option<str>, dry_run: bool) -> prana.ctl.PresetActionReport {
-    prana.ctl.PresetActionReport {
-        preset: "quiet",
-        profile_target: "low-power",
-        epp_target: "power",
-        dry_run,
-        verified: !dry_run,
-        profile: prana.ctl.ActionReport {
-            knob: "platform_profile",
-            path: "/m/sys/firmware/acpi/platform_profile",
-            previous: prev_prof.clone(),
-            requested: "low-power",
-            actual: Option.Some("low-power"),
-            dry_run,
-            verified: !dry_run,
-            cpus_updated: 0u64,
-            target_paths: ["/m/sys/firmware/acpi/platform_profile"],
-            note: "ok",
-        },
-        epp: prana.ctl.ActionReport {
-            knob: "cpu_epp",
-            path: "/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
-            previous: prev_epp.clone(),
-            requested: "power",
-            actual: Option.Some("power"),
-            dry_run,
-            verified: !dry_run,
-            cpus_updated: 1u64,
-            target_paths: ["/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"],
-            note: "ok",
-        },
-        note: "applied",
-    }
-}
-
-test "check_verify_regression detects profile drift, EPP drift, dGPU wake, and battery power spike" {
-    let action = sample_preset_action(Option.Some("balanced"), Option.Some("balance_performance"), false)
-    let base = prana.ctl.VerifySnapshot {
-        battery_power_uw: Option.Some(10000000u64),
-        battery_status: Option.Some("Discharging"),
-        dgpu_status: Option.Some("suspended"),
-        value: Option.Some("balanced"),
-    }
-    let clean_after = prana.ctl.VerifySnapshot {
-        battery_power_uw: Option.Some(12000000u64),
-        battery_status: Option.Some("Discharging"),
-        dgpu_status: Option.Some("suspended"),
-        value: Option.Some("low-power"),
-    }
-    assert check_verify_regression(base, clean_after, action, Option.Some("power")).is_none()
-
-    // 1. platform_profile drifted
-    let prof_drift = prana.ctl.VerifySnapshot { value: Option.Some("balanced"), ..clean_after.clone() }
-    assert check_verify_regression(base, prof_drift, action, Option.Some("power")) is .Some(r1) && r1.contains("platform_profile drifted")
-
-    // 2. cpu_epp drifted
-    assert check_verify_regression(base, clean_after, action, Option.Some("performance")) is .Some(r2) && r2.contains("cpu_epp drifted")
-
-    // 3. dGPU woke up from suspended -> active
-    let dgpu_woke = prana.ctl.VerifySnapshot { dgpu_status: Option.Some("active"), ..clean_after.clone() }
-    assert check_verify_regression(base, dgpu_woke, action, Option.Some("power")) is .Some(r3) && r3.contains("dGPU became active")
-
-    // 4. Battery power jumped > 5W while discharging
-    let power_spike = prana.ctl.VerifySnapshot { battery_power_uw: Option.Some(16000000u64), ..clean_after.clone() }
-    assert check_verify_regression(base, power_spike, action, Option.Some("power")) is .Some(r4) && r4.contains("battery power increased")
-
-    // 5. Charging state ignores battery power increase
-    let charging_after = prana.ctl.VerifySnapshot {
-        battery_status: Option.Some("Charging"),
-        battery_power_uw: Option.Some(45000000u64),
-        ..clean_after.clone()
-    }
-    assert check_verify_regression(base, charging_after, action, Option.Some("power")).is_none()
-}
-
 layer SpikePowerOnMainSleep(bat_path: str, watts_uw: str): std.sys.Clock needs { std.sys.Fs } {
     fn now() -> u64 { 1000000000u64 }
     fn sleep(d: std.time.Duration) {
@@ -169,7 +94,7 @@ layer SpikePowerOnMainSleep(bat_path: str, watts_uw: str): std.sys.Clock needs {
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { let _ = t; 0i64 }
 }
 
-test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP SysfsWrite.Journal rollback on regression" {
+test "dispatch_ctl preset --verify-seconds uses multi-sample apply_and_verify_preset and rolls back mixed EPP" {
     provide { std.sys.MemFs, SysfsWriteSemantics } {
         write_main_test_mem("/m/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
         write_main_test_mem("/m/sys/class/dmi/id/product_name", "83DN\n")?
@@ -184,7 +109,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
 
         // Dry run skips verification and never mutates sysfs.
         provide { std.sys.Clock.Test } {
-            let dry_out = apply_and_verify_preset(
+            let dry_out = prana.ctl.apply_and_verify_preset(
                 "/m",
                 prana.ctl.StrCtlReq {
                     root: "/m",
@@ -194,6 +119,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
                     expect_previous: Option.None,
                 },
                 3u64,
+                default_verify_guard(),
             )?
             assert !dry_out.rolled_back
             assert dry_out.reason.contains("dry run")
@@ -204,7 +130,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
         // Regression (power spikes to 20W > +5W limit during sleep) rolls back BOTH
         // platform_profile AND each CPU's distinct mixed EPP via SysfsWrite.Journal!
         provide { SpikePowerOnMainSleep("/m/sys/class/power_supply/BAT0/power_now", "20000000\n") } {
-            let rb_out = apply_and_verify_preset(
+            let rb_out = prana.ctl.apply_and_verify_preset(
                 "/m",
                 prana.ctl.StrCtlReq {
                     root: "/m",
@@ -214,6 +140,7 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
                     expect_previous: Option.None,
                 },
                 2u64,
+                default_verify_guard(),
             )?
             assert rb_out.action.epp.previous == Option.Some("mixed")
             assert rb_out.rolled_back
@@ -224,10 +151,10 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
             assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
         }
 
-        // Live clean verify passes without rollback.
+        // Live clean verify passes across 4x 500ms samples without rollback.
         write_main_test_mem("/m/sys/class/power_supply/BAT0/power_now", "11000000\n")?
         provide { std.sys.Clock.Test } {
-            let ok_out = apply_and_verify_preset(
+            let ok_out = prana.ctl.apply_and_verify_preset(
                 "/m",
                 prana.ctl.StrCtlReq {
                     root: "/m",
@@ -237,8 +164,10 @@ test "apply_and_verify_preset handles dry-run, clean verify, and mixed-EPP Sysfs
                     expect_previous: Option.None,
                 },
                 2u64,
+                default_verify_guard(),
             )?
             assert !ok_out.rolled_back
+            assert ok_out.sample_count == 4u64
             assert ok_out.reason.contains("verified")
             assert std.sys.Clock.Test.reading() == 2000000000u64
             assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "low-power"
@@ -425,6 +354,23 @@ test "format_daemon_client_text formats ping, status, shutdown, and daemon error
     assert le_ok
     assert le_txt.contains("extended lease #5")
     assert le_txt.contains("45100")
+
+    let lcom_json = "{\"ok\":true,\"cmd\":\"lease_commit\",\"lease\":{\"id\":5,\"knob\":\"preset\",\"previous\":\"balanced\",\"applied\":\"quiet\",\"created_at_ns\":100,\"expires_at_ns\":45100},\"event\":{\"id\":5,\"knob\":\"preset\",\"restored_to\":\"quiet\",\"succeeded\":true,\"error\":null,\"reason\":\"committed\"}}"
+    let (lcom_txt, lcom_ok) = format_daemon_client_text("lease commit", lcom_json)
+    assert lcom_ok
+    assert lcom_txt.contains("committed lease #5")
+    assert lcom_txt.contains("preset=quiet")
+
+    let (st_rec_txt, st_rec_ok) = format_daemon_client_text(
+        "status",
+        "{\"ok\":true,\"cmd\":\"status\",\"tick_count\":3,\"active_leases\":1,\"expired_rollbacks\":0,\"ring_len\":3,\"wake_bursts_count\":0,\"crash_recoveries\":2,\"rehydrated_leases\":1,\"recovery_events\":[]}",
+    )
+    assert st_rec_ok
+    assert st_rec_txt.contains("crash_recoveries=2")
+    assert st_rec_txt.contains("rehydrated=1")
+
+    assert parse_event_filters(" ac_changed , dgpu_wake_burst, ,ac_changed ") == ["ac_changed", "dgpu_wake_burst"]
+    assert parse_event_filters("") == []
 }
 
 test "daemon client formatting and emit_daemon_client_response propagate rollback failures and route human errors to stderr" {
@@ -521,6 +467,8 @@ test "dispatch_daemon Run honors --json on daemon startup errors" {
             interval_ms: 1000u64,
             ring: 10u64,
             max_ticks: 1u64,
+            notify_alerts: false,
+            policy_file: "",
             sysroot: "/",
             json: true,
         }, false)
@@ -541,12 +489,26 @@ test "dispatch_daemon Run honors --json on daemon startup errors" {
             interval_ms: 1000u64,
             ring: 10u64,
             max_ticks: 1u64,
+            notify_alerts: false,
+            policy_file: "",
             sysroot: "/",
             json: false,
         }, false)
         assert rc_human == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("already active or unsafe")
+
+        // `prana daemon unit` emits hardened systemd --user service unit cleanly.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_unit = dispatch_daemon(prana.cli.DaemonCommand.Unit, true)
+        assert rc_unit == prana.envelope.EXIT_OK
+        let unit_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !unit_out.contains("\x1b[")
+        assert unit_out.contains("UMask=0077")
+        assert unit_out.contains("KillSignal=SIGTERM")
+        assert unit_out.contains("NoNewPrivileges=yes")
+        assert unit_out.contains("PrivateTmp=yes")
     }
 }
 

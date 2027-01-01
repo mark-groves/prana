@@ -1,14 +1,70 @@
 namespace prana.daemon
 
 // -----------------------------------------------------------------------------
-// Unix-socket client helper for `prana daemon <subcommand>`
+// Unix-socket client helpers for `prana daemon`, `prana status`, and `prana mcp`
 // -----------------------------------------------------------------------------
 
+const BRIEF_PROBE_TIMEOUT_NS: u64 = 150000000u64 // 150 ms
+const MAX_SUBSCRIBE_ACK_BYTES: u64 = 4096u64
+
+/// Compact daemon liveness summary returned by `probe_daemon_brief`.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct BriefStatus {
+    running: bool,
+    tick_count: u64,
+    active_leases: u64,
+}
+
+fn send_all_nonblocking_fd(
+    fd: std.os.Fd,
+    socket_path: str,
+    payload: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let total = payload.len()
+    let sent: u64 = 0u64
+    let evs: Vec<std.sys.PollEvent> = []
+    while sent < total {
+        let n_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(fd, payload, sent)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { socket_path.clone() } else { path },
+                    detail: std.sys.IoKind.message(other),
+                },
+            },
+        }
+        match n_opt {
+            .Some(0u64) => fail Error.Io { path: socket_path.clone(), detail: "socket closed during write" },
+            .Some(n) => sent = sent + n,
+            .None => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail Error.Io { path: socket_path.clone(), detail: "timed out writing request" }
+                }
+                evs.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut evs, Option.Some(deadline - now))?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io {
+                        path: socket_path.clone(),
+                        detail: std.sys.IoKind.message(kind),
+                    },
+                }
+            }
+        }
+    }
+}
+
 /// Connects to the daemon Unix socket at `socket_path`, sends one newline-delimited JSON
-/// request, and returns the single-line JSON response with bounded timeout.
-pub fn send_client_request(
+/// request, and returns the single-line JSON response with caller-specified `timeout_ns`.
+pub fn send_client_request_timeout(
     socket_path: str,
     req_json: str,
+    timeout_ns: u64,
 ) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let fd = try {
         std.sys.Unix.connect(socket_path)?
@@ -57,43 +113,8 @@ pub fn send_client_request(
 
     let wire = "${req_json.trim()}\n"
     let payload = std.text.into_bytes(move wire)
-    let total = payload.len()
-    let sent: u64 = 0u64
-    let deadline = std.sys.Clock.now() + CLIENT_RPC_TIMEOUT_NS
-    let evs: Vec<std.sys.PollEvent> = []
-
-    while sent < total {
-        let n_opt: Option<u64> = try {
-            Option.Some(std.sys.Net.send_from(fd, payload, sent)?)
-        } catch {
-            std.sys.IoError { kind, path } => match kind {
-                .WouldBlock => Option.None,
-                other => fail Error.Io {
-                    path: if path.is_empty() { socket_path.clone() } else { path },
-                    detail: std.sys.IoKind.message(other),
-                },
-            },
-        }
-        match n_opt {
-            .Some(0u64) => fail Error.Io { path: socket_path.clone(), detail: "socket closed during write" },
-            .Some(n) => sent = sent + n,
-            .None => {
-                let now = std.sys.Clock.now()
-                if now >= deadline {
-                    fail Error.Io { path: socket_path.clone(), detail: "timed out writing request" }
-                }
-                evs.clear()
-                let _ = try {
-                    std.sys.Poll.wait(mut poller, mut evs, Option.Some(deadline - now))?
-                } catch {
-                    std.sys.IoError { kind, .. } => fail Error.Io {
-                        path: socket_path.clone(),
-                        detail: std.sys.IoKind.message(kind),
-                    },
-                }
-            }
-        }
-    }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    send_all_nonblocking_fd(fd, socket_path, payload, mut poller, deadline)?
 
     try {
         std.sys.Poll.modify_fd(
@@ -109,6 +130,7 @@ pub fn send_client_request(
         },
     }
 
+    let evs: Vec<std.sys.PollEvent> = []
     let resp_buf = std.bytes.Bytes.new()
     let eof = false
     while resp_buf.len() <= MAX_DAEMON_RESP_BYTES {
@@ -175,4 +197,407 @@ pub fn send_client_request(
         fail Error.Io { path: socket_path.clone(), detail: "daemon closed connection without response" }
     }
     extract_line_up_to(resp_buf, resp_buf.len())
+}
+
+/// Connects to the daemon Unix socket at `socket_path`, sends one newline-delimited JSON
+/// request, and returns the single-line JSON response with bounded timeout.
+pub fn send_client_request(
+    socket_path: str,
+    req_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    send_client_request_timeout(socket_path, req_json, CLIENT_RPC_TIMEOUT_NS)?
+}
+
+/// Fast opportunistic daemon probe for `prana status`: checks `Fs.exists(socket_path)` first
+/// (zero latency when absent), then sends `{"cmd":"status"}` with a 150ms timeout.
+pub fn probe_daemon_brief(
+    socket_path: str,
+) -> Option<BriefStatus> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let present = try {
+        std.sys.Fs.exists(socket_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present {
+        return Option.None
+    }
+    let raw = match (try { send_client_request_timeout(socket_path, "{\"cmd\":\"status\"}", BRIEF_PROBE_TIMEOUT_NS)? }) {
+        .Ok(r) => r,
+        .Err(_) => return Option.None,
+    }
+    let cur = std.json.Cursor.new(raw.trim())
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !ok {
+        return Option.None
+    }
+    let tick_count = match (try { cur.u64_or("tick_count", 0u64)? }) {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    let active_leases = match (try { cur.u64_or("active_leases", 0u64)? }) {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    Option.Some(BriefStatus {
+        running: true,
+        tick_count,
+        active_leases,
+    })
+}
+
+fn handshake_subscribe_on_fd(
+    fd: std.os.Fd,
+    socket_path: str,
+    filters: Vec<str>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { socket_path.clone() } else { path },
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            path: socket_path.clone(),
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(std.sys.InterestFlag.Writable),
+        )?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            path: socket_path.clone(),
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+
+    let req = std.json.encode<SubscribeWireReq>(SubscribeWireReq {
+        cmd: "subscribe",
+        filters: filters.clone(),
+    })
+    let wire = "$req\n"
+    let payload = std.text.into_bytes(move wire)
+    let deadline = std.sys.Clock.now() + CLIENT_RPC_TIMEOUT_NS
+    send_all_nonblocking_fd(fd, socket_path, payload, mut poller, deadline)?
+
+    try {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            path: socket_path.clone(),
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+
+    // Read 1 byte at a time up to `\n` so subsequent event bytes remain untouched in the
+    // socket buffer for the caller of `connect_subscribe_fd`.
+    let ack_buf = std.bytes.Bytes.with_capacity(128u64)
+    let evs: Vec<std.sys.PollEvent> = []
+    let got_nl = false
+    while ack_buf.len() < MAX_SUBSCRIBE_ACK_BYTES {
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut ack_buf, 1u64)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { socket_path.clone() } else { path },
+                    detail: std.sys.IoKind.message(other),
+                },
+            },
+        }
+        match got {
+            .Some(0u64) => break,
+            .Some(_) => {
+                let len = ack_buf.len()
+                if len > 0u64 && ack_buf.view_of()[len - 1u64] == 10u8 {
+                    got_nl = true
+                    break
+                }
+            }
+            .None => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail Error.Io { path: socket_path.clone(), detail: "timed out waiting for subscribe ack" }
+                }
+                evs.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut evs, Option.Some(deadline - now))?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io {
+                        path: socket_path.clone(),
+                        detail: std.sys.IoKind.message(kind),
+                    },
+                }
+            }
+        }
+    }
+
+    if !got_nl || ack_buf.is_empty() {
+        fail Error.Io {
+            path: socket_path.clone(),
+            detail: "daemon closed connection before completing subscribe handshake",
+        }
+    }
+    let line = extract_line_up_to(ack_buf, ack_buf.len() - 1u64)
+    let cur = std.json.Cursor.new(line.trim())
+    let ok = match (try { cur.bool_or("ok", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let subscribed = match (try { cur.bool_or("subscribed", false)? }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !ok || !subscribed {
+        let err_msg = match (try { cur.opt_str("error")? }) {
+            .Ok(.Some(m)) => m,
+            _ => "subscribe handshake rejected: $line",
+        }
+        fail Error.Io {
+            path: socket_path.clone(),
+            detail: err_msg,
+        }
+    }
+}
+
+/// Connects to `socket_path`, completes the `{"cmd":"subscribe","filters":[...]}` handshake,
+/// and returns the open non-blocking `std.os.Fd` ready to stream NDJSON `DaemonEvent` lines.
+pub fn connect_subscribe_fd(
+    socket_path: str,
+    filters: Vec<str>,
+) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd = try {
+        std.sys.Unix.connect(socket_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { socket_path.clone() } else { path },
+            detail: std.sys.IoKind.message(kind),
+        },
+    }
+    let hs_res: Result<(), Error> = try {
+        handshake_subscribe_on_fd(fd, socket_path, filters)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match hs_res {
+        .Ok(_) => move fd,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+fn format_event_line_for_client(raw_line: str, json: bool) -> str {
+    if json {
+        return "${raw_line.trim()}\n"
+    }
+    match (try { std.json.decode<Event>(raw_line.trim())? }) {
+        .Ok(ev) => "[#${ev.seq}] ${ev.event_type}: ${ev.summary}\n",
+        .Err(_) => "${raw_line.trim()}\n",
+    }
+}
+
+fn pop_front_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let nl = match std.bytes.find_byte_opt(buf.view_of(), 10u8) {
+        .Some(idx) => idx,
+        .None => return Option.None,
+    }
+    let line = extract_line_up_to(buf, nl)
+    let rem_start = nl + 1u64
+    let v = buf.view_of()
+    let rem = std.bytes.Bytes.with_capacity(if v.len() > rem_start { v.len() - rem_start } else { 0u64 })
+    let i = rem_start
+    while i < v.len() {
+        rem.push_byte(v[i])
+        i = i + 1u64
+    }
+    buf = move rem
+    Option.Some(line)
+}
+
+fn emit_client_event_line(raw_line: str, json: bool) -> Option<u8> needs { std.sys.Stdio } {
+    let out = format_event_line_for_client(raw_line, json)
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(out)?
+        Option.None
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .BrokenPipe => Option.Some(0u8),
+            _ => Option.Some(1u8),
+        },
+    }
+}
+
+/// Streams filtered NDJSON or concise human event lines from the running daemon until `count`
+/// events have been printed (`0` = unlimited), `SIGINT`/`SIGTERM`, socket EOF, or `BrokenPipe`.
+pub fn run_events_client(
+    socket_path: str,
+    filters: Vec<str>,
+    count: u64,
+    json: bool,
+) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let fd = match (try { connect_subscribe_fd(socket_path, filters)? }) {
+        .Ok(f) => f,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("prana daemon events: ${e.describe()}")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = match (try { std.sys.Poll.open()? }) {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Stdio.eprintln("prana daemon events: poll open failed: ${std.sys.IoKind.message(kind)}")
+            return 1u8
+        }
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("prana daemon events: poll register failed: ${std.sys.IoKind.message(kind)}")
+            false
+        }
+    }
+    if !reg_ok {
+        return 1u8
+    }
+
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    defer {
+        if move watcher_opt is .Some(w) {
+            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    if watcher_opt is .Some(w) {
+        if std.sys.Signals.poll_fd(w) is .Some(sig_fd) {
+            let _ = try {
+                std.sys.Poll.register_fd(
+                    mut poller,
+                    sig_fd,
+                    std.sys.Token { raw: 2u64 },
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                )?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let evs: Vec<std.sys.PollEvent> = []
+    let received: u64 = 0u64
+
+    while true {
+        if watcher_opt is .Some(w) {
+            let sig: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(w)?
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if sig.is_some() {
+                return 0u8
+            }
+        }
+
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut buf, 4096u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => Option.None,
+                other => {
+                    std.sys.Stdio.eprintln("prana daemon events: recv failed: ${std.sys.IoKind.message(other)}")
+                    return 1u8
+                }
+            },
+        }
+
+        while pop_front_line(mut buf) is .Some(line) {
+            if !line.trim().is_empty() {
+                if emit_client_event_line(line, json) is .Some(exit_rc) {
+                    return exit_rc
+                }
+                received = received + 1u64
+                if count > 0u64 && received >= count {
+                    return 0u8
+                }
+            }
+        }
+
+        if buf.len() > MAX_DAEMON_RESP_BYTES {
+            std.sys.Stdio.eprintln("prana daemon events: event line exceeded 4 MiB limit")
+            return 1u8
+        }
+
+        match got {
+            .Some(0u64) => {
+                if !buf.is_empty() {
+                    let tail = extract_line_up_to(buf, buf.len())
+                    if !tail.trim().is_empty() {
+                        if emit_client_event_line(tail, json) is .Some(exit_rc) {
+                            return exit_rc
+                        }
+                    }
+                }
+                return 0u8
+            }
+            .Some(_) => continue,
+            .None => {
+                evs.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut evs, Option.Some(500000000u64))?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                for pe in evs {
+                    if pe.token.raw == 2u64 {
+                        return 0u8
+                    }
+                }
+            }
+        }
+    }
+    0u8
 }

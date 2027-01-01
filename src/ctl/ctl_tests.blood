@@ -761,7 +761,9 @@ test "apply_and_verify passes clean change and auto-rolls back on power/dGPU reg
             assert rb.rolled_back
             assert rb.rollback_succeeded
             assert rb.rollback_error == Option.None
-            assert rb.reason.contains("dGPU became active")
+            assert rb.reason.contains("dGPU woke active")
+            assert rb.dgpu_wake_samples == 1u64
+            assert rb.sample_count == 1u64
             assert prana.sysfs.read_trimmed("/m/sys/firmware/acpi/platform_profile")? == "balanced"
         }
     }
@@ -1014,7 +1016,9 @@ test "apply_and_verify rolls back mixed per-CPU EPP state to exact distinct valu
             assert outcome.rolled_back
             assert outcome.rollback_succeeded
             assert outcome.rollback_error == Option.None
-            assert outcome.reason.contains("dGPU became active")
+            assert outcome.reason.contains("dGPU woke active")
+            assert outcome.dgpu_wake_samples == 1u64
+            assert outcome.sample_count == 1u64
 
             // Every single CPU must be restored to its exact pre-change distinct EPP value!
             assert prana.sysfs.read_trimmed("/m/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
@@ -2635,7 +2639,784 @@ test "apply_and_verify rejects verify_seconds > 300 via VerifySeconds.check and 
             assert rb.rolled_back
             assert rb.rollback_succeeded
             assert rb.rollback_error == Option.None
+            assert rb.dgpu_wake_samples == 1u64
+            assert rb.sample_count == 1u64
             assert prana.sysfs.read_trimmed("/v/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
         }
     }
+}
+
+layer InjectTextOnceAtElapsedMs(
+    target_path: str,
+    base_ns: u64,
+    trigger_ms: u64,
+    injected_val: str,
+    fired: std.sync.Shared<std.sync.Mutex<bool>>,
+): prana.sysfs.Read needs { prana.sysfs.Read, std.sys.Clock } {
+    fn read_text(path: str) -> str fails { prana.sysfs.Error } {
+        if path == target_path {
+            let now_ns = std.sys.Clock.now()
+            let elapsed_ms = if now_ns >= base_ns { (now_ns - base_ns) / 1000000u64 } else { 0u64 }
+            if elapsed_ms == trigger_ms {
+                let should_inject = std.sync.Shared.with_mutex<bool, bool>(fired, |mut done: bool| {
+                    if done {
+                        false
+                    } else {
+                        done = true
+                        true
+                    }
+                })
+                if should_inject {
+                    return injected_val.clone()
+                }
+            }
+        }
+        prana.sysfs.Read.read_text(path)?
+    }
+    ..
+}
+
+layer TimedPowerScheduleRead(
+    power_path: str,
+    base_ns: u64,
+    samples_uw: Vec<u64>,
+): prana.sysfs.Read needs { prana.sysfs.Read, std.sys.Clock } {
+    fn read_text(path: str) -> str fails { prana.sysfs.Error } {
+        if path == power_path {
+            let now_ns = std.sys.Clock.now()
+            let elapsed_ms = if now_ns >= base_ns { (now_ns - base_ns) / 1000000u64 } else { 0u64 }
+            if elapsed_ms >= VERIFY_SAMPLE_INTERVAL_MS {
+                let idx = (elapsed_ms / VERIFY_SAMPLE_INTERVAL_MS) - 1u64
+                if idx < samples_uw.len() {
+                    let val = samples_uw[idx]
+                    return "$val\n"
+                }
+            }
+        }
+        prana.sysfs.Read.read_text(path)?
+    }
+    ..
+}
+
+fn seed_verify_telemetry(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/sys/class/power_supply/BAT0")?
+    write_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/power_now", "10000000\n")?
+    std.sys.Fs.make_dir_all("$root/sys/bus/pci/devices/0000:01:00.0/power")?
+    write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+}
+
+test "apply_and_verify_cap catches mid-window knob drift at t=500ms even if restored before window end" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test } {
+        populate_yoga_ctl_sysfs("/mw", 4u64)?
+        seed_verify_telemetry("/mw")?
+        write_mem("/mw/sys/firmware/acpi/platform_profile", "low-power\n")?
+
+        // Subcase 1: platform_profile transiently drifts to "performance" at t=500ms ONLY
+        // (would already be back to "balanced" by t=1000ms..2000ms) -> caught at t=500ms & rolled back!
+        let fired1 = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired1)
+        let t0 = std.sys.Clock.now()
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/mw/sys/firmware/acpi/platform_profile",
+                t0,
+                500u64,
+                "performance\n",
+                fired1,
+            ),
+        } {
+            let outcome = apply_and_verify_cap(
+                "/mw",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/mw",
+                    value: "balanced",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("low-power"),
+                },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert outcome.rolled_back
+            assert outcome.rollback_succeeded
+            assert outcome.rollback_error == Option.None
+            assert outcome.sample_count == 1u64
+            assert outcome.after.value == Option.Some("performance")
+            assert outcome.reason.contains("drifted")
+            assert std.sys.Clock.now() - t0 == 500000000u64
+            assert std.sync.Shared.with_mutex<bool, bool>(fired1, |mut done: bool| done)
+        }
+        assert prana.sysfs.read_trimmed("/mw/sys/firmware/acpi/platform_profile")? == "low-power"
+
+        // Subcase 2: mixed per-CPU cpu_epp — ONLY cpu2 drifts transiently at t=500ms -> caught & LIFO rolled back!
+        write_mem("/mw/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/mw/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_power\n")?
+        write_mem("/mw/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", "balance_performance\n")?
+        write_mem("/mw/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference", "power\n")?
+
+        let fired2 = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired2)
+        let t1 = std.sys.Clock.now()
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/mw/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference",
+                t1,
+                500u64,
+                "performance\n",
+                fired2,
+            ),
+        } {
+            let outcome = apply_and_verify_cap(
+                "/mw",
+                "cpu_epp",
+                StrCtlReq {
+                    root: "/mw",
+                    value: "power",
+                    dry_run: false,
+                    force: false,
+                    expect_previous: Option.Some("mixed"),
+                },
+                2u64,
+                VerifyGuard {},
+            )?
+            assert outcome.rolled_back
+            assert outcome.rollback_succeeded
+            assert outcome.rollback_error == Option.None
+            assert outcome.sample_count == 1u64
+            assert outcome.after.value == Option.Some("mixed")
+            assert outcome.reason.contains("cpu2")
+            assert std.sys.Clock.now() - t1 == 500000000u64
+            assert std.sync.Shared.with_mutex<bool, bool>(fired2, |mut done: bool| done)
+        }
+        assert prana.sysfs.read_trimmed("/mw/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        assert prana.sysfs.read_trimmed("/mw/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
+        assert prana.sysfs.read_trimmed("/mw/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "balance_performance"
+        assert prana.sysfs.read_trimmed("/mw/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference")? == "power"
+    }
+}
+
+test "apply_and_verify_cap catches transient dGPU wake at t=500ms even if suspended again before t=2000ms" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test } {
+        populate_yoga_ctl_sysfs("/dg", 2u64)?
+        seed_verify_telemetry("/dg")?
+        write_mem("/dg/sys/firmware/acpi/platform_profile", "balanced\n")?
+
+        // Subcase 1: forbid_dgpu_active=true catches transient t=500ms wake immediately & rolls back!
+        let fired1 = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired1)
+        let t0 = std.sys.Clock.now()
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/dg/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+                t0,
+                500u64,
+                "active\n",
+                fired1,
+            ),
+        } {
+            let outcome = apply_and_verify_cap(
+                "/dg",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/dg",
+                    value: "low-power",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert outcome.rolled_back
+            assert outcome.rollback_succeeded
+            assert outcome.rollback_error == Option.None
+            assert outcome.sample_count == 1u64
+            assert outcome.dgpu_wake_samples == 1u64
+            assert outcome.after.dgpu_status == Option.Some("active")
+            assert outcome.reason == "dGPU woke active during verification window (1 sample(s))"
+            assert std.sys.Clock.now() - t0 == 500000000u64
+        }
+        assert prana.sysfs.read_trimmed("/dg/sys/firmware/acpi/platform_profile")? == "balanced"
+
+        // Subcase 2: forbid_dgpu_active=false counts dgpu_wake_samples across full 2000ms window
+        // while dGPU returns to suspended before t=2000ms -> no rollback.
+        let fired2 = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired2)
+        let t1 = std.sys.Clock.now()
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/dg/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+                t1,
+                500u64,
+                "active\n",
+                fired2,
+            ),
+        } {
+            let outcome = apply_and_verify_cap(
+                "/dg",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/dg",
+                    value: "low-power",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: false },
+            )?
+            assert !outcome.rolled_back
+            assert outcome.sample_count == 4u64
+            assert outcome.dgpu_wake_samples == 1u64
+            assert outcome.after.dgpu_status == Option.Some("suspended")
+            assert std.sys.Clock.now() - t1 == 2000000000u64
+        }
+        assert prana.sysfs.read_trimmed("/dg/sys/firmware/acpi/platform_profile")? == "low-power"
+    }
+}
+
+test "apply_and_verify_cap computes mean and p95 battery power across 500ms samples and rolls back on regression" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test } {
+        populate_yoga_ctl_sysfs("/pw", 2u64)?
+        seed_verify_telemetry("/pw")?
+        write_mem("/pw/sys/firmware/acpi/platform_profile", "balanced\n")?
+
+        // Subcase 1: Mean power regression (+7W > +5W limit) over 4 samples @ 500ms.
+        let t0 = std.sys.Clock.now()
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            TimedPowerScheduleRead(
+                "/pw/sys/class/power_supply/BAT0/power_now",
+                t0,
+                [14000000u64, 16000000u64, 18000000u64, 20000000u64],
+            ),
+        } {
+            let mean_rb = apply_and_verify_cap(
+                "/pw",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/pw",
+                    value: "performance",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert mean_rb.rolled_back
+            assert mean_rb.rollback_succeeded
+            assert mean_rb.sample_count == 4u64
+            assert mean_rb.mean_battery_power_uw == Option.Some(17000000u64)
+            assert mean_rb.p95_battery_power_uw == Option.Some(20000000u64)
+            assert mean_rb.reason == "mean battery power increased by 7000000 uW (limit 5000000 uW across 4 samples)"
+            assert std.sys.Clock.now() - t0 == 2000000000u64
+        }
+        assert prana.sysfs.read_trimmed("/pw/sys/firmware/acpi/platform_profile")? == "balanced"
+
+        // Subcase 2: Mean within limit (+3W <= +5W), but p95 spike exceeds limit (+10W > +5W) -> rolls back!
+        let t1 = std.sys.Clock.now()
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            TimedPowerScheduleRead(
+                "/pw/sys/class/power_supply/BAT0/power_now",
+                t1,
+                [10000000u64, 11000000u64, 11000000u64, 20000000u64],
+            ),
+        } {
+            let p95_rb = apply_and_verify_cap(
+                "/pw",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/pw",
+                    value: "performance",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert p95_rb.rolled_back
+            assert p95_rb.rollback_succeeded
+            assert p95_rb.sample_count == 4u64
+            assert p95_rb.mean_battery_power_uw == Option.Some(13000000u64)
+            assert p95_rb.p95_battery_power_uw == Option.Some(20000000u64)
+            assert p95_rb.reason == "p95 battery power increased by 10000000 uW (limit 5000000 uW across 4 samples)"
+            assert std.sys.Clock.now() - t1 == 2000000000u64
+        }
+        assert prana.sysfs.read_trimmed("/pw/sys/firmware/acpi/platform_profile")? == "balanced"
+
+        // Subcase 3: Clean multi-sample pass + verify_seconds=0 takes 1 snapshot with 0 sleeps.
+        let t2 = std.sys.Clock.now()
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            TimedPowerScheduleRead(
+                "/pw/sys/class/power_supply/BAT0/power_now",
+                t2,
+                [11000000u64, 12000000u64, 13000000u64, 14000000u64],
+            ),
+        } {
+            let clean = apply_and_verify_cap(
+                "/pw",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/pw",
+                    value: "low-power",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert !clean.rolled_back
+            assert clean.sample_count == 4u64
+            assert clean.mean_battery_power_uw == Option.Some(12500000u64)
+            assert clean.p95_battery_power_uw == Option.Some(14000000u64)
+            assert std.sys.Clock.now() - t2 == 2000000000u64
+        }
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            let t3 = std.sys.Clock.now()
+            let zero_s = apply_and_verify_cap(
+                "/pw",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/pw",
+                    value: "balanced",
+                    dry_run: false,
+                    force: false,
+                },
+                0u64,
+                VerifyGuard {
+                    max_battery_power_increase_uw: Option.Some(5000000u64),
+                    forbid_dgpu_active: true,
+                },
+            )?
+            assert !zero_s.rolled_back
+            assert zero_s.sample_count == 1u64
+            assert zero_s.mean_battery_power_uw == Option.Some(10000000u64)
+            assert zero_s.p95_battery_power_uw == Option.Some(10000000u64)
+            assert std.sys.Clock.now() == t3
+        }
+    }
+}
+
+test "apply_and_verify_cap enforces forbid_ppd_drift when enabled and ignores PPD drift when disabled" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test } {
+        populate_yoga_ctl_sysfs("/ppd", 2u64)?
+        seed_verify_telemetry("/ppd")?
+        std.sys.Fs.make_dir_all("/ppd/var/lib/power-profiles-daemon")?
+        write_mem(
+            "/ppd/var/lib/power-profiles-daemon/state.ini",
+            "[State]\nProfile=performance\nCpuDriver=intel_pstate\nPlatformDriver=platform_profile\n",
+        )?
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            // 1. forbid_ppd_drift=false ignores mismatch between state.ini (performance) and live (balanced).
+            let ignored = apply_and_verify_cap(
+                "/ppd",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/ppd",
+                    value: "balanced",
+                    dry_run: false,
+                    force: false,
+                },
+                1u64,
+                VerifyGuard { forbid_ppd_drift: false },
+            )?
+            assert !ignored.rolled_back
+            assert !ignored.ppd_drift_detected
+            assert ignored.sample_count == 2u64
+            assert prana.sysfs.read_trimmed("/ppd/sys/firmware/acpi/platform_profile")? == "balanced"
+
+            // 2. forbid_ppd_drift=true catches PPD vs platform_profile drift immediately & rolls back!
+            let caught = apply_and_verify_cap(
+                "/ppd",
+                "platform_profile",
+                StrCtlReq {
+                    root: "/ppd",
+                    value: "low-power",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard { forbid_ppd_drift: true },
+            )?
+            assert caught.rolled_back
+            assert caught.rollback_succeeded
+            assert caught.ppd_drift_detected
+            assert caught.sample_count == 1u64
+            assert caught.reason.contains("PPD drift")
+            assert prana.sysfs.read_trimmed("/ppd/sys/firmware/acpi/platform_profile")? == "balanced"
+
+            // 3. Matching state.ini (power-saver) + platform_profile (low-power) + numeric EPP (240 >= 224) passes!
+            write_mem("/ppd/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=power-saver\n")?
+            write_mem("/ppd/sys/firmware/acpi/platform_profile", "low-power\n")?
+            let numeric_ok = apply_and_verify_cap(
+                "/ppd",
+                "cpu_epp",
+                StrCtlReq {
+                    root: "/ppd",
+                    value: "240",
+                    dry_run: false,
+                    force: false,
+                },
+                1u64,
+                VerifyGuard { forbid_ppd_drift: true },
+            )?
+            assert !numeric_ok.rolled_back
+            assert !numeric_ok.ppd_drift_detected
+            assert numeric_ok.sample_count == 2u64
+        }
+
+        // 4. Mid-window PPD state.ini drift against numeric EPP (230 outside balanced 64..=200) -> rolls back!
+        // Set live platform_profile="balanced" so platform_profile matches the injected Profile=balanced
+        // and the drift specifically catches numeric cpu_epp on cpu0.
+        write_mem("/ppd/sys/firmware/acpi/platform_profile", "balanced\n")?
+        let fired = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired)
+        let t0 = std.sys.Clock.now()
+
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/ppd/var/lib/power-profiles-daemon/state.ini",
+                t0,
+                500u64,
+                "[State]\nProfile=balanced\n",
+                fired,
+            ),
+        } {
+            let mid_ppd = apply_and_verify_cap(
+                "/ppd",
+                "cpu_epp",
+                StrCtlReq {
+                    root: "/ppd",
+                    value: "230",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard { forbid_ppd_drift: true },
+            )?
+            assert mid_ppd.rolled_back
+            assert mid_ppd.rollback_succeeded
+            assert mid_ppd.ppd_drift_detected
+            assert mid_ppd.sample_count == 1u64
+            assert mid_ppd.reason.contains("PPD drift")
+            assert mid_ppd.reason.contains("cpu0")
+            assert std.sys.Clock.now() - t0 == 500000000u64
+        }
+        assert prana.sysfs.read_trimmed("/ppd/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "240"
+        assert prana.sysfs.read_trimmed("/ppd/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "240"
+    }
+}
+
+test "apply_and_verify_preset_cap verifies profile and mixed per-CPU EPP, rolls back LIFO, and handles dry_run without sleeping" {
+    provide { std.sys.MemFs, SysfsWriteSemantics(), std.sys.Clock.Test } {
+        populate_yoga_ctl_sysfs("/pr", 3u64)?
+        seed_verify_telemetry("/pr")?
+        write_mem("/pr/sys/firmware/acpi/platform_profile", "balanced\n")?
+        write_mem("/pr/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "performance\n")?
+        write_mem("/pr/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_power\n")?
+        write_mem("/pr/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", "balance_performance\n")?
+
+        // 1. dry_run: true does NOT sleep or mutate sysfs.
+        let t_dry = std.sys.Clock.now()
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+        } {
+            let dry = apply_and_verify_preset_cap(
+                "/pr",
+                StrCtlReq {
+                    root: "/pr",
+                    value: "quiet",
+                    dry_run: true,
+                    force: false,
+                },
+                5u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert dry.action.dry_run
+            assert !dry.rolled_back
+            assert dry.sample_count == 0u64
+            assert dry.schema_version == prana.envelope.SCHEMA_VERSION
+            assert std.sys.Clock.now() == t_dry
+
+            // Out-of-range verify_seconds (> 300) rejected cleanly before mutating sysfs.
+            let oor = try {
+                let _ = apply_and_verify_preset_cap(
+                    "/pr",
+                    StrCtlReq {
+                        root: "/pr",
+                        value: "quiet",
+                        dry_run: false,
+                        force: false,
+                    },
+                    MAX_VERIFY_SECONDS + 1u64,
+                    VerifyGuard {},
+                )?
+                CtlWriteError.StateConflict { knob: "", expected: "", actual: "" }
+            } catch {
+                e => e
+            }
+            assert oor == CtlWriteError.Ctl(Error.OutOfRange {
+                knob: "verify_seconds",
+                value: MAX_VERIFY_SECONDS + 1u64,
+                max: MAX_VERIFY_SECONDS,
+            })
+        }
+        assert prana.sysfs.read_trimmed("/pr/sys/firmware/acpi/platform_profile")? == "balanced"
+
+        // 2. Mid-window cpu1 EPP drift at t=500ms rolls back platform_profile AND all 3 distinct CPUs!
+        let fired_epp = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired_epp)
+        let t_epp = std.sys.Clock.now()
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/pr/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference",
+                t_epp,
+                500u64,
+                "performance\n",
+                fired_epp,
+            ),
+        } {
+            let rb_epp = apply_and_verify_preset_cap(
+                "/pr",
+                StrCtlReq {
+                    root: "/pr",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert rb_epp.rolled_back
+            assert rb_epp.rollback_succeeded
+            assert rb_epp.rollback_error == Option.None
+            assert rb_epp.sample_count == 1u64
+            assert rb_epp.reason.contains("cpu1")
+            assert std.sys.Clock.now() - t_epp == 500000000u64
+        }
+        assert prana.sysfs.read_trimmed("/pr/sys/firmware/acpi/platform_profile")? == "balanced"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "balance_performance"
+
+        // 3. Transient dGPU wake at t=500ms rolls back platform_profile AND all 3 distinct CPUs!
+        let fired_dgpu = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired_dgpu)
+        let t_dgpu = std.sys.Clock.now()
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/pr/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+                t_dgpu,
+                500u64,
+                "active\n",
+                fired_dgpu,
+            ),
+        } {
+            let rb_dgpu = apply_and_verify_preset_cap(
+                "/pr",
+                StrCtlReq {
+                    root: "/pr",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert rb_dgpu.rolled_back
+            assert rb_dgpu.rollback_succeeded
+            assert rb_dgpu.dgpu_wake_samples == 1u64
+            assert rb_dgpu.sample_count == 1u64
+            assert rb_dgpu.reason == "dGPU woke active during verification window (1 sample(s))"
+            assert std.sys.Clock.now() - t_dgpu == 500000000u64
+        }
+        assert prana.sysfs.read_trimmed("/pr/sys/firmware/acpi/platform_profile")? == "balanced"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "balance_performance"
+
+        // 4. Mid-window platform_profile drift at t=500ms rolls back platform_profile AND all 3 distinct CPUs!
+        let fired_prof = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move fired_prof)
+        let t_prof = std.sys.Clock.now()
+        provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            InjectTextOnceAtElapsedMs(
+                "/pr/sys/firmware/acpi/platform_profile",
+                t_prof,
+                500u64,
+                "performance\n",
+                fired_prof,
+            ),
+        } {
+            let rb_prof = apply_and_verify_preset_cap(
+                "/pr",
+                StrCtlReq {
+                    root: "/pr",
+                    value: "quiet",
+                    dry_run: false,
+                    force: false,
+                },
+                2u64,
+                VerifyGuard { forbid_dgpu_active: true },
+            )?
+            assert rb_prof.rolled_back
+            assert rb_prof.rollback_succeeded
+            assert rb_prof.sample_count == 1u64
+            assert rb_prof.reason.contains("platform_profile drifted")
+            assert std.sys.Clock.now() - t_prof == 500000000u64
+        }
+        assert prana.sysfs.read_trimmed("/pr/sys/firmware/acpi/platform_profile")? == "balanced"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "performance"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_power"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "balance_performance"
+
+        // 5. Clean apply_and_verify_preset (Fs wrapper) succeeds across 2 samples @ 500ms.
+        let t_ok = std.sys.Clock.now()
+        let ok = apply_and_verify_preset(
+            "/pr",
+            StrCtlReq {
+                root: "/pr",
+                value: "quiet",
+                dry_run: false,
+                force: false,
+            },
+            1u64,
+            VerifyGuard {
+                max_battery_power_increase_uw: Option.Some(5000000u64),
+                forbid_dgpu_active: true,
+            },
+        )?
+        assert !ok.rolled_back
+        assert ok.preset == "quiet"
+        assert ok.schema_version == prana.envelope.SCHEMA_VERSION
+        assert ok.sample_count == 2u64
+        assert ok.mean_battery_power_uw == Option.Some(10000000u64)
+        assert ok.p95_battery_power_uw == Option.Some(10000000u64)
+        assert ok.dgpu_wake_samples == 0u64
+        assert !ok.ppd_drift_detected
+        assert std.sys.Clock.now() - t_ok == 1000000000u64
+        assert prana.sysfs.read_trimmed("/pr/sys/firmware/acpi/platform_profile")? == "low-power"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "power"
+        assert prana.sysfs.read_trimmed("/pr/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "power"
+
+        let encoded = std.json.encode<PresetVerifyOutcome>(ok)
+        let decoded = std.json.decode<PresetVerifyOutcome>(encoded)?
+        assert decoded == ok
+    }
+}
+
+test "JsonSchema derive smoke test and backward-compatible JSON decoding for ctl verify types" {
+    assert VERIFY_SAMPLE_INTERVAL_MS == 500u64
+
+    let s_snap = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<VerifySnapshot>())
+    assert std.json.Cursor.new(s_snap).field("type")?.as_str()? == "object"
+    assert s_snap.contains("\"battery_power_uw\"")
+    assert s_snap.contains("\"dgpu_status\"")
+
+    let s_guard = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<VerifyGuard>())
+    assert std.json.Cursor.new(s_guard).field("type")?.as_str()? == "object"
+    assert s_guard.contains("\"max_battery_power_increase_uw\"")
+    assert s_guard.contains("\"forbid_dgpu_active\"")
+    assert s_guard.contains("\"forbid_ppd_drift\"")
+
+    let s_act = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<ActionReport>())
+    assert std.json.Cursor.new(s_act).field("type")?.as_str()? == "object"
+    assert s_act.contains("\"target_paths\"")
+
+    let s_pact = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<PresetActionReport>())
+    assert std.json.Cursor.new(s_pact).field("type")?.as_str()? == "object"
+    assert s_pact.contains("\"profile_target\"")
+    assert s_pact.contains("\"epp_target\"")
+
+    let s_vo = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<VerifyOutcome>())
+    assert std.json.Cursor.new(s_vo).field("type")?.as_str()? == "object"
+    assert s_vo.contains("\"sample_count\"")
+    assert s_vo.contains("\"mean_battery_power_uw\"")
+    assert s_vo.contains("\"p95_battery_power_uw\"")
+    assert s_vo.contains("\"dgpu_wake_samples\"")
+    assert s_vo.contains("\"ppd_drift_detected\"")
+
+    let s_pvo = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<PresetVerifyOutcome>())
+    assert std.json.Cursor.new(s_pvo).field("type")?.as_str()? == "object"
+    assert s_pvo.contains("\"schema_version\"")
+    assert s_pvo.contains("\"preset\"")
+    assert s_pvo.contains("\"sample_count\"")
+    assert s_pvo.contains("\"mean_battery_power_uw\"")
+    assert s_pvo.contains("\"p95_battery_power_uw\"")
+    assert s_pvo.contains("\"dgpu_wake_samples\"")
+    assert s_pvo.contains("\"ppd_drift_detected\"")
+
+    // Backward compatibility: legacy JSON payloads omitting new defaulted fields decode cleanly.
+    let legacy_guard = std.json.decode<VerifyGuard>("{\"forbid_dgpu_active\":true}")?
+    assert legacy_guard.forbid_dgpu_active
+    assert !legacy_guard.forbid_ppd_drift
+    assert legacy_guard.max_battery_power_increase_uw == Option.None
+
+    let legacy_vo_json = "{\"knob\":\"platform_profile\",\"baseline\":{\"battery_power_uw\":10000000,\"dgpu_status\":\"suspended\",\"value\":\"balanced\"},\"after\":{\"battery_power_uw\":10000000,\"dgpu_status\":\"suspended\",\"value\":\"low-power\"},\"verify_seconds\":2,\"action\":{\"knob\":\"platform_profile\",\"path\":\"/sys/firmware/acpi/platform_profile\",\"previous\":\"balanced\",\"requested\":\"low-power\",\"actual\":\"low-power\",\"dry_run\":false,\"verified\":true,\"cpus_updated\":0,\"target_paths\":[\"/sys/firmware/acpi/platform_profile\"],\"note\":\"ok\"},\"rolled_back\":false,\"rollback_succeeded\":false,\"rollback_error\":null,\"reason\":\"verified without regression\"}"
+    let legacy_vo = std.json.decode<VerifyOutcome>(legacy_vo_json)?
+    assert legacy_vo.sample_count == 0u64
+    assert legacy_vo.mean_battery_power_uw == Option.None
+    assert legacy_vo.p95_battery_power_uw == Option.None
+    assert legacy_vo.dgpu_wake_samples == 0u64
+    assert !legacy_vo.ppd_drift_detected
 }

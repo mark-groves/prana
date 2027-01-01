@@ -1,6 +1,9 @@
 namespace prana.ctl
 
-fn snapshot_online_cpu_epps_ro(root: str) -> Option<Vec<CpuEppValue>> needs { prana.sysfs.Read } {
+/// Sampling interval in milliseconds used during multi-sample post-write verification.
+pub const VERIFY_SAMPLE_INTERVAL_MS: u64 = 500u64
+
+fn read_online_cpu_epps_detailed_ro(root: str) -> Result<Vec<CpuEppValue>, str> needs { prana.sysfs.Read } {
     let cpu_dir = prana.util.join_root(root, cpu_dir_rel())
     let targets: Vec<CpuEppTarget> = try {
         discover_cpu_epp_targets(root)?
@@ -13,7 +16,9 @@ fn snapshot_online_cpu_epps_ro(root: str) -> Option<Vec<CpuEppValue>> needs { pr
         | Error.Malformed { .. }
         | Error.Io { .. }
         | Error.VerifyMismatch { .. }
-        | Error.NoCpusFound { .. } => return Option.None,
+        | Error.NoCpusFound { .. } => {
+            return Result.Err("knob 'cpu_epp' became unreadable during verification window")
+        }
     }
     let out: Vec<CpuEppValue> = []
     for t in targets {
@@ -22,10 +27,23 @@ fn snapshot_online_cpu_epps_ro(root: str) -> Option<Vec<CpuEppValue>> needs { pr
         }
         match prana.sysfs.opt_trimmed_ro(t.path) {
             .Some(v) => out.push(CpuEppValue { cpu: t.cpu, value: v }),
-            .None => return Option.None,
+            .None => {
+                return Result.Err("knob 'cpu_epp' became unreadable during verification window on cpu${t.cpu}")
+            }
         }
     }
-    if out.is_empty() { Option.None } else { Option.Some(out) }
+    if out.is_empty() {
+        Result.Err("knob 'cpu_epp' had no online CPUs during verification window")
+    } else {
+        Result.Ok(out)
+    }
+}
+
+fn snapshot_online_cpu_epps_ro(root: str) -> Option<Vec<CpuEppValue>> needs { prana.sysfs.Read } {
+    match read_online_cpu_epps_detailed_ro(root) {
+        .Ok(vals) => Option.Some(vals),
+        .Err(_) => Option.None,
+    }
 }
 
 fn summarize_cpu_epps(values: Vec<CpuEppValue>) -> Option<str> {
@@ -54,63 +72,35 @@ fn find_expected_cpu_epp(expected_per_cpu: Vec<CpuEppValue>, cpu: u64) -> Option
     Option.None
 }
 
-fn check_cpu_epp_drift_ro(
-    root: str,
+fn check_cpu_epp_drift_from_vals(
+    current: Result<Vec<CpuEppValue>, str>,
     expected_per_cpu: Vec<CpuEppValue>,
     fallback_expected: Option<str>,
-) -> Option<str> needs { prana.sysfs.Read } {
-    let cpu_dir = prana.util.join_root(root, cpu_dir_rel())
-    let targets: Vec<CpuEppTarget> = try {
-        discover_cpu_epp_targets(root)?
-    } catch {
-        Error.NotTargetModel { .. }
-        | Error.InvalidValue { .. }
-        | Error.OutOfRange { .. }
-        | Error.Missing { .. }
-        | Error.NeedsRoot { .. }
-        | Error.Malformed { .. }
-        | Error.Io { .. }
-        | Error.VerifyMismatch { .. }
-        | Error.NoCpusFound { .. } => {
-            return Option.Some("knob 'cpu_epp' became unreadable during verification window")
-        }
+) -> Option<str> {
+    let vals = match current {
+        .Ok(v) => v,
+        .Err(msg) => return Option.Some(msg.clone()),
     }
-    let checked: u64 = 0u64
     let has_fallback = fallback_expected.is_some()
     let fallback_str = match fallback_expected {
         .Some(v) => v,
         .None => "",
     }
-    for t in targets {
-        if !is_cpu_online_ro(cpu_dir, t.cpu) {
-            continue
-        }
-        checked += 1u64
-        match prana.sysfs.opt_trimmed_ro(t.path) {
-            .Some(cur) => {
-                match find_expected_cpu_epp(expected_per_cpu, t.cpu) {
-                    .Some(exp) => {
-                        if cur != exp {
-                            return Option.Some("knob 'cpu_epp' drifted during verification window on cpu${t.cpu} (expected '$exp', actual '$cur')")
-                        }
-                    }
-                    .None => {
-                        if has_fallback && cur != fallback_str {
-                            return Option.Some("knob 'cpu_epp' drifted during verification window on cpu${t.cpu} (expected '$fallback_str', actual '$cur')")
-                        }
-                    }
+    for c in vals {
+        match find_expected_cpu_epp(expected_per_cpu, c.cpu) {
+            .Some(exp) => {
+                if c.value != exp {
+                    return Option.Some("knob 'cpu_epp' drifted during verification window on cpu${c.cpu} (expected '$exp', actual '${c.value}')")
                 }
             }
             .None => {
-                return Option.Some("knob 'cpu_epp' became unreadable during verification window on cpu${t.cpu}")
+                if has_fallback && c.value != fallback_str {
+                    return Option.Some("knob 'cpu_epp' drifted during verification window on cpu${c.cpu} (expected '$fallback_str', actual '${c.value}')")
+                }
             }
         }
     }
-    if checked == 0u64 {
-        Option.Some("knob 'cpu_epp' had no online CPUs during verification window")
-    } else {
-        Option.None
-    }
+    Option.None
 }
 
 fn read_knob_value_quiet_ro(root: str, knob: str) -> Option<str> needs { prana.sysfs.Read } {
@@ -158,68 +148,382 @@ fn discover_dgpu_runtime_status_ro(root: str) -> Option<str> needs { prana.sysfs
     }
 }
 
+fn snapshot_telemetry_ro(root: str) -> (Option<u64>, Option<str>, Option<str>) needs { prana.sysfs.Read } {
+    let bat = discover_battery_name_ro(root)
+    let bat_dir = prana.util.join_root(root, "sys/class/power_supply/$bat")
+    (
+        prana.hw.power.read_battery_power_uw_ro(bat_dir),
+        prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, bat_dir, "status")),
+        discover_dgpu_runtime_status_ro(root),
+    )
+}
+
 /// Capability-parameterized snapshot of battery power draw, battery status, dGPU runtime status,
 /// and current value for `knob` (reading all online CPUs for `cpu_epp`).
 pub fn snapshot_verify_state_ro(root: str, knob: str) -> VerifySnapshot needs { prana.sysfs.Read } {
-    let bat = discover_battery_name_ro(root)
-    let bat_dir = prana.util.join_root(root, "sys/class/power_supply/$bat")
+    let (battery_power_uw, battery_status, dgpu_status) = snapshot_telemetry_ro(root)
     VerifySnapshot {
-        battery_power_uw: prana.hw.power.read_battery_power_uw_ro(bat_dir),
-        battery_status: prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, bat_dir, "status")),
-        dgpu_status: discover_dgpu_runtime_status_ro(root),
+        battery_power_uw,
+        battery_status,
+        dgpu_status,
         value: read_knob_value_quiet_ro(root, knob),
     }
 }
 
-/// Captures battery power draw, battery status, dGPU runtime status, and current value for `knob`.
-pub fn snapshot_verify_state(root: str, knob: str) -> VerifySnapshot needs { std.sys.Fs } {
-    provide { prana.sysfs.Read.FromFs } {
-        snapshot_verify_state_ro(root, knob)
+fn parse_verify_ini_kv(line: str) -> Option<(str, str)> {
+    let eq = try {
+        std.text.find(line, "=")?
+    } catch {
+        std.NotFound {} => return Option.None,
+    }
+    let key = line[0u64..eq].trim()
+    let val = line[(eq + 1u64)..line.len()].trim()
+    Option.Some((key, val))
+}
+
+fn parse_ppd_state_profile(text: str) -> Option<str> {
+    let seen_section = false
+    let in_state = false
+    let profile: Option<str> = Option.None
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with(";") {
+            continue
+        }
+        if t.starts_with("[") && std.text.ends_with(t, "]") {
+            seen_section = true
+            in_state = (t == "[State]")
+            continue
+        }
+        if seen_section && !in_state {
+            continue
+        }
+        if parse_verify_ini_kv(t) is .Some((k, v)) {
+            if k == "Profile" && !v.is_empty() {
+                profile = Option.Some(v)
+            }
+        }
+    }
+    profile
+}
+
+fn ppd_matches_platform_profile(ppd: str, live: str) -> bool {
+    if ppd == "performance" {
+        live == "performance" || live == "balanced-performance"
+    } else if ppd == "balanced" {
+        live == "balanced" || live == "balanced-performance"
+    } else if ppd == "power-saver" {
+        live == "low-power" || live == "quiet"
+    } else {
+        true
     }
 }
 
-fn evaluate_verify_guard(
-    knob: str,
-    expected_val: Option<str>,
-    baseline: VerifySnapshot,
-    after: VerifySnapshot,
-    guard: VerifyGuard,
-) -> Option<str> {
-    if expected_val is .Some(exp) {
-        match after.value {
-            .Some(cur) => {
-                if cur != exp {
-                    return Option.Some("knob '$knob' drifted during verification window (expected '$exp', actual '$cur')")
-                }
-            }
-            .None => {
-                return Option.Some("knob '$knob' became unreadable during verification window")
-            }
+fn parse_verify_numeric_epp(raw: str) -> Option<u64> {
+    match prana.util.parse_u64_opt(raw) {
+        Option.Some(val) if val <= 255u64 => Option.Some(val),
+        _ => Option.None,
+    }
+}
+
+fn ppd_matches_epp(ppd: str, epp: str) -> bool {
+    if parse_verify_numeric_epp(epp) is .Some(n) {
+        if ppd == "performance" {
+            return n <= 32u64
+        } else if ppd == "balanced" {
+            return n >= 64u64 && n <= 200u64
+        } else if ppd == "power-saver" {
+            return n >= 224u64
+        } else {
+            return true
         }
     }
-    if guard.forbid_dgpu_active
-        && baseline.dgpu_status != Option.Some("active")
-        && after.dgpu_status == Option.Some("active")
-    {
-        return Option.Some("dGPU became active during verification window")
+    if ppd == "performance" {
+        epp == "performance"
+    } else if ppd == "balanced" {
+        epp == "balance_performance" || epp == "balance_power"
+    } else if ppd == "power-saver" {
+        epp == "power"
+    } else {
+        true
     }
-    let discharging_only = match (baseline.battery_status, after.battery_status) {
-        (.Some(bs), .Some(as_)) => bs == "Discharging" && as_ == "Discharging",
-        (.None, .None) => true,
-        _ => false,
+}
+
+fn check_ppd_drift_ro(
+    root: str,
+    cached_platform_profile: Option<Option<str>>,
+    cached_cpu_epps: Option<Vec<CpuEppValue>>,
+) -> Option<str> needs { prana.sysfs.Read } {
+    let state_path = prana.util.join_root(root, "var/lib/power-profiles-daemon/state.ini")
+    let raw = match prana.sysfs.opt_trimmed_ro(state_path) {
+        .Some(text) => text,
+        .None => return Option.None,
     }
-    if discharging_only && guard.max_battery_power_increase_uw is .Some(max_inc) {
-        match (baseline.battery_power_uw, after.battery_power_uw) {
-            (.Some(base_uw), .Some(after_uw)) => {
-                if after_uw > base_uw && (after_uw - base_uw) > max_inc {
-                    let delta = after_uw - base_uw
-                    return Option.Some("battery power increased by $delta uW (limit $max_inc uW)")
-                }
+    let ppd = match parse_ppd_state_profile(raw) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let live_pp = match cached_platform_profile {
+        .Some(v) => v,
+        .None => prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, platform_profile_rel())),
+    }
+    if live_pp is .Some(pp) {
+        if !ppd_matches_platform_profile(ppd, pp) {
+            return Option.Some("PPD drift detected: state.ini Profile='$ppd' disagrees with live platform_profile '$pp'")
+        }
+    }
+    let live_epps: Option<Vec<CpuEppValue>> = match cached_cpu_epps {
+        .Some(v) => Option.Some(v.clone()),
+        .None => snapshot_online_cpu_epps_ro(root),
+    }
+    if live_epps is .Some(epps) {
+        for e in epps {
+            if !ppd_matches_epp(ppd, e.value) {
+                return Option.Some("PPD drift detected: state.ini Profile='$ppd' disagrees with live cpu_epp '${e.value}' on cpu${e.cpu}")
             }
-            _ => {}
         }
     }
     Option.None
+}
+
+fn is_discharging_pair(base_status: Option<str>, sample_status: Option<str>) -> bool {
+    match (base_status, sample_status) {
+        (.Some(bs), .Some(ss)) => bs == "Discharging" && ss == "Discharging",
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+fn compute_mean_u64(values: Vec<u64>) -> Option<u64> {
+    let n = values.len()
+    if n == 0u64 {
+        return Option.None
+    }
+    let quot_sum: u64 = 0u64
+    let rem_sum: u64 = 0u64
+    for v in values {
+        quot_sum = quot_sum + (v / n)
+        rem_sum = rem_sum + (v % n)
+        if rem_sum >= n {
+            quot_sum = quot_sum + 1u64
+            rem_sum = rem_sum - n
+        }
+    }
+    Option.Some(quot_sum)
+}
+
+fn compute_p95_u64(values: Vec<u64>) -> Option<u64> {
+    if values.is_empty() {
+        return Option.None
+    }
+    let sorted = values.clone()
+    sorted.sort_by(prana.util.cmp_u64)
+    let n = sorted.len()
+    let rank = (n * 95u64 + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    Option.Some(sorted[idx])
+}
+
+fn evaluate_power_regression(
+    baseline: VerifySnapshot,
+    guard: VerifyGuard,
+    mean_uw_opt: Option<u64>,
+    p95_uw_opt: Option<u64>,
+    power_sample_count: u64,
+) -> Option<str> {
+    if guard.max_battery_power_increase_uw is .Some(max_inc) {
+        if baseline.battery_power_uw is .Some(base_uw) {
+            if mean_uw_opt is .Some(mean_uw) {
+                if mean_uw > base_uw && (mean_uw - base_uw) > max_inc {
+                    let delta = mean_uw - base_uw
+                    return Option.Some("mean battery power increased by $delta uW (limit $max_inc uW across $power_sample_count samples)")
+                }
+            }
+            if p95_uw_opt is .Some(p95_uw) {
+                if p95_uw > base_uw && (p95_uw - base_uw) > max_inc {
+                    let delta = p95_uw - base_uw
+                    return Option.Some("p95 battery power increased by $delta uW (limit $max_inc uW across $power_sample_count samples)")
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+enum VerifyTarget {
+    SingleKnob {
+        canonical_knob: str,
+        is_cpu_epp: bool,
+        expected_val: Option<str>,
+        post_apply_cpu_epps: Vec<CpuEppValue>,
+    },
+    Preset {
+        expected_profile: str,
+        expected_epp_fallback: Option<str>,
+        post_apply_cpu_epps: Vec<CpuEppValue>,
+    },
+}
+
+struct SampledVerifyResult {
+    after: VerifySnapshot,
+    sample_count: u64,
+    mean_battery_power_uw: Option<u64>,
+    p95_battery_power_uw: Option<u64>,
+    dgpu_wake_samples: u64,
+    ppd_drift_detected: bool,
+    failure_reason: Option<str>,
+}
+
+fn run_verify_window_ro(
+    root: str,
+    target: VerifyTarget,
+    baseline: VerifySnapshot,
+    wait_secs: u64,
+    guard: VerifyGuard,
+) -> SampledVerifyResult needs { prana.sysfs.Read, std.sys.Clock } {
+    let total_ticks: u64 = if wait_secs == 0u64 { 1u64 } else { wait_secs * 2u64 }
+    let after = baseline.clone()
+    let sample_count: u64 = 0u64
+    let dgpu_wake_samples: u64 = 0u64
+    let ppd_drift_detected = false
+    let powers: Vec<u64> = []
+    let failure_reason: Option<str> = Option.None
+
+    let tick: u64 = 0u64
+    while tick < total_ticks {
+        if wait_secs > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(VERIFY_SAMPLE_INTERVAL_MS.to_i64()))
+        }
+
+        let (snap, drift_reason, cached_pp, cached_epps): (
+            VerifySnapshot,
+            Option<str>,
+            Option<Option<str>>,
+            Option<Vec<CpuEppValue>>,
+        ) = match target {
+            .SingleKnob { canonical_knob, is_cpu_epp, expected_val, post_apply_cpu_epps } => {
+                if is_cpu_epp {
+                    let (battery_power_uw, battery_status, dgpu_status) = snapshot_telemetry_ro(root)
+                    let epps_res = read_online_cpu_epps_detailed_ro(root)
+                    let (val_opt, ok_epps): (Option<str>, Option<Vec<CpuEppValue>>) = match epps_res {
+                        .Ok(vals) => (summarize_cpu_epps(vals), Option.Some(vals.clone())),
+                        .Err(_) => (Option.None, Option.None),
+                    }
+                    let s = VerifySnapshot {
+                        battery_power_uw,
+                        battery_status,
+                        dgpu_status,
+                        value: val_opt,
+                    }
+                    let fb_exp: Option<str> = match expected_val {
+                        .Some(e) if e != "mixed" => Option.Some(e.clone()),
+                        _ => Option.None,
+                    }
+                    let drift = check_cpu_epp_drift_from_vals(epps_res, post_apply_cpu_epps, fb_exp)
+                    (s, drift, Option.None, ok_epps)
+                } else {
+                    let s = snapshot_verify_state_ro(root, canonical_knob)
+                    let drift: Option<str> = match expected_val {
+                        .Some(exp) => match s.value {
+                            .Some(cur) => {
+                                if cur != exp {
+                                    Option.Some("knob '$canonical_knob' drifted during verification window (expected '$exp', actual '$cur')")
+                                } else {
+                                    Option.None
+                                }
+                            }
+                            .None => Option.Some("knob '$canonical_knob' became unreadable during verification window"),
+                        },
+                        .None => Option.None,
+                    }
+                    let c_pp: Option<Option<str>> = if canonical_knob == "platform_profile" {
+                        Option.Some(s.value.clone())
+                    } else {
+                        Option.None
+                    }
+                    (s, drift, c_pp, Option.None)
+                }
+            }
+            .Preset { expected_profile, expected_epp_fallback, post_apply_cpu_epps } => {
+                let s = snapshot_verify_state_ro(root, "platform_profile")
+                let epps_res = read_online_cpu_epps_detailed_ro(root)
+                let ok_epps: Option<Vec<CpuEppValue>> = match epps_res {
+                    .Ok(vals) => Option.Some(vals.clone()),
+                    .Err(_) => Option.None,
+                }
+                let prof_drift: Option<str> = match s.value {
+                    .Some(cur) => {
+                        if cur != expected_profile {
+                            Option.Some("platform_profile drifted during verification window (expected '$expected_profile', actual '$cur')")
+                        } else {
+                            Option.None
+                        }
+                    }
+                    .None => Option.Some("platform_profile became unreadable during verification window"),
+                }
+                let drift = match prof_drift {
+                    .Some(msg) => Option.Some(msg),
+                    .None => check_cpu_epp_drift_from_vals(epps_res, post_apply_cpu_epps, expected_epp_fallback),
+                }
+                (s, drift, Option.Some(s.value.clone()), ok_epps)
+            }
+        }
+
+        sample_count += 1u64
+        after = snap.clone()
+
+        if is_discharging_pair(baseline.battery_status, snap.battery_status) {
+            if snap.battery_power_uw is .Some(pw) {
+                powers.push(pw)
+            }
+        }
+
+        let dgpu_woke = baseline.dgpu_status != Option.Some("active")
+            && snap.dgpu_status == Option.Some("active")
+        if dgpu_woke {
+            dgpu_wake_samples += 1u64
+        }
+
+        if drift_reason is .Some(msg) {
+            failure_reason = Option.Some(msg)
+            break
+        }
+        if guard.forbid_dgpu_active && dgpu_woke {
+            failure_reason = Option.Some("dGPU woke active during verification window ($dgpu_wake_samples sample(s))")
+            break
+        }
+        if guard.forbid_ppd_drift {
+            if check_ppd_drift_ro(root, cached_pp, cached_epps) is .Some(ppd_msg) {
+                ppd_drift_detected = true
+                failure_reason = Option.Some(ppd_msg)
+                break
+            }
+        }
+
+        tick += 1u64
+    }
+
+    let mean_battery_power_uw = compute_mean_u64(powers)
+    let p95_battery_power_uw = compute_p95_u64(powers)
+    if failure_reason.is_none() {
+        failure_reason = evaluate_power_regression(
+            baseline,
+            guard,
+            mean_battery_power_uw,
+            p95_battery_power_uw,
+            powers.len(),
+        )
+    }
+
+    SampledVerifyResult {
+        after,
+        sample_count,
+        mean_battery_power_uw,
+        p95_battery_power_uw,
+        dgpu_wake_samples,
+        ppd_drift_detected,
+        failure_reason,
+    }
 }
 
 /// Rolls back every write recorded in the active `SysfsWrite.Journal` in LIFO order and
@@ -283,8 +587,9 @@ pub fn rollback_journal_and_verify() -> (bool, Option<str>) needs { prana.sysfs.
     }
 }
 
-/// Capability-parameterized Tier-1 apply + wait + re-measure + auto-rollback under `SysfsWrite.Journal`.
-/// For `cpu_epp`, checks drift across ALL online CPUs (not just `cpu0`) after the wait window.
+/// Capability-parameterized Tier-1 apply + 500 ms multi-sample verify + auto-rollback under `SysfsWrite.Journal`.
+/// Checks mid-window knob drift (across ALL online CPUs for `cpu_epp`), transient dGPU wakes,
+/// optional PPD drift, and discharging mean/p95 battery power regressions.
 pub fn apply_and_verify_cap(
     root: str,
     knob: str,
@@ -335,7 +640,8 @@ pub fn apply_and_verify_cap(
             }
         }
 
-        let post_apply_cpu_epps: Vec<CpuEppValue> = if parsed_knob == Knob.CpuEpp {
+        let is_cpu_epp = parsed_knob == Knob.CpuEpp
+        let post_apply_cpu_epps: Vec<CpuEppValue> = if is_cpu_epp {
             match snapshot_online_cpu_epps_ro(root) {
                 .Some(vals) => vals,
                 .None => [],
@@ -343,41 +649,41 @@ pub fn apply_and_verify_cap(
         } else {
             []
         }
-
-        if wait_secs > 0u64 {
-            std.sys.Clock.sleep(std.time.seconds(wait_secs.to_i64()))
-        }
-        let after = snapshot_verify_state_ro(root, canonical_knob)
         let expected_after: Option<str> = match action.actual {
             .Some(a) => Option.Some(a.clone()),
             .None => Option.Some(action.requested.clone()),
         }
-        let epp_drift_reason: Option<str> = if parsed_knob == Knob.CpuEpp {
-            let fb_exp: Option<str> = match expected_after {
-                .Some(e) if e != "mixed" => Option.Some(e.clone()),
-                _ => Option.None,
-            }
-            check_cpu_epp_drift_ro(root, post_apply_cpu_epps, fb_exp)
-        } else {
-            Option.None
-        }
-        let guard_reason = match epp_drift_reason {
-            .Some(r) => Option.Some(r),
-            .None => evaluate_verify_guard(canonical_knob, expected_after, baseline, after, guard),
-        }
-        match guard_reason {
+        let sampled = run_verify_window_ro(
+            root,
+            VerifyTarget.SingleKnob {
+                canonical_knob: canonical_knob.clone(),
+                is_cpu_epp,
+                expected_val: expected_after,
+                post_apply_cpu_epps,
+            },
+            baseline,
+            wait_secs,
+            guard,
+        )
+
+        match sampled.failure_reason {
             .None => {
                 prana.sysfs.Write.Journal.clear()
                 VerifyOutcome {
                     knob: canonical_knob.clone(),
                     baseline,
-                    after,
+                    after: sampled.after,
                     verify_seconds: wait_secs,
                     action,
                     rolled_back: false,
                     rollback_succeeded: false,
                     rollback_error: Option.None,
                     reason: "verified without regression",
+                    sample_count: sampled.sample_count,
+                    mean_battery_power_uw: sampled.mean_battery_power_uw,
+                    p95_battery_power_uw: sampled.p95_battery_power_uw,
+                    dgpu_wake_samples: sampled.dgpu_wake_samples,
+                    ppd_drift_detected: sampled.ppd_drift_detected,
                 }
             }
             .Some(reason) => {
@@ -392,13 +698,18 @@ pub fn apply_and_verify_cap(
                             return VerifyOutcome {
                                 knob: canonical_knob.clone(),
                                 baseline,
-                                after,
+                                after: sampled.after,
                                 verify_seconds: wait_secs,
                                 action,
                                 rolled_back: true,
                                 rollback_succeeded: false,
                                 rollback_error: Option.Some("no previous value recorded"),
                                 reason,
+                                sample_count: sampled.sample_count,
+                                mean_battery_power_uw: sampled.mean_battery_power_uw,
+                                p95_battery_power_uw: sampled.p95_battery_power_uw,
+                                dgpu_wake_samples: sampled.dgpu_wake_samples,
+                                ppd_drift_detected: sampled.ppd_drift_detected,
                             }
                         }
                     }
@@ -418,13 +729,18 @@ pub fn apply_and_verify_cap(
                     return VerifyOutcome {
                         knob: canonical_knob.clone(),
                         baseline,
-                        after,
+                        after: sampled.after,
                         verify_seconds: wait_secs,
                         action,
                         rolled_back: true,
                         rollback_succeeded: rb_ok,
                         rollback_error: rb_err,
                         reason,
+                        sample_count: sampled.sample_count,
+                        mean_battery_power_uw: sampled.mean_battery_power_uw,
+                        p95_battery_power_uw: sampled.p95_battery_power_uw,
+                        dgpu_wake_samples: sampled.dgpu_wake_samples,
+                        ppd_drift_detected: sampled.ppd_drift_detected,
                     }
                 }
 
@@ -435,23 +751,28 @@ pub fn apply_and_verify_cap(
                 VerifyOutcome {
                     knob: canonical_knob.clone(),
                     baseline,
-                    after,
+                    after: sampled.after,
                     verify_seconds: wait_secs,
                     action,
                     rolled_back: true,
                     rollback_succeeded: rb_ok,
                     rollback_error: rb_err,
                     reason,
+                    sample_count: sampled.sample_count,
+                    mean_battery_power_uw: sampled.mean_battery_power_uw,
+                    p95_battery_power_uw: sampled.p95_battery_power_uw,
+                    dgpu_wake_samples: sampled.dgpu_wake_samples,
+                    ppd_drift_detected: sampled.ppd_drift_detected,
                 }
             }
         }
     }
 }
 
-/// Applies a Tier-1 control write under `SysfsWrite.Journal`, waits `verify_seconds` via
-/// `std.sys.Clock`, re-measures battery power and dGPU runtime status, and automatically
-/// rolls back in LIFO order via `SysfsWrite.Journal.rollback()` if `guard` detects a regression
-/// (including per-CPU restoration of mixed `cpu_epp` states).
+/// Applies a Tier-1 control write under `SysfsWrite.Journal`, samples at 500 ms intervals
+/// across `verify_seconds` via `std.sys.Clock`, and automatically rolls back in LIFO order
+/// via `SysfsWrite.Journal.rollback()` if `guard` detects a regression (including per-CPU
+/// restoration of mixed `cpu_epp` states).
 pub fn apply_and_verify(
     root: str,
     knob: str,
@@ -465,5 +786,135 @@ pub fn apply_and_verify(
         prana.sysfs.AccessProbe.FromFs,
     } {
         apply_and_verify_cap(root, knob, req, verify_seconds, guard)?
+    }
+}
+
+/// Capability-parameterized coordinated power preset apply + 500 ms multi-sample verify +
+/// auto-rollback under `SysfsWrite.Journal`. Checks both `platform_profile` and ALL online
+/// CPUs' `cpu_epp`, transient dGPU wakes, discharging mean/p95 battery power regressions,
+/// and optional PPD drift, rolling back every written path in LIFO order on failure.
+pub fn apply_and_verify_preset_cap(
+    root: str,
+    req: StrCtlReq,
+    verify_seconds: u64,
+    guard: VerifyGuard,
+) -> PresetVerifyOutcome needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe, std.sys.Clock } fails { CtlWriteError } {
+    let valid_secs: prana.util.VerifySeconds = match prana.util.VerifySeconds.check(verify_seconds) {
+        .Some(v) => v,
+        .None => fail CtlWriteError.Ctl(Error.OutOfRange {
+            knob: "verify_seconds",
+            value: verify_seconds,
+            max: MAX_VERIFY_SECONDS,
+        }),
+    }
+    let wait_secs: u64 = valid_secs
+    provide {
+        prana.sysfs.Write.Journal,
+    } {
+        let baseline = snapshot_verify_state_ro(root, "platform_profile")
+        let action = set_preset_checked_in_journal_cap(StrCtlReq {
+            root: root.clone(),
+            value: req.value.clone(),
+            dry_run: req.dry_run,
+            force: req.force,
+            expect_previous: req.expect_previous.clone(),
+        })?
+        if action.dry_run {
+            return PresetVerifyOutcome {
+                schema_version: prana.envelope.SCHEMA_VERSION,
+                preset: action.preset.clone(),
+                verify_seconds: wait_secs,
+                baseline: baseline.clone(),
+                after: baseline,
+                action,
+                rolled_back: false,
+                rollback_succeeded: false,
+                rollback_error: Option.None,
+                reason: "dry run: skipped wait and verification",
+            }
+        }
+
+        let post_apply_cpu_epps: Vec<CpuEppValue> = match snapshot_online_cpu_epps_ro(root) {
+            .Some(vals) => vals,
+            .None => [],
+        }
+        let expected_epp_fallback: Option<str> = match action.epp.actual {
+            .Some(a) if a != "mixed" => Option.Some(a.clone()),
+            .Some(_) => Option.None,
+            .None => Option.Some(action.epp_target.clone()),
+        }
+        let sampled = run_verify_window_ro(
+            root,
+            VerifyTarget.Preset {
+                expected_profile: action.profile_target.clone(),
+                expected_epp_fallback,
+                post_apply_cpu_epps,
+            },
+            baseline,
+            wait_secs,
+            guard,
+        )
+
+        match sampled.failure_reason {
+            .None => {
+                prana.sysfs.Write.Journal.clear()
+                PresetVerifyOutcome {
+                    schema_version: prana.envelope.SCHEMA_VERSION,
+                    preset: action.preset.clone(),
+                    verify_seconds: wait_secs,
+                    baseline,
+                    after: sampled.after,
+                    action,
+                    rolled_back: false,
+                    rollback_succeeded: false,
+                    rollback_error: Option.None,
+                    reason: "verified without regression",
+                    sample_count: sampled.sample_count,
+                    mean_battery_power_uw: sampled.mean_battery_power_uw,
+                    p95_battery_power_uw: sampled.p95_battery_power_uw,
+                    dgpu_wake_samples: sampled.dgpu_wake_samples,
+                    ppd_drift_detected: sampled.ppd_drift_detected,
+                }
+            }
+            .Some(reason) => {
+                let (rb_ok, rb_err) = rollback_journal_and_verify()
+                PresetVerifyOutcome {
+                    schema_version: prana.envelope.SCHEMA_VERSION,
+                    preset: action.preset.clone(),
+                    verify_seconds: wait_secs,
+                    baseline,
+                    after: sampled.after,
+                    action,
+                    rolled_back: true,
+                    rollback_succeeded: rb_ok,
+                    rollback_error: rb_err,
+                    reason,
+                    sample_count: sampled.sample_count,
+                    mean_battery_power_uw: sampled.mean_battery_power_uw,
+                    p95_battery_power_uw: sampled.p95_battery_power_uw,
+                    dgpu_wake_samples: sampled.dgpu_wake_samples,
+                    ppd_drift_detected: sampled.ppd_drift_detected,
+                }
+            }
+        }
+    }
+}
+
+/// Applies a coordinated power preset (`platform_profile` + all online CPUs' `cpu_epp`)
+/// under `SysfsWrite.Journal`, samples at 500 ms intervals across `verify_seconds` via
+/// `std.sys.Clock`, and automatically rolls back every written path in LIFO order via
+/// `rollback_journal_and_verify()` if `guard` detects a regression.
+pub fn apply_and_verify_preset(
+    root: str,
+    req: StrCtlReq,
+    verify_seconds: u64,
+    guard: VerifyGuard,
+) -> PresetVerifyOutcome needs { std.sys.Fs, std.sys.Clock } fails { CtlWriteError } {
+    provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        apply_and_verify_preset_cap(root, req, verify_seconds, guard)?
     }
 }

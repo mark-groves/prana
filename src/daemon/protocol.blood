@@ -2,11 +2,12 @@ namespace prana.daemon
 
 // -----------------------------------------------------------------------------
 // JSON line-protocol handler (`ping`, `status`, `ring`, `leases`, `lease_create`,
-// `lease_extend`, `lease_revert`, `shutdown`) parsed via zero-alloc `std.json.Cursor`
+// `lease_extend`, `lease_revert`, `lease_commit`, `policy_status`, `policy_dry_run`,
+// `policy_history`, `policy_reload`, `shutdown`) parsed via zero-alloc `std.json.Cursor`
 // -----------------------------------------------------------------------------
 
-@derive(std.Eq, std.Show, std.Json)
-struct PingResp {
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct PingResp {
     ok: bool,
     cmd: str,
     pong: bool,
@@ -15,7 +16,7 @@ struct PingResp {
 }
 
 @derive(std.Eq, std.Show, std.Json)
-struct StatusResp {
+pub struct StatusResp {
     ok: bool,
     cmd: str,
     tick_count: u64,
@@ -24,18 +25,21 @@ struct StatusResp {
     ring_len: u64,
     wake_bursts_count: u64,
     latest_sample: Option<prana.watch.Sample>,
+    crash_recoveries: u64 = 0u64,
+    rehydrated_leases: u64 = 0u64,
+    recovery_events: Vec<LeaseRollbackEvent> = [],
 }
 
 @derive(std.Eq, std.Show, std.Json)
-struct RingResp {
+pub struct RingResp {
     ok: bool,
     cmd: str,
     samples: Vec<prana.watch.Sample>,
     wake_bursts: Vec<WakeBurst>,
 }
 
-@derive(std.Eq, std.Show, std.Json)
-struct LeasesResp {
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct LeasesResp {
     ok: bool,
     cmd: str,
     leases: Vec<LeaseRecord>,
@@ -44,29 +48,37 @@ struct LeasesResp {
     rollback_history: Vec<LeaseRollbackEvent>,
 }
 
-@derive(std.Eq, std.Show, std.Json)
-struct LeaseCreateResp {
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct LeaseCreateResp {
     ok: bool,
     cmd: str,
     lease: LeaseRecord,
 }
 
-@derive(std.Eq, std.Show, std.Json)
-struct LeaseExtendResp {
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct LeaseExtendResp {
     ok: bool,
     cmd: str,
     lease: LeaseRecord,
 }
 
-@derive(std.Eq, std.Show, std.Json)
-struct LeaseRevertResp {
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct LeaseRevertResp {
     ok: bool,
     cmd: str,
     rollback: LeaseRollbackEvent,
 }
 
-@derive(std.Eq, std.Show, std.Json)
-struct ShutdownResp {
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct LeaseCommitResp {
+    ok: bool,
+    cmd: str,
+    lease: LeaseRecord,
+    event: LeaseRollbackEvent,
+}
+
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct ShutdownResp {
     ok: bool,
     cmd: str,
     shutting_down: bool,
@@ -74,11 +86,109 @@ struct ShutdownResp {
     rollbacks: Vec<LeaseRollbackEvent>,
 }
 
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct SubscribeAckResp {
+    ok: bool,
+    cmd: str,
+    subscribed: bool,
+    filters: Vec<str>,
+}
+
 @derive(std.Eq, std.Show, std.Json)
 struct ErrResp {
     ok: bool,
     cmd: str,
     error: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct SubscribeWireReq {
+    cmd: str,
+    filters: Vec<str> = [],
+}
+
+enum SubscribeParse {
+    NotSubscribe,
+    Valid { filters: Vec<str> },
+    Invalid { error: str },
+}
+
+fn parse_subscribe_request(line: str) -> SubscribeParse {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return SubscribeParse.NotSubscribe
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let is_obj = try {
+        let k = cur.kind()?
+        let end_check = cur
+        end_check.skip_value()?
+        end_check.at_end() && (k is .Object)
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !is_obj {
+        return SubscribeParse.NotSubscribe
+    }
+    let cmd_opt: Option<str> = try {
+        match cur.opt_str("cmd")? {
+            .Some(c) => Option.Some(c),
+            .None => cur.opt_str("op")?,
+        }
+    } catch {
+        std.json.Bad { .. } => return SubscribeParse.NotSubscribe,
+    }
+    match cmd_opt {
+        .Some(c) if c.trim() == "subscribe" => {}
+        _ => return SubscribeParse.NotSubscribe,
+    }
+
+    let val = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return SubscribeParse.Invalid { error: "invalid JSON request" },
+    }
+    let (obj_keys, obj_vals) = match val {
+        .Object { keys, values } => (keys, values),
+        _ => return SubscribeParse.Invalid { error: "request must be a JSON object" },
+    }
+    let filters: Vec<str> = []
+    let ki: u64 = 0u64
+    while ki < obj_keys.len() && ki < obj_vals.len() {
+        if obj_keys[ki] == "filters" {
+            match obj_vals[ki] {
+                .Null => {}
+                .List { items } => {
+                    if items.len() > 32u64 {
+                        return SubscribeParse.Invalid { error: "field 'filters' exceeds max 32 entries" }
+                    }
+                    let ii: u64 = 0u64
+                    while ii < items.len() {
+                        match items[ii] {
+                            .Str { value: s } => {
+                                let t = s.trim()
+                                if t.is_empty() {
+                                    return SubscribeParse.Invalid {
+                                        error: "field 'filters' must contain only non-empty strings",
+                                    }
+                                }
+                                filters.push(t)
+                            }
+                            _ => return SubscribeParse.Invalid {
+                                error: "field 'filters' must be an array of strings",
+                            },
+                        }
+                        ii = ii + 1u64
+                    }
+                }
+                _ => return SubscribeParse.Invalid {
+                    error: "field 'filters' must be an array of strings",
+                },
+            }
+        }
+        ki = ki + 1u64
+    }
+    SubscribeParse.Valid { filters }
 }
 
 fn count_failed_rollbacks(history: std.VecDeque<LeaseRollbackEvent>) -> u64 {
@@ -136,10 +246,9 @@ fn extract_line_up_to(buf: std.bytes.Bytes, raw_end: u64) -> str {
     line_buf.into_str_lossy()
 }
 
-/// Capability-parameterized handler for one newline-delimited JSON control request.
-/// Supported commands: `ping`, `status`, `ring`, `leases`, `lease_create`, `lease_extend`,
-/// `lease_revert`, `shutdown`.
-pub fn handle_request_line_cap(
+/// Full daemon handler for one newline-delimited JSON control request with `WalStore` and
+/// `std.sys.Fs` (for `policy_reload`).
+pub fn handle_request_line_daemon_cap(
     mut core: Core,
     line: str,
     peer: Option<std.os.UnixPeer>,
@@ -147,6 +256,8 @@ pub fn handle_request_line_cap(
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
+    WalStore,
+    std.sys.Fs,
     std.sys.Clock,
     std.Log,
 } {
@@ -210,6 +321,9 @@ pub fn handle_request_line_cap(
                 ring_len: Core.ring_len(core),
                 wake_bursts_count: core.wake_bursts.len(),
                 latest_sample: core.latest_sample.clone(),
+                crash_recoveries: core.crash_recoveries,
+                rehydrated_leases: core.rehydrated_leases,
+                recovery_events: core.recovery_events.clone(),
             })
         }
         "ring" => {
@@ -350,6 +464,67 @@ pub fn handle_request_line_cap(
                 e => encode_err("lease_revert", e.describe()),
             }
         }
+        "lease_commit" => {
+            let id_opt: Option<u64> = try {
+                cur.opt_u64("id")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_commit", "field 'id' must be a non-negative integer"),
+            }
+            let id = match id_opt {
+                .Some(v) => v,
+                .None => return encode_err("lease_commit", "missing required integer field 'id'"),
+            }
+            try {
+                let (lease, event) = commit_lease_cap(mut core, id)?
+                log_peer_audit("daemon lease_commit audit", "id=$id knob=${lease.knob} applied=${lease.applied}", peer)
+                std.json.encode<LeaseCommitResp>(LeaseCommitResp {
+                    ok: true,
+                    cmd: "lease_commit",
+                    lease,
+                    event,
+                })
+            } catch {
+                e => encode_err("lease_commit", e.describe()),
+            }
+        }
+        "policy_status" => {
+            std.json.encode<PolicyStatusResp>(PolicyStatusResp {
+                ok: true,
+                cmd: "policy_status",
+                policy_path: core.policy_engine.policy_path.clone(),
+                loaded: core.policy_engine.loaded,
+                load_error: core.policy_engine.load_error.clone(),
+                rule_count: core.policy_engine.rules.len(),
+                rules: core.policy_engine.states.clone(),
+            })
+        }
+        "policy_dry_run" => {
+            let now_ns = std.sys.Clock.now()
+            let snap = if core.latest_sample.is_some() {
+                current_policy_snapshot_from_core(core, now_ns)
+            } else {
+                probe_live_policy_snapshot_ro(core.sysroot)
+            }
+            let evaluated = eval_policy_dry_run(core.policy_engine.rules, snap, core.leases)
+            std.json.encode<PolicyDryRunResp>(PolicyDryRunResp {
+                ok: true,
+                cmd: "policy_dry_run",
+                snapshot: snap,
+                rules: evaluated,
+            })
+        }
+        "policy_history" => {
+            std.json.encode<PolicyHistoryResp>(PolicyHistoryResp {
+                ok: true,
+                cmd: "policy_history",
+                events: deque_to_vec<PolicyEvent>(core.policy_engine.history),
+            })
+        }
+        "policy_reload" => {
+            let resp = reload_policies_cap(mut core)
+            log_peer_audit("daemon policy_reload audit", "ok=${resp.ok} rules=${resp.rule_count}", peer)
+            std.json.encode<PolicyReloadResp>(resp)
+        }
         "shutdown" => {
             let rollbacks = revert_all_leases_cap(mut core)
             core.shutdown_requested = true
@@ -373,7 +548,25 @@ pub fn handle_request_line_cap(
     }
 }
 
-/// Handles one newline-delimited JSON control request against `core`.
+/// Backward-compatible capability-parameterized handler for one newline-delimited JSON
+/// control request (using `NullWalStore` + `Fs.Empty` for benchmarks and pure in-memory callers).
+pub fn handle_request_line_cap(
+    mut core: Core,
+    line: str,
+    peer: Option<std.os.UnixPeer>,
+) -> str needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.Log,
+} {
+    provide { NullWalStore, std.sys.Fs.Empty } {
+        handle_request_line_daemon_cap(mut core, line, peer)
+    }
+}
+
+/// Handles one newline-delimited JSON control request against `core` (pure in-memory WAL).
 priv fn handle_request_line(
     mut core: Core,
     line: str,
@@ -382,8 +575,9 @@ priv fn handle_request_line(
         prana.sysfs.Read.FromFs,
         prana.sysfs.Write.FromFs,
         prana.sysfs.AccessProbe.FromFs,
+        NullWalStore,
         std.Log.Null,
     } {
-        handle_request_line_cap(mut core, line, Option.None)
+        handle_request_line_daemon_cap(mut core, line, Option.None)
     }
 }

@@ -203,138 +203,15 @@ fn validate_verify_seconds(knob: str, verify_seconds: u64, json: bool) -> Option
     Option.None
 }
 
-/// Outcome of a `--verify-seconds` guarded `ctl preset` or `ctl auto-power` write.
-@derive(std.Eq, std.Show, std.Json)
-struct PresetVerifyOutcome {
-    schema_version: u64,
-    preset: str,
-    verify_seconds: u64,
-    baseline: prana.ctl.VerifySnapshot,
-    after: prana.ctl.VerifySnapshot,
-    action: prana.ctl.PresetActionReport,
-    rolled_back: bool,
-    rollback_succeeded: bool,
-    rollback_error: Option<str>,
-    reason: str,
-}
-
-fn check_verify_regression(
-    baseline: prana.ctl.VerifySnapshot,
-    after: prana.ctl.VerifySnapshot,
-    action: prana.ctl.PresetActionReport,
-    after_epp: Option<str>,
-) -> Option<str> {
-    if after.value != Option.Some(action.profile_target.clone()) {
-        let got = match after.value { .Some(v) => v, .None => "unreadable" }
-        return Option.Some("platform_profile drifted during verification window (expected '${action.profile_target}', actual '$got')")
-    }
-    let epp_expected = match action.epp.actual {
-        .Some(a) => a,
-        .None => action.epp_target.clone(),
-    }
-    if after_epp != Option.Some(epp_expected.clone()) {
-        let got_epp = match after_epp { .Some(v) => v, .None => "unreadable" }
-        return Option.Some("cpu_epp drifted during verification window (expected '$epp_expected', actual '$got_epp')")
-    }
-    if baseline.dgpu_status != Option.Some("active") && after.dgpu_status == Option.Some("active") {
-        return Option.Some("dGPU became active during verification window")
-    }
-    let discharging_only = match (baseline.battery_status, after.battery_status) {
-        (.Some(bs), .Some(as_)) => bs == "Discharging" && as_ == "Discharging",
-        (.None, .None) => true,
-        _ => false,
-    }
-    if discharging_only {
-        match (baseline.battery_power_uw, after.battery_power_uw) {
-            (.Some(b), .Some(a)) => {
-                if a > b && (a - b) > DEFAULT_VERIFY_MAX_POWER_INC_UW {
-                    let delta = a - b
-                    return Option.Some("battery power increased by $delta uW (limit $DEFAULT_VERIFY_MAX_POWER_INC_UW uW)")
-                }
-            }
-            _ => {}
-        }
-    }
-    Option.None
-}
-
-fn apply_and_verify_preset(
-    root: str,
-    req: prana.ctl.StrCtlReq,
-    verify_seconds: u64,
-) -> PresetVerifyOutcome needs { std.sys.Fs, std.sys.Clock } fails { prana.ctl.CtlWriteError } {
-    provide {
-        prana.sysfs.Read.FromFs,
-        prana.sysfs.Write.FromFs,
-        prana.sysfs.AccessProbe.FromFs,
-        prana.sysfs.Write.Journal,
-    } {
-        let baseline = prana.ctl.snapshot_verify_state(root, "platform_profile")
-        let action = prana.ctl.set_preset_checked_in_journal_cap(req)?
-        if action.dry_run {
-            return PresetVerifyOutcome {
-                schema_version: prana.envelope.SCHEMA_VERSION,
-                preset: action.preset.clone(),
-                verify_seconds,
-                baseline: baseline.clone(),
-                after: baseline,
-                action,
-                rolled_back: false,
-                rollback_succeeded: false,
-                rollback_error: Option.None,
-                reason: "dry run: skipped wait and verification",
-            }
-        }
-        std.sys.Clock.sleep(std.time.seconds(verify_seconds.to_i64()))
-        let after = prana.ctl.snapshot_verify_state(root, "platform_profile")
-        let after_epp = prana.ctl.snapshot_verify_state(root, "cpu_epp").value
-        match check_verify_regression(baseline, after, action, after_epp) {
-            .None => {
-                prana.sysfs.Write.Journal.clear()
-                PresetVerifyOutcome {
-                    schema_version: prana.envelope.SCHEMA_VERSION,
-                    preset: action.preset.clone(),
-                    verify_seconds,
-                    baseline,
-                    after,
-                    action,
-                    rolled_back: false,
-                    rollback_succeeded: false,
-                    rollback_error: Option.None,
-                    reason: "verified without regression",
-                }
-            }
-            .Some(reason) => {
-                // Roll back both `platform_profile` and every individual CPU's EPP (including
-                // mixed per-CPU EPP states) in LIFO order via `SysfsWrite.Journal`, and verify
-                // every restored path via readback.
-                let (rb_ok, rb_err) = prana.ctl.rollback_journal_and_verify()
-                PresetVerifyOutcome {
-                    schema_version: prana.envelope.SCHEMA_VERSION,
-                    preset: action.preset.clone(),
-                    verify_seconds,
-                    baseline,
-                    after,
-                    action,
-                    rolled_back: true,
-                    rollback_succeeded: rb_ok,
-                    rollback_error: rb_err,
-                    reason,
-                }
-            }
-        }
-    }
-}
-
-priv fn emit_preset_verify_outcome(o: PresetVerifyOutcome, json: bool, color_enabled: bool) -> u8 needs { std.sys.Stdio } {
+priv fn emit_preset_verify_outcome(o: prana.ctl.PresetVerifyOutcome, json: bool, color_enabled: bool) -> u8 needs { std.sys.Stdio } {
     let io_rc = if json {
-        write_stdout(encode_pretty<PresetVerifyOutcome>(o))
+        write_stdout(encode_pretty<prana.ctl.PresetVerifyOutcome>(o))
     } else {
         let base_txt = prana.ctl.format.format_preset_text(o.action)
         let rb = if o.rolled_back {
             if o.rollback_succeeded { "ROLLED BACK (succeeded)" } else { "ROLLED BACK (FAILED)" }
         } else {
-            "verified (${o.verify_seconds}s window)"
+            "verified (${o.verify_seconds}s window, ${o.sample_count} sample(s))"
         }
         write_human_stdout("${base_txt}Verify : $rb — ${o.reason}\n", color_enabled)
     }
@@ -436,7 +313,7 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand, color_enabled: bool) -> u8 needs 
             }
             if common.verify_seconds > 0u64 {
                 let vo = try {
-                    apply_and_verify_preset(common.sysroot, req, common.verify_seconds)?
+                    prana.ctl.apply_and_verify_preset(common.sysroot, req, common.verify_seconds, default_verify_guard())?
                 } catch {
                     e => return emit_ctl_write_error("preset", e, common.json),
                 }
@@ -501,7 +378,7 @@ fn dispatch_ctl(ctl_cmd: prana.cli.CtlCommand, color_enabled: bool) -> u8 needs 
             }
             if common.verify_seconds > 0u64 {
                 let vo = try {
-                    apply_and_verify_preset(common.sysroot, req, common.verify_seconds)?
+                    prana.ctl.apply_and_verify_preset(common.sysroot, req, common.verify_seconds, default_verify_guard())?
                 } catch {
                     e => return emit_ctl_write_error("auto-power", e, common.json),
                 }
@@ -968,6 +845,38 @@ fn ensure_state_dir_0700_quiet(dir: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch { std.sys.IoError { .. } => false }
 }
 
+fn resolve_daemon_socket_readonly() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(rt) {
+        let r = rt.trim()
+        if !r.is_empty() {
+            return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, r, "prana.sock"))
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(st) && !st.trim().is_empty() {
+        return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, st.trim(), "prana/prana.sock"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return Option.Some(std.path.join_in(std.path.PathFlavor.Posix, home.trim(), ".local/state/prana/prana.sock"))
+    }
+    Option.None
+}
+
+fn is_live_root(sysroot: str) -> bool {
+    let t = sysroot.trim()
+    t.is_empty() || t == "/"
+}
+
+fn parse_event_filters(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() && !out.contains(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
 fn resolve_daemon_socket(raw: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let trimmed = raw.trim()
     if !trimmed.is_empty() {
@@ -1271,7 +1180,104 @@ fn format_daemon_client_text(sub: str, raw_json: str) -> (str, bool) {
             let ring_len = match (try { cur.u64_or("ring_len", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
             let bursts = match (try { cur.u64_or("wake_bursts_count", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
             let expired = match (try { cur.u64_or("expired_rollbacks", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
-            "prana daemon status\nTicks  : $ticks | ring=$ring_len samples | wake_bursts=$bursts\nLeases : $leases active | expired_rollbacks=$expired\n"
+            let recoveries = match (try { cur.u64_or("crash_recoveries", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            let rehydrated = match (try { cur.u64_or("rehydrated_leases", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
+            if recoveries > 0u64 || rehydrated > 0u64 {
+                "prana daemon status\nTicks  : $ticks | ring=$ring_len samples | wake_bursts=$bursts\nLeases : $leases active | expired_rollbacks=$expired | crash_recoveries=$recoveries | rehydrated=$rehydrated\n"
+            } else {
+                "prana daemon status\nTicks  : $ticks | ring=$ring_len samples | wake_bursts=$bursts\nLeases : $leases active | expired_rollbacks=$expired\n"
+            }
+        }
+        "lease commit" => {
+            match (try { std.json.decode<prana.daemon.LeaseCommitResp>(trimmed)? }) {
+                .Ok(r) => {
+                    let l = r.lease
+                    "prana daemon lease commit: committed lease #${l.id} (${l.knob}=${l.applied}; kept without rollback)\n"
+                }
+                .Err(_) => "$trimmed\n",
+            }
+        }
+        "policy status" => {
+            match (try { std.json.decode<prana.daemon.PolicyStatusResp>(trimmed)? }) {
+                .Ok(r) => {
+                    let path_s = r.policy_path ?? "none"
+                    let enabled_n: u64 = 0u64
+                    for rt in r.rules {
+                        if rt.enabled {
+                            enabled_n = enabled_n + 1u64
+                        }
+                    }
+                    let out = std.text.Builder.new()
+                    out.push_str("prana daemon policy status ($enabled_n/${r.rule_count} enabled, loaded=${r.loaded}, path=$path_s)\n")
+                    if r.load_error is .Some(err) {
+                        out.push_str("Load error: $err\n")
+                    }
+                    for rt in r.rules {
+                        let st = if !rt.enabled {
+                            "disabled"
+                        } else if rt.yielded_to_manual {
+                            "yielded_to_manual"
+                        } else if rt.active_lease_id is .Some(lid) {
+                            "active(lease #$lid)"
+                        } else if rt.currently_matched {
+                            "matched"
+                        } else {
+                            "idle"
+                        }
+                        out.push_str("  - ${rt.id}: $st (${rt.action_kind})\n")
+                    }
+                    out.finish()
+                }
+                .Err(_) => "$trimmed\n",
+            }
+        }
+        "policy dry-run" => {
+            match (try { std.json.decode<prana.daemon.PolicyDryRunResp>(trimmed)? }) {
+                .Ok(r) => {
+                    let out = std.text.Builder.new()
+                    out.push_str("prana daemon policy dry-run (${r.rules.len()} rule(s))\n")
+                    for dr in r.rules {
+                        let tag = if dr.blocked_reason.is_some() {
+                            "BLOCK"
+                        } else if dr.would_fire {
+                            "FIRE "
+                        } else if dr.matched {
+                            "MATCH"
+                        } else {
+                            "SKIP "
+                        }
+                        let note = match dr.blocked_reason {
+                            .Some(b) => b,
+                            .None => if dr.reasons.is_empty() { "no conditions" } else { std.text.join(dr.reasons, "; ") },
+                        }
+                        out.push_str("  [$tag] ${dr.id} (${dr.action_kind}): $note\n")
+                    }
+                    out.finish()
+                }
+                .Err(_) => "$trimmed\n",
+            }
+        }
+        "policy history" => {
+            match (try { std.json.decode<prana.daemon.PolicyHistoryResp>(trimmed)? }) {
+                .Ok(r) => {
+                    let out = std.text.Builder.new()
+                    out.push_str("prana daemon policy history (${r.events.len()} event(s))\n")
+                    for ev in r.events {
+                        out.push_str("  - [${ev.outcome}] ${ev.rule_id}: ${ev.detail}\n")
+                    }
+                    out.finish()
+                }
+                .Err(_) => "$trimmed\n",
+            }
+        }
+        "policy reload" => {
+            match (try { std.json.decode<prana.daemon.PolicyReloadResp>(trimmed)? }) {
+                .Ok(r) => {
+                    let path_s = r.policy_path ?? "none"
+                    "prana daemon policy reload: loaded ${r.rule_count} rule(s) from $path_s\n"
+                }
+                .Err(_) => "$trimmed\n",
+            }
         }
         "shutdown" => {
             let reverted = match (try { cur.u64_or("reverted_leases", 0u64)? }) { .Ok(v) => v, .Err(_) => 0u64 }
@@ -1390,7 +1396,7 @@ fn dispatch_daemon(
     color_enabled: bool,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Net } {
     match daemon_cmd {
-        .Run { socket, interval_ms, ring, max_ticks, sysroot, json } => {
+        .Run { socket, interval_ms, ring, max_ticks, notify_alerts, policy_file, sysroot, json } => {
             let sock = match resolve_daemon_socket(socket) {
                 .Some(s) => s,
                 .None => {
@@ -1403,12 +1409,36 @@ fn dispatch_daemon(
                     return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
                 }
             }
+            let policy_path: Option<str> = if !policy_file.trim().is_empty() {
+                Option.Some(policy_file.trim())
+            } else if is_live_root(sysroot) {
+                match resolve_config_dir("") {
+                    .Some(cfg_dir) => Option.Some(std.path.join_in(std.path.PathFlavor.Posix, cfg_dir, "prana/policies.json")),
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+            let bundle_base_dir: Option<str> = if is_live_root(sysroot) {
+                if std.sys.Env.var("XDG_STATE_HOME") is .Some(st) && !st.trim().is_empty() {
+                    Option.Some(std.path.join_in(std.path.PathFlavor.Posix, st.trim(), "prana/bundles"))
+                } else if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+                    Option.Some(std.path.join_in(std.path.PathFlavor.Posix, home.trim(), ".local/state/prana/bundles"))
+                } else {
+                    Option.None
+                }
+            } else {
+                Option.None
+            }
             let cfg = prana.daemon.Config {
                 socket_path: sock,
                 sysroot: sysroot.clone(),
                 interval_ms,
                 ring_size: ring,
                 max_ticks,
+                notify_alerts,
+                policy_path,
+                bundle_base_dir,
             }
             if prana.daemon.validate_daemon_config(cfg) is .Some(msg) {
                 let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
@@ -1462,6 +1492,43 @@ fn dispatch_daemon(
             }
             run_daemon_client_rpc("ring", socket, req, json, color_enabled)
         }
+        .Events { filter, count, socket, json } => {
+            let sock = match resolve_daemon_socket(socket) {
+                .Some(s) => s,
+                .None => {
+                    let env = prana.envelope.error_envelope(prana.envelope.ErrorSpec {
+                        command: "prana daemon events",
+                        code: "MISSING_ENV",
+                        message: "neither XDG_RUNTIME_DIR, XDG_STATE_HOME, nor HOME is set; pass --socket PATH",
+                        detail: "XDG_RUNTIME_DIR, XDG_STATE_HOME, and HOME are unset",
+                    })
+                    return prana.envelope.emit_error(env, prana.envelope.EXIT_INVALID, json)
+                }
+            }
+            let filters = parse_event_filters(filter)
+            provide { std.sys.Signals.Live } {
+                prana.daemon.run_events_client(sock, filters, count, json)
+            }
+        }
+        .Unit => write_stdout(prana.daemon.daemon_unit_text()),
+        .Policy(policy_cmd) => match policy_cmd {
+            .Status { socket, json } => {
+                let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "policy_status" })
+                run_daemon_client_rpc("policy status", socket, req, json, color_enabled)
+            }
+            .DryRun { socket, json } => {
+                let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "policy_dry_run" })
+                run_daemon_client_rpc("policy dry-run", socket, req, json, color_enabled)
+            }
+            .History { socket, json } => {
+                let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "policy_history" })
+                run_daemon_client_rpc("policy history", socket, req, json, color_enabled)
+            }
+            .Reload { socket, json } => {
+                let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "policy_reload" })
+                run_daemon_client_rpc("policy reload", socket, req, json, color_enabled)
+            }
+        },
         .Lease(lease_cmd) => match lease_cmd {
             .List { socket, json } => {
                 let req = std.json.encode<DaemonSimpleCmdReq>(DaemonSimpleCmdReq { cmd: "leases" })
@@ -1491,6 +1558,13 @@ fn dispatch_daemon(
                     id,
                 })
                 run_daemon_client_rpc("lease revert", socket, req, json, color_enabled)
+            }
+            .Commit { id, socket, json } => {
+                let req = std.json.encode<DaemonLeaseRevertClientReq>(DaemonLeaseRevertClientReq {
+                    cmd: "lease_commit",
+                    id,
+                })
+                run_daemon_client_rpc("lease commit", socket, req, json, color_enabled)
             }
         },
         .Shutdown { socket, json } => {
@@ -1607,6 +1681,14 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
                     assets_dir: resolved_assets,
                     config_dir: resolved_cfg,
                 })
+            }
+            if is_live_root(sysroot) {
+                if resolve_daemon_socket_readonly() is .Some(sock) {
+                    report = match prana.daemon.probe_daemon_brief(sock) {
+                        .Some(brief) => prana.status.with_daemon_status(move report, true, Option.Some(brief.active_leases)),
+                        .None => prana.status.with_daemon_status(move report, false, Option.None),
+                    }
+                }
             }
             let io_rc = if json {
                 write_stdout(encode_pretty<prana.status.Report>(report))
@@ -1733,6 +1815,14 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
             } else {
                 Option.None
             }
+            let daemon_context: Option<prana.snapshot.DaemonContext> = if is_live_root(sysroot) {
+                match resolve_daemon_socket_readonly() {
+                    .Some(sock) => prana.snapshot.probe_daemon_context_opt(sock),
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
             let report = try {
                 provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
                     prana.snapshot.create_bundle_parallel_ro(prana.snapshot.BundleReq {
@@ -1741,6 +1831,7 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
                         home_dir,
                         assets_dir: resolved_assets,
                         config_dir: resolved_cfg,
+                        daemon_context,
                     })?
                 }
             } catch {
@@ -1805,12 +1896,13 @@ fn dispatch(cmd: prana.cli.Command, color_enabled: bool) -> u8 needs { std.sys.F
         .Ctl(ctl_cmd) => dispatch_ctl(ctl_cmd, color_enabled),
         .Audio(audio_cmd) => dispatch_audio(audio_cmd, color_enabled),
         .Gpu(gpu_cmd) => dispatch_gpu(gpu_cmd, color_enabled),
-        .Mcp { allow_write, sysroot, assets_dir, config_dir } => {
+        .Mcp { allow_write, socket, sysroot, assets_dir, config_dir } => {
             prana.mcp.run_mcp(prana.mcp.Config {
                 sysroot: sysroot.clone(),
                 allow_write,
                 assets_dir: assets_dir.clone(),
                 config_dir: config_dir.clone(),
+                socket_path: socket.clone(),
             })
         }
         .Daemon(daemon_cmd) => dispatch_daemon(daemon_cmd, color_enabled),

@@ -1083,3 +1083,415 @@ test "create_snapshot_parallel_ro validates --out fail-fast before sysfs reads a
         }
     }
 }
+
+layer CountConnectUnix(
+    connects: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Unix needs { std.sys.Unix } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<u64, ()>(connects, |mut c: u64| {
+            c = c + 1u64
+        })
+        std.sys.Unix.connect(path)?
+    }
+    ..
+}
+
+layer MockSinkBundleNet(): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, buf: std.bytes.Bytes, off: u64) -> u64 fails { std.sys.IoError } {
+        let _ = fd
+        if off >= buf.len() { 0u64 } else { buf.len() - off }
+    }
+    ..
+}
+
+layer MockSeqReplyUnix(
+    replies: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): std.sys.Unix needs { std.sys.Unix, std.sys.Net } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        let next: Option<str> = std.sync.Shared.with_mutex<Vec<str>, Option<str>>(replies, |mut xs: Vec<str>| {
+            if xs.is_empty() {
+                Option.None
+            } else {
+                let first = xs[0u64].clone()
+                let rest: Vec<str> = []
+                let i: u64 = 1u64
+                while i < xs.len() {
+                    rest.push(xs[i].clone())
+                    i = i + 1u64
+                }
+                xs = move rest
+                Option.Some(first)
+            }
+        })
+        let wire = match next {
+            .Some(w) => w,
+            .None => fail std.sys.io(std.sys.IoKind.Other { code: std.os.ECONNREFUSED }, path),
+        }
+        let (c, s) = std.sys.Unix.pair()?
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(s, std.bytes.of_str(wire).view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        std.sys.Net.close_quiet(move s)
+        if send_err is .Some(e) {
+            std.sys.Net.close_quiet(move c)
+            fail e
+        }
+        move c
+    }
+    ..
+}
+
+layer TruncateOnWriteFs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, 0u64)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "probe_daemon_context_opt returns None without connecting when socket is absent and bundle omits daemon_context.json" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+    } {
+        let connects: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move connects)
+
+        provide { CountConnectUnix(connects) } {
+            assert probe_daemon_context_opt("").is_none()
+            assert probe_daemon_context_opt("   ").is_none()
+            assert probe_daemon_context_opt("/tmp/prana-missing-daemon-socket.sock").is_none()
+        }
+        let connect_count = std.sync.Shared.with_mutex<u64, u64>(connects, |mut c: u64| c)
+        assert connect_count == 0u64
+
+        // Partial/malformed daemon responses: both fail -> None; either succeeds -> Some.
+        write_mem("/tmp/mock-present.sock", "")?
+
+        let bad_replies: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([
+            "not-json\n",
+            "{\"ok\":false,\"cmd\":\"leases\",\"error\":\"shutting down\"}\n",
+        ])
+        defer std.sync.Shared.release_mutex(move bad_replies)
+        let res_both_bad = provide { MockSeqReplyUnix(bad_replies), MockSinkBundleNet() } {
+            probe_daemon_context_opt("  /tmp/mock-present.sock  ")
+        }
+        assert res_both_bad.is_none()
+
+        let partial_replies: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([
+            "{\"ok\":false,\"cmd\":\"ring\",\"error\":\"busy\"}\n",
+            "{\"ok\":true,\"cmd\":\"leases\",\"leases\":[{\"id\":1,\"knob\":\"platform_profile\",\"previous\":\"balanced\",\"applied\":\"performance\",\"created_at_ns\":10,\"expires_at_ns\":20}],\"expired_rollbacks\":0,\"failed_rollbacks\":0,\"rollback_history\":[]}\n",
+        ])
+        defer std.sync.Shared.release_mutex(move partial_replies)
+        let res_partial = provide { MockSeqReplyUnix(partial_replies), MockSinkBundleNet() } {
+            probe_daemon_context_opt("  /tmp/mock-present.sock  ")
+        }
+        let partial_ctx = match res_partial {
+            .Some(c) => c,
+            .None => {
+                assert false
+                DaemonContext {
+                    schema_version: 0u64,
+                    socket_path: "",
+                    ring_samples: [],
+                    wake_bursts: [],
+                    leases: [],
+                    rollback_history: [],
+                }
+            }
+        }
+        assert partial_ctx.schema_version == prana.envelope.SCHEMA_VERSION
+        assert partial_ctx.socket_path == "/tmp/mock-present.sock"
+        assert partial_ctx.ring_samples.is_empty()
+        assert partial_ctx.wake_bursts.is_empty()
+        assert partial_ctx.leases.len() == 1u64
+        assert partial_ctx.leases[0u64].knob == "platform_profile"
+
+        // Converse partial success: ring succeeds while leases fails -> Some with wake_bursts and empty leases.
+        let ring_only_replies: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([
+            "{\"ok\":true,\"cmd\":\"ring\",\"samples\":[],\"wake_bursts\":[{\"sample_index\":2,\"monotonic_ns\":200,\"delta_active_ms\":150,\"clients\":[\"blender(777)\"]}]}\n",
+            "not-json\n",
+        ])
+        defer std.sync.Shared.release_mutex(move ring_only_replies)
+        let res_ring_only = provide { MockSeqReplyUnix(ring_only_replies), MockSinkBundleNet() } {
+            probe_daemon_context_opt("/tmp/mock-present.sock")
+        }
+        assert res_ring_only is .Some(rc) && rc.wake_bursts.len() == 1u64 && rc.leases.is_empty()
+
+        // Baseline bundle with daemon_context: Option.None writes exact 6 files and omits daemon_context.json.
+        seed_snapshot_source("/dabs_src", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        let rep = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.PoolTasks,
+        } {
+            create_bundle_parallel_ro(BundleReq {
+                root: "/dabs_src",
+                out_dir: "/dabs_out",
+                daemon_context: Option.None,
+            })?
+        }
+        assert rep.files == [
+            "status.json",
+            "doctor_issues.json",
+            "explain.json",
+            "snapshot/meta.json",
+            "remediation_plan.json",
+            "redaction.json",
+        ]
+        assert !std.sys.Fs.exists("/dabs_out/daemon_context.json")?
+        let red_raw = std.sys.Fs.read_text("/dabs_out/redaction.json")?
+        let red = std.json.decode<BundleRedactionFile>(red_raw)?
+        assert red.artifacts == rep.files
+        assert !red.artifacts.contains("daemon_context.json")
+
+        // Symlink guard also applies to daemon_context.json when daemon_context is Some.
+        std.sys.Fs.make_dir_all("/dabs_sym_out")?
+        std.sys.Fs.make_dir_all("/dabs_sym_elsewhere")?
+        std.sys.Fs.symlink("/dabs_sym_elsewhere/pwned.json", "/dabs_sym_out/daemon_context.json")?
+        let sym_err = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.PoolTasks,
+        } {
+            try {
+                let _ = create_bundle_parallel_ro(BundleReq {
+                    root: "/dabs_src",
+                    out_dir: "/dabs_sym_out",
+                    daemon_context: Option.Some(partial_ctx),
+                })?
+                Error.Missing { path: "" }
+            } catch {
+                e => e,
+            }
+        }
+        assert sym_err is .InvalidArg { .. }
+        assert sym_err.describe().contains("symlink")
+        assert !std.sys.Fs.exists("/dabs_sym_elsewhere/pwned.json")?
+    }
+}
+
+test "probe_daemon_context_opt queries live 0600 Unix daemon and enriches incident bundle with daemon_context.json" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+        std.Log.Null,
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-bundle-daemon-test")
+        let sock_path = "/tmp/prana-bundle-daemon-test-$pid-$nonce.sock"
+        let src_root = "/tmp/prana-bundle-daemon-src-$pid-$nonce"
+        let out_dir = "/tmp/prana-bundle-daemon-out-$pid-$nonce"
+
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove_tree(src_root)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove_tree(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove_tree(src_root)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove_tree(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Seed sysroot with snapshot fixture + daemon wake-burst & Tier-1 lease knobs.
+        seed_snapshot_source(src_root, "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        write_mem("$src_root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "0\n")?
+        write_mem("$src_root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "1000\n")?
+        write_mem("$src_root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "50000\n")?
+        std.sys.Fs.make_dir_all("$src_root/proc/777/fd")?
+        write_mem("$src_root/proc/777/comm", "blender\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "$src_root/proc/777/fd/5")?
+
+        let cfg = prana.daemon.Config {
+            socket_path: sock_path.clone(),
+            sysroot: src_root.clone(),
+            interval_ms: 5000u64,
+            ring_size: 8u64,
+            max_ticks: 5u64,
+        }
+        let core = prana.daemon.Core.new(cfg)
+
+        // Seed Core with 2 telemetry ticks (inducing a dGPU wake burst), 1 active lease, and 1 rollback.
+        provide {
+            TruncateOnWriteFs,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            prana.daemon.NullWalStore,
+            prana.daemon.NullNotifyHost,
+        } {
+            let _ = prana.daemon.Core.tick_cap(mut core)
+            write_mem("$src_root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+            write_mem("$src_root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "1400\n")?
+            let _ = prana.daemon.Core.tick_cap(mut core)
+
+            let l1 = prana.daemon.create_lease_cap(mut core, prana.daemon.LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 60000u64,
+            })?
+            let l2 = prana.daemon.create_lease_cap(mut core, prana.daemon.LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 60000u64,
+            })?
+            let rb = prana.daemon.revert_lease_cap(mut core, l2.id)?
+            assert rb.succeeded
+            assert l1.id == 1u64
+        }
+
+        // Bind real 0600 Unix listener BEFORE spawning server task so client never races bind().
+        let listener = std.sys.Unix.listen_with_mode(
+            sock_path,
+            prana.daemon.DAEMON_BACKLOG,
+            prana.daemon.DAEMON_SOCKET_MODE,
+        )?
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer {
+            std.sync.Channel.close_drain(move fd_ch) { (move fd: std.os.Fd) -> () =>
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        match fd_ch.try_send(move listener) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => {
+                std.sys.Net.close_quiet(move item)
+                assert false
+            }
+            .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                assert false
+            }
+        }
+        assert (std.sys.Fs.lstat(sock_path)?.mode & 0o777u16) == 0o600u16
+        let ready = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready)
+        let cfg_srv = cfg.clone()
+
+        let (srv_res, dctx_opt, bundle_res, shutdown_res) = provide {
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.tasks.PoolTasks,
+        } {
+            scope {
+                let srv_task = fork {
+                    provide {
+                        std.sys.SystemFs,
+                        TruncateOnWriteFs,
+                        std.sys.Clock.Live,
+                        std.sys.Signals.Test,
+                        std.sys.Unix.Live,
+                        std.sys.Poll.Live,
+                        std.sys.Net.Live,
+                        std.Log.Null,
+                        prana.daemon.NullWalStore,
+                        prana.daemon.NullNotifyHost,
+                    } {
+                        let c = core.clone()
+                        let res: Result<u8, prana.daemon.Error> = try {
+                            let l = try {
+                                fd_ch.recv()?
+                            } catch {
+                                std.sync.ChannelClosed {} => fail prana.daemon.Error.Io {
+                                    path: cfg_srv.socket_path.clone(),
+                                    detail: "listener channel closed",
+                                },
+                            }
+                            ready.notify_all()
+                            prana.daemon.serve_daemon_listener_checked(move l, cfg_srv, mut c)?
+                        }
+                        res
+                    }
+                }
+
+                let _ = ready.wait_timeout(5000000000u64)
+                let probed = probe_daemon_context_opt(sock_path)
+                let b_res: Result<BundleReport, Error> = try {
+                    create_bundle_parallel_ro(BundleReq {
+                        root: src_root.clone(),
+                        out_dir: out_dir.clone(),
+                        daemon_context: probed.clone(),
+                    })?
+                }
+                let shut: Result<str, prana.daemon.Error> = try {
+                    prana.daemon.send_client_request_timeout(
+                        sock_path,
+                        "{\"cmd\":\"shutdown\"}",
+                        prana.daemon.CLIENT_RPC_TIMEOUT_NS,
+                    )?
+                }
+                let s_res = std.tasks.Task.join_ok(move srv_task)
+                (s_res, probed, b_res, shut)
+            }
+        }
+
+        assert srv_res is .Ok(0u8)
+        assert shutdown_res is .Ok(sr) && sr.contains("\"ok\":true") && sr.contains("\"shutting_down\":true")
+        assert !std.sys.Fs.exists(sock_path)?
+
+        let dctx = match dctx_opt {
+            .Some(c) => c,
+            .None => {
+                assert false
+                DaemonContext {
+                    schema_version: 0u64,
+                    socket_path: "",
+                    ring_samples: [],
+                    wake_bursts: [],
+                    leases: [],
+                    rollback_history: [],
+                }
+            }
+        }
+        assert dctx.schema_version == prana.envelope.SCHEMA_VERSION
+        assert dctx.socket_path == sock_path
+        assert dctx.ring_samples.len() >= 2u64
+        assert !dctx.wake_bursts.is_empty()
+        assert dctx.wake_bursts[0u64].delta_active_ms == 400u64
+        assert dctx.wake_bursts[0u64].clients == ["blender(777)"]
+        assert dctx.leases.len() == 1u64
+        assert dctx.leases[0u64].knob == "platform_profile"
+        assert dctx.leases[0u64].applied == "performance"
+        assert dctx.rollback_history.len() == 1u64
+        assert dctx.rollback_history[0u64].knob == "conservation_mode"
+        assert dctx.rollback_history[0u64].succeeded
+
+        let rep = match bundle_res {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                BundleReport {
+                    schema_version: 0u64,
+                    ok: false,
+                    out_dir: "",
+                    root: "",
+                    files: [],
+                    issue_count: 0u64,
+                    chain_count: 0u64,
+                    remediation_count: 0u64,
+                    redaction: prana.envelope.default_redaction(),
+                }
+            }
+        }
+        assert rep.files.len() == 7u64
+        assert rep.files.contains("daemon_context.json")
+        assert std.sys.Fs.exists("$out_dir/daemon_context.json")?
+
+        let red_raw = std.sys.Fs.read_text("$out_dir/redaction.json")?
+        let red = std.json.decode<BundleRedactionFile>(red_raw)?
+        assert red.artifacts == rep.files
+        assert red.artifacts.contains("daemon_context.json")
+
+        let dctx_raw = std.sys.Fs.read_text("$out_dir/daemon_context.json")?
+        let dctx_dec = std.json.decode<DaemonContext>(dctx_raw)?
+        assert dctx_dec == dctx
+    }
+}
