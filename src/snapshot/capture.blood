@@ -429,6 +429,71 @@ fn copy_sanitized_nvidia_rel_ro(src_root: str, dst_root: str, rel: str, mut stat
     }
 }
 
+const EFI_MOR_CONTROL_GUID: str = "e20939be-32d4-41be-a150-897f85d49829"
+const EFI_MOR_LOCK_GUID: str = "bb983ccf-151d-40e1-a07b-4a17be168292"
+
+priv fn matches_efivar_exact_guid(entry_name: str, prefix: str, guid: str) -> bool {
+    let plen = prefix.len()
+    if entry_name.len() != plen + guid.len() {
+        return false
+    }
+    if !entry_name.starts_with(prefix) {
+        return false
+    }
+    let tail = entry_name[plen..entry_name.len()]
+    std.text.eq_ignore_ascii_case(tail, guid)
+}
+
+priv fn is_safe_security_efivar_name(entry_name: str) -> bool {
+    matches_efivar_exact_guid(entry_name, "SecureBoot-", prana.hw.efivars.EFI_GLOBAL_GUID)
+        || matches_efivar_exact_guid(entry_name, "SetupMode-", prana.hw.efivars.EFI_GLOBAL_GUID)
+        || matches_efivar_exact_guid(entry_name, "DeployedMode-", prana.hw.efivars.EFI_GLOBAL_GUID)
+        || matches_efivar_exact_guid(entry_name, "AuditMode-", prana.hw.efivars.EFI_GLOBAL_GUID)
+        || matches_efivar_exact_guid(entry_name, "VendorKeys-", prana.hw.efivars.EFI_GLOBAL_GUID)
+        || matches_efivar_exact_guid(entry_name, "MemoryOverwriteRequestControl-", EFI_MOR_CONTROL_GUID)
+        || matches_efivar_exact_guid(entry_name, "MemoryOverwriteRequestControlLock-", EFI_MOR_LOCK_GUID)
+}
+
+priv fn copy_safe_security_efivar_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
+    let src = join_p(src_root, rel)
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option.Some(prana.sysfs.Read.read_bytes(src)?)
+    } catch {
+        prana.sysfs.Error.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.Error.Missing { .. }
+        | prana.sysfs.Error.Malformed { .. }
+        | prana.sysfs.Error.Io { .. } => Option.None,
+    }
+    if bytes_opt is .Some(data) && data.len() == 5u64 {
+        write_atomic_bytes_file(dst_root, rel, data.view_of())?
+        stats.copied = stats.copied + 1u64
+    }
+}
+
+priv fn copy_redacted_efi_sig_list_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
+    let src = join_p(src_root, rel)
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option.Some(prana.sysfs.Read.read_bytes(src)?)
+    } catch {
+        prana.sysfs.Error.NeedsRoot { .. } => {
+            stats.skipped_needs_root = stats.skipped_needs_root + 1u64
+            Option.None
+        }
+        prana.sysfs.Error.Missing { .. }
+        | prana.sysfs.Error.Malformed { .. }
+        | prana.sysfs.Error.Io { .. } => Option.None,
+    }
+    if bytes_opt is .Some(data) {
+        if prana.hw.security.redact_efi_signature_list_count_only(data.view_of()) is .Some(redacted) {
+            write_atomic_bytes_file(dst_root, rel, redacted.view_of())?
+            stats.copied = stats.copied + 1u64
+        }
+    }
+}
+
 fn copy_bytes_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
     let src = join_p(src_root, rel)
     let bytes_opt: Option<Vec<u8>> = try {
@@ -1027,7 +1092,41 @@ fn create_snapshot_internal_ro(
     for ev in prana.sysfs.list_sorted_names_ro(join_p(src_root, ev_rel)) {
         if prana.hw.efivars.is_prana_tracked_efivar_name(ev) {
             copy_bytes_rel_ro(src_root, dst_root, "$ev_rel/$ev", mut stats)?
+        } else if is_safe_security_efivar_name(ev) {
+            copy_safe_security_efivar_rel_ro(src_root, dst_root, "$ev_rel/$ev", mut stats)?
+        } else if prana.hw.security.is_efi_signature_list_efivar_name(ev) {
+            copy_redacted_efi_sig_list_rel_ro(src_root, dst_root, "$ev_rel/$ev", mut stats)?
         }
+    }
+
+    // 11. Safe, non-secret hardware security posture state (PK/KEK/db/dbx above are written strictly
+    // as zero-payload count-only synthetic EFI_SIGNATURE_LISTs; TPM PCR digests,
+    // binary_bios_measurements, and Thunderbolt unique_id are strictly omitted).
+    for sec_rel in [
+        "sys/kernel/security/lockdown",
+        "sys/kernel/security/lsm",
+        "sys/devices/system/cpu/cpu0/microcode/version",
+    ] {
+        copy_text_rel_ro(src_root, dst_root, sec_rel, mut stats)?
+    }
+    let vuln_rel = "sys/devices/system/cpu/vulnerabilities"
+    for vname in prana.sysfs.list_sorted_names_ro(join_p(src_root, vuln_rel)) {
+        copy_text_rel_ro(src_root, dst_root, "$vuln_rel/$vname", mut stats)?
+    }
+    let tpm_rel = "sys/class/tpm"
+    for tpm_name in prana.sysfs.list_sorted_names_ro(join_p(src_root, tpm_rel)) {
+        if !tpm_name.starts_with("tpm") { continue }
+        copy_text_rel_ro(src_root, dst_root, "$tpm_rel/$tpm_name/tpm_version_major", mut stats)?
+    }
+    let iommu_rel = "sys/kernel/iommu_groups"
+    for grp in prana.sysfs.list_sorted_names_ro(join_p(src_root, iommu_rel)) {
+        copy_presence_marker_ro(src_root, dst_root, "$iommu_rel/$grp", mut stats)?
+    }
+    let tb_rel = "sys/bus/thunderbolt/devices"
+    for dom in prana.sysfs.list_sorted_names_ro(join_p(src_root, tb_rel)) {
+        if !dom.starts_with("domain") { continue }
+        copy_text_rel_ro(src_root, dst_root, "$tb_rel/$dom/security", mut stats)?
+        copy_text_rel_ro(src_root, dst_root, "$tb_rel/$dom/iommu_dma_protection", mut stats)?
     }
 
     let dmi = match dmi_opt {
@@ -1089,8 +1188,9 @@ pub fn create_snapshot_parallel_ro(
 }
 
 /// Captures a sanitized, replayable sysroot snapshot into `out_dir` plus `<out_dir>/meta.json`.
-/// Strictly omits GPU UUIDs, `BAT*/serial_number`, DMI serials/UUIDs, raw EDID blocks,
-/// and never touches blocking `acpitz` temperature sensors.
+/// Strictly omits GPU UUIDs, `BAT*/serial_number`, DMI serials/UUIDs, raw EDID blocks, raw UEFI
+/// key/certificate payloads (preserving only count-only zero-payload synthetic `PK`/`KEK`/`db`/`dbx`),
+/// TPM PCR digests/event logs, Thunderbolt `unique_id`, and never touches blocking `acpitz` sensors.
 pub fn create_snapshot(root: str, out_dir: str) -> Meta needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     provide { prana.sysfs.Read.FromFs } {
         create_snapshot_ro(root, out_dir)?

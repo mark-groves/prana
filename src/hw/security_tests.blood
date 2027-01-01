@@ -1,0 +1,569 @@
+namespace prana.hw.security
+
+@derive(std.Copy)
+struct SigListSpec {
+    hdr_size: u32,
+    sig_size: u32,
+    count: u32,
+}
+
+fn write_text_mem(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/",
+    }
+    if !dir.is_empty() && dir != "/" {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+fn write_bytes_mem(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/",
+    }
+    if !dir.is_empty() && dir != "/" {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+fn make_u8_efivar(val: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(5u64)
+    out.push_u32_le(0x06u32)
+    out.push(val)
+    out
+}
+
+fn append_sig_list(mut out: Vec<u8>, hdr_size: u32, sig_size: u32, entry_count: u32, marker: str) {
+    let body_size = hdr_size + sig_size * entry_count
+    let list_size = 28u32 + body_size
+    // 16-byte SignatureType GUID
+    let g: u64 = 0u64
+    while g < 16u64 {
+        out.push((0xa0u64 + g).to_u8())
+        g = g + 1u64
+    }
+    out.push_u32_le(list_size)
+    out.push_u32_le(hdr_size)
+    out.push_u32_le(sig_size)
+    let h: u32 = 0u32
+    while h < hdr_size {
+        out.push(0x11u8)
+        h = h + 1u32
+    }
+    let e: u32 = 0u32
+    while e < entry_count {
+        let j: u32 = 0u32
+        while j < sig_size {
+            let b = if j.to_u64() < marker.len() {
+                marker.byte(j.to_u64())
+            } else {
+                0x42u8
+            }
+            out.push(b)
+            j = j + 1u32
+        }
+        e = e + 1u32
+    }
+}
+
+fn make_sig_list_efivar(specs: Vec<SigListSpec>, marker: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(0x27u32)
+    for s in specs {
+        append_sig_list(mut out, s.hdr_size, s.sig_size, s.count, marker)
+    }
+    out
+}
+
+fn has_finding(r: Report, id: str, severity: str) -> bool {
+    for f in r.findings {
+        if f.id == id && f.severity == severity {
+            return true
+        }
+    }
+    false
+}
+
+fn has_any_severity(r: Report, severity: str) -> bool {
+    for f in r.findings {
+        if f.severity == severity {
+            return true
+        }
+    }
+    false
+}
+
+layer DenySecurityPathPrefix(prefix: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path.starts_with(prefix) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+@budget(max_heap_allocs: 0)
+fn zero_alloc_sig_list_count(raw: [u8]) -> Option<u64> {
+    parse_efi_signature_list_count(raw)
+}
+
+test "parse_efi_signature_list_count handles multi-list, empty, truncated, misaligned, and cap bounds with zero allocs" {
+    // Empty payload (4-byte efivar attr only) -> 0 entries.
+    let empty: [u8; 4] = [0x27u8, 0u8, 0u8, 0u8]
+    assert zero_alloc_sig_list_count(empty) == Option.Some(0u64)
+
+    // Multi-list efivar: 1 cert (512B) + 3 SHA-256 hashes (48B each) + 2 entries with 8B header.
+    let multi = make_sig_list_efivar(
+        [
+            SigListSpec { hdr_size: 0u32, sig_size: 512u32, count: 1u32 },
+            SigListSpec { hdr_size: 0u32, sig_size: 48u32, count: 3u32 },
+            SigListSpec { hdr_size: 8u32, sig_size: 32u32, count: 2u32 },
+        ],
+        "CERT_SECRET_BLOB",
+    )
+    assert zero_alloc_sig_list_count(multi.view_of()) == Option.Some(6u64)
+
+    // Too short (< 4 bytes) -> None.
+    let short_raw: [u8; 3] = [0x01u8, 0x02u8, 0x03u8]
+    assert zero_alloc_sig_list_count(short_raw).is_none()
+
+    // Truncated header (< 28 bytes after attr) -> None.
+    let trunc_hdr: [u8; 20] = [0u8; 20]
+    assert zero_alloc_sig_list_count(trunc_hdr).is_none()
+
+    // list_size < 28 -> None.
+    let one_spec: Vec<SigListSpec> = [SigListSpec { hdr_size: 0u32, sig_size: 48u32, count: 1u32 }]
+    let bad_list_sz = make_sig_list_efivar(one_spec, "X")
+    bad_list_sz[20] = 20u8
+    bad_list_sz[21] = 0u8
+    bad_list_sz[22] = 0u8
+    bad_list_sz[23] = 0u8
+    assert zero_alloc_sig_list_count(bad_list_sz.view_of()).is_none()
+
+    // list_size overflowing remaining buffer -> None.
+    let bad_oob = make_sig_list_efivar(one_spec, "X")
+    bad_oob[20] = 0xffu8
+    bad_oob[21] = 0xffu8
+    bad_oob[22] = 0xffu8
+    bad_oob[23] = 0x7fu8
+    assert zero_alloc_sig_list_count(bad_oob.view_of()).is_none()
+
+    // sig_size == 0 -> None (no divide-by-zero).
+    let zero_sig = make_sig_list_efivar(one_spec, "X")
+    zero_sig[28] = 0u8
+    zero_sig[29] = 0u8
+    zero_sig[30] = 0u8
+    zero_sig[31] = 0u8
+    assert zero_alloc_sig_list_count(zero_sig.view_of()).is_none()
+
+    // Non-divisible payload (sig_data_size % sig_size != 0) -> None.
+    let misalign = make_sig_list_efivar(one_spec, "X")
+    misalign[28] = 47u8
+    assert zero_alloc_sig_list_count(misalign.view_of()).is_none()
+
+    // hdr_size > list_size - 28 -> None.
+    let bad_hdr = make_sig_list_efivar(one_spec, "X")
+    bad_hdr[24] = 60u8
+    assert zero_alloc_sig_list_count(bad_hdr.view_of()).is_none()
+
+    // Exceeding MAX_EFI_SIGNATURE_LISTS (4096) returns None cleanly.
+    let huge = Vec.new<u8>()
+    huge.push_u32_le(0x27u32)
+    let k: u64 = 0u64
+    while k < 4097u64 {
+        append_sig_list(mut huge, 0u32, 16u32, 0u32, "")
+        k = k + 1u64
+    }
+    assert zero_alloc_sig_list_count(huge.view_of()).is_none()
+}
+
+test "parse_efi_signature_list_count never traps on arbitrary tape bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.uint_span(0u64, 512u64)
+    let buf: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.uint_span(0u64, 255u64).to_u8())
+        i = i + 1u64
+    }
+    let res = parse_efi_signature_list_count(buf.view_of())
+    assert res.is_some() || res.is_none()
+}
+
+fn seed_healthy_tpm_and_iommu(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text_mem("$root/sys/class/tpm/tpm0/tpm_version_major", "2\n")?
+    write_text_mem(
+        "$root/sys/class/tpm/tpm0/pcr-sha256/0",
+        "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n",
+    )?
+    write_text_mem(
+        "$root/sys/class/tpm/tpm0/pcr-sha256/7",
+        "0000000000000000000000000000000000000000000000000000000000000000\n",
+    )?
+    write_bytes_mem("$root/sys/kernel/security/tpm0/binary_bios_measurements", [0x01u8, 0x02u8, 0x03u8, 0x04u8])?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/0")?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/1")?
+    std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/2")?
+    write_text_mem("$root/sys/bus/thunderbolt/devices/domain0/security", "user\n")?
+    write_text_mem("$root/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu0/microcode/version", "0x24000024\n")?
+    write_text_mem("$root/sys/devices/system/cpu/vulnerabilities/spectre_v2", "Mitigation: Enhanced / Automatic IBRS\n")?
+    write_text_mem("$root/sys/devices/system/cpu/vulnerabilities/meltdown", "Not affected\n")?
+    write_text_mem("$root/sys/kernel/security/lsm", "landlock,lockdown,yama,integrity,apparmor,bpf\n")?
+    std.sys.Fs.make_dir_all("$root/sys/class/video4linux/video0")?
+    std.sys.Fs.make_dir_all("$root/sys/class/video4linux/video1")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power", "1\n")?
+    write_text_mem("$root/sys/class/rfkill/rfkill0/name", "phy0\n")?
+    write_text_mem("$root/sys/class/rfkill/rfkill0/type", "wlan\n")?
+    write_text_mem("$root/sys/class/rfkill/rfkill0/soft", "0\n")?
+    write_text_mem("$root/sys/class/rfkill/rfkill0/hard", "0\n")?
+}
+
+test "default Arch/Omarchy posture (SecureBoot=0, lockdown=none) reports ok=true, standard, and info-only findings" {
+    provide { std.sys.MemFs } {
+        let root = "/arch"
+        seed_healthy_tpm_and_iommu(root)?
+        // Use uppercase GUID on SecureBoot to verify case-insensitive GUID matching.
+        write_bytes_mem("$root/sys/firmware/efi/efivars/SecureBoot-8BE4DF61-93CA-11D2-AA0D-00E098032B8C", make_u8_efivar(0u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/SetupMode-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/VendorKeys-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/MemoryOverwriteRequestControl-$EFI_MOR_CONTROL_GUID", make_u8_efivar(0u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/MemoryOverwriteRequestControlLock-$EFI_MOR_LOCK_GUID", make_u8_efivar(0u8))?
+        write_text_mem("$root/sys/kernel/security/lockdown", "[none] integrity confidentiality\n")?
+
+        let r = probe_at(root)
+        assert r.ok
+        assert r.schema_version == prana.envelope.SCHEMA_VERSION
+        assert r.posture_level == "standard"
+        assert r.secure_boot.status == "ok"
+        assert r.secure_boot.secure_boot == Option.Some(false)
+        assert r.secure_boot.setup_mode == Option.Some(false)
+        assert r.secure_boot.mor_control == Option.Some(0u8)
+        assert r.secure_boot.mor_lock == Option.Some(0u8)
+        assert !r.secure_boot.custom_pk_suspected
+        assert r.tpm.present
+        assert r.tpm.version_major == Option.Some(2u64)
+        assert r.tpm.sha256_pcr_bank_present
+        assert r.tpm.pcr0_nonzero == Option.Some(true)
+        assert r.tpm.pcr7_nonzero == Option.Some(false)
+        assert r.tpm.event_log_status == "readable"
+        assert r.dma.iommu_group_count == 3u64
+        assert !r.dma.any_thunderbolt_unprotected
+        assert r.kernel.lockdown_active == Option.Some("none")
+        assert r.kernel.lockdown_available.len() == 3u64
+        assert r.kernel.lsm_list.len() == 6u64
+        assert r.kernel.cpu_microcode_version == Option.Some("0x24000024")
+        assert r.kernel.vulnerable_count == 0u64
+        assert r.privacy.rfkill_count == 1u64
+        assert !r.privacy.any_radio_hard_blocked
+        assert !r.privacy.any_radio_soft_blocked
+        assert r.privacy.camera_power == Option.Some(true)
+        assert r.privacy.video4linux_devices == ["video0", "video1"]
+
+        // Default Arch/Omarchy settings must NEVER emit warn or fail!
+        assert !has_any_severity(r, "warn")
+        assert !has_any_severity(r, "fail")
+        assert has_finding(r, "SEC_SECURE_BOOT_DISABLED", "info")
+        assert has_finding(r, "SEC_LOCKDOWN_NONE", "info")
+        assert has_finding(r, "SEC_MOR_UNLOCKED", "info")
+        assert has_finding(r, "SEC_TPM2_ACTIVE", "ok")
+        assert has_finding(r, "SEC_IOMMU_ACTIVE", "ok")
+        assert has_finding(r, "SEC_CPU_MITIGATIONS_CLEAN", "ok")
+
+        assert r.failing_prerequisites.contains("secure_boot_enabled")
+        assert r.failing_prerequisites.contains("kernel_lockdown_enforced")
+
+        // Verify raw PCR digest never leaks into JSON or text output!
+        let encoded = std.json.encode<Report>(r)
+        assert !encoded.contains("AABBCCDDEEFF")
+        let decoded = std.json.decode<Report>(encoded)?
+        assert decoded == r
+
+        let txt = format_security_text(r)
+        assert txt.starts_with("prana security\n")
+        assert txt.contains("Posture : standard")
+        assert !txt.contains("AABBCCDDEEFF")
+
+        // Verify derived JsonSchema compiles and emits valid JSON schema.
+        let schema_json = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<Report>())
+        assert schema_json.contains("posture_level")
+        assert schema_json.contains("secure_boot")
+        assert schema_json.contains("failing_prerequisites")
+    }
+}
+
+test "hardened posture detects custom sbctl PK and leaks zero raw X.509 certificate bytes" {
+    provide { std.sys.MemFs } {
+        let root = "/hardened"
+        seed_healthy_tpm_and_iommu(root)?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/SecureBoot-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/SetupMode-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/DeployedMode-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/AuditMode-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/VendorKeys-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/MemoryOverwriteRequestControl-$EFI_MOR_CONTROL_GUID", make_u8_efivar(1u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/MemoryOverwriteRequestControlLock-$EFI_MOR_LOCK_GUID", make_u8_efivar(1u8))?
+        write_bytes_mem(
+            "$root/sys/firmware/efi/efivars/PK-$EFI_GLOBAL_GUID",
+            make_sig_list_efivar([SigListSpec { hdr_size: 0u32, sig_size: 256u32, count: 1u32 }], "RAW_PK_X509_SECRET_CERT"),
+        )?
+        write_bytes_mem(
+            "$root/sys/firmware/efi/efivars/KEK-$EFI_GLOBAL_GUID",
+            make_sig_list_efivar([SigListSpec { hdr_size: 0u32, sig_size: 256u32, count: 2u32 }], "RAW_KEK_X509_SECRET_CERT"),
+        )?
+        write_bytes_mem(
+            "$root/sys/firmware/efi/efivars/db-$EFI_IMAGE_SECURITY_DB_GUID",
+            make_sig_list_efivar([SigListSpec { hdr_size: 0u32, sig_size: 256u32, count: 4u32 }], "RAW_DB_X509_SECRET_CERT"),
+        )?
+        write_bytes_mem(
+            "$root/sys/firmware/efi/efivars/dbx-$EFI_IMAGE_SECURITY_DB_GUID",
+            make_sig_list_efivar([SigListSpec { hdr_size: 0u32, sig_size: 48u32, count: 12u32 }], "RAW_DBX_SECRET_HASH"),
+        )?
+        // Non-allowlisted secret variable must never be read or emitted.
+        write_bytes_mem(
+            "$root/sys/firmware/efi/efivars/CustomPrivateKey-11111111-2222-3333-4444-555555555555",
+            make_sig_list_efivar([SigListSpec { hdr_size: 0u32, sig_size: 64u32, count: 1u32 }], "PRIVATE_KEY_NEVER_READ"),
+        )?
+        write_text_mem("$root/sys/kernel/security/lockdown", "none [integrity] confidentiality\n")?
+
+        let r = probe_at(root)
+        assert r.ok
+        assert r.posture_level == "hardened"
+        assert r.failing_prerequisites.is_empty()
+        assert r.secure_boot.secure_boot == Option.Some(true)
+        assert r.secure_boot.deployed_mode == Option.Some(true)
+        assert r.secure_boot.audit_mode == Option.Some(false)
+        assert r.secure_boot.vendor_keys == Option.Some(false)
+        assert r.secure_boot.pk_count == Option.Some(1u64)
+        assert r.secure_boot.kek_count == Option.Some(2u64)
+        assert r.secure_boot.db_count == Option.Some(4u64)
+        assert r.secure_boot.dbx_count == Option.Some(12u64)
+        assert r.secure_boot.custom_pk_suspected
+        assert has_finding(r, "SEC_SECURE_BOOT_ENABLED", "ok")
+        assert has_finding(r, "SEC_CUSTOM_PK", "info")
+        assert !has_finding(r, "SEC_MOR_UNLOCKED", "info")
+        assert !has_any_severity(r, "warn")
+        assert !has_any_severity(r, "fail")
+
+        // Strictly zero raw certificate or private key leakage in JSON or text output!
+        let encoded = std.json.encode<Report>(r)
+        assert !encoded.contains("RAW_PK_X509_SECRET_CERT")
+        assert !encoded.contains("RAW_KEK_X509_SECRET_CERT")
+        assert !encoded.contains("RAW_DB_X509_SECRET_CERT")
+        assert !encoded.contains("RAW_DBX_SECRET_HASH")
+        assert !encoded.contains("PRIVATE_KEY_NEVER_READ")
+
+        let txt = format_security_text(r)
+        assert txt.contains("Posture : hardened")
+        assert !txt.contains("RAW_PK_X509_SECRET_CERT")
+        assert !txt.contains("PRIVATE_KEY_NEVER_READ")
+    }
+}
+
+test "security regressions trigger warn findings and basic posture, and NeedsRoot event log is surfaced" {
+    provide { std.sys.MemFs } {
+        let root = "/reg"
+        seed_healthy_tpm_and_iommu(root)?
+        // Regression 1: SetupMode=1 while SecureBoot=0
+        write_bytes_mem("$root/sys/firmware/efi/efivars/SecureBoot-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+        write_bytes_mem("$root/sys/firmware/efi/efivars/SetupMode-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+        // Regression 2: Thunderbolt security=none without IOMMU DMA protection
+        write_text_mem("$root/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+        write_text_mem("$root/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "0\n")?
+        // Regression 3: Vulnerable CPU mitigation
+        write_text_mem("$root/sys/devices/system/cpu/vulnerabilities/spectre_v2", "Vulnerable: eIBRS disabled\n")?
+        write_text_mem("$root/sys/kernel/security/lockdown", "[none] integrity confidentiality\n")?
+
+        let r = provide { DenySecurityPathPrefix("$root/sys/kernel/security/tpm0/binary_bios_measurements") } {
+            probe_at(root)
+        }
+        assert r.ok
+        assert r.posture_level == "basic"
+        assert r.tpm.event_log_status == "needs_root"
+        assert r.dma.any_thunderbolt_unprotected
+        assert r.kernel.vulnerable_count == 1u64
+        assert has_finding(r, "SEC_SETUP_MODE_UNLOCKED", "warn")
+        assert has_finding(r, "SEC_TB_DMA_UNPROTECTED", "warn")
+        assert has_finding(r, "SEC_CPU_MITIGATION_VULNERABLE", "warn")
+        assert has_finding(r, "SEC_TPM_EVENT_LOG_NEEDS_ROOT", "needs_root")
+        assert r.failing_prerequisites.contains("setup_mode_disabled")
+        assert r.failing_prerequisites.contains("thunderbolt_dma_protected")
+        assert r.failing_prerequisites.contains("cpu_mitigations_no_vulnerable")
+
+        // Regression 4: SecureBoot=1 with empty dbx (0 entries) warns SEC_DBX_EMPTY and prevents hardened posture.
+        let root_dbx = "/empty_dbx"
+        seed_healthy_tpm_and_iommu(root_dbx)?
+        write_bytes_mem("$root_dbx/sys/firmware/efi/efivars/SecureBoot-$EFI_GLOBAL_GUID", make_u8_efivar(1u8))?
+        write_bytes_mem("$root_dbx/sys/firmware/efi/efivars/SetupMode-$EFI_GLOBAL_GUID", make_u8_efivar(0u8))?
+        write_bytes_mem("$root_dbx/sys/firmware/efi/efivars/dbx-$EFI_IMAGE_SECURITY_DB_GUID", [0x27u8, 0u8, 0u8, 0u8])?
+        write_text_mem("$root_dbx/sys/kernel/security/lockdown", "none [confidentiality]\n")?
+
+        let r_dbx = probe_at(root_dbx)
+        assert r_dbx.ok
+        assert r_dbx.posture_level == "standard"
+        assert r_dbx.secure_boot.dbx_count == Option.Some(0u64)
+        assert r_dbx.failing_prerequisites == ["dbx_populated"]
+        assert has_finding(r_dbx, "SEC_DBX_EMPTY", "warn")
+    }
+}
+
+test "probe_with_tables_and_radio_ro propagates ACPI security tables, rfkill state, and camera_power" {
+    provide { std.sys.MemFs } {
+        let base_tables = prana.hw.tables.empty_report()
+        let tables = prana.hw.tables.Report {
+            wsmt_status: "ok",
+            wsmt: Option.Some(prana.hw.tables.WsmtInfo {
+                revision: 1u8,
+                oem_id: "LENOVO",
+                protection_flags: 0x07u32,
+                fixed_comm_buffers: true,
+                comm_buffer_nested_ptr_protection: true,
+                system_resource_protection: true,
+            }),
+            dmar_status: "ok",
+            dmar: Option.Some(prana.hw.tables.DmarInfo {
+                revision: 1u8,
+                oem_id: "INTEL",
+                host_address_width: 38u8,
+                flags: 0x05u8,
+                intr_remap: true,
+                x2apic_opt_out: false,
+                dma_ctrl_platform_opt_in: true,
+                drhd_count: 2u16,
+                rmrr_count: 1u16,
+            }),
+            tpm2_status: "ok",
+            tpm2: Option.Some(prana.hw.tables.Tpm2AcpiInfo {
+                revision: 4u8,
+                oem_id: "LENOVO",
+                platform_class: 0u16,
+                start_method: 7u32,
+                start_method_label: "CRB",
+            }),
+            ..move base_tables
+        }
+        let base_radio = prana.hw.radio.empty_report()
+        let radio = prana.hw.radio.Report {
+            rfkill: [
+                prana.hw.radio.RfkillEntry {
+                    entry: "rfkill0",
+                    name: Option.Some("phy0"),
+                    rfkill_type: Option.Some("wlan"),
+                    soft_blocked: Option.Some(false),
+                    hard_blocked: Option.Some(true),
+                },
+            ],
+            any_hard_blocked: true,
+            any_soft_blocked: false,
+            ..move base_radio
+        }
+
+        let r = provide { prana.sysfs.Read.FromFs } {
+            probe_with_tables_and_radio_ro("/empty_ro", tables, radio, Option.Some(false))
+        }
+        assert r.ok
+        assert r.acpi.wsmt_status == "ok"
+        assert r.acpi.dmar_status == "ok"
+        assert r.acpi.ivrs_status == "missing"
+        assert r.acpi.tpm2_status == "ok"
+        assert r.privacy.rfkill_count == 1u64
+        assert r.privacy.any_radio_hard_blocked
+        assert !r.privacy.any_radio_soft_blocked
+        assert r.privacy.camera_power == Option.Some(false)
+
+        let txt = format_security_text(r)
+        assert txt.contains("WSMT=ok (flags=7)")
+        assert txt.contains("DMAR=ok (drhd=2, rmrr=1, intr_remap=true)")
+        assert txt.contains("TPM2=ok (CRB)")
+        assert txt.contains("camera_power=no")
+    }
+}
+
+test "empty root reports basic posture cleanly with SEC_IOMMU_NONE and empty_report round-trips" {
+    provide { std.sys.MemFs } {
+        let r = probe_at("/absent")
+        assert r.ok
+        assert r.posture_level == "basic"
+        assert r.secure_boot.status == "missing"
+        assert !r.tpm.present
+        assert r.dma.iommu_group_count == 0u64
+        assert has_finding(r, "SEC_IOMMU_NONE", "info")
+        assert !has_any_severity(r, "warn")
+        assert !has_any_severity(r, "fail")
+
+        let empty = empty_report()
+        let encoded = std.json.encode<Report>(empty)
+        let decoded = std.json.decode<Report>(encoded)?
+        assert decoded == empty
+    }
+}
+
+test "USB4 security=none with iommu_dma_protection=1 and active IOMMU is protected, while missing/0 or no IOMMU is flagged" {
+    provide { std.sys.MemFs } {
+        // 1. Modern USB4 / Thunderbolt 4 host: security=none + iommu_dma_protection=1 + active IOMMU -> PROTECTED.
+        let usb4 = "/usb4_ok"
+        seed_healthy_tpm_and_iommu(usb4)?
+        write_text_mem("$usb4/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+        write_text_mem("$usb4/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+
+        let r_ok = probe_at(usb4)
+        assert !r_ok.dma.any_thunderbolt_unprotected
+        assert !has_finding(r_ok, "SEC_TB_DMA_UNPROTECTED", "warn")
+        assert !r_ok.failing_prerequisites.contains("thunderbolt_dma_protected")
+
+        // 2. security=none with MISSING iommu_dma_protection + active IOMMU -> UNPROTECTED.
+        let missing_flag = "/usb4_missing_flag"
+        std.sys.Fs.make_dir_all("$missing_flag/sys/kernel/iommu_groups/0")?
+        write_text_mem("$missing_flag/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+
+        let r_miss = probe_at(missing_flag)
+        assert r_miss.dma.any_thunderbolt_unprotected
+        assert has_finding(r_miss, "SEC_TB_DMA_UNPROTECTED", "warn")
+        assert r_miss.failing_prerequisites.contains("thunderbolt_dma_protected")
+
+        // 3. security=none with iommu_dma_protection=0 + active IOMMU -> UNPROTECTED.
+        let flag_zero = "/usb4_flag_zero"
+        std.sys.Fs.make_dir_all("$flag_zero/sys/kernel/iommu_groups/0")?
+        write_text_mem("$flag_zero/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+        write_text_mem("$flag_zero/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "0\n")?
+
+        let r_zero = probe_at(flag_zero)
+        assert r_zero.dma.any_thunderbolt_unprotected
+        assert has_finding(r_zero, "SEC_TB_DMA_UNPROTECTED", "warn")
+
+        // 4. security=none with iommu_dma_protection=1 but 0 IOMMU groups -> UNPROTECTED.
+        let no_iommu = "/usb4_no_iommu"
+        write_text_mem("$no_iommu/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+        write_text_mem("$no_iommu/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+
+        let r_no_iommu = probe_at(no_iommu)
+        assert r_no_iommu.dma.any_thunderbolt_unprotected
+        assert has_finding(r_no_iommu, "SEC_TB_DMA_UNPROTECTED", "warn")
+
+        // 5. Mixed domains: protected USB4 domain0 + unprotected domain1 -> flags only domain1 in finding detail.
+        let mixed = "/usb4_mixed"
+        std.sys.Fs.make_dir_all("$mixed/sys/kernel/iommu_groups/0")?
+        write_text_mem("$mixed/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+        write_text_mem("$mixed/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+        write_text_mem("$mixed/sys/bus/thunderbolt/devices/domain1/security", "none\n")?
+        write_text_mem("$mixed/sys/bus/thunderbolt/devices/domain1/iommu_dma_protection", "0\n")?
+
+        let r_mixed = probe_at(mixed)
+        assert r_mixed.dma.any_thunderbolt_unprotected
+        let saw_detail = false
+        for f in r_mixed.findings {
+            if f.id == "SEC_TB_DMA_UNPROTECTED" {
+                saw_detail = true
+                assert f.detail.contains("domain1")
+                assert !f.detail.contains("domain0")
+            }
+        }
+        assert saw_detail
+    }
+}

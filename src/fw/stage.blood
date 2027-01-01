@@ -633,6 +633,7 @@ struct PermitCandidate {
     os_ind_before: Option<u64>,
     os_ind_after: Option<u64>,
     is_insyde_fd: bool,
+    is_lvfs_raw_capsule: bool = false,
     require_expected_sha256: bool = false,
 }
 
@@ -647,6 +648,13 @@ fn gate_passed(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> bool 
         }
     }
     found
+}
+
+fn optional_gate_passed(checks: Vec<prana.fw.inspect.PreflightCheck>, name: str) -> bool {
+    if find_check_sev(checks, name).is_none() {
+        return true
+    }
+    gate_passed(checks, name)
 }
 
 /// Sole minting site for `StagePermit`. Verifies that every hard staging gate is present
@@ -665,7 +673,12 @@ fn verify_and_mint_stage_permit(
         && gate_passed(checks, "esrt_match")
         && gate_passed(checks, "version")
         && (!cand.is_insyde_fd || gate_passed(checks, "esrt_version"))
+        && (!cand.is_lvfs_raw_capsule || (gate_passed(checks, "protocol") && gate_passed(checks, "lvfs_jcat")))
         && (!cand.require_expected_sha256 || gate_passed(checks, "expected_sha256"))
+        && optional_gate_passed(checks, "protocol")
+        && optional_gate_passed(checks, "lvfs_jcat")
+        && optional_gate_passed(checks, "requirements")
+        && optional_gate_passed(checks, "via_esp")
         && gate_passed(checks, "capsule_on_disk")
         && gate_passed(checks, "ac_power")
         && gate_passed(checks, "battery")
@@ -1059,6 +1072,10 @@ fn harden_inspect_checks(
             || c.name == "bvdt_target"
             || c.name == "version"
             || c.name == "fmp_auth"
+            || c.name == "protocol"
+            || c.name == "lvfs_jcat"
+            || c.name == "requirements"
+            || c.name == "via_esp"
         if must_ok && c.severity == "warn" {
             out.push(prana.fw.inspect.PreflightCheck {
                 severity: "fail",
@@ -1077,12 +1094,27 @@ fn harden_inspect_checks(
     out
 }
 
+fn select_lvfs_meta_guid(meta: prana.fw.lvfs.CabMetainfo, esrt: prana.hw.esrt.Report) -> str {
+    let primary = std.text.ascii_lower_str(meta.guid.trim())
+    if !primary.is_empty() && find_esrt_entry(esrt, primary).is_some() {
+        return primary
+    }
+    for g in meta.guids {
+        let low = std.text.ascii_lower_str(g.trim())
+        if !low.is_empty() && find_esrt_entry(esrt, low).is_some() {
+            return low
+        }
+    }
+    meta.guid.clone()
+}
+
 /// Validates all hard safety gates, wraps Insyde `.fd` payloads in `EFI_CAPSULE_HEADER`,
 /// and (only when `req.apply == true`) writes `<esp_dir>/EFI/UpdateCapsule/prana-<fw_class>.cap`
 /// and arms `OsIndications` bit `0x04` with full read-back verification.
 pub fn stage_firmware(req: Request) -> Report needs {
     std.sys.Fs,
     prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
     prana.fw.inspect.ArchiveExtractor,
     EspHost,
 } fails { Error } {
@@ -1325,7 +1357,7 @@ pub fn stage_firmware(req: Request) -> Report needs {
             let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
             target_path = .Some(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, "prana-$canon.cap"))
         }
-        if !any_check_needs_root(checks, "esrt_match") && !any_check_needs_root(checks, "esrt_version") {
+        if !any_check_needs_root(checks, "esrt_match") && !any_check_needs_root(checks, "esrt_version") && !any_check_needs_root(checks, "version") {
             if !cap.is_fmp_capsule {
                 push_gate(mut checks, GateSpec {
                     severity: "fail",
@@ -1350,6 +1382,126 @@ pub fn stage_firmware(req: Request) -> Report needs {
         }
         capsule_bytes = move loaded.payload_bytes
         has_capsule_bytes = true
+    } else if loaded.report.lvfs_raw_capsule_payload {
+        let projected_size: Option<u64> = if loaded.payload_bytes.len() <= prana.fw.capsule.MAX_CAPSULE_PAYLOAD_BYTES {
+            .Some(28u64 + loaded.payload_bytes.len())
+        } else {
+            .None
+        }
+        capsule_size = projected_size
+        if !gate_passed(checks, "protocol") {
+            if find_check_sev(checks, "protocol").is_none() {
+                push_gate(mut checks, GateSpec {
+                    severity: "fail",
+                    name: "protocol",
+                    detail: "LVFS raw capsule requires verified org.uefi.capsule protocol",
+                })
+            }
+        }
+        if !loaded.report.lvfs_jcat_sha256_verified || !gate_passed(checks, "lvfs_jcat") {
+            if find_check_sev(checks, "lvfs_jcat").is_none() {
+                push_gate(mut checks, GateSpec {
+                    severity: "fail",
+                    name: "lvfs_jcat",
+                    detail: "LVFS raw capsule requires verified firmware.jcat SHA-256 and PKCS#7/CMS signature",
+                    hint: "Refusing to wrap unverified raw LVFS capsule payload",
+                })
+            }
+        }
+        if loaded.report.lvfs_metainfo is .Some(meta) {
+            let target_guid_str = select_lvfs_meta_guid(meta, esrt)
+            let parsed_guid: Option<prana.hw.esrt.EfiGuid> = try {
+                .Some(prana.hw.esrt.EfiGuid.parse(target_guid_str)?)
+            } catch {
+                err => {
+                    push_gate(mut checks, GateSpec {
+                        severity: "fail",
+                        name: "capsule_wrap",
+                        detail: "Invalid LVFS metainfo GUID '$target_guid_str': ${err.describe()}",
+                    })
+                    .None
+                }
+            }
+            if parsed_guid is .Some(guid) {
+                let canon = prana.hw.esrt.EfiGuid.format(guid)
+                fw_class = .Some(canon.clone())
+                let eff_flags: u32 = match find_esrt_entry(esrt, canon) {
+                    .Some(entry) => {
+                        let raw_f = entry.capsule_flags ?? 0u64
+                        if raw_f > std.u32.MAX_U64 {
+                            push_gate(mut checks, GateSpec {
+                                severity: "fail",
+                                name: "capsule_flags",
+                                detail: "ESRT capsule_flags $raw_f exceeds u32 range",
+                            })
+                            DEFAULT_CAPSULE_FLAGS
+                        } else if raw_f == 0u64 {
+                            DEFAULT_CAPSULE_FLAGS
+                        } else {
+                            raw_f.to_u32()
+                        }
+                    }
+                    .None => DEFAULT_CAPSULE_FLAGS,
+                }
+                capsule_flags = .Some(eff_flags)
+                let cap_dir = std.path.join_in(std.path.PathFlavor.Posix, esp, "EFI/UpdateCapsule")
+                target_path = .Some(std.path.join_in(std.path.PathFlavor.Posix, cap_dir, "prana-$canon.cap"))
+                if gate_passed(checks, "protocol") && loaded.report.lvfs_jcat_sha256_verified && gate_passed(checks, "lvfs_jcat") {
+                    let wrapped_res: Option<Vec<u8>> = try {
+                        .Some(prana.fw.capsule.wrap_capsule_header(guid, eff_flags, loaded.payload_bytes.view_of())?)
+                    } catch {
+                        err => {
+                            push_gate(mut checks, GateSpec {
+                                severity: "fail",
+                                name: "capsule_wrap",
+                                detail: err.describe(),
+                            })
+                            .None
+                        }
+                    }
+                    if wrapped_res is .Some(wbytes) {
+                        let roundtrip_ok = try {
+                            let _ = prana.fw.capsule.parse_uefi_capsule(wbytes.view_of())?
+                            true
+                        } catch {
+                            err => {
+                                push_gate(mut checks, GateSpec {
+                                    severity: "fail",
+                                    name: "capsule_wrap",
+                                    detail: "Wrapped LVFS capsule failed self-parse: ${err.describe()}",
+                                })
+                                false
+                            }
+                        }
+                        if roundtrip_ok {
+                            capsule_size = .Some(wbytes.len())
+                            capsule_bytes = move wbytes
+                            has_capsule_bytes = true
+                            let updated: Vec<prana.fw.inspect.PreflightCheck> = []
+                            for c in checks {
+                                if c.name == "staging_format" {
+                                    updated.push(prana.fw.inspect.PreflightCheck {
+                                        severity: "ok",
+                                        name: "staging_format",
+                                        detail: "Wrapped LVFS raw capsule in 28-byte EFI_CAPSULE_HEADER (guid=$canon, flags=${hex_u32(eff_flags)})",
+                                        hint: "",
+                                    })
+                                } else {
+                                    updated.push(c.clone())
+                                }
+                            }
+                            checks = updated
+                        }
+                    }
+                }
+            }
+        } else {
+            push_gate(mut checks, GateSpec {
+                severity: "fail",
+                name: "staging_format",
+                detail: "LVFS raw capsule payload is missing parsed metainfo.xml",
+            })
+        }
     } else {
         push_gate(mut checks, GateSpec {
             severity: "fail",
@@ -1510,6 +1662,7 @@ pub fn stage_firmware(req: Request) -> Report needs {
     }
 
     let is_insyde_fd = loaded.report.insyde_fd.is_some()
+    let is_lvfs_raw_capsule = loaded.report.lvfs_raw_capsule_payload
     let pre_verdict = compute_stage_verdict(checks, false)
     let permit_opt = verify_and_mint_stage_permit(
         checks,
@@ -1525,6 +1678,7 @@ pub fn stage_firmware(req: Request) -> Report needs {
             os_ind_before,
             os_ind_after,
             is_insyde_fd,
+            is_lvfs_raw_capsule,
             require_expected_sha256,
         },
     )

@@ -74,6 +74,7 @@ pub struct Report {
     radio: prana.hw.radio.Report = prana.hw.radio.empty_report(),
     tables: prana.hw.tables.Report = prana.hw.tables.empty_report(),
     display_connectors: Vec<prana.hw.edid.ConnectorTopology> = [],
+    security: prana.hw.security.Report = prana.hw.security.empty_report(),
 }
 
 /// Compact issues-only report emitted by `prana doctor --only-issues --json`.
@@ -2007,6 +2008,74 @@ fn eval_radio(
     }
 }
 
+fn secure_boot_label(sb: prana.hw.security.SecureBootInfo) -> str {
+    match sb.secure_boot {
+        .Some(true) => "on",
+        .Some(false) => if sb.setup_mode == Option.Some(true) { "off(setup)" } else { "off" },
+        .None => if sb.status == "needs_root" { "needs_root" } else { "n/a" },
+    }
+}
+
+fn security_tpm_label(tpm: prana.hw.security.TpmInfo) -> str {
+    if !tpm.present {
+        "absent"
+    } else {
+        match tpm.version_major {
+            .Some(2u64) => "yes",
+            .Some(v) => "v$v",
+            .None => "present",
+        }
+    }
+}
+
+fn eval_security(
+    security: prana.hw.security.Report,
+    mut findings: Vec<Finding>,
+    mut summary: Summary,
+) {
+    let has_surface = security.secure_boot.status == "ok"
+        || security.tpm.present
+        || security.dma.iommu_group_count > 0u64
+        || !security.dma.thunderbolt_domains.is_empty()
+        || security.kernel.lockdown_active.is_some()
+        || !security.kernel.lsm_list.is_empty()
+        || security.kernel.cpu_microcode_version.is_some()
+        || !security.kernel.mitigations.is_empty()
+        || security.acpi.wsmt_status == "ok"
+        || security.acpi.dmar_status == "ok"
+        || security.acpi.ivrs_status == "ok"
+        || security.acpi.tpm2_status == "ok"
+
+    if has_surface {
+        let sb_txt = secure_boot_label(security.secure_boot)
+        let tpm_txt = security_tpm_label(security.tpm)
+        push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+            id: "SEC_POSTURE_LEVEL",
+            category: "security",
+            title: "Hardware security posture",
+            detail: "posture=${security.posture_level} (sb=$sb_txt, tpm2=$tpm_txt, iommu_groups=${security.dma.iommu_group_count}, cpu_vulns=${security.kernel.vulnerable_count})",
+        })
+    }
+
+    for sf in security.findings {
+        let sev_opt: Option<Severity> = match sf.severity {
+            "warn" => Option.Some(Severity.Warn),
+            "needs_root" => Option.Some(Severity.NeedsRoot),
+            "info" => if has_surface { Option.Some(Severity.Ok) } else { Option.None },
+            _ => Option.None,
+        }
+        if sev_opt is .Some(sev) {
+            push_finding(mut findings, mut summary, sev, FindingSpec {
+                id: sf.id.clone(),
+                category: "security",
+                title: sf.title.clone(),
+                detail: sf.detail.clone(),
+                hint: sf.hint.clone(),
+            })
+        }
+    }
+}
+
 /// Forwarding `SysfsRead` layer that suppresses duplicate reading/parsing of
 /// `var/lib/omarchy/sleep-history.tsv` when `sleep.probe_at_ro` has already parsed it.
 layer SkipSleepHistorySysfs: prana.sysfs.Read needs { prana.sysfs.Read } {
@@ -2038,6 +2107,7 @@ struct ProbeData {
     quirks: prana.hw.quirks.DeviceQuirks,
     radio: prana.hw.radio.Report,
     tables: prana.hw.tables.Report,
+    security: prana.hw.security.Report,
 }
 
 fn assemble_doctor_report(move data: ProbeData) -> Report {
@@ -2060,6 +2130,7 @@ fn assemble_doctor_report(move data: ProbeData) -> Report {
         quirks,
         radio,
         tables,
+        security,
     } = move data
 
     let sleep = if sleep_hist.present {
@@ -2103,6 +2174,7 @@ fn assemble_doctor_report(move data: ProbeData) -> Report {
     eval_memory(tables, mut findings, mut summary)
     eval_display(discovery, mut findings, mut summary)
     eval_radio(radio, host, mut findings, mut summary)
+    eval_security(security, mut findings, mut summary)
 
     Report {
         schema_version: prana.envelope.SCHEMA_VERSION,
@@ -2127,6 +2199,7 @@ fn assemble_doctor_report(move data: ProbeData) -> Report {
         radio: move radio,
         tables: move tables,
         display_connectors: move display_connectors,
+        security: move security,
     }
 }
 
@@ -2146,6 +2219,7 @@ struct ParallelProbeBundle {
     omarchy_raw: prana.hw.omarchy.Report,
     radio: prana.hw.radio.Report,
     tables: prana.hw.tables.Report,
+    security: prana.hw.security.Report,
 }
 
 fn finish_parallel_doctor(
@@ -2170,6 +2244,7 @@ fn finish_parallel_doctor(
         omarchy_raw,
         radio,
         tables,
+        security,
     } = move bundle
     let inv = prana.hw.discovery.attach_power_supply_presents(inv_fast, presents)
     let capabilities = prana.hw.discovery.capabilities_from_inventory(inv)
@@ -2193,6 +2268,7 @@ fn finish_parallel_doctor(
         quirks: move quirks,
         radio: move radio,
         tables: move tables,
+        security: move security,
     })
     (report, inv)
 }
@@ -2209,6 +2285,7 @@ struct SeqProbeBundle {
     display_connectors: Vec<prana.hw.edid.ConnectorTopology>,
     omarchy_raw: prana.hw.omarchy.Report,
     radio: prana.hw.radio.Report,
+    security: prana.hw.security.Report,
 }
 
 /// Probes all hardware subsystems sequentially under `root` via strictly read-only `prana.sysfs.Read`,
@@ -2241,6 +2318,12 @@ pub fn probe_doctor_with_inv_ro(
         let display_connectors = prana.hw.edid.probe_connector_topology_with_inventory_ro(base, inv)
         let omarchy_raw = prana.hw.omarchy.probe_with_inventory_and_home_ro(base, home_dir, inv)
         let radio = prana.hw.radio.probe_with_inventory_ro(base, inv)
+        let security = prana.hw.security.probe_with_tables_and_radio_ro(
+            base,
+            tables,
+            radio,
+            power.ideapad_acpi.camera_power,
+        )
         SeqProbeBundle {
             gpu,
             power,
@@ -2253,6 +2336,7 @@ pub fn probe_doctor_with_inv_ro(
             display_connectors,
             omarchy_raw,
             radio,
+            security,
         }
     }
     let SeqProbeBundle {
@@ -2267,6 +2351,7 @@ pub fn probe_doctor_with_inv_ro(
         display_connectors,
         omarchy_raw,
         radio,
+        security,
     } = move seq
 
     let report = assemble_doctor_report(ProbeData {
@@ -2288,6 +2373,7 @@ pub fn probe_doctor_with_inv_ro(
         quirks: move quirks,
         radio: move radio,
         tables: move tables,
+        security: move security,
     })
     (report, inv)
 }
@@ -2351,6 +2437,18 @@ pub fn probe_doctor_from_fast_inv_parallel_ro(
             let presents = std.tasks.Task.join_ok(move t_ps_present)
             let gpu = std.tasks.Task.join_ok(move t_gpu)
             let power = std.tasks.Task.join_ok(move t_power)
+            let radio = std.tasks.Task.join_ok(move t_radio)
+            let tables_for_security = tables.clone()
+            let radio_for_security = radio.clone()
+            let camera_power = power.ideapad_acpi.camera_power
+            let t_security = fork {
+                prana.hw.security.probe_with_tables_and_radio_ro(
+                    base.clone(),
+                    tables_for_security,
+                    radio_for_security,
+                    camera_power,
+                )
+            }
             let thermal = std.tasks.Task.join_ok(move t_thermal)
             let audio = std.tasks.Task.join_ok(move t_audio)
             let sleep_raw = std.tasks.Task.join_ok(move t_sleep)
@@ -2359,7 +2457,7 @@ pub fn probe_doctor_from_fast_inv_parallel_ro(
             let edid = std.tasks.Task.join_ok(move t_edid)
             let display_connectors = std.tasks.Task.join_ok(move t_display_conns)
             let omarchy_raw = std.tasks.Task.join_ok(move t_omarchy)
-            let radio = std.tasks.Task.join_ok(move t_radio)
+            let security = std.tasks.Task.join_ok(move t_security)
 
             ParallelProbeBundle {
                 dmi,
@@ -2377,6 +2475,7 @@ pub fn probe_doctor_from_fast_inv_parallel_ro(
                 omarchy_raw,
                 radio,
                 tables,
+                security,
             }
         }
     }
@@ -2438,6 +2537,18 @@ pub fn probe_doctor_with_inv_parallel_ro(
             let presents = std.tasks.Task.join_ok(move t_ps_present)
             let gpu = std.tasks.Task.join_ok(move t_gpu)
             let power = std.tasks.Task.join_ok(move t_power)
+            let radio = std.tasks.Task.join_ok(move t_radio)
+            let tables_for_security = tables.clone()
+            let radio_for_security = radio.clone()
+            let camera_power = power.ideapad_acpi.camera_power
+            let t_security = fork {
+                prana.hw.security.probe_with_tables_and_radio_ro(
+                    base.clone(),
+                    tables_for_security,
+                    radio_for_security,
+                    camera_power,
+                )
+            }
             let thermal = std.tasks.Task.join_ok(move t_thermal)
             let audio = std.tasks.Task.join_ok(move t_audio)
             let sleep_raw = std.tasks.Task.join_ok(move t_sleep)
@@ -2446,7 +2557,7 @@ pub fn probe_doctor_with_inv_parallel_ro(
             let edid = std.tasks.Task.join_ok(move t_edid)
             let display_connectors = std.tasks.Task.join_ok(move t_display_conns)
             let omarchy_raw = std.tasks.Task.join_ok(move t_omarchy)
-            let radio = std.tasks.Task.join_ok(move t_radio)
+            let security = std.tasks.Task.join_ok(move t_security)
 
             (
                 inv_fast.clone(),
@@ -2466,6 +2577,7 @@ pub fn probe_doctor_with_inv_parallel_ro(
                     omarchy_raw,
                     radio,
                     tables,
+                    security,
                 },
             )
         }
@@ -2625,6 +2737,9 @@ pub fn format_doctor_text(r: Report) -> str {
         }
         out.push_str("  Displ : connectors=${r.display_connectors.len()} ($connected_cnt connected), backlights=${r.discovery.backlights.len()}\n")
     }
+    let sb_snap = secure_boot_label(r.security.secure_boot)
+    let tpm_snap = security_tpm_label(r.security.tpm)
+    out.push_str("  Sec   : posture=${r.security.posture_level}, sb=$sb_snap, tpm2=$tpm_snap, iommu_groups=${r.security.dma.iommu_group_count}, cpu_vulns=${r.security.kernel.vulnerable_count}\n")
 
     out.push_str("\nSummary: ${r.summary.ok} ok, ${r.summary.warn} warn, ${r.summary.fail} fail, ${r.summary.needs_root} needs_root\n")
     if r.summary.needs_root > 0u64 {

@@ -2,12 +2,16 @@ namespace prana.fw.download
 
 pub const MAX_INSTALLER_DOWNLOAD_BYTES: u64 = 67108864u64
 
-/// Request parameters for downloading and SHA-256-verifying a Lenovo BIOS package.
+/// Request parameters for downloading and SHA-256-verifying a Lenovo or LVFS firmware package.
 @derive(std.Eq, std.Show, std.Json)
 pub struct Request {
     model_id: str,
     current_bios: str,
     out_dir: str,
+    sys_vendor: str = "",
+    component_guid: Option<str> = Option.None,
+    lvfs_cache_dir: Option<str> = Option.None,
+    now_secs: u64 = 0u64,
 }
 
 /// One downloaded and SHA-256-verified package artifact on disk.
@@ -104,17 +108,13 @@ fn download_one(t: Target) -> DownloadedFile needs { prana.fw.transport.Transpor
     }
 }
 
-/// Checks Lenovo's catalog for `req.model_id` and downloads both installer and readme
-/// into `<req.out_dir>/<version>/`, verifying SHA-256 digests against the descriptor XML.
-pub fn download_bios_package(req: Request) -> Report needs { prana.fw.transport.Transport } fails {
+fn download_lenovo_from_check(
+    check: prana.fw.catalog.CheckReport,
+    base_out: str,
+) -> Report needs { prana.fw.transport.Transport } fails {
     prana.fw.transport.Error,
     prana.fw.catalog.Error,
 } {
-    let base_out = req.out_dir.trim()
-    if base_out.is_empty() {
-        fail prana.fw.transport.Error.Io { detail: "download output directory must not be empty" }
-    }
-    let check = prana.fw.catalog.check_83dn_catalog(req.model_id, req.current_bios)?
     let version = check.latest.version.trim()
     if !is_safe_path_component(version) {
         fail prana.fw.catalog.Error.Parse {
@@ -122,11 +122,13 @@ pub fn download_bios_package(req: Request) -> Report needs { prana.fw.transport.
         }
     }
     let inst = match check.latest.installer {
-        .Some(f) => f,
+        .Some(f) => f.clone(),
         .None => fail prana.fw.catalog.Error.NotFound {
             detail: "BIOS package $version descriptor is missing installer entry",
         },
     }
+    let policy = prana.fw.transport.lenovo_url_policy()
+    prana.fw.transport.validate_url_for_policy(inst.url, policy)?
     let target_dir = std.path.join_in(std.path.PathFlavor.Posix, base_out, version)
     let files: Vec<DownloadedFile> = []
     files.push(download_one(Target {
@@ -135,10 +137,11 @@ pub fn download_bios_package(req: Request) -> Report needs { prana.fw.transport.
         fref: inst,
     })?)
     if check.latest.readme is .Some(rd) {
+        prana.fw.transport.validate_url_for_policy(rd.url, policy)?
         files.push(download_one(Target {
             role: "readme",
             target_dir: target_dir.clone(),
-            fref: rd,
+            fref: rd.clone(),
         })?)
     }
     let notes: Vec<str> = []
@@ -148,14 +151,166 @@ pub fn download_bios_package(req: Request) -> Report needs { prana.fw.transport.
     notes.push("downloaded and SHA-256 verified into $target_dir")
 
     Report {
-        model_id: check.model_id,
-        current_bios: check.current_bios,
+        model_id: check.model_id.clone(),
+        current_bios: check.current_bios.clone(),
         version,
-        release_date: check.latest.release_date,
-        update_status: check.update_status,
+        release_date: check.latest.release_date.clone(),
+        update_status: check.update_status.clone(),
         current_eligible: check.current_eligible,
         out_dir: target_dir,
         files,
         notes,
     }
+}
+
+/// Checks firmware updates for the host (Lenovo catalog or signed LVFS matched against `esrt`)
+/// and downloads + SHA-256-verifies the selected package into `req.out_dir`.
+pub fn download_firmware_package(
+    req: Request,
+    esrt: prana.hw.esrt.Report,
+) -> Report needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
+} fails {
+    prana.fw.transport.Error,
+    prana.fw.catalog.Error,
+    prana.fw.lvfs.Error,
+} {
+    let base_out = req.out_dir.trim()
+    if base_out.is_empty() {
+        fail prana.fw.transport.Error.Io { detail: "download output directory must not be empty" }
+    }
+    let check = prana.fw.catalog.check_firmware_for_host(
+        req.sys_vendor,
+        req.model_id,
+        req.current_bios,
+        esrt,
+        req.lvfs_cache_dir,
+        req.now_secs,
+    )?
+    if check.provider == "lenovo_83dn" || check.provider == "lenovo_catalog" {
+        return download_lenovo_from_check(check, base_out)?
+    }
+    if check.provider == "lvfs_generic" {
+        let lvfs_res = prana.fw.lvfs.CheckResult {
+            metadata_url: check.catalog_url.clone(),
+            jcat_url: check.bios_descriptor_url.clone(),
+            metadata_sha256: prana.util.opt_str_or(check.lvfs_metadata_sha256, ""),
+            signature_verified: check.lvfs_signature_verified,
+            cached: check.lvfs_cached,
+            esrt_status: esrt.status.clone(),
+            components: check.components.clone(),
+            notes: check.notes.clone(),
+        }
+        let comp = prana.fw.lvfs.select_component_for_download(lvfs_res, req.component_guid)?
+        prana.fw.transport.validate_url_for_policy(comp.cab_url, prana.fw.transport.lvfs_url_policy())?
+        let fw_class = comp.fw_class.trim()
+        if !is_safe_path_component(fw_class) {
+            fail prana.fw.catalog.Error.Parse {
+                detail: "unsafe LVFS fw_class '$fw_class'",
+            }
+        }
+        let version = comp.latest_version.trim()
+        if !is_safe_path_component(version) {
+            fail prana.fw.catalog.Error.Parse {
+                detail: "unsafe LVFS version '$version'",
+            }
+        }
+        let cab_name = comp.cab_filename.trim()
+        if !is_safe_path_component(cab_name) {
+            fail prana.fw.catalog.Error.Parse {
+                detail: "unsafe LVFS cabinet filename '$cab_name'",
+            }
+        }
+        if comp.cab_sha256.trim().is_empty() {
+            fail prana.fw.catalog.Error.Parse {
+                detail: "LVFS cabinet '$cab_name' is missing SHA-256 checksum",
+            }
+        }
+        let expected = prana.fw.transport.normalize_sha256_hex(comp.cab_sha256)?
+        if comp.cab_size_bytes > MAX_INSTALLER_DOWNLOAD_BYTES {
+            fail prana.fw.transport.Error.Io {
+                detail: "LVFS cabinet '$cab_name' size ${comp.cab_size_bytes} exceeds limit $MAX_INSTALLER_DOWNLOAD_BYTES",
+            }
+        }
+        let max_bytes = if comp.cab_size_bytes > 0u64 {
+            comp.cab_size_bytes
+        } else {
+            MAX_INSTALLER_DOWNLOAD_BYTES
+        }
+        let guid_dir = std.path.join_in(std.path.PathFlavor.Posix, base_out, fw_class)
+        let target_dir = std.path.join_in(std.path.PathFlavor.Posix, guid_dir, version)
+        let dest_path = std.path.join_in(std.path.PathFlavor.Posix, target_dir, cab_name)
+        let actual_size = prana.fw.transport.Transport.download_verified_file(prana.fw.transport.VerifiedDownload {
+            url: comp.cab_url.clone(),
+            dest_path: dest_path.clone(),
+            expected_sha256: expected.clone(),
+            max_bytes,
+        })?
+        let files: Vec<DownloadedFile> = [
+            DownloadedFile {
+                role: "cab",
+                name: cab_name,
+                url: comp.cab_url.clone(),
+                dest_path,
+                sha256: expected,
+                size_bytes: actual_size,
+                sha256_verified: true,
+            },
+        ]
+        let notes: Vec<str> = []
+        for n in check.notes {
+            notes.push(n.clone())
+        }
+        for n in comp.notes {
+            notes.push(n.clone())
+        }
+        notes.push("downloaded and SHA-256 verified LVFS cabinet into $target_dir")
+
+        let current_eligible = comp.update_status == "update_available"
+            || comp.update_status == "up_to_date"
+            || comp.update_status == "newer_than_catalog"
+            || comp.update_status == "newer_than_lvfs"
+
+        return Report {
+            model_id: check.model_id,
+            current_bios: check.current_bios,
+            version,
+            release_date: "",
+            update_status: comp.update_status,
+            current_eligible,
+            out_dir: target_dir,
+            files,
+            notes,
+        }
+    }
+    fail prana.fw.catalog.Error.NotFound {
+        detail: "no remote downloadable firmware provider for '${check.model_id}' (provider=${check.provider})",
+    }
+}
+
+/// Checks Lenovo's catalog for `req.model_id` and downloads both installer and readme
+/// into `<req.out_dir>/<version>/`, verifying SHA-256 digests against the descriptor XML.
+priv fn download_bios_package(req: Request) -> Report needs { prana.fw.transport.Transport } fails {
+    prana.fw.transport.Error,
+    prana.fw.catalog.Error,
+} {
+    let base_out = req.out_dir.trim()
+    if base_out.is_empty() {
+        fail prana.fw.transport.Error.Io { detail: "download output directory must not be empty" }
+    }
+    let vendor = if !req.sys_vendor.trim().is_empty() {
+        req.sys_vendor.trim()
+    } else {
+        let lower = std.text.ascii_lower_str(req.model_id.trim())
+        if lower.is_empty() || lower == "83dn" || lower.contains("yoga pro 9 16imh9") {
+            "LENOVO"
+        } else {
+            ""
+        }
+    }
+    let model = if req.model_id.trim().is_empty() { "83DN" } else { req.model_id.trim() }
+    let check = prana.fw.catalog.check_catalog_for_device(vendor, model, req.current_bios)?
+    download_lenovo_from_check(check, base_out)?
 }

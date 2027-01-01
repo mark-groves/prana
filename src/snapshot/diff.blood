@@ -8,6 +8,28 @@ pub struct ValueChange {
     after: Option<str>,
 }
 
+/// Per-entry UEFI ESRT delta between baseline and current snapshots.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EsrtEntryDelta {
+    entry_name: str,
+    fw_class: Option<str>,
+    change: str,
+    version_before: Option<u64>,
+    version_after: Option<u64>,
+    last_attempt_status_before: Option<u64>,
+    last_attempt_status_after: Option<u64>,
+    last_attempt_label_after: Option<str>,
+}
+
+/// Post-reboot or cross-snapshot EC/battery hardware control drift with dry-run recovery hint.
+@derive(std.Eq, std.Show, std.Json)
+pub struct KnobDrift {
+    knob: str,
+    before: Option<str>,
+    after: Option<str>,
+    recovery_command: Option<str>,
+}
+
 /// Structured diff report comparing two sysroots or snapshots (`prana diff <BASE> <CUR>`).
 @derive(std.Eq, std.Show, std.Json)
 pub struct DiffReport {
@@ -28,6 +50,11 @@ pub struct DiffReport {
     sleep_s0ix_pct_delta: Option<i64>,
     sleep_residency_us_delta: Option<i64>,
     redaction: prana.envelope.RedactionAttestation,
+    esrt_deltas: Vec<EsrtEntryDelta> = [],
+    ctl_drift: Vec<KnobDrift> = [],
+    capsule_results_added: Vec<prana.hw.efivars.CapsuleResultEntry> = [],
+    security_regressions: Vec<str> = [],
+    recovery_suggestions: Vec<str> = [],
 }
 
 priv fn make_change(before: Option<str>, after: Option<str>) -> ValueChange {
@@ -63,6 +90,436 @@ fn esrt_signature(r: prana.hw.esrt.Report) -> Option<str> {
         return Option.None
     }
     Option.Some(std.text.join(parts, ","))
+}
+
+fn compute_esrt_deltas(
+    b_esrt: prana.hw.esrt.Report,
+    c_esrt: prana.hw.esrt.Report,
+) -> Vec<EsrtEntryDelta> {
+    if b_esrt.status == "needs_root" || c_esrt.status == "needs_root" {
+        return []
+    }
+    let deltas: Vec<EsrtEntryDelta> = []
+    let matched_c: Vec<bool> = []
+    let ci_init: u64 = 0u64
+    while ci_init < c_esrt.entries.len() {
+        matched_c.push(false)
+        ci_init = ci_init + 1u64
+    }
+
+    for b in b_esrt.entries {
+        if b.status == "needs_root" {
+            let k: u64 = 0u64
+            while k < c_esrt.entries.len() {
+                if !matched_c[k] && c_esrt.entries[k].name == b.name {
+                    matched_c[k] = true
+                    break
+                }
+                k = k + 1u64
+            }
+            continue
+        }
+
+        let found_idx: Option<u64> = Option.None
+        if b.fw_class is .Some(bg) && !bg.is_empty() {
+            let k: u64 = 0u64
+            while k < c_esrt.entries.len() {
+                if !matched_c[k] {
+                    if c_esrt.entries[k].fw_class is .Some(cg) && cg == bg {
+                        found_idx = Option.Some(k)
+                        break
+                    }
+                }
+                k = k + 1u64
+            }
+        }
+        if found_idx.is_none() {
+            let k: u64 = 0u64
+            while k < c_esrt.entries.len() {
+                if !matched_c[k]
+                    && c_esrt.entries[k].name == b.name
+                    && (b.fw_class.is_none() || c_esrt.entries[k].fw_class.is_none())
+                {
+                    found_idx = Option.Some(k)
+                    break
+                }
+                k = k + 1u64
+            }
+        }
+
+        match found_idx {
+            .Some(idx) => {
+                matched_c[idx] = true
+                let c = c_esrt.entries[idx]
+                if c.status == "needs_root" {
+                    continue
+                }
+                let change_opt: Option<str> = match (b.fw_version, c.fw_version) {
+                    (.Some(vb), .Some(vc)) if vc > vb => Option.Some("upgraded"),
+                    (.Some(vb), .Some(vc)) if vc < vb => Option.Some("downgraded"),
+                    _ => if b.last_attempt_status != c.last_attempt_status {
+                        Option.Some("status_changed")
+                    } else {
+                        Option.None
+                    },
+                }
+                if change_opt is .Some(change) {
+                    let cls = match c.fw_class {
+                        .Some(g) => Option.Some(g.clone()),
+                        .None => b.fw_class.clone(),
+                    }
+                    deltas.push(EsrtEntryDelta {
+                        entry_name: c.name.clone(),
+                        fw_class: cls,
+                        change,
+                        version_before: b.fw_version,
+                        version_after: c.fw_version,
+                        last_attempt_status_before: b.last_attempt_status,
+                        last_attempt_status_after: c.last_attempt_status,
+                        last_attempt_label_after: c.last_attempt_status_label.clone(),
+                    })
+                }
+            }
+            .None => {
+                if b.status != "missing" {
+                    deltas.push(EsrtEntryDelta {
+                        entry_name: b.name.clone(),
+                        fw_class: b.fw_class.clone(),
+                        change: "removed",
+                        version_before: b.fw_version,
+                        version_after: Option.None,
+                        last_attempt_status_before: b.last_attempt_status,
+                        last_attempt_status_after: Option.None,
+                        last_attempt_label_after: Option.None,
+                    })
+                }
+            }
+        }
+    }
+
+    let ci: u64 = 0u64
+    while ci < c_esrt.entries.len() {
+        if !matched_c[ci] {
+            let c = c_esrt.entries[ci]
+            if c.status != "needs_root" && c.status != "missing" {
+                deltas.push(EsrtEntryDelta {
+                    entry_name: c.name.clone(),
+                    fw_class: c.fw_class.clone(),
+                    change: "added",
+                    version_before: Option.None,
+                    version_after: c.fw_version,
+                    last_attempt_status_before: Option.None,
+                    last_attempt_status_after: c.last_attempt_status,
+                    last_attempt_label_after: c.last_attempt_status_label.clone(),
+                })
+            }
+        }
+        ci = ci + 1u64
+    }
+
+    deltas
+}
+
+fn bool_on_off(v: bool) -> str {
+    if v { "on" } else { "off" }
+}
+
+fn push_bool_knob_drift(
+    mut out: Vec<KnobDrift>,
+    knob: str,
+    cli_subcmd: str,
+    before: Option<bool>,
+    after: Option<bool>,
+) {
+    match (before, after) {
+        (.Some(bv), .Some(cv)) if bv != cv => {
+            let b_str = bool_on_off(bv)
+            let c_str = bool_on_off(cv)
+            out.push(KnobDrift {
+                knob: knob.clone(),
+                before: Option.Some(b_str.clone()),
+                after: Option.Some(c_str),
+                recovery_command: Option.Some("prana ctl $cli_subcmd $b_str --dry-run"),
+            })
+        }
+        _ => {}
+    }
+}
+
+fn push_u64_knob_drift(
+    mut out: Vec<KnobDrift>,
+    knob: str,
+    cli_subcmd: str,
+    before: Option<u64>,
+    after: Option<u64>,
+) {
+    match (before, after) {
+        (.Some(bv), .Some(cv)) if bv != cv => {
+            out.push(KnobDrift {
+                knob: knob.clone(),
+                before: Option.Some("$bv"),
+                after: Option.Some("$cv"),
+                recovery_command: Option.Some("prana ctl $cli_subcmd $bv --dry-run"),
+            })
+        }
+        _ => {}
+    }
+}
+
+fn is_safe_charge_type_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 32u64 {
+        return false
+    }
+    let first = s.byte(0u64)
+    let first_is_alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !first_is_alpha {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn compute_ctl_drift(
+    b_doc: prana.doctor.Report,
+    c_doc: prana.doctor.Report,
+    ct_before: Option<str>,
+    ct_after: Option<str>,
+) -> Vec<KnobDrift> {
+    let out: Vec<KnobDrift> = []
+    push_bool_knob_drift(
+        mut out,
+        "conservation_mode",
+        "conservation",
+        b_doc.power.ideapad_acpi.conservation_mode,
+        c_doc.power.ideapad_acpi.conservation_mode,
+    )
+    push_bool_knob_drift(
+        mut out,
+        "fn_lock",
+        "fn-lock",
+        b_doc.power.ideapad_acpi.fn_lock,
+        c_doc.power.ideapad_acpi.fn_lock,
+    )
+    push_bool_knob_drift(
+        mut out,
+        "usb_charging",
+        "usb-charging",
+        b_doc.power.ideapad_acpi.usb_charging,
+        c_doc.power.ideapad_acpi.usb_charging,
+    )
+    push_bool_knob_drift(
+        mut out,
+        "camera_power",
+        "camera",
+        b_doc.power.ideapad_acpi.camera_power,
+        c_doc.power.ideapad_acpi.camera_power,
+    )
+    match (ct_before, ct_after) {
+        (.Some(bv), .Some(cv)) if bv != cv => {
+            let cmd: Option<str> = if is_safe_charge_type_token(bv) {
+                Option.Some("prana ctl charge-type $bv --dry-run")
+            } else {
+                Option.None
+            }
+            out.push(KnobDrift {
+                knob: "charge_type",
+                before: Option.Some(bv.clone()),
+                after: Option.Some(cv.clone()),
+                recovery_command: cmd,
+            })
+        }
+        _ => {}
+    }
+    push_u64_knob_drift(
+        mut out,
+        "charge_control_start_threshold",
+        "charge-start-threshold",
+        b_doc.power.bat0.charge_start_threshold,
+        c_doc.power.bat0.charge_start_threshold,
+    )
+    push_u64_knob_drift(
+        mut out,
+        "charge_control_end_threshold",
+        "charge-end-threshold",
+        b_doc.power.bat0.charge_end_threshold,
+        c_doc.power.bat0.charge_end_threshold,
+    )
+    out
+}
+
+fn has_capsule_result(
+    entries: Vec<prana.hw.efivars.CapsuleResultEntry>,
+    target: prana.hw.efivars.CapsuleResultEntry,
+) -> bool {
+    for e in entries {
+        if e.name == target.name
+            && e.processed_utc == target.processed_utc
+            && e.status_code == target.status_code
+        {
+            return true
+        }
+    }
+    false
+}
+
+fn compute_capsule_results_added(
+    b_efivars: prana.hw.efivars.Report,
+    c_efivars: prana.hw.efivars.Report,
+) -> Vec<prana.hw.efivars.CapsuleResultEntry> {
+    if b_efivars.status == "needs_root" || c_efivars.status == "needs_root" {
+        return []
+    }
+    let added: Vec<prana.hw.efivars.CapsuleResultEntry> = []
+    for cr in c_efivars.capsule_results {
+        if !has_capsule_result(b_efivars.capsule_results, cr) {
+            added.push(cr.clone())
+        }
+    }
+    added
+}
+
+fn posture_rank(level: str) -> Option<u64> {
+    match level {
+        "basic" => Option.Some(1u64),
+        "standard" => Option.Some(2u64),
+        "hardened" => Option.Some(3u64),
+        _ => Option.None,
+    }
+}
+
+fn has_observable_security_surface(s: prana.hw.security.Report) -> bool {
+    s.secure_boot.status == "ok"
+        || s.secure_boot.status == "partial"
+        || s.tpm.present
+        || s.dma.iommu_group_count > 0u64
+        || !s.dma.thunderbolt_domains.is_empty()
+        || s.kernel.lockdown_active.is_some()
+        || !s.kernel.lsm_list.is_empty()
+        || !s.kernel.mitigations.is_empty()
+}
+
+priv fn secure_boot_contributed_to_posture_drop(
+    b_sb: prana.hw.security.SecureBootInfo,
+    c_sb: prana.hw.security.SecureBootInfo,
+) -> bool {
+    let b_hardened_sb = b_sb.secure_boot == Option.Some(true)
+        && b_sb.setup_mode != Option.Some(true)
+        && b_sb.dbx_count != Option.Some(0u64)
+    let c_hardened_sb = c_sb.secure_boot == Option.Some(true)
+        && c_sb.setup_mode != Option.Some(true)
+        && c_sb.dbx_count != Option.Some(0u64)
+    let b_setup_unlocked = b_sb.setup_mode == Option.Some(true)
+        && b_sb.secure_boot != Option.Some(true)
+    let c_setup_unlocked = c_sb.setup_mode == Option.Some(true)
+        && c_sb.secure_boot != Option.Some(true)
+    (b_hardened_sb && !c_hardened_sb) || (!b_setup_unlocked && c_setup_unlocked)
+}
+
+fn compute_security_regressions(
+    b_sec: prana.hw.security.Report,
+    c_sec: prana.hw.security.Report,
+) -> Vec<str> {
+    let regressions: Vec<str> = []
+    if b_sec.secure_boot.secure_boot == Option.Some(true)
+        && c_sec.secure_boot.secure_boot == Option.Some(false)
+    {
+        regressions.push("Secure Boot disabled (true -> false)")
+    }
+    if b_sec.secure_boot.setup_mode == Option.Some(false)
+        && c_sec.secure_boot.setup_mode == Option.Some(true)
+    {
+        regressions.push("UEFI SetupMode enabled (false -> true; Secure Boot keys may have been cleared)")
+    }
+    match (b_sec.secure_boot.dbx_count, c_sec.secure_boot.dbx_count) {
+        (.Some(b_cnt), .Some(c_cnt)) if c_cnt < b_cnt => {
+            if c_cnt == 0u64 {
+                regressions.push("UEFI dbx revocation list cleared ($b_cnt -> 0 entries)")
+            } else {
+                regressions.push("UEFI dbx revocation list shrunk ($b_cnt -> $c_cnt entries)")
+            }
+        }
+        _ => {}
+    }
+    let sb_needs_root = b_sec.secure_boot.status == "needs_root"
+        || c_sec.secure_boot.status == "needs_root"
+    let sb_posture_changed = secure_boot_contributed_to_posture_drop(
+        b_sec.secure_boot,
+        c_sec.secure_boot,
+    )
+    if has_observable_security_surface(b_sec)
+        && has_observable_security_surface(c_sec)
+        && !(sb_needs_root && sb_posture_changed)
+    {
+        match (posture_rank(b_sec.posture_level), posture_rank(c_sec.posture_level)) {
+            (.Some(br), .Some(cr)) if cr < br => {
+                regressions.push("Security posture degraded (${b_sec.posture_level} -> ${c_sec.posture_level})")
+            }
+            _ => {}
+        }
+    }
+    if !b_sec.kernel.mitigations.is_empty()
+        && !c_sec.kernel.mitigations.is_empty()
+        && c_sec.kernel.vulnerable_count > b_sec.kernel.vulnerable_count
+    {
+        regressions.push(
+            "CPU vulnerable mitigations increased (${b_sec.kernel.vulnerable_count} -> ${c_sec.kernel.vulnerable_count})",
+        )
+    }
+    if !b_sec.dma.thunderbolt_domains.is_empty()
+        && !c_sec.dma.thunderbolt_domains.is_empty()
+        && !b_sec.dma.any_thunderbolt_unprotected
+        && c_sec.dma.any_thunderbolt_unprotected
+    {
+        regressions.push("Thunderbolt/USB4 DMA protection regressed (unprotected device detected)")
+    }
+    if has_observable_security_surface(c_sec)
+        && b_sec.dma.iommu_group_count > 0u64
+        && c_sec.dma.iommu_group_count == 0u64
+    {
+        regressions.push("IOMMU groups dropped to 0 (was ${b_sec.dma.iommu_group_count}; DMA remapping disabled)")
+    }
+    regressions
+}
+
+fn compute_recovery_suggestions(
+    ctl_drift: Vec<KnobDrift>,
+    capsule_results_added: Vec<prana.hw.efivars.CapsuleResultEntry>,
+    security_regressions: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for kd in ctl_drift {
+        if kd.recovery_command is .Some(cmd) {
+            if !out.contains(cmd) {
+                out.push(cmd.clone())
+            }
+        }
+    }
+    let any_capsule_failed = for cr in capsule_results_added {
+        if cr.status_code != 0u64 {
+            break true
+        }
+    } else {
+        false
+    }
+    if any_capsule_failed {
+        out.push("prana explain --json")
+    }
+    if !security_regressions.is_empty() {
+        out.push("prana security --json")
+    }
+    out
 }
 
 fn profile_signature(r: prana.doctor.Report) -> Option<str> {
@@ -119,26 +576,12 @@ fn is_priv_observability_diff(f: prana.doctor.Finding, other_issues: Vec<prana.d
     false
 }
 
-/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`) via strictly read-only `SysfsRead`.
-pub fn diff_sysroots_ro(
-    base_dir: str,
-    cur_dir: str,
-    base_home: Option<str>,
-    cur_home: Option<str>,
-) -> DiffReport needs { prana.sysfs.Read } fails { Error } {
-    let base_clean = validate_dir_arg("BASE_DIR", base_dir, false)?
-    let cur_clean = validate_dir_arg("CUR_DIR", cur_dir, false)?
-
-    if !prana.sysfs.exists_quiet_ro(base_clean) {
-        fail Error.Missing { path: base_clean }
-    }
-    if !prana.sysfs.exists_quiet_ro(cur_clean) {
-        fail Error.Missing { path: cur_clean }
-    }
-
-    let b_doc = prana.doctor.probe_at_with_home_ro(base_clean, base_home)
-    let c_doc = prana.doctor.probe_at_with_home_ro(cur_clean, cur_home)
-
+fn diff_doctor_reports(
+    base_clean: str,
+    cur_clean: str,
+    b_doc: prana.doctor.Report,
+    c_doc: prana.doctor.Report,
+) -> DiffReport {
     let b_issues = prana.doctor.extract_issues(b_doc)
     let c_issues = prana.doctor.extract_issues(c_doc)
 
@@ -181,11 +624,21 @@ pub fn diff_sysroots_ro(
         _ => Option.None,
     }
 
+    let esrt_deltas = compute_esrt_deltas(b_doc.esrt, c_doc.esrt)
+    let ctl_drift = compute_ctl_drift(b_doc, c_doc, ct_before, ct_after)
+    let capsule_results_added = compute_capsule_results_added(b_doc.efivars, c_doc.efivars)
+    let security_regressions = compute_security_regressions(b_doc.security, c_doc.security)
+    let recovery_suggestions = compute_recovery_suggestions(
+        ctl_drift,
+        capsule_results_added,
+        security_regressions,
+    )
+
     DiffReport {
         schema_version: prana.envelope.SCHEMA_VERSION,
         ok: true,
-        base_root: base_clean,
-        cur_root: cur_clean,
+        base_root: base_clean.clone(),
+        cur_root: cur_clean.clone(),
         added_issues,
         resolved_issues,
         bios_changed: make_change(bios_before, bios_after),
@@ -199,7 +652,34 @@ pub fn diff_sysroots_ro(
         sleep_s0ix_pct_delta,
         sleep_residency_us_delta,
         redaction: prana.envelope.default_redaction(),
+        esrt_deltas,
+        ctl_drift,
+        capsule_results_added,
+        security_regressions,
+        recovery_suggestions,
     }
+}
+
+/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`) via strictly read-only `SysfsRead`.
+pub fn diff_sysroots_ro(
+    base_dir: str,
+    cur_dir: str,
+    base_home: Option<str>,
+    cur_home: Option<str>,
+) -> DiffReport needs { prana.sysfs.Read } fails { Error } {
+    let base_clean = validate_dir_arg("BASE_DIR", base_dir, false)?
+    let cur_clean = validate_dir_arg("CUR_DIR", cur_dir, false)?
+
+    if !prana.sysfs.exists_quiet_ro(base_clean) {
+        fail Error.Missing { path: base_clean }
+    }
+    if !prana.sysfs.exists_quiet_ro(cur_clean) {
+        fail Error.Missing { path: cur_clean }
+    }
+
+    let b_doc = prana.doctor.probe_at_with_home_ro(base_clean, base_home)
+    let c_doc = prana.doctor.probe_at_with_home_ro(cur_clean, cur_home)
+    diff_doctor_reports(base_clean, cur_clean, b_doc, c_doc)
 }
 
 /// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`).
@@ -244,6 +724,55 @@ pub fn format_diff_text(r: DiffReport) -> str {
     }
     for f in r.resolved_issues {
         out.push_str("  [-] [${f.id}] ${f.title}\n")
+    }
+    if !r.esrt_deltas.is_empty() {
+        out.push_str("\nESRT Deltas (${r.esrt_deltas.len()}):\n")
+        for d in r.esrt_deltas {
+            let cls = prana.util.opt_str_or(d.fw_class, "unknown")
+            let vb = match d.version_before { .Some(v) => "$v", .None => "none" }
+            let va = match d.version_after { .Some(v) => "$v", .None => "none" }
+            let st_suffix = match d.last_attempt_label_after {
+                .Some(lbl) => ", last_attempt=$lbl",
+                .None => "",
+            }
+            out.push_str("  [${d.change}] ${d.entry_name} ($cls): v${vb} -> v${va}${st_suffix}\n")
+        }
+    }
+    if !r.ctl_drift.is_empty() {
+        out.push_str("\nEC/Ctl Drift (${r.ctl_drift.len()}):\n")
+        for kd in r.ctl_drift {
+            let b = prana.util.opt_str_or(kd.before, "none")
+            let a = prana.util.opt_str_or(kd.after, "none")
+            match kd.recovery_command {
+                .Some(cmd) => out.push_str("  ${kd.knob}: $b -> $a (dry-run: $cmd)\n"),
+                .None => out.push_str("  ${kd.knob}: $b -> $a\n"),
+            }
+        }
+    }
+    if !r.capsule_results_added.is_empty() {
+        out.push_str("\nCapsule Results Added (${r.capsule_results_added.len()}):\n")
+        for cr in r.capsule_results_added {
+            let fmp_note = match cr.fmp {
+                .Some(f) => {
+                    let fnm = prana.util.opt_str_or(f.capsule_file_name, "n/a")
+                    " [FMP image=${f.update_image_type_id}, file=$fnm]"
+                }
+                .None => "",
+            }
+            out.push_str("  ${cr.name}: ${cr.status_label} (${cr.processed_utc}, guid=${cr.capsule_guid})${fmp_note}\n")
+        }
+    }
+    if !r.security_regressions.is_empty() {
+        out.push_str("\nSecurity Regressions (${r.security_regressions.len()}):\n")
+        for reg in r.security_regressions {
+            out.push_str("  [!] $reg\n")
+        }
+    }
+    if !r.recovery_suggestions.is_empty() {
+        out.push_str("\nRecovery Suggestions (${r.recovery_suggestions.len()}):\n")
+        for sug in r.recovery_suggestions {
+            out.push_str("  - $sug\n")
+        }
     }
     out.finish()
 }

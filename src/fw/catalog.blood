@@ -49,9 +49,10 @@ pub struct BiosPackageDescriptor {
 }
 
 /// Firmware metadata/update provider selected for a host's DMI vendor & product identity.
-@derive(std.Copy, std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json)
 pub enum FirmwareProviderKind {
     Lenovo83dn,
+    LenovoCatalog { mtm: str },
     LvfsGeneric,
     LocalCapsuleOnly,
 }
@@ -60,6 +61,7 @@ pub enum FirmwareProviderKind {
 pub fn FirmwareProviderKind.label(kind: FirmwareProviderKind) -> str {
     match kind {
         .Lenovo83dn => "lenovo_83dn",
+        .LenovoCatalog { .. } => "lenovo_catalog",
         .LvfsGeneric => "lvfs_generic",
         .LocalCapsuleOnly => "local_capsule_only",
     }
@@ -69,6 +71,7 @@ pub fn FirmwareProviderKind.label(kind: FirmwareProviderKind) -> str {
 pub fn FirmwareProviderKind.url_policy(kind: FirmwareProviderKind) -> prana.fw.transport.UrlPolicy {
     match kind {
         .Lenovo83dn => prana.fw.transport.lenovo_url_policy(),
+        .LenovoCatalog { .. } => prana.fw.transport.lenovo_url_policy(),
         .LvfsGeneric => prana.fw.transport.lvfs_url_policy(),
         .LocalCapsuleOnly => prana.fw.transport.UrlPolicy {
             provider: "local_capsule_only",
@@ -104,6 +107,10 @@ pub struct CheckReport {
     notes: Vec<str>,
     provider: str = "lenovo_83dn",
     current_bios_scheme: Option<str> = Option.None,
+    components: Vec<prana.fw.lvfs.ComponentUpdate> = [],
+    lvfs_metadata_sha256: Option<str> = Option.None,
+    lvfs_signature_verified: bool = false,
+    lvfs_cached: bool = false,
 }
 
 fn strip_utf8_bom(s: str) -> str {
@@ -420,12 +427,124 @@ pub fn parse_bios_revision(ver: str) -> Option<u64> {
     prana.util.parse_u64_opt(digits)
 }
 
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
 fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
 fn is_ascii_alnum(b: u8) -> bool {
-    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn is_all_ascii_alnum(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_alnum(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn is_valid_mtm4(cand: str) -> bool {
+    if cand.len() != 4u64 {
+        return false
+    }
+    let has_digit = false
+    let has_alpha = false
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b = cand.byte(i)
+        if is_ascii_digit(b) {
+            has_digit = true
+        } else if is_ascii_alpha(b) {
+            has_alpha = true
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    has_digit && has_alpha
+}
+
+fn is_consumer_mtm_prefix(s: str) -> bool {
+    s.len() >= 2u64 && s.byte(0u64) == 56u8 && is_ascii_digit(s.byte(1u64))
+}
+
+fn strip_token_wrappers(tok: str) -> str {
+    let start: u64 = 0u64
+    let end = tok.len()
+    while start < end {
+        let b = tok.byte(start)
+        if b == 40u8 || b == 91u8 || b == 44u8 || b == 59u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = tok.byte(end - 1u64)
+        if b == 41u8 || b == 93u8 || b == 44u8 || b == 59u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    tok[start..end].clone()
+}
+
+/// Extracts the 4-character uppercase alphanumeric Lenovo Machine Type prefix (`[A-Z0-9]{4}`,
+/// requiring at least one digit and one letter) from a consumer Lenovo `product_name`
+/// (e.g., `"82Y7"`, `"82Y70012US"`, `"83DH"`, or `"Yoga Slim 7 83DH"`).
+pub fn extract_lenovo_mtm4(product_name: str) -> Option<str> {
+    let trimmed = product_name.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let tokens = std.text.split_whitespace(trimmed)
+    for raw_tok in tokens {
+        let tok = strip_token_wrappers(raw_tok)
+        if tok.len() < 4u64 {
+            continue
+        }
+        let cand_opt: Option<str> = if tok.len() > 4u64 && tok.byte(4u64) == 45u8 {
+            Option.Some(tok[0u64..4u64].clone())
+        } else if (tok.len() == 4u64 || tok.len() == 10u64) && is_all_ascii_alnum(tok) {
+            Option.Some(tok[0u64..4u64].clone())
+        } else if tok.len() > 4u64 && tok.len() <= 10u64 && is_consumer_mtm_prefix(tok) && is_all_ascii_alnum(tok) {
+            Option.Some(tok[0u64..4u64].clone())
+        } else {
+            Option.None
+        }
+        if cand_opt is .Some(cand) {
+            if is_valid_mtm4(cand) {
+                return Option.Some(ascii_upper_str(cand))
+            }
+        }
+    }
+    Option.None
 }
 
 fn is_placeholder_identity(s: str) -> bool {
@@ -509,6 +628,23 @@ pub fn resolve_provider(vendor: str, product: str) -> FirmwareProviderKind {
     }
     if is_placeholder_identity(v) && is_placeholder_identity(p) {
         return FirmwareProviderKind.LocalCapsuleOnly
+    }
+    if v.contains("lenovo") {
+        if p.contains("thinkpad")
+            || p.starts_with("20")
+            || p.starts_with("21")
+            || p.starts_with("22")
+        {
+            return FirmwareProviderKind.LvfsGeneric
+        }
+        if extract_lenovo_mtm4(product) is .Some(mtm) {
+            let starts_consumer_mtm = is_consumer_mtm_prefix(p) && is_consumer_mtm_prefix(mtm)
+            let is_consumer_brand = p.contains("yoga") || p.contains("ideapad") || p.contains("legion")
+            if starts_consumer_mtm || is_consumer_brand {
+                return FirmwareProviderKind.LenovoCatalog { mtm }
+            }
+        }
+        return FirmwareProviderKind.LvfsGeneric
     }
     if !v.is_empty() {
         if is_placeholder_identity(v) {
@@ -757,16 +893,6 @@ fn empty_descriptor(version: str, vendor: str) -> BiosPackageDescriptor {
     }
 }
 
-fn canonicalize_lenovo_83dn_model(model_id: str) -> str {
-    let trimmed = model_id.trim()
-    let lower = std.text.ascii_lower_str(trimmed)
-    if trimmed.is_empty() || lower == "83dn" || lower.contains("yoga pro 9 16imh9") {
-        "83DN"
-    } else {
-        trimmed
-    }
-}
-
 fn is_safe_descriptor_filename(name: str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false
@@ -785,9 +911,12 @@ fn is_safe_descriptor_filename(name: str) -> bool {
     true
 }
 
-fn check_lenovo_83dn_catalog(model_id: str, current_bios: str) -> CheckReport needs { prana.fw.transport.Transport } fails { prana.fw.transport.Error, Error } {
-    let clean_model = canonicalize_lenovo_83dn_model(model_id)
-    let provider = FirmwareProviderKind.Lenovo83dn
+fn check_lenovo_mtm_catalog(
+    mtm: str,
+    current_bios: str,
+    provider: FirmwareProviderKind,
+) -> CheckReport needs { prana.fw.transport.Transport } fails { prana.fw.transport.Error, Error } {
+    let clean_model = mtm.trim()
     let policy = provider.url_policy()
     let catalog_url = "https://download.lenovo.com/catalog/${clean_model}_Win11.xml"
     prana.fw.transport.validate_url_for_policy(catalog_url, policy)?
@@ -843,6 +972,21 @@ fn check_lenovo_83dn_catalog(model_id: str, current_bios: str) -> CheckReport ne
         },
     }
 
+    let eff_current_rev: Option<u64> = match current_rev {
+        .Some(v) => Option.Some(v),
+        .None => match cur_gen {
+            .Some(g) if g.components.len() == 1u64 => Option.Some(g.components[0u64]),
+            _ => Option.None,
+        },
+    }
+    let eff_latest_rev: Option<u64> = match latest_rev {
+        .Some(v) => Option.Some(v),
+        .None => match lat_gen {
+            .Some(g) if g.components.len() == 1u64 => Option.Some(g.components[0u64]),
+            _ => Option.None,
+        },
+    }
+
     let current_eligible = if latest.bios_dependencies.is_empty() {
         true
     } else {
@@ -881,12 +1025,48 @@ fn check_lenovo_83dn_catalog(model_id: str, current_bios: str) -> CheckReport ne
         bios_descriptor_sha256_verified: true,
         latest,
         update_status,
-        current_revision: current_rev,
-        latest_revision: latest_rev,
+        current_revision: eff_current_rev,
+        latest_revision: eff_latest_rev,
         current_eligible,
         notes,
         provider: provider.label(),
         current_bios_scheme: scheme,
+    }
+}
+
+fn try_lenovo_mtm_catalog(
+    mtm: str,
+    current_bios: str,
+) -> Result<CheckReport, str> needs { prana.fw.transport.Transport } fails { prana.fw.transport.Error, Error } {
+    try {
+        Result.Ok(check_lenovo_mtm_catalog(
+            mtm,
+            current_bios,
+            FirmwareProviderKind.LenovoCatalog { mtm: mtm.clone() },
+        )?)
+    } catch {
+        prana.fw.transport.Error.CommandFailed { program, detail } => {
+            if detail.contains("404") {
+                Result.Err("Lenovo catalog ${mtm}_Win11.xml returned 404; fell back to LVFS")
+            } else {
+                fail prana.fw.transport.Error.CommandFailed { program, detail }
+            }
+        }
+        prana.fw.transport.Error.InvalidUrl { url, detail } => {
+            fail prana.fw.transport.Error.InvalidUrl { url, detail }
+        }
+        prana.fw.transport.Error.ChecksumMismatch { expected, actual } => {
+            fail prana.fw.transport.Error.ChecksumMismatch { expected, actual }
+        }
+        prana.fw.transport.Error.Io { detail } => {
+            fail prana.fw.transport.Error.Io { detail }
+        }
+        Error.NotFound { .. } => {
+            Result.Err("Lenovo catalog ${mtm}_Win11.xml returned 404; fell back to LVFS")
+        }
+        Error.Parse { detail } => {
+            fail Error.Parse { detail }
+        }
     }
 }
 
@@ -917,7 +1097,7 @@ fn build_generic_provider_report(
     let update_status = match provider {
         .LvfsGeneric => "use_fwupdmgr",
         .LocalCapsuleOnly => "local_capsule_only",
-        .Lenovo83dn => "unknown",
+        .Lenovo83dn | .LenovoCatalog { .. } => "unknown",
     }
     let notes: Vec<str> = []
     match provider {
@@ -935,7 +1115,7 @@ fn build_generic_provider_report(
             }
             notes.push("inspect a local UEFI Capsule-on-Disk file with 'prana fw inspect <file.cap>' or check LVFS support via 'fwupdmgr get-devices'")
         }
-        .Lenovo83dn => {}
+        .Lenovo83dn | .LenovoCatalog { .. } => {}
     }
 
     CheckReport {
@@ -957,9 +1137,181 @@ fn build_generic_provider_report(
     }
 }
 
+fn build_lvfs_check_report(
+    vendor: str,
+    model_id: str,
+    current_bios: str,
+    esrt: prana.hw.esrt.Report,
+    res: prana.fw.lvfs.CheckResult,
+    extra_note: Option<str>,
+) -> CheckReport {
+    let clean_model = model_id.trim()
+    let clean_bios = current_bios.trim()
+    let clean_vendor = vendor.trim()
+    let parsed = parse_generic_bios_revision(clean_bios)
+    let current_rev: Option<u64> = match parsed {
+        .Some(g) if g.components.len() == 1u64 => Option.Some(g.components[0u64]),
+        _ => Option.None,
+    }
+    let current_scheme: Option<str> = match parsed {
+        .Some(g) => Option.Some(g.scheme.clone()),
+        .None => Option.None,
+    }
+    let esrt_needs_root = res.esrt_status == "needs_root"
+        || esrt.status == "needs_root"
+        || (esrt.entry_count > 0u64 && esrt.readable_count == 0u64 && esrt.needs_root_count > 0u64)
+    let any_update = false
+    let any_up_to_date = false
+    let any_req_blocked = false
+    let any_unsupported = false
+    let any_no_releases = false
+    let featured: Option<prana.fw.lvfs.ComponentUpdate> = Option.None
+    for c in res.components {
+        if c.update_status == "update_available" {
+            any_update = true
+            if featured.is_none() {
+                featured = Option.Some(c.clone())
+            }
+        } else if c.update_status == "up_to_date"
+            || c.update_status == "newer_than_catalog"
+            || c.update_status == "newer_than_lvfs"
+        {
+            any_up_to_date = true
+        } else if c.update_status == "requirements_not_met" {
+            any_req_blocked = true
+        } else if c.update_status == "unsupported_protocol" {
+            any_unsupported = true
+        } else if c.update_status == "no_releases" {
+            any_no_releases = true
+        }
+    }
+    if featured.is_none() && !res.components.is_empty() {
+        featured = Option.Some(res.components[0u64].clone())
+    }
+    let update_status = if esrt_needs_root {
+        "needs_root"
+    } else if any_update {
+        "update_available"
+    } else if any_up_to_date {
+        "up_to_date"
+    } else if any_req_blocked {
+        "requirements_not_met"
+    } else if any_unsupported {
+        "unsupported_protocol"
+    } else if any_no_releases {
+        "no_releases"
+    } else if !res.components.is_empty() {
+        "unknown"
+    } else {
+        "no_matching_components"
+    }
+    let current_eligible = if esrt_needs_root || res.components.is_empty() {
+        true
+    } else {
+        any_update || any_up_to_date
+    }
+    let latest = match featured {
+        .Some(c) => BiosPackageDescriptor {
+            id: c.component_id.clone(),
+            name: c.name.clone(),
+            version: c.latest_version.clone(),
+            title: c.summary.clone(),
+            vendor: clean_vendor.clone(),
+            release_date: "",
+            disk_space_needed: c.cab_size_bytes,
+            bios_dependencies: [],
+            installer: Option.None,
+            readme: Option.None,
+            has_xmldsig: false,
+            xmldsig_subject: Option.None,
+        },
+        .None => empty_descriptor(clean_bios, clean_vendor),
+    }
+    let notes: Vec<str> = []
+    if extra_note is .Some(n) {
+        notes.push(n.clone())
+    }
+    for n in res.notes {
+        notes.push(n.clone())
+    }
+    let meta_sha: Option<str> = if res.metadata_sha256.trim().is_empty() {
+        Option.None
+    } else {
+        Option.Some(res.metadata_sha256.clone())
+    }
+
+    CheckReport {
+        model_id: clean_model.clone(),
+        catalog_url: res.metadata_url.clone(),
+        current_bios: clean_bios.clone(),
+        total_packages: res.components.len(),
+        bios_descriptor_url: res.jcat_url.clone(),
+        bios_descriptor_sha256: res.metadata_sha256.clone(),
+        bios_descriptor_sha256_verified: res.signature_verified,
+        latest,
+        update_status,
+        current_revision: current_rev,
+        latest_revision: Option.None,
+        current_eligible,
+        notes,
+        provider: "lvfs_generic",
+        current_bios_scheme: current_scheme,
+        components: res.components.clone(),
+        lvfs_metadata_sha256: meta_sha,
+        lvfs_signature_verified: res.signature_verified,
+        lvfs_cached: res.cached,
+    }
+}
+
+/// Checks firmware updates for any host using Lenovo's official XML catalog (`83DN` or consumer `<MTM4>`
+/// with 404 fallback to LVFS) or direct signed LVFS metadata matched against live UEFI ESRT entries.
+pub fn check_firmware_for_host(
+    vendor: str,
+    model_id: str,
+    current_bios: str,
+    esrt: prana.hw.esrt.Report,
+    lvfs_cache_dir: Option<str>,
+    now_secs: u64,
+) -> CheckReport needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+    prana.fw.lvfs.Verifier,
+} fails {
+    prana.fw.transport.Error,
+    Error,
+    prana.fw.lvfs.Error,
+} {
+    let provider = resolve_provider(vendor, model_id)
+    match provider {
+        .Lenovo83dn => check_catalog_for_device(vendor, model_id, current_bios)?,
+        .LenovoCatalog { mtm } => {
+            let mtm_copy = mtm.clone()
+            match try_lenovo_mtm_catalog(mtm_copy, current_bios)? {
+                .Ok(report) => report,
+                .Err(fallback_note) => {
+                    let lvfs_res = prana.fw.lvfs.check_lvfs_for_esrt(esrt, lvfs_cache_dir, now_secs)?
+                    build_lvfs_check_report(
+                        vendor,
+                        model_id,
+                        current_bios,
+                        esrt,
+                        lvfs_res,
+                        Option.Some(fallback_note),
+                    )
+                }
+            }
+        }
+        .LvfsGeneric => {
+            let lvfs_res = prana.fw.lvfs.check_lvfs_for_esrt(esrt, lvfs_cache_dir, now_secs)?
+            build_lvfs_check_report(vendor, model_id, current_bios, esrt, lvfs_res, Option.None)
+        }
+        .LocalCapsuleOnly => check_catalog_for_device(vendor, model_id, current_bios)?,
+    }
+}
+
 /// Checks firmware catalog / provider metadata for any host given DMI `vendor`, `model_id`, and `current_bios`.
-/// Uses Lenovo's official XML catalog for `83DN`, and returns graceful `LvfsGeneric` / `LocalCapsuleOnly`
-/// metadata guidance for non-`83DN` systems instead of failing with Lenovo-specific errors.
+/// Uses Lenovo's official XML catalog for `83DN` and consumer `<MTM4>` models (falling back to LVFS guidance on 404),
+/// and returns graceful `LvfsGeneric` / `LocalCapsuleOnly` metadata guidance for other systems.
 pub fn check_catalog_for_device(
     vendor: str,
     model_id: str,
@@ -967,16 +1319,45 @@ pub fn check_catalog_for_device(
 ) -> CheckReport needs { prana.fw.transport.Transport } fails { prana.fw.transport.Error, Error } {
     let provider = resolve_provider(vendor, model_id)
     match provider {
-        .Lenovo83dn => check_lenovo_83dn_catalog(model_id, current_bios)?,
-        .LvfsGeneric => build_generic_provider_report(provider, vendor, model_id, current_bios),
-        .LocalCapsuleOnly => build_generic_provider_report(provider, vendor, model_id, current_bios),
+        .Lenovo83dn => check_lenovo_mtm_catalog("83DN", current_bios, FirmwareProviderKind.Lenovo83dn)?,
+        .LenovoCatalog { mtm } => {
+            let mtm_copy = mtm.clone()
+            match try_lenovo_mtm_catalog(mtm_copy, current_bios)? {
+                .Ok(report) => report,
+                .Err(fallback_note) => {
+                    let report = build_generic_provider_report(
+                        FirmwareProviderKind.LvfsGeneric,
+                        vendor,
+                        model_id,
+                        current_bios,
+                    )
+                    let notes: Vec<str> = [fallback_note]
+                    for n in report.notes {
+                        notes.push(n.clone())
+                    }
+                    CheckReport { notes, ..report }
+                }
+            }
+        }
+        .LvfsGeneric => build_generic_provider_report(
+            FirmwareProviderKind.LvfsGeneric,
+            vendor,
+            model_id,
+            current_bios,
+        ),
+        .LocalCapsuleOnly => build_generic_provider_report(
+            FirmwareProviderKind.LocalCapsuleOnly,
+            vendor,
+            model_id,
+            current_bios,
+        ),
     }
 }
 
 /// Fetches Lenovo's catalog for `model_id` (e.g. `"83DN"`), verifies the BIOS descriptor XML SHA-256,
 /// and compares the latest available revision against `current_bios`. For non-`83DN` models,
 /// delegates cleanly through `check_catalog_for_device`.
-pub fn check_83dn_catalog(model_id: str, current_bios: str) -> CheckReport needs { prana.fw.transport.Transport } fails { prana.fw.transport.Error, Error } {
+priv fn check_83dn_catalog(model_id: str, current_bios: str) -> CheckReport needs { prana.fw.transport.Transport } fails { prana.fw.transport.Error, Error } {
     let trimmed = model_id.trim()
     let clean_model = if trimmed.is_empty() { "83DN" } else { trimmed }
     let lower = std.text.ascii_lower_str(clean_model)

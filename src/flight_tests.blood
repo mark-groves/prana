@@ -1166,3 +1166,206 @@ test "normalize_trace_path and Record/Replay set_home replay doctor/omarchy acro
         assert std.json.encode<prana.doctor.Report>(replay_other) == ci_live_json
     }
 }
+
+fn build_test_efi_sig_list(
+    hdr_marker: str,
+    sig_size: u32,
+    entry_count: u32,
+    cert_marker: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x27u32)
+    let hdr_size = hdr_marker.len().to_u32()
+    let list_size = 28u32 + hdr_size + sig_size * entry_count
+    let g: u64 = 0u64
+    while g < 16u64 {
+        out.push((0xa0u64 + g).to_u8())
+        g = g + 1u64
+    }
+    out.push_u32_le(list_size)
+    out.push_u32_le(hdr_size)
+    out.push_u32_le(sig_size)
+    let h: u64 = 0u64
+    while h < hdr_marker.len() {
+        out.push(hdr_marker.byte(h))
+        h = h + 1u64
+    }
+    let e: u32 = 0u32
+    while e < entry_count {
+        let j: u32 = 0u32
+        while j < sig_size {
+            let b = if j.to_u64() < cert_marker.len() {
+                cert_marker.byte(j.to_u64())
+            } else {
+                0x42u8
+            }
+            out.push(b)
+            j = j + 1u32
+        }
+        e = e + 1u32
+    }
+    out
+}
+
+const TEST_EFI_GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+const TEST_EFI_IMAGE_SECURITY_DB_GUID: str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+
+test "SysfsRead.Record redacts Secure Boot PK/KEK/db/dbx certs, TPM PCR digests, and binary_bios_measurements while replaying doctor_ro identically" {
+    let encoded: Vec<u8> = []
+    let live_doc_json = ""
+
+    provide { std.sys.MemFs } {
+        populate_sample_sysfs("/m_sec")?
+        let ev_dir = "/m_sec/sys/firmware/efi/efivars"
+        std.sys.Fs.make_dir_all(ev_dir)?
+        let sb_on: Vec<u8> = [0x06u8, 0u8, 0u8, 0u8, 1u8]
+        let sb_off: Vec<u8> = [0x06u8, 0u8, 0u8, 0u8, 0u8]
+        std.sys.Fs.write("$ev_dir/SecureBoot-$TEST_EFI_GLOBAL_GUID", sb_on)?
+        std.sys.Fs.write("$ev_dir/SetupMode-$TEST_EFI_GLOBAL_GUID", sb_off)?
+        let pk_raw = build_test_efi_sig_list("PK-SECRET-HDR", 128u32, 1u32, "MY-SECRET-ORG-PK-CERT")
+        let kek_raw = build_test_efi_sig_list("", 128u32, 2u32, "MY-SECRET-KEK-CERT")
+        let db_raw = build_test_efi_sig_list("", 128u32, 3u32, "MY-SECRET-DB-CERT")
+        let dbx_raw = build_test_efi_sig_list("", 48u32, 4u32, "MY-SECRET-DBX-HASH")
+        // Use uppercase GUID on PK to verify case-insensitive GUID matching.
+        std.sys.Fs.write("$ev_dir/PK-8BE4DF61-93CA-11D2-AA0D-00E098032B8C", pk_raw)?
+        std.sys.Fs.write("$ev_dir/KEK-$TEST_EFI_GLOBAL_GUID", kek_raw)?
+        std.sys.Fs.write("$ev_dir/db-$TEST_EFI_IMAGE_SECURITY_DB_GUID", db_raw)?
+        std.sys.Fs.write("$ev_dir/dbx-$TEST_EFI_IMAGE_SECURITY_DB_GUID", dbx_raw)?
+
+        std.sys.Fs.make_dir_all("/m_sec/sys/class/tpm/tpm0/pcr-sha256")?
+        write_text_mem("/m_sec/sys/class/tpm/tpm0/tpm_version_major", "2\n")?
+        write_text_mem(
+            "/m_sec/sys/class/tpm/tpm0/pcr-sha256/0",
+            "BC2772B4E1A09F887766554433221100FEDCBA9876543210AABBCCDDEEFF1234\n",
+        )?
+        write_text_mem(
+            "/m_sec/sys/class/tpm/tpm0/pcr-sha256/7",
+            "9F8E7D6C5B4A39281706F5E4D3C2B1A00123456789ABCDEF0123456789ABCDEF\n",
+        )?
+        std.sys.Fs.make_dir_all("/m_sec/sys/kernel/security/tpm0")?
+        std.sys.Fs.write(
+            "/m_sec/sys/kernel/security/tpm0/binary_bios_measurements",
+            std.bytes.of_str("SECRET_TCG_EVENT_LOG_PAYLOAD"),
+        )?
+
+        let bundle = provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Record } {
+            let doc = prana.doctor.probe_at_with_home_ro("/m_sec", Option.None)
+            assert doc.security.secure_boot.pk_count == Option.Some(1u64)
+            assert doc.security.secure_boot.kek_count == Option.Some(2u64)
+            assert doc.security.secure_boot.db_count == Option.Some(3u64)
+            assert doc.security.secure_boot.dbx_count == Option.Some(4u64)
+            assert doc.security.tpm.pcr0_nonzero == Option.Some(true)
+            assert doc.security.tpm.pcr7_nonzero == Option.Some(true)
+            assert doc.security.tpm.event_log_status == "readable"
+            live_doc_json = std.json.encode<prana.doctor.Report>(doc)
+            prana.sysfs.Read.Record.bundle("83DN")
+        }
+
+        // Neither the raw serialized TraceBundle nor the .prnt archive may contain any secret strings or PCR digests.
+        let packed = std.Vec.with_capacity<u8>(4096u64)
+        bind.Pack.pack(bundle, mut packed.items)
+        let packed_str = std.bytes.Bytes.from_vec(packed).into_str_lossy()
+        encoded = encode_trace_zstd(bundle)?
+        let encoded_str = std.bytes.Bytes.from_vec(encoded.clone()).into_str_lossy()
+
+        for secret in [
+            "MY-SECRET-ORG-PK-CERT",
+            "PK-SECRET-HDR",
+            "MY-SECRET-KEK-CERT",
+            "MY-SECRET-DB-CERT",
+            "MY-SECRET-DBX-HASH",
+            "BC2772B4",
+            "9F8E7D6C",
+            "SECRET_TCG_EVENT_LOG",
+        ] {
+            assert !packed_str.contains(secret)
+            assert !encoded_str.contains(secret)
+        }
+
+        let saw_pk = false
+        let saw_dbx = false
+        let saw_pcr0 = false
+        let saw_pcr7 = false
+        let saw_evlog = false
+        for ev in bundle.events {
+            if ev.path.ends_with("/PK-8BE4DF61-93CA-11D2-AA0D-00E098032B8C") {
+                saw_pk = true
+                match ev.outcome {
+                    .Bytes { value } => {
+                        assert prana.hw.security.parse_efi_signature_list_count(value.view_of()) == Option.Some(1u64)
+                        let idx: u64 = 32u64
+                        while idx < value.len() {
+                            assert value[idx] == 0u8
+                            idx = idx + 1u64
+                        }
+                    }
+                    _ => assert false,
+                }
+            } else if ev.path.ends_with("/dbx-$TEST_EFI_IMAGE_SECURITY_DB_GUID") {
+                saw_dbx = true
+                match ev.outcome {
+                    .Bytes { value } => {
+                        assert prana.hw.security.parse_efi_signature_list_count(value.view_of()) == Option.Some(4u64)
+                        let idx: u64 = 32u64
+                        while idx < value.len() {
+                            assert value[idx] == 0u8
+                            idx = idx + 1u64
+                        }
+                    }
+                    _ => assert false,
+                }
+            } else if ev.path.ends_with("/pcr-sha256/0") {
+                saw_pcr0 = true
+                assert ev.outcome == TraceOutcome.Text {
+                    value: "0000000000000000000000000000000000000000000000000000000000000001\n",
+                }
+            } else if ev.path.ends_with("/pcr-sha256/7") {
+                saw_pcr7 = true
+                assert ev.outcome == TraceOutcome.Text {
+                    value: "0000000000000000000000000000000000000000000000000000000000000001\n",
+                }
+            } else if ev.path.ends_with("/binary_bios_measurements") {
+                saw_evlog = true
+                assert ev.outcome == TraceOutcome.Bytes { value: [] }
+            }
+        }
+        assert saw_pk && saw_dbx && saw_pcr0 && saw_pcr7 && saw_evlog
+    }
+
+    // Replaying doctor.probe_at_with_home_ro over Read.Replay produces identical counts, PCR flags, and event_log_status.
+    let decoded = decode_trace_zstd(encoded.view_of())?
+    provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+        prana.sysfs.Read.Replay.load(decoded)
+        let replay_doc = prana.doctor.probe_at_with_home_ro("/m_sec", Option.None)
+        assert prana.sysfs.Read.Replay.remaining() == 0u64
+        assert replay_doc.security.secure_boot.pk_count == Option.Some(1u64)
+        assert replay_doc.security.secure_boot.kek_count == Option.Some(2u64)
+        assert replay_doc.security.secure_boot.db_count == Option.Some(3u64)
+        assert replay_doc.security.secure_boot.dbx_count == Option.Some(4u64)
+        assert replay_doc.security.tpm.pcr0_nonzero == Option.Some(true)
+        assert replay_doc.security.tpm.pcr7_nonzero == Option.Some(true)
+        assert replay_doc.security.tpm.event_log_status == "readable"
+        assert std.json.encode<prana.doctor.Report>(replay_doc) == live_doc_json
+    }
+
+    // Edge cases: all-zero PCR, read_bytes PCR, read_text event log, malformed sig-list returning [], and exact prefix/GUID matching.
+    let zero_pcr = "0000000000000000000000000000000000000000000000000000000000000000\n"
+    let nonzero_pcr = "0000000000000000000000000000000000000000000000000000000000000001\n"
+    assert redact_recorded_text("/sys/class/tpm/tpm0/pcr-sha256/7", zero_pcr) == zero_pcr
+    assert redact_recorded_bytes("/sys/class/tpm/tpm0/pcr-sha256/0", std.bytes.of_str("DEADBEEF\n"))
+        == std.bytes.of_str(nonzero_pcr)
+    assert redact_recorded_bytes("/sys/class/tpm/tpm0/pcr-sha256/7", std.bytes.of_str(zero_pcr))
+        == std.bytes.of_str(zero_pcr)
+    assert redact_recorded_text("/sys/kernel/security/tpm0/binary_bios_measurements", "SECRET_TCG_EVENT_LOG") == ""
+    assert redact_recorded_bytes("/sys/kernel/security/tpm0/binary_bios_measurements", std.bytes.of_str("SECRET_TCG_EVENT_LOG")).is_empty()
+
+    let malformed_pk = std.bytes.of_str("XXXX_MALFORMED_SECRET_CERT_BYTES_ZZZZ")
+    assert redact_recorded_bytes("/sys/firmware/efi/efivars/PK-$TEST_EFI_GLOBAL_GUID", malformed_pk).is_empty()
+    assert !is_efi_sig_list_path("/sys/firmware/efi/efivars/pk-$TEST_EFI_GLOBAL_GUID")
+    assert !is_efi_sig_list_path("/sys/firmware/efi/efivars/PK-$TEST_EFI_IMAGE_SECURITY_DB_GUID")
+    assert !is_efi_sig_list_path("/sys/firmware/efi/efivars/db-$TEST_EFI_GLOBAL_GUID")
+    assert is_efi_sig_list_path("/sys/firmware/efi/efivars/PK-$TEST_EFI_GLOBAL_GUID")
+    assert is_efi_sig_list_path("/sys/firmware/efi/efivars/KEK-$TEST_EFI_GLOBAL_GUID")
+    assert is_efi_sig_list_path("/sys/firmware/efi/efivars/db-$TEST_EFI_IMAGE_SECURITY_DB_GUID")
+    assert is_efi_sig_list_path("/sys/firmware/efi/efivars/dbx-$TEST_EFI_IMAGE_SECURITY_DB_GUID")
+}

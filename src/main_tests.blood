@@ -51,6 +51,7 @@ test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty
 
             assert resolve_fw_out_dir("/explicit/fw") == Option.Some("/explicit/fw")
             assert resolve_fw_out_dir("") == Option.Some("/cache/prana/fw")
+            assert resolve_lvfs_cache_dir() == Option.Some("/cache/prana/lvfs")
 
             assert resolve_audio_assets_dir("/explicit/aud") == Option.Some("/explicit/aud")
             assert resolve_audio_assets_dir("") == Option.Some("/data/prana/audio")
@@ -62,6 +63,7 @@ test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty
         let home_env = std.sys.EnvMap.from([("HOME", "/home/dev")])?
         provide { std.sys.Env.Fixed(move home_env) } {
             assert resolve_fw_out_dir("") == Option.Some("/home/dev/.cache/prana/fw")
+            assert resolve_lvfs_cache_dir() == Option.Some("/home/dev/.cache/prana/lvfs")
             assert resolve_audio_assets_dir("") == Option.Some("/home/dev/.local/share/prana/audio")
             assert resolve_config_dir("") == Option.Some("/home/dev/.config")
         }
@@ -74,6 +76,7 @@ test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty
 
         assert resolve_live_home("/") == Option.None
         assert resolve_fw_out_dir("") == Option.None
+        assert resolve_lvfs_cache_dir() == Option.None
         assert resolve_audio_assets_dir("") == Option.None
         assert resolve_config_dir("") == Option.None
     }
@@ -240,8 +243,8 @@ test "detect_ac_online_for_auto_power uses SysfsRead for ADP0/online and BAT0/st
     }
 }
 
-test "dispatch_fw check uses check_catalog_for_device for clean LVFS guidance on non-83DN machines" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+test "dispatch_fw check uses check_firmware_for_host cleanly on non-83DN hosts without ESRT and local-only hosts" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Test } {
         write_main_test_mem("/fw_non83/sys/class/dmi/id/sys_vendor", "Framework\n")?
         write_main_test_mem("/fw_non83/sys/class/dmi/id/product_name", "Laptop 13 (AMD Ryzen 7040Series)\n")?
         write_main_test_mem("/fw_non83/sys/class/dmi/id/bios_version", "03.05\n")?
@@ -253,8 +256,21 @@ test "dispatch_fw check uses check_catalog_for_device for clean LVFS guidance on
         assert rc == prana.envelope.EXIT_OK
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("\"provider\": \"lvfs_generic\"")
-        assert out.contains("\"update_status\": \"use_fwupdmgr\"")
-        assert out.contains("fwupdmgr")
+        assert out.contains("\"update_status\": \"no_matching_components\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        write_main_test_mem("/fw_qemu/sys/class/dmi/id/sys_vendor", "QEMU\n")?
+        write_main_test_mem("/fw_qemu/sys/class/dmi/id/product_name", "Standard PC (Q35 + ICH9, 2009)\n")?
+        write_main_test_mem("/fw_qemu/sys/class/dmi/id/bios_version", "rel-1.16.3\n")?
+
+        let rc_qemu = dispatch_fw(prana.cli.FwCommand.Check {
+            json: true,
+            sysroot: "/fw_qemu",
+        }, false)
+        assert rc_qemu == prana.envelope.EXIT_OK
+        let out_qemu = std.sys.Stdio.Capture.stdout_text()?
+        assert out_qemu.contains("\"provider\": \"local_capsule_only\"")
+        assert out_qemu.contains("\"update_status\": \"local_capsule_only\"")
     }
 }
 
@@ -879,4 +895,212 @@ test "dispatch_ctl unifies Tier-1 knobs via run_tier1_knob with VerifySeconds bo
         assert fw_env.command == "prana fw inspect"
         assert fw_env.error.code == "MISSING"
     }
+}
+
+test "map_lvfs_error and emit_lvfs_error map all 7 LVFS error variants to normalized codes and exit statuses" {
+    let (e1, rc1) = prana.envelope.map_lvfs_error("prana fw check", prana.fw.lvfs.Error.Transport { detail: "timeout" })
+    assert e1.error.code == "LVFS_TRANSPORT" && rc1 == prana.envelope.EXIT_FAIL
+
+    let (e2, rc2) = prana.envelope.map_lvfs_error("prana fw check", prana.fw.lvfs.Error.VerificationFailed { detail: "bad sig" })
+    assert e2.error.code == "LVFS_VERIFICATION_FAILED" && rc2 == prana.envelope.EXIT_FAIL
+
+    let (e3, rc3) = prana.envelope.map_lvfs_error("prana fw check", prana.fw.lvfs.Error.DecompressFailed { detail: "corrupt zstd" })
+    assert e3.error.code == "LVFS_DECOMPRESS_FAILED" && rc3 == prana.envelope.EXIT_FAIL
+
+    let (e4, rc4) = prana.envelope.map_lvfs_error("prana fw check", prana.fw.lvfs.Error.Parse { detail: "bad xml" })
+    assert e4.error.code == "LVFS_PARSE_ERROR" && rc4 == prana.envelope.EXIT_FAIL
+
+    let (e5, rc5) = prana.envelope.map_lvfs_error("prana fw check", prana.fw.lvfs.Error.CacheIo { detail: "disk full" })
+    assert e5.error.code == "LVFS_CACHE_IO" && rc5 == prana.envelope.EXIT_FAIL
+
+    let (e6, rc6) = prana.envelope.map_lvfs_error(
+        "prana fw download",
+        prana.fw.lvfs.Error.UnsupportedProtocol { protocol: "org.nvmexpress", detail: "not UEFI capsule" },
+    )
+    assert e6.error.code == "UNSUPPORTED_PROTOCOL"
+        && rc6 == prana.envelope.EXIT_INVALID
+        && e6.error.detail.contains("org.nvmexpress")
+
+    let (e7, rc7) = prana.envelope.map_lvfs_error("prana fw download", prana.fw.lvfs.Error.NotFound { detail: "no match" })
+    assert e7.error.code == "LVFS_NOT_FOUND" && rc7 == prana.envelope.EXIT_FAIL
+
+    provide { std.sys.Stdio.Capture } {
+        let rc_emit = emit_lvfs_error(
+            "prana fw download",
+            prana.fw.lvfs.Error.UnsupportedProtocol { protocol: "com.intel.thunderbolt", detail: "capsule only" },
+            true,
+        )
+        assert rc_emit == prana.envelope.EXIT_INVALID
+        let env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env.error.code == "UNSUPPORTED_PROTOCOL"
+        assert env.command == "prana fw download"
+    }
+}
+
+test "dispatch Security emits JSON and human output and fw download --component fails closed on missing DMI" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Env.Empty,
+        std.sys.Clock.Test,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let rc_json = dispatch(prana.cli.Command.Security {
+            json: true,
+            sysroot: "/empty_sec",
+        }, false)
+        assert rc_json == prana.envelope.EXIT_OK
+        let rep = std.json.decode<prana.hw.security.Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert rep.ok
+        assert rep.posture_level == "basic"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_human = dispatch(prana.cli.Command.Security {
+            json: false,
+            sysroot: "/empty_sec",
+        }, false)
+        assert rc_human == prana.envelope.EXIT_OK
+        let txt = std.sys.Stdio.Capture.stdout_text()?
+        assert txt.contains("prana security")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dl = dispatch(prana.cli.Command.Fw(prana.cli.FwCommand.Download {
+            out: "/tmp/fw_out",
+            component: Option.Some("12345678-1234-5678-9abc-def012345678"),
+            json: true,
+            sysroot: "/empty_sec",
+        }), false)
+        assert rc_dl == prana.envelope.EXIT_GUARD
+        let dl_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert dl_env.error.code == "DMI_MISSING"
+    }
+}
+
+test "format_tables_text renders WSMT, DMAR, IVRS, and TPM2 lines when present" {
+    let empty = prana.hw.tables.empty_report()
+    let rep = prana.hw.tables.Report {
+        status: "ok",
+        wsmt_status: "ok",
+        wsmt: Option.Some(prana.hw.tables.WsmtInfo {
+            revision: 1u8,
+            oem_id: "LENOVO",
+            protection_flags: 0x07u32,
+            fixed_comm_buffers: true,
+            comm_buffer_nested_ptr_protection: true,
+            system_resource_protection: true,
+        }),
+        dmar_status: "ok",
+        dmar: Option.Some(prana.hw.tables.DmarInfo {
+            revision: 1u8,
+            oem_id: "INTEL",
+            host_address_width: 39u8,
+            flags: 0x05u8,
+            intr_remap: true,
+            x2apic_opt_out: false,
+            dma_ctrl_platform_opt_in: true,
+            drhd_count: 2u16,
+            rmrr_count: 1u16,
+        }),
+        ivrs_status: "ok",
+        ivrs: Option.Some(prana.hw.tables.IvrsInfo {
+            revision: 2u8,
+            oem_id: "AMD",
+            iv_info: 0x00203040u32,
+            dma_remap_supported: true,
+            ivhd_count: 1u16,
+            ivmd_count: 0u16,
+        }),
+        tpm2_status: "ok",
+        tpm2: Option.Some(prana.hw.tables.Tpm2AcpiInfo {
+            revision: 4u8,
+            oem_id: "LENOVO",
+            platform_class: 0u16,
+            start_method: 7u32,
+            start_method_label: "CRB",
+        }),
+        ..empty
+    }
+    let txt = format_tables_text(rep)
+    assert txt.contains("WSMT  : oem=LENOVO, flags=0x7")
+    assert txt.contains("DMAR  : oem=INTEL, haw=39, intr_remap=true")
+    assert txt.contains("IVRS  : oem=AMD, dma_remap=true, ivhd=1, ivmd=0")
+    assert txt.contains("TPM2  : oem=LENOVO, platform_class=0, start_method=7 (CRB)")
+}
+
+test "fw_transport_policy_for_host scopes firmware transport policies strictly by resolved host provider" {
+    let pol_83dn = fw_transport_policy_for_host("LENOVO", "83DN")
+    assert pol_83dn == prana.fw.transport.lenovo_url_policy()
+    assert pol_83dn.allowed_prefixes == [prana.fw.transport.LENOVO_DOWNLOAD_PREFIX]
+    prana.fw.transport.validate_url_for_policy(
+        "https://download.lenovo.com/catalog/83DN_Win11.xml",
+        pol_83dn,
+    )?
+    let lvfs_on_83dn_blocked = try {
+        prana.fw.transport.validate_url_for_policy(
+            "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+            pol_83dn,
+        )?
+        false
+    } catch {
+        prana.fw.transport.Error.InvalidUrl { .. } => true,
+        other => fail other,
+    }
+    assert lvfs_on_83dn_blocked
+
+    let pol_fw = fw_transport_policy_for_host("Framework", "Laptop 13 (AMD Ryzen 7040Series)")
+    assert pol_fw == prana.fw.transport.lvfs_url_policy()
+    let pol_tp = fw_transport_policy_for_host("LENOVO", "21KC")
+    assert pol_tp == prana.fw.transport.lvfs_url_policy()
+    let pol_tp_name = fw_transport_policy_for_host("LENOVO", "ThinkPad X1 Carbon Gen 11")
+    assert pol_tp_name == prana.fw.transport.lvfs_url_policy()
+    prana.fw.transport.validate_url_for_policy(
+        "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+        pol_fw,
+    )?
+    let lenovo_on_lvfs_blocked = try {
+        prana.fw.transport.validate_url_for_policy(
+            "https://download.lenovo.com/catalog/83DN_Win11.xml",
+            pol_fw,
+        )?
+        false
+    } catch {
+        prana.fw.transport.Error.InvalidUrl { .. } => true,
+        other => fail other,
+    }
+    assert lenovo_on_lvfs_blocked
+
+    let pol_mtm = fw_transport_policy_for_host("LENOVO", "82Y7")
+    assert pol_mtm == prana.fw.transport.default_url_policy()
+    assert pol_mtm.allowed_prefixes.contains(prana.fw.transport.LENOVO_DOWNLOAD_PREFIX)
+    assert pol_mtm.allowed_prefixes.contains(prana.fw.transport.LVFS_CDN_PREFIX)
+    prana.fw.transport.validate_url_for_policy(
+        "https://download.lenovo.com/catalog/82Y7_Win11.xml",
+        pol_mtm,
+    )?
+    prana.fw.transport.validate_url_for_policy(
+        "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+        pol_mtm,
+    )?
+
+    let pol_qemu = fw_transport_policy_for_host("QEMU", "Standard PC (Q35 + ICH9, 2009)")
+    assert pol_qemu == prana.fw.transport.UrlPolicy {
+        provider: "local_capsule_only",
+        allowed_prefixes: [],
+    }
+    let any_on_qemu_blocked = try {
+        prana.fw.transport.validate_url_for_policy(
+            "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+            pol_qemu,
+        )?
+        false
+    } catch {
+        prana.fw.transport.Error.InvalidUrl { .. } => true,
+        other => fail other,
+    }
+    assert any_on_qemu_blocked
 }

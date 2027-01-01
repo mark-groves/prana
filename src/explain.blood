@@ -1805,6 +1805,185 @@ fn build_radio_rfkill_hard_blocked_chain(doc: prana.doctor.Report) -> Option<Cau
     })
 }
 
+fn build_firmware_capsule_failure_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    let evidence: Vec<str> = []
+    let failed_capsule_count: u64 = 0u64
+    let failed_esrt_count: u64 = 0u64
+    let has_auth_error = false
+    let has_power_error = false
+    let has_thermal_error = false
+    let has_version_error = false
+    let has_dependency_error = false
+    let fmp_subcodes: Vec<str> = []
+
+    for cr in doc.efivars.capsule_results {
+        if cr.status_code == 0u64 {
+            continue
+        }
+        failed_capsule_count = failed_capsule_count + 1u64
+        match cr.status_code {
+            0x800000000000000fu64
+            | 0x800000000000001au64
+            | 0x800000000000001bu64
+            | 0x8000000000000021u64 => {
+                has_auth_error = true
+            }
+            0x8000000000000019u64 => {
+                has_version_error = true
+            }
+            _ => {}
+        }
+        let base_ev = "efivar ${cr.name}: status=${cr.status_label} (processed=${cr.processed_utc}, guid=${cr.capsule_guid})"
+        match cr.fmp {
+            .Some(f) => {
+                let fmp_parts: Vec<str> = [
+                    "update_image_type_id=${f.update_image_type_id}",
+                    "payload_index=${f.payload_index}",
+                    "update_image_index=${f.update_image_index}",
+                ]
+                if f.capsule_file_name is .Some(fname) {
+                    fmp_parts.push("capsule_file_name=$fname")
+                }
+                if f.capsule_target is .Some(tgt) {
+                    fmp_parts.push("capsule_target=$tgt")
+                }
+                evidence.push("$base_ev; FMP(${std.text.join(fmp_parts, ", ")})")
+            }
+            .None => evidence.push(base_ev),
+        }
+    }
+
+    for entry in doc.esrt.entries {
+        if entry.last_attempt_status is .Some(code) && code != 0u64 {
+            failed_esrt_count = failed_esrt_count + 1u64
+            if code == 5u64
+                || code == 0x100cu64
+                || code == 0x100eu64
+                || code == 0x100fu64
+                || code == 0x1012u64
+            {
+                has_auth_error = true
+            }
+            if code == 6u64 || code == 7u64 || code == 0x1002u64 {
+                has_power_error = true
+            }
+            if code == 0x1004u64 {
+                has_thermal_error = true
+            }
+            if code == 3u64 || code == 0x1010u64 {
+                has_version_error = true
+            }
+            if code == 8u64 || (code >= 0x1080u64 && code <= 0x10bfu64) {
+                has_dependency_error = true
+            }
+            if prana.hw.esrt.decode_fmp_attempt_status_subcode(code) is .Some(sub) {
+                if !fmp_subcodes.contains(sub) {
+                    fmp_subcodes.push(sub.clone())
+                }
+            }
+            let fw_cls = prana.util.opt_str_or(entry.fw_class, "unknown")
+            let cur_ver = match entry.fw_version { .Some(v) => "$v", .None => "?" }
+            let att_ver = match entry.last_attempt_version { .Some(v) => "$v", .None => "?" }
+            let st_lbl = prana.util.opt_str_or(
+                entry.last_attempt_status_label,
+                prana.hw.esrt.AttemptStatus.from_u64(code).label(),
+            )
+            evidence.push(
+                "ESRT ${entry.name} (fw_class=$fw_cls): fw_version=$cur_ver, last_attempt_version=$att_ver, last_attempt_status=$st_lbl ($code)",
+            )
+        }
+    }
+
+    if failed_capsule_count == 0u64 && failed_esrt_count == 0u64 {
+        return Option.None
+    }
+
+    if doc.efivars.capsule_delivery_armed {
+        evidence.push("OsIndications bit 0x04 (File Capsule Delivery) is STILL armed; firmware may retry the failed capsule on next reboot")
+    }
+    if doc.efivars.capsule_last is .Some(last) {
+        evidence.push("CapsuleLast=$last")
+    }
+
+    let causes: Vec<str> = []
+    if has_auth_error {
+        causes.push("authentication/signature verification failure")
+    }
+    if has_power_error {
+        causes.push("AC power or battery precondition not met")
+    }
+    if has_thermal_error {
+        causes.push("system thermal precondition not met")
+    }
+    if has_version_error {
+        causes.push("firmware version/anti-rollback check failed")
+    }
+    if has_dependency_error {
+        causes.push("firmware dependency check failed")
+    }
+    if !fmp_subcodes.is_empty() {
+        causes.push("FMP subcode(s): ${std.text.join(fmp_subcodes, ", ")}")
+    }
+    let summary_base = if causes.is_empty() {
+        "UEFI firmware capsule update reported a non-zero failure status"
+    } else {
+        "UEFI firmware capsule update failed (${std.text.join(causes, "; ")})"
+    }
+    let summary = if doc.efivars.capsule_delivery_armed {
+        "$summary_base; OsIndications bit 0x04 remains armed and firmware may retry on next reboot."
+    } else {
+        "$summary_base."
+    }
+
+    let severity = if failed_capsule_count > 0u64 { "fail" } else { "warn" }
+    let confidence: u64 = if failed_capsule_count > 0u64 && failed_esrt_count > 0u64 {
+        98u64
+    } else {
+        94u64
+    }
+
+    Option.Some(CausalChain {
+        id: "FIRMWARE_CAPSULE_FAILURE",
+        title: "UEFI firmware capsule update failure",
+        severity,
+        confidence_pct: confidence,
+        summary,
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_INSPECT_STAGED_CAPSULES",
+                tier: "observe",
+                title: "Inspect staged capsules on ESP and OsIndications arm state (dry-run)",
+                argv: ["prana", "fw", "unstage", "--json"],
+                verify_argv: ["prana", "fw", "unstage", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+            Remediation {
+                id: "REM_INSPECT_ESRT_STATUS",
+                tier: "observe",
+                title: "Inspect UEFI ESRT firmware versions and last attempt status",
+                argv: ["prana", "esrt", "--json"],
+                verify_argv: ["prana", "esrt", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+            Remediation {
+                id: "REM_HUMAN_UNSTAGE_CAPSULES",
+                tier: "human_gated",
+                title: "Remove failed staged capsules from ESP and disarm UEFI OsIndications",
+                argv: ["sudo", "prana", "fw", "unstage", "--apply"],
+                verify_argv: ["prana", "fw", "unstage", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.Some("Remove failed staged capsules from ESP EFI/UpdateCapsule and disarm UEFI OsIndications bit 0x04"),
+            },
+        ],
+    })
+}
+
 fn collect_observability_gaps(
     doc: prana.doctor.Report,
     gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
@@ -1888,6 +2067,7 @@ pub fn from_doctor_with_inv_and_clients_ro(
     if build_audio_chain(doc) is .Some(c) { chains.push(c) }
     if build_rapid_charge_chain(base, doc) is .Some(c) { chains.push(c) }
     if build_radio_rfkill_hard_blocked_chain(doc) is .Some(c) { chains.push(c) }
+    if build_firmware_capsule_failure_chain(doc) is .Some(c) { chains.push(c) }
 
     Report {
         schema_version: prana.envelope.SCHEMA_VERSION,

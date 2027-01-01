@@ -690,3 +690,329 @@ test "curl_download_verified_file_with_policy refuses symlink destination before
         assert MockHttpLog.curl_urls().is_empty()
     }
 }
+
+struct MockBinaryRoute {
+    url: str,
+    http_code: u64,
+    redirect_url: str,
+    bytes: Vec<u8>,
+}
+
+layer MockBinaryHttpProcess(routes: Vec<MockBinaryRoute>): std.sys.Process needs { std.sys.Process, std.sys.Fs, MockHttpLog } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "curl" {
+            let req_url = match find_arg_after(cmd.args, "--") {
+                .Some(u) => u,
+                .None => fail std.sys.io(std.sys.IoKind.Invalid, "curl"),
+            }
+            MockHttpLog.record("curl", req_url)
+            let out_opt = find_arg_after(cmd.args, "-o")
+            for route in routes {
+                if route.url == req_url {
+                    let meta_line = "${route.http_code}\t${route.redirect_url}"
+                    if out_opt is .Some(out_path) {
+                        std.sys.Fs.write(out_path, route.bytes)?
+                        return std.sys.Output {
+                            status: std.sys.Exit.Code { code: 0u8 },
+                            stdout: meta_line,
+                            stderr: "",
+                            timed_out: false,
+                        }
+                    }
+                    fail std.sys.io(std.sys.IoKind.Invalid, "curl missing -o")
+                }
+            }
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 22u8 },
+                stdout: "",
+                stderr: "curl: (22) The requested URL returned error: 404",
+                timed_out: false,
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    ..
+}
+
+test "make_bytes_curl_args enforces hardened HTTPS, no-follow, 60s timeout, and max-filesize flags" {
+    let url = "https://cdn.fwupd.org/downloads/firmware.xml.zst"
+    let args = make_bytes_curl_args(url, MAX_LVFS_METADATA_BYTES, "/tmp/prana-fw-1-2/payload.bin")
+    assert args[0] == "-q"
+    assert args.contains("-g")
+    assert args.contains("--proto")
+    assert args.contains("=https")
+    assert args.contains("--proto-redir")
+    assert args.contains("--tlsv1.2")
+    assert args.contains("--max-redirs")
+    assert args.contains("0")
+    assert args.contains("--max-time")
+    assert args.contains("60")
+    assert args.contains("--max-filesize")
+    assert args.contains("$MAX_LVFS_METADATA_BYTES")
+    assert args.contains("-fsS")
+    assert args.contains("-o")
+    assert args.contains("/tmp/prana-fw-1-2/payload.bin")
+    assert args.contains("-w")
+    assert args.contains("%{http_code}\t%{redirect_url}")
+    assert args.contains("--")
+    assert args.contains(url)
+    assert !args.contains("-L")
+    assert !args.contains("-fsSL")
+}
+
+test "fetch_bytes downloads arbitrary binary payloads and supports 3-hop in-policy redirects under lvfs_url_policy" {
+    let raw_payload: Vec<u8> = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0x1fu8, 0x8bu8, 0xffu8]
+    let direct_routes: Vec<MockBinaryRoute> = [
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+            http_code: 200u64,
+            redirect_url: "",
+            bytes: raw_payload.clone(),
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(direct_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let got = Transport.fetch_bytes(BoundedFetch {
+            url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+            max_bytes: MAX_LVFS_METADATA_BYTES,
+        })?
+        assert got == raw_payload
+        assert MockHttpLog.curl_urls() == ["https://cdn.fwupd.org/downloads/firmware.xml.zst"]
+        // Temp directory created under /tmp must be cleaned up by defer.
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+
+    // 3-hop in-policy redirect chain across allowed LVFS prefixes (exact MAX_REDIRECT_HOPS limit).
+    let three_hop_routes: Vec<MockBinaryRoute> = [
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/r0.zst",
+            http_code: 301u64,
+            redirect_url: "https://fwupd.org/downloads/r1.zst",
+            bytes: [0x01u8],
+        },
+        MockBinaryRoute {
+            url: "https://fwupd.org/downloads/r1.zst",
+            http_code: 302u64,
+            redirect_url: "https://cdn.fwupd.org/downloads/r2.zst",
+            bytes: [0x02u8],
+        },
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/r2.zst",
+            http_code: 308u64,
+            redirect_url: "https://cdn.fwupd.org/downloads/final.zst",
+            bytes: [0x03u8],
+        },
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/final.zst",
+            http_code: 200u64,
+            redirect_url: "",
+            bytes: raw_payload.clone(),
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(three_hop_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let got = Transport.fetch_bytes(BoundedFetch {
+            url: "https://cdn.fwupd.org/downloads/r0.zst",
+            max_bytes: 1024u64,
+        })?
+        assert got == raw_payload
+        assert MockHttpLog.curl_urls() == [
+            "https://cdn.fwupd.org/downloads/r0.zst",
+            "https://fwupd.org/downloads/r1.zst",
+            "https://cdn.fwupd.org/downloads/r2.zst",
+            "https://cdn.fwupd.org/downloads/final.zst",
+        ]
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "fetch_bytes rejects off-policy redirects, HTTP downgrades, hop overflow, invalid max_bytes, and post-fetch oversize" {
+    // 1. Off-policy redirect (untrusted host) under lvfs_url_policy().
+    let evil_routes: Vec<MockBinaryRoute> = [
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+            http_code: 302u64,
+            redirect_url: "https://evil.example.com/firmware.xml.zst",
+            bytes: [0x00u8],
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(evil_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let err = try {
+            let _ = Transport.fetch_bytes(BoundedFetch {
+                url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+                max_bytes: 1024u64,
+            })?
+            Error.Io { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.InvalidUrl { .. }
+        assert MockHttpLog.curl_urls() == ["https://cdn.fwupd.org/downloads/firmware.xml.zst"]
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+
+    // 2. Cross-provider redirect (LVFS -> Lenovo) must also be rejected under lvfs_url_policy().
+    let cross_routes: Vec<MockBinaryRoute> = [
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+            http_code: 307u64,
+            redirect_url: "https://download.lenovo.com/catalog/other.xml",
+            bytes: [],
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(cross_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let err = try {
+            let _ = Transport.fetch_bytes(BoundedFetch {
+                url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+                max_bytes: 1024u64,
+            })?
+            Error.Io { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.InvalidUrl { .. }
+        assert MockHttpLog.curl_urls() == ["https://cdn.fwupd.org/downloads/firmware.xml.zst"]
+    }
+
+    // 3. HTTPS -> HTTP downgrade redirect rejected before issuing HTTP request.
+    let http_routes: Vec<MockBinaryRoute> = [
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/firmware.xml.zst.jcat",
+            http_code: 302u64,
+            redirect_url: "http://cdn.fwupd.org/downloads/firmware.xml.zst.jcat",
+            bytes: [],
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(http_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let err = try {
+            let _ = Transport.fetch_bytes(BoundedFetch {
+                url: "https://cdn.fwupd.org/downloads/firmware.xml.zst.jcat",
+                max_bytes: 1024u64,
+            })?
+            Error.Io { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.InvalidUrl { .. }
+        assert MockHttpLog.curl_urls() == ["https://cdn.fwupd.org/downloads/firmware.xml.zst.jcat"]
+    }
+
+    // 4. 4th redirect hop exceeds MAX_REDIRECT_HOPS.
+    let four_hop_routes: Vec<MockBinaryRoute> = [
+        MockBinaryRoute { url: "https://cdn.fwupd.org/downloads/h0", http_code: 302u64, redirect_url: "https://cdn.fwupd.org/downloads/h1", bytes: [] },
+        MockBinaryRoute { url: "https://cdn.fwupd.org/downloads/h1", http_code: 302u64, redirect_url: "https://cdn.fwupd.org/downloads/h2", bytes: [] },
+        MockBinaryRoute { url: "https://cdn.fwupd.org/downloads/h2", http_code: 302u64, redirect_url: "https://cdn.fwupd.org/downloads/h3", bytes: [] },
+        MockBinaryRoute { url: "https://cdn.fwupd.org/downloads/h3", http_code: 302u64, redirect_url: "https://cdn.fwupd.org/downloads/h4", bytes: [] },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(four_hop_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let err = try {
+            let _ = Transport.fetch_bytes(BoundedFetch {
+                url: "https://cdn.fwupd.org/downloads/h0",
+                max_bytes: 1024u64,
+            })?
+            Error.Io { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.CommandFailed { .. }
+        assert MockHttpLog.curl_urls().len() == 4u64
+        assert !MockHttpLog.curl_urls().contains("https://cdn.fwupd.org/downloads/h4")
+    }
+
+    // 5. max_bytes == 0 and max_bytes > MAX_LVFS_METADATA_BYTES fail Error.Io without running curl.
+    let empty_routes: Vec<MockBinaryRoute> = []
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(empty_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let err_zero = try {
+            let _ = Transport.fetch_bytes(BoundedFetch {
+                url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+                max_bytes: 0u64,
+            })?
+            Error.CommandFailed { program: "none", detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_zero is Error.Io { .. }
+
+        let err_over = try {
+            let _ = Transport.fetch_bytes(BoundedFetch {
+                url: "https://cdn.fwupd.org/downloads/firmware.xml.zst",
+                max_bytes: MAX_LVFS_METADATA_BYTES + 1u64,
+            })?
+            Error.CommandFailed { program: "none", detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_over is Error.Io { .. }
+        assert MockHttpLog.curl_urls().is_empty()
+    }
+
+    // 6. Post-fetch size bound enforcement when curl exits 0 with more than req.max_bytes.
+    let big_bytes: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    let oversize_routes: Vec<MockBinaryRoute> = [
+        MockBinaryRoute {
+            url: "https://cdn.fwupd.org/downloads/oversize.zst",
+            http_code: 200u64,
+            redirect_url: "",
+            bytes: big_bytes,
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockBinaryHttpProcess(oversize_routes),
+        PolicyCurlTransport(lvfs_url_policy()),
+    } {
+        let err_sz = try {
+            let _ = Transport.fetch_bytes(BoundedFetch {
+                url: "https://cdn.fwupd.org/downloads/oversize.zst",
+                max_bytes: 8u64,
+            })?
+            Error.CommandFailed { program: "none", detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_sz is Error.Io { .. }
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}

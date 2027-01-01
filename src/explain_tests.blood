@@ -2146,3 +2146,241 @@ test "probe_burst_ro aggregates worker thread voluntary_ctxt_switches with per-t
         assert ev.contains("voluntary_ctxt_switches=5026/s")
     }
 }
+
+fn build_test_u64_efivar(attr: u32, val: u64) -> Vec<u8> {
+    let w = Vec.with_capacity<u8>(12u64)
+    w.push_u32_le(attr)
+    w.push_u64_le(val)
+    w
+}
+
+fn build_test_utf16_efivar(attr: u32, text: str) -> Vec<u8> {
+    let w = Vec.new<u8>()
+    w.push_u32_le(attr)
+    for u in std.utf16.utf8_to_utf16(text) {
+        w.push_u16_le(u)
+    }
+    w.push_u16_le(0u16)
+    w
+}
+
+fn build_test_fmp_capsule_result(
+    status: u64,
+    image_type_guid_str: str,
+    file_name: str,
+    target: str,
+) -> Vec<u8> fails { prana.sysfs.Error } {
+    let tail = Vec.new<u8>()
+    tail.push_u16_le(1u16)
+    tail.push(0u8)
+    tail.push(1u8)
+    let img_g = prana.hw.esrt.EfiGuid.parse(image_type_guid_str)?
+    tail.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(img_g).view_of())
+    for u in std.utf16.utf8_to_utf16(file_name) {
+        tail.push_u16_le(u)
+    }
+    tail.push_u16_le(0u16)
+    for u in std.utf16.utf8_to_utf16(target) {
+        tail.push_u16_le(u)
+    }
+    tail.push_u16_le(0u16)
+
+    let fmp_g = prana.hw.esrt.EfiGuid.parse(prana.hw.efivars.FMP_CAPSULE_GUID)?
+    let w = Vec.with_capacity<u8>(52u64 + tail.len())
+    w.push_u32_le(0x06u32)
+    w.push_u32_le((48u64 + tail.len()).to_u32())
+    w.push_u32_le(0u32)
+    w.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fmp_g).view_of())
+    w.push_u16_le(2026u16)
+    w.push(12u8)
+    w.push(30u8)
+    w.push(9u8)
+    w.push(15u8)
+    w.push(0u8)
+    w.push(0u8)
+    w.push_u32_le(0u32)
+    w.push_u16_le(0u16)
+    w.push(0u8)
+    w.push(0u8)
+    w.push_u64_le(status)
+    w.push_bytes(tail.view_of())
+    w
+}
+
+test "explain correlates FIRMWARE_CAPSULE_FAILURE from FMP Capsule0000, ESRT FMP subcode, and armed OsIndications" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_fw_fail"
+        seed_basic_intel_laptop(root)?
+
+        let ev_dir = "$root/sys/firmware/efi/efivars"
+        write_mem_bytes(
+            "$ev_dir/OsIndicationsSupported-${prana.hw.efivars.EFI_GLOBAL_GUID}",
+            build_test_u64_efivar(0x06u32, 0x7fu64),
+        )?
+        write_mem_bytes(
+            "$ev_dir/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}",
+            build_test_u64_efivar(0x07u32, 0x04u64),
+        )?
+        write_mem_bytes(
+            "$ev_dir/CapsuleLast-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}",
+            build_test_utf16_efivar(0x06u32, "Capsule0000"),
+        )?
+        let cap_bytes = build_test_fmp_capsule_result(
+            0x800000000000001au64,
+            "12345678-1234-5678-9abc-def012345678",
+            "\\EFI\\UpdateCapsule\\prana-bios.cap",
+            "SystemFirmware",
+        )?
+        write_mem_bytes("$ev_dir/Capsule0000-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}", cap_bytes)?
+
+        let e0 = "$root/sys/firmware/efi/esrt/entries/entry0"
+        write_mem("$e0/fw_class", "12345678-1234-5678-9abc-def012345678\n")?
+        write_mem("$e0/fw_type", "1\n")?
+        write_mem("$e0/fw_version", "32\n")?
+        write_mem("$e0/lowest_supported_fw_version", "30\n")?
+        write_mem("$e0/capsule_flags", "0x0\n")?
+        write_mem("$e0/last_attempt_version", "34\n")?
+        // 4114 == 0x1012 == FmpDxe:ImageAuthFailure
+        write_mem("$e0/last_attempt_status", "4114\n")?
+
+        let r = explain_at_with_home(root, Option.None)
+        let chain = match find_chain(r.chains, "FIRMWARE_CAPSULE_FAILURE") {
+            .Some(c) => c,
+            .None => { assert false; return }
+        }
+        assert chain.severity == "fail"
+        assert chain.confidence_pct >= 95u64
+        assert chain.summary.contains("authentication/signature")
+        assert chain.summary.contains("FmpDxe:ImageAuthFailure")
+        assert chain.summary.contains("OsIndications bit 0x04")
+
+        let ev_txt = std.text.join(chain.evidence, "\n")
+        assert ev_txt.contains("Capsule0000")
+        assert ev_txt.contains("SecurityViolation")
+        assert ev_txt.contains("12345678-1234-5678-9abc-def012345678")
+        assert ev_txt.contains("prana-bios.cap")
+        assert ev_txt.contains("SystemFirmware")
+        assert ev_txt.contains("ESRT entry0")
+        assert ev_txt.contains("FmpDxe:ImageAuthFailure")
+        assert ev_txt.contains("OsIndications bit 0x04")
+
+        let saw_inspect_staged = false
+        let saw_inspect_esrt = false
+        let saw_human_unstage = false
+        for rem in chain.remediations {
+            if rem.id == "REM_INSPECT_STAGED_CAPSULES" {
+                assert rem.tier == "observe"
+                assert rem.argv == ["prana", "fw", "unstage", "--json"]
+                saw_inspect_staged = true
+            } else if rem.id == "REM_INSPECT_ESRT_STATUS" {
+                assert rem.tier == "observe"
+                assert rem.argv == ["prana", "esrt", "--json"]
+                saw_inspect_esrt = true
+            } else if rem.id == "REM_HUMAN_UNSTAGE_CAPSULES" {
+                assert rem.tier == "human_gated"
+                assert rem.argv == ["sudo", "prana", "fw", "unstage", "--apply"]
+                assert rem.verify_argv == ["prana", "fw", "unstage", "--json"]
+                assert rem.rollback_argv.is_empty()
+                assert !rem.requires_reboot
+                assert rem.polkit_reason.is_some()
+                saw_human_unstage = true
+            }
+        }
+        assert saw_inspect_staged && saw_inspect_esrt && saw_human_unstage
+
+        // ESRT-only power failure (0x1002 == 4098 == FmpDxe:CheckPowerApi) triggers chain with power cause.
+        let pwr_root = "/exp_fw_pwr"
+        seed_basic_intel_laptop(pwr_root)?
+        let pe0 = "$pwr_root/sys/firmware/efi/esrt/entries/entry0"
+        write_mem("$pe0/fw_class", "22222222-3333-4444-5555-666666666666\n")?
+        write_mem("$pe0/fw_type", "1\n")?
+        write_mem("$pe0/fw_version", "10\n")?
+        write_mem("$pe0/lowest_supported_fw_version", "8\n")?
+        write_mem("$pe0/capsule_flags", "0x0\n")?
+        write_mem("$pe0/last_attempt_version", "11\n")?
+        write_mem("$pe0/last_attempt_status", "4098\n")?
+
+        let r_pwr = explain_at_with_home(pwr_root, Option.None)
+        let pwr_chain = match find_chain(r_pwr.chains, "FIRMWARE_CAPSULE_FAILURE") {
+            .Some(c) => c,
+            .None => { assert false; return }
+        }
+        assert pwr_chain.severity == "warn"
+        assert pwr_chain.summary.contains("AC power or battery")
+        assert pwr_chain.summary.contains("FmpDxe:CheckPowerApi")
+
+        // Verify EDK2 thermal (0x1004=4100), version (0x1010=4112), cert auth (0x100c=4108), and dependency (0x1086=4230) causes.
+        let multi_root = "/exp_fw_multi"
+        seed_basic_intel_laptop(multi_root)?
+        let me0 = "$multi_root/sys/firmware/efi/esrt/entries/entry0"
+        write_mem("$me0/fw_class", "33333333-4444-5555-6666-777777777777\n")?
+        write_mem("$me0/fw_type", "1\n")?
+        write_mem("$me0/fw_version", "10\n")?
+        write_mem("$me0/lowest_supported_fw_version", "8\n")?
+        write_mem("$me0/capsule_flags", "0x0\n")?
+        write_mem("$me0/last_attempt_version", "11\n")?
+        write_mem("$me0/last_attempt_status", "4100\n")?
+        let me1 = "$multi_root/sys/firmware/efi/esrt/entries/entry1"
+        write_mem("$me1/fw_class", "44444444-5555-6666-7777-888888888888\n")?
+        write_mem("$me1/fw_type", "2\n")?
+        write_mem("$me1/fw_version", "10\n")?
+        write_mem("$me1/lowest_supported_fw_version", "8\n")?
+        write_mem("$me1/capsule_flags", "0x0\n")?
+        write_mem("$me1/last_attempt_version", "7\n")?
+        write_mem("$me1/last_attempt_status", "4112\n")?
+        let me2 = "$multi_root/sys/firmware/efi/esrt/entries/entry2"
+        write_mem("$me2/fw_class", "55555555-6666-7777-8888-999999999999\n")?
+        write_mem("$me2/fw_type", "2\n")?
+        write_mem("$me2/fw_version", "5\n")?
+        write_mem("$me2/lowest_supported_fw_version", "1\n")?
+        write_mem("$me2/capsule_flags", "0x0\n")?
+        write_mem("$me2/last_attempt_version", "6\n")?
+        write_mem("$me2/last_attempt_status", "4230\n")?
+        let me3 = "$multi_root/sys/firmware/efi/esrt/entries/entry3"
+        write_mem("$me3/fw_class", "66666666-7777-8888-9999-aaaaaaaaaaaa\n")?
+        write_mem("$me3/fw_type", "2\n")?
+        write_mem("$me3/fw_version", "3\n")?
+        write_mem("$me3/lowest_supported_fw_version", "1\n")?
+        write_mem("$me3/capsule_flags", "0x0\n")?
+        write_mem("$me3/last_attempt_version", "4\n")?
+        write_mem("$me3/last_attempt_status", "4108\n")?
+
+        let r_multi = explain_at_with_home(multi_root, Option.None)
+        let multi_chain = match find_chain(r_multi.chains, "FIRMWARE_CAPSULE_FAILURE") {
+            .Some(c) => c,
+            .None => { assert false; return }
+        }
+        assert multi_chain.summary.contains("authentication/signature")
+        assert multi_chain.summary.contains("FmpDxe:InvalidCertificate")
+        assert multi_chain.summary.contains("system thermal precondition not met")
+        assert multi_chain.summary.contains("FmpDxe:Thermal")
+        assert multi_chain.summary.contains("firmware version/anti-rollback")
+        assert multi_chain.summary.contains("FmpDxe:VersionTooLow")
+        assert multi_chain.summary.contains("firmware dependency check failed")
+        assert multi_chain.summary.contains("FmpDependencyLib:FmpNotFound")
+
+        // Clean Capsule0000 (status 0) + clean ESRT (status 0) emits NO FIRMWARE_CAPSULE_FAILURE chain.
+        let ok_root = "/exp_fw_ok"
+        seed_basic_intel_laptop(ok_root)?
+        let ok_ev = "$ok_root/sys/firmware/efi/efivars"
+        write_mem_bytes(
+            "$ok_ev/OsIndicationsSupported-${prana.hw.efivars.EFI_GLOBAL_GUID}",
+            build_test_u64_efivar(0x06u32, 0x7fu64),
+        )?
+        write_mem_bytes(
+            "$ok_ev/Capsule0000-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}",
+            build_test_fmp_capsule_result(0u64, "12345678-1234-5678-9abc-def012345678", "ok.cap", "BIOS")?,
+        )?
+        let oe0 = "$ok_root/sys/firmware/efi/esrt/entries/entry0"
+        write_mem("$oe0/fw_class", "12345678-1234-5678-9abc-def012345678\n")?
+        write_mem("$oe0/fw_type", "1\n")?
+        write_mem("$oe0/fw_version", "34\n")?
+        write_mem("$oe0/lowest_supported_fw_version", "30\n")?
+        write_mem("$oe0/capsule_flags", "0x0\n")?
+        write_mem("$oe0/last_attempt_version", "34\n")?
+        write_mem("$oe0/last_attempt_status", "0\n")?
+
+        let r_ok = explain_at_with_home(ok_root, Option.None)
+        assert find_chain(r_ok.chains, "FIRMWARE_CAPSULE_FAILURE") is .None
+    }
+}

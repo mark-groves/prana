@@ -2029,3 +2029,96 @@ test "healthy awake Intel laptop with pmc_core ltr_blocking_ips emits zero SLEEP
             && fb.detail.contains("ISH")
     }
 }
+
+fn write_efivar_u8_mem(path: str, val: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = Vec.with_capacity<u8>(5u64)
+    buf.push_u32_le(0x06u32)
+    buf.push(val)
+    write_bytes_mem(path, buf)?
+}
+
+test "doctor security audit keeps default Arch/Omarchy posture ok with zero warnings and flags genuine regressions" {
+    provide { std.sys.MemFs } {
+        let root = "/sec_arch_doc"
+        seed_common_yoga(root, "LENOVO", "83DN", "Discharging", "9500000", "79140000", "suspended", "auto", "Enabled", true, true, "0", "4500000")?
+        write_efivar_u8_mem("$root/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", 0u8)?
+        write_efivar_u8_mem("$root/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c", 0u8)?
+        write_mem("$root/sys/class/tpm/tpm0/tpm_version_major", "2\n")?
+        write_mem("$root/sys/class/tpm/tpm0/pcr-sha256/0", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")?
+        write_mem("$root/sys/class/tpm/tpm0/pcr-sha256/7", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n")?
+        std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/0")?
+        std.sys.Fs.make_dir_all("$root/sys/kernel/iommu_groups/1")?
+        write_mem("$root/sys/bus/thunderbolt/devices/domain0/security", "user\n")?
+        write_mem("$root/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "1\n")?
+        write_mem("$root/sys/kernel/security/lockdown", "[none] integrity confidentiality\n")?
+        write_mem("$root/sys/kernel/security/lsm", "lockdown,capability,landlock,yama,bpf\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/microcode/version", "0x2b\n")?
+        write_mem("$root/sys/devices/system/cpu/vulnerabilities/spectre_v2", "Not affected\n")?
+
+        let r = probe_at(root)
+        assert r.ok
+        assert r.summary.fail == 0u64
+        assert r.summary.warn == 0u64
+        assert r.summary.needs_root == 0u64
+        assert to_issues_report(r).findings.is_empty()
+        assert find_finding_by_id(r.findings, "SEC_POSTURE_LEVEL") is .Some(fp)
+            && fp.category == "security"
+            && fp.severity == "ok"
+        assert find_finding_by_id(r.findings, "SEC_SECURE_BOOT_DISABLED") is .Some(fsb)
+            && fsb.category == "security"
+            && fsb.severity == "ok"
+        assert find_finding_by_id(r.findings, "SEC_LOCKDOWN_NONE") is .Some(fl)
+            && fl.category == "security"
+            && fl.severity == "ok"
+        assert r.security.tpm.present && r.security.tpm.version_major == Option.Some(2u64)
+        assert r.security.dma.iommu_group_count == 2u64
+        assert r.security.kernel.vulnerable_count == 0u64
+        assert r.security.privacy.camera_power == Option.Some(true)
+
+        let txt = format_doctor_text(r)
+        assert txt.contains("  Sec   :")
+        assert txt.contains("sb=off")
+        assert txt.contains("tpm2=yes")
+        assert txt.contains("iommu_groups=2")
+        assert txt.contains("cpu_vulns=0")
+
+        let enc = std.json.encode<Report>(r)
+        let dec = std.json.decode<Report>(enc)?
+        assert dec == r
+
+        // Verify parity across sequential, parallel, and fast-inv parallel doctor pipelines.
+        provide { prana.sysfs.Read.FromFs, std.tasks.PoolTasks } {
+            let (par_rep, _) = probe_doctor_with_inv_parallel_ro(root, Option.None)
+            assert par_rep == r
+            let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro(root)
+            let (fast_rep, _) = probe_doctor_from_fast_inv_parallel_ro(root, Option.None, inv_fast)
+            assert fast_rep == r
+        }
+
+        // Genuine regressions: unlocked SetupMode, Thunderbolt security=none, and Vulnerable CPU mitigation emit Warn.
+        write_efivar_u8_mem("$root/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c", 1u8)?
+        write_mem("$root/sys/bus/thunderbolt/devices/domain0/security", "none\n")?
+        write_mem("$root/sys/bus/thunderbolt/devices/domain0/iommu_dma_protection", "0\n")?
+        write_mem("$root/sys/devices/system/cpu/vulnerabilities/spectre_v2", "Vulnerable: Unprivileged eBPF enabled\n")?
+
+        let r_reg = probe_at(root)
+        assert r_reg.ok
+        assert r_reg.summary.fail == 0u64
+        assert r_reg.summary.warn == 3u64
+        assert find_finding_by_id(r_reg.findings, "SEC_SETUP_MODE_UNLOCKED") is .Some(f1)
+            && f1.category == "security"
+            && f1.severity == "warn"
+        assert find_finding_by_id(r_reg.findings, "SEC_TB_DMA_UNPROTECTED") is .Some(f2)
+            && f2.category == "security"
+            && f2.severity == "warn"
+        assert find_finding_by_id(r_reg.findings, "SEC_CPU_MITIGATION_VULNERABLE") is .Some(f3)
+            && f3.category == "security"
+            && f3.severity == "warn"
+        assert r_reg.security.kernel.vulnerable_count == 1u64
+        assert r_reg.security.dma.any_thunderbolt_unprotected
+
+        let txt_reg = format_doctor_text(r_reg)
+        assert txt_reg.contains("sb=off(setup)")
+        assert txt_reg.contains("cpu_vulns=1")
+    }
+}
