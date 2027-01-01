@@ -935,18 +935,25 @@ layer StageCutSweepLayer(
                 let r = std.bytes.Reader.new(ind_raw.view_of())
                 let attr = r.u32_le() ?? 0u32
                 let val = r.u64_le() ?? 0u64
-                if attr != DEFAULT_EFI_VAR_ATTR {
-                    return false
-                }
-                if os_ind_initial is .Some(init_v) {
-                    if (val & init_v) != init_v {
+                if os_ind_initial.is_none() && attr == 0u32 && val == 0u64 {
+                    // SimFs `simfs_cut` can zero-extend a newly created unsynced file (`base=[]`)
+                    // to `cur.len()` (12 zero bytes) on power loss; real kernel efivarfs commits
+                    // `write()` atomically. Still require `cap_exists` via `ind_touched = true`.
+                    ind_touched = true
+                } else {
+                    if attr != DEFAULT_EFI_VAR_ATTR {
                         return false
                     }
-                    ind_touched = val != init_v
-                } else {
-                    ind_touched = true
+                    if os_ind_initial is .Some(init_v) {
+                        if (val & init_v) != init_v {
+                            return false
+                        }
+                        ind_touched = val != init_v
+                    } else {
+                        ind_touched = true
+                    }
+                    armed = (val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64
                 }
-                armed = (val & prana.hw.efivars.OS_IND_FILE_CAPSULE_DELIVERY_SUPPORTED) != 0u64
             } else {
                 // Only possible on SimFs when creating OsIndications from scratch and cutting
                 // before the new 12-byte efivar flushes; never allowed if OsIndications existed
@@ -1758,5 +1765,147 @@ test "write_efivar_12 unlinks newly created 0-byte efivar on write_all failure s
         assert dry.verdict == "dry_run_ready"
         let unst = unstage_firmware(UnstageRequest { sysroot: "/sys", esp_dir: "/esp", apply: false })?
         assert unst.verdict == "nothing_staged"
+    }
+}
+
+test "stage_firmware enforces expected_sha256 gate (match succeeds; mismatch and malformed block with zero writes)" {
+    let ind_path = "/sys/sys/firmware/efi/efivars/OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+    let cap_path = "/esp/EFI/UpdateCapsule/prana-$SYS_FW_GUID.cap"
+    let fd_bytes = make_insyde_fd_fixture(0x72055035u32, SYS_FW_GUID)?
+    let expected_sha = fnv_hex_64(fd_bytes.view_of())
+
+    // 1. Mismatched expected_sha256 blocks fail-closed with zero ESP/efivar writes.
+    provide { std.sys.MemFs, MockStageTransport, MockExtractor, MockEspHost(906313728u64, false, true) } {
+        seed_stage_sysroot("/sys", "1", "80", .Some(0x01u64), "0x0")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/esp")?
+        std.sys.Fs.write("/dl/WinNKCN35WW.fd", fd_bytes)?
+
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert wrong_sha != expected_sha
+        let r_mismatch = stage_firmware(Request {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: true,
+            expected_sha256: Option.Some(wrong_sha),
+        })?
+        assert r_mismatch.verdict == "blocked"
+        assert !r_mismatch.staged
+        assert !r_mismatch.armed
+        assert find_gate(r_mismatch.checks, "expected_sha256") is .Some(prana.fw.inspect.PreflightCheck { severity: "fail", .. })
+        assert !std.sys.Fs.exists(cap_path)?
+        let ind_raw = std.sys.Fs.read(ind_path)?
+        let (_, ind_val) = parse_os_indications_raw(ind_path, ind_raw.view_of())?
+        assert ind_val == 0x01u64
+
+        // 2. Malformed expected_sha256 blocks fail-closed with zero ESP/efivar writes.
+        let r_malformed = stage_firmware(Request {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: true,
+            expected_sha256: Option.Some("not-a-valid-sha256"),
+        })?
+        assert r_malformed.verdict == "blocked"
+        assert !r_malformed.staged
+        assert !r_malformed.armed
+        assert find_gate(r_malformed.checks, "expected_sha256") is .Some(prana.fw.inspect.PreflightCheck { severity: "fail", .. })
+        assert !std.sys.Fs.exists(cap_path)?
+        let ind_raw2 = std.sys.Fs.read(ind_path)?
+        let (_, ind_val2) = parse_os_indications_raw(ind_path, ind_raw2.view_of())?
+        assert ind_val2 == 0x01u64
+
+        // 2b. Empty or whitespace-only expected_sha256 MUST fail closed (never silently disable verification).
+        let r_empty = stage_firmware(Request {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: true,
+            expected_sha256: Option.Some(""),
+        })?
+        assert r_empty.verdict == "blocked"
+        assert !r_empty.staged
+        assert !r_empty.armed
+        assert find_gate(r_empty.checks, "expected_sha256") is .Some(prana.fw.inspect.PreflightCheck { severity: "fail", .. })
+        assert !std.sys.Fs.exists(cap_path)?
+
+        let r_ws = stage_firmware(Request {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: true,
+            expected_sha256: Option.Some("   \t\n"),
+        })?
+        assert r_ws.verdict == "blocked"
+        assert !r_ws.staged
+        assert !r_ws.armed
+        assert find_gate(r_ws.checks, "expected_sha256") is .Some(prana.fw.inspect.PreflightCheck { severity: "fail", .. })
+        assert !std.sys.Fs.exists(cap_path)?
+
+        // 3. Matching expected_sha256 (even with surrounding whitespace) passes dry-run and apply.
+        let dry_ok = stage_firmware(Request {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: false,
+            expected_sha256: Option.Some("  $expected_sha \n"),
+        })?
+        assert dry_ok.verdict == "dry_run_ready"
+        assert !dry_ok.staged
+        assert !dry_ok.armed
+        assert find_gate(dry_ok.checks, "expected_sha256") is .Some(prana.fw.inspect.PreflightCheck { severity: "ok", .. })
+        assert !std.sys.Fs.exists(cap_path)?
+
+        let apply_ok = stage_firmware(Request {
+            path: "/dl/WinNKCN35WW.fd",
+            sysroot: "/sys",
+            esp_dir: "/esp",
+            apply: true,
+            expected_sha256: Option.Some(expected_sha),
+        })?
+        assert apply_ok.verdict == "staged"
+        assert apply_ok.staged
+        assert apply_ok.armed
+        assert find_gate(apply_ok.checks, "expected_sha256") is .Some(prana.fw.inspect.PreflightCheck { severity: "ok", .. })
+        assert std.sys.Fs.exists(cap_path)?
+    }
+
+    // 4. verify_and_mint_stage_permit refuses to mint when require_expected_sha256 is true without gate.
+    let checks_no_sha: Vec<prana.fw.inspect.PreflightCheck> = [
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "model", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esp_mount", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esrt_match", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "version", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esrt_version", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "capsule_on_disk", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "ac_power", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "battery", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "esp_space", detail: "ok", hint: "" },
+        prana.fw.inspect.PreflightCheck { severity: "ok", name: "os_indications", detail: "ok", hint: "" },
+    ]
+    let refused = verify_and_mint_stage_permit(
+        checks_no_sha,
+        PermitCandidate {
+            esp_dir: "/esp",
+            fw_class: .Some(SYS_FW_GUID),
+            target_path: .Some(cap_path),
+            capsule_bytes: [1u8, 2u8, 3u8],
+            has_capsule_bytes: true,
+            ind_path,
+            os_ind_existed: true,
+            os_ind_attr: .Some(DEFAULT_EFI_VAR_ATTR),
+            os_ind_before: .Some(0x01u64),
+            os_ind_after: .Some(0x05u64),
+            is_insyde_fd: true,
+            require_expected_sha256: true,
+        },
+    )
+    match move refused {
+        .Some(p) => {
+            Permit.discard(move p)
+            assert false
+        }
+        .None => {}
     }
 }

@@ -471,3 +471,182 @@ test "watch removes /dev/dri/card0 fallback, aggregates multi-mains & dual batte
         assert s2.battery_power_uw == Option.Some(25000000u64)
     }
 }
+
+layer ForbidGpuFanRead(
+    blocked_substr: str,
+    hit: std.sync.Shared<std.sync.Mutex<bool>>,
+): prana.sysfs.Read needs { prana.sysfs.Read } {
+    fn read_text(path: str) -> str fails { prana.sysfs.Error } {
+        if path.contains(blocked_substr) {
+            std.sync.Shared.with_mutex<bool, ()>(hit, |mut touched: bool| {
+                touched = true
+            })
+            fail prana.sysfs.Error.Io {
+                path: path.clone(),
+                detail: "forbidden GPU fan read while dGPU is suspended",
+            }
+        }
+        prana.sysfs.Read.read_text(path)?
+    }
+    fn read_bytes(path: str) -> Vec<u8> fails { prana.sysfs.Error } {
+        if path.contains(blocked_substr) {
+            std.sync.Shared.with_mutex<bool, ()>(hit, |mut touched: bool| {
+                touched = true
+            })
+            fail prana.sysfs.Error.Io {
+                path: path.clone(),
+                detail: "forbidden GPU fan read while dGPU is suspended",
+            }
+        }
+        prana.sysfs.Read.read_bytes(path)?
+    }
+    ..
+}
+
+fn assert_gpu_fan_d3cold_guard(
+    root: str,
+    driver: str,
+    vendor: str,
+) needs { std.sys.Fs, prana.sysfs.Read, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/sys/class/dmi/id")?
+    write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+    write_text_mem("$root/sys/class/dmi/id/product_name", "HybridTest\n")?
+
+    // Integrated GPU + discrete GPU (3D controller) initially suspended.
+    std.sys.Fs.make_dir_all("$root/sys/bus/pci/devices/0000:00:02.0")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:00:02.0/boot_vga", "1\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/bus/pci/devices/0000:03:00.0/power")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:03:00.0/class", "0x030200\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:03:00.0/vendor", "$vendor\n")?
+    std.sys.Fs.symlink("../../../../bus/pci/drivers/$driver", "$root/sys/bus/pci/devices/0000:03:00.0/driver")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:03:00.0/power/control", "auto\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "suspended\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/class/hwmon/hwmon5")?
+    write_text_mem("$root/sys/class/hwmon/hwmon5/name", "$driver\n")?
+    write_text_mem("$root/sys/class/hwmon/hwmon5/fan1_input", "1850\n")?
+    write_text_mem("$root/sys/class/hwmon/hwmon5/fan2_input", "1750\n")?
+    std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "$root/sys/class/hwmon/hwmon5/device")?
+
+    let hit: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move hit)
+    let state = State.with_ring(4u64)
+
+    // Tick 1 & Tick 2: dGPU suspended -> fan1_input / fan2_input MUST NOT be read!
+    std.sys.Clock.sleep(std.time.seconds(1i64))
+    let s1 = provide { ForbidGpuFanRead("/hwmon5/fan", hit) } {
+        sample_once_ro(root, 1u64, mut state)
+    }
+    assert s1.dgpu_status == Option.Some("suspended")
+    assert s1.fan1_rpm == Option.None
+    assert s1.fan2_rpm == Option.None
+    assert !std.sync.Shared.with_mutex<bool, bool>(hit, |mut touched: bool| touched)
+
+    std.sys.Clock.sleep(std.time.seconds(1i64))
+    let s2 = provide { ForbidGpuFanRead("/hwmon5/fan", hit) } {
+        sample_once_ro(root, 2u64, mut state)
+    }
+    assert s2.dgpu_status == Option.Some("suspended")
+    assert s2.fan1_rpm == Option.None
+    assert s2.fan2_rpm == Option.None
+    assert !std.sync.Shared.with_mutex<bool, bool>(hit, |mut touched: bool| touched)
+
+    // Tick 3: dGPU wakes active -> fan1_rpm and fan2_rpm ARE read!
+    write_text_mem("$root/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "active\n")?
+    std.sys.Clock.sleep(std.time.seconds(1i64))
+    let s3 = sample_once_ro(root, 3u64, mut state)
+    assert s3.dgpu_status == Option.Some("active")
+    assert s3.fan1_rpm == Option.Some(1850u64)
+    assert s3.fan2_rpm == Option.Some(1750u64)
+
+    // Tick 4: dGPU suspends again -> fan1_input / fan2_input skipped again!
+    write_text_mem("$root/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "suspended\n")?
+    std.sys.Clock.sleep(std.time.seconds(1i64))
+    let s4 = provide { ForbidGpuFanRead("/hwmon5/fan", hit) } {
+        sample_once_ro(root, 4u64, mut state)
+    }
+    assert s4.dgpu_status == Option.Some("suspended")
+    assert s4.fan1_rpm == Option.None
+    assert s4.fan2_rpm == Option.None
+    assert !std.sync.Shared.with_mutex<bool, bool>(hit, |mut touched: bool| touched)
+}
+
+test "sample_once_ro never reads suspended amdgpu, nouveau, or xe fan1_input and reads it when active" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, prana.sysfs.Read.FromFs } {
+        assert_gpu_fan_d3cold_guard("/d3_amdgpu", "amdgpu", "0x1002")?
+        assert_gpu_fan_d3cold_guard("/d3_nouveau", "nouveau", "0x10de")?
+        assert_gpu_fan_d3cold_guard("/d3_xe", "xe", "0x8086")?
+    }
+}
+
+test "sample_once_ro guards secondary suspended GPU hwmon via is_gpu_fan_hwmon_suspended_ro and deprioritizes GPU fans" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // Case 1: Primary dGPU (0000:01:00.0, nvidia) is active, while secondary amdgpu (0000:03:00.0)
+        // is suspended -> fallback check via is_gpu_fan_hwmon_suspended_ro must still skip fan1_input!
+        let r1 = "/sec_gpu"
+        std.sys.Fs.make_dir_all("$r1/sys/class/dmi/id")?
+        write_text_mem("$r1/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_text_mem("$r1/sys/class/dmi/id/product_name", "DualGpuTest\n")?
+
+        std.sys.Fs.make_dir_all("$r1/sys/bus/pci/devices/0000:01:00.0/power")?
+        write_text_mem("$r1/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_text_mem("$r1/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$r1/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_text_mem("$r1/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+
+        std.sys.Fs.make_dir_all("$r1/sys/bus/pci/devices/0000:03:00.0/power")?
+        write_text_mem("$r1/sys/bus/pci/devices/0000:03:00.0/class", "0x038000\n")?
+        write_text_mem("$r1/sys/bus/pci/devices/0000:03:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "$r1/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_text_mem("$r1/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "suspended\n")?
+
+        std.sys.Fs.make_dir_all("$r1/sys/class/hwmon/hwmon5")?
+        write_text_mem("$r1/sys/class/hwmon/hwmon5/name", "amdgpu\n")?
+        write_text_mem("$r1/sys/class/hwmon/hwmon5/fan1_input", "2100\n")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "$r1/sys/class/hwmon/hwmon5/device")?
+
+        let hit1: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move hit1)
+        let st1 = State.with_ring(2u64)
+
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s1 = provide { prana.sysfs.Read.FromFs, ForbidGpuFanRead("/hwmon5/fan", hit1) } {
+            sample_once_ro(r1, 1u64, mut st1)
+        }
+        assert s1.dgpu_status == Option.Some("active")
+        assert s1.fan1_rpm == Option.None
+        assert !std.sync.Shared.with_mutex<bool, bool>(hit1, |mut touched: bool| touched)
+
+        // Once 0000:03:00.0 transitions to active, amdgpu fan1_rpm is read.
+        write_text_mem("$r1/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "active\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s2 = provide { prana.sysfs.Read.FromFs } {
+            sample_once_ro(r1, 2u64, mut st1)
+        }
+        assert s2.fan1_rpm == Option.Some(2100u64)
+
+        // Case 2: GPU hwmon (hwmon0 = amdgpu) appears before generic motherboard hwmon (hwmon1 = custom_mb_fan)
+        // -> discover_fan_inputs_from_inv must deprioritize GPU fan hwmons below platform/motherboard fans!
+        let r2 = "/prio_gpu"
+        std.sys.Fs.make_dir_all("$r2/sys/class/hwmon/hwmon0")?
+        write_text_mem("$r2/sys/class/hwmon/hwmon0/name", "amdgpu\n")?
+        write_text_mem("$r2/sys/class/hwmon/hwmon0/fan1_input", "9999\n")?
+        std.sys.Fs.make_dir_all("$r2/sys/class/hwmon/hwmon1")?
+        write_text_mem("$r2/sys/class/hwmon/hwmon1/name", "custom_mb_fan\n")?
+        write_text_mem("$r2/sys/class/hwmon/hwmon1/fan1_input", "1400\n")?
+
+        let hit2: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move hit2)
+        let st2 = State.with_ring(2u64)
+
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let s3 = provide { prana.sysfs.Read.FromFs, ForbidGpuFanRead("/hwmon0/fan", hit2) } {
+            sample_once_ro(r2, 1u64, mut st2)
+        }
+        assert s3.fan1_rpm == Option.Some(1400u64)
+        assert !std.sync.Shared.with_mutex<bool, bool>(hit2, |mut touched: bool| touched)
+    }
+}

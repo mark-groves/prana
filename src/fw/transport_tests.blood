@@ -23,6 +23,12 @@ test "validate_lenovo_url accepts official HTTPS download URLs and rejects unsaf
 
     let e_trav = try { validate_lenovo_url("https://download.lenovo.com/catalog/../secret.xml")?; Error.Io { detail: "ok" } } catch { e => e }
     assert e_trav is Error.InvalidUrl { .. }
+
+    let e_glob_brace = try { validate_lenovo_url("https://download.lenovo.com/catalog/{a,b}.xml")?; Error.Io { detail: "ok" } } catch { e => e }
+    assert e_glob_brace is Error.InvalidUrl { .. }
+
+    let e_glob_bracket = try { validate_lenovo_url("https://download.lenovo.com/catalog/[1-100].xml")?; Error.Io { detail: "ok" } } catch { e => e }
+    assert e_glob_bracket is Error.InvalidUrl { .. }
 }
 
 test "normalize_sha256_hex and parse_sha256sum_output normalize valid digests and reject malformed inputs" {
@@ -53,15 +59,33 @@ test "normalize_sha256_hex and parse_sha256sum_output normalize valid digests an
 test "make_curl_args, make_file_curl_args, format_exit_failure, and TransportError.describe enforce hardened flags" {
     let url = "https://download.lenovo.com/catalog/83DN_Win11.xml"
     let text_args = make_curl_args(url, Option.None)
+    assert text_args[0] == "-q"
+    assert text_args.contains("-g")
     assert text_args.contains("--proto")
     assert text_args.contains("=https")
+    assert text_args.contains("--proto-redir")
     assert text_args.contains("--tlsv1.2")
+    assert text_args.contains("--max-redirs")
+    assert text_args.contains("0")
+    assert text_args.contains("-fsS")
+    assert text_args.contains("-w")
+    assert text_args.contains("${CURL_META_MARKER}%{http_code}\t%{redirect_url}")
+    assert !text_args.contains("-L")
+    assert !text_args.contains("-fsSL")
     assert text_args.contains("--")
     assert !text_args.contains("-o")
 
     let out_args = make_curl_args(url, Option.Some("/tmp/out.xml"))
+    assert out_args.contains("--proto-redir")
+    assert out_args.contains("--max-redirs")
+    assert out_args.contains("0")
+    assert out_args.contains("-fsS")
+    assert !out_args.contains("-L")
+    assert !out_args.contains("-fsSL")
     assert out_args.contains("-o")
     assert out_args.contains("/tmp/out.xml")
+    assert out_args.contains("-w")
+    assert out_args.contains("%{http_code}\t%{redirect_url}")
 
     let file_args = make_file_curl_args(
         VerifiedDownload {
@@ -72,10 +96,23 @@ test "make_curl_args, make_file_curl_args, format_exit_failure, and TransportErr
         },
         "/tmp/.prana-tmp",
     )
+    assert file_args[0] == "-q"
+    assert file_args.contains("-g")
+    assert file_args.contains("--proto")
+    assert file_args.contains("=https")
+    assert file_args.contains("--proto-redir")
+    assert file_args.contains("--tlsv1.2")
+    assert file_args.contains("--max-redirs")
+    assert file_args.contains("0")
+    assert file_args.contains("-fsS")
+    assert !file_args.contains("-L")
+    assert !file_args.contains("-fsSL")
     assert file_args.contains("--max-filesize")
     assert file_args.contains("33554432")
     assert file_args.contains("-o")
     assert file_args.contains("/tmp/.prana-tmp")
+    assert file_args.contains("-w")
+    assert file_args.contains("%{http_code}\t%{redirect_url}")
 
     let timed = format_exit_failure("curl", std.sys.Output {
         status: std.sys.Exit.Code { code: 28u8 },
@@ -218,4 +255,438 @@ test "validate_url_with_prefixes enforces trailing slash host boundaries and blo
 
     // Legitimate filename containing interior dots remains accepted.
     validate_lenovo_url("https://download.lenovo.com/consumer/mobiles/v1..2_nkcn35ww.xml")?
+}
+
+struct MockHttpRoute {
+    url: str,
+    http_code: u64,
+    redirect_url: str,
+    body: str,
+}
+
+shareable service MockHttpLog {
+    fn record(program: str, url_or_path: str);
+    fn curl_urls() -> Vec<str>;
+    fn sha_paths() -> Vec<str>;
+}
+
+layer MockHttpLogLayer: MockHttpLog {
+    let curls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    let shas: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn record(program: str, url_or_path: str) {
+        if program == "curl" {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(curls, |mut xs: Vec<str>| {
+                xs.push(url_or_path.clone())
+            })
+        } else if program == "sha256sum" {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(shas, |mut xs: Vec<str>| {
+                xs.push(url_or_path.clone())
+            })
+        }
+    }
+    fn curl_urls() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(curls, |mut xs: Vec<str>| {
+            xs.clone()
+        })
+    }
+    fn sha_paths() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(shas, |mut xs: Vec<str>| {
+            xs.clone()
+        })
+    }
+}
+
+fn mock_fnv_digest(bytes: [u8]) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_hex(h, 16u64, std.enc.Case.Lower)
+    out.push_hex(bytes.len(), 16u64, std.enc.Case.Lower)
+    out.push_hex(h ^ 0x55aa55aa55aa55aau64, 16u64, std.enc.Case.Lower)
+    out.push_hex(h + bytes.len(), 16u64, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+fn find_arg_after(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+layer MockHttpProcess(routes: Vec<MockHttpRoute>): std.sys.Process needs { std.sys.Process, std.sys.Fs, MockHttpLog } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "sha256sum" {
+            let target = match find_arg_after(cmd.args, "--") {
+                .Some(p) => p,
+                .None => fail std.sys.io(std.sys.IoKind.Invalid, "sha256sum"),
+            }
+            MockHttpLog.record("sha256sum", target)
+            let data = std.sys.Fs.read(target)?
+            let digest = mock_fnv_digest(data.view_of())
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "$digest  $target\n",
+                stderr: "",
+                timed_out: false,
+            }
+        }
+        if cmd.program == "curl" {
+            let req_url = match find_arg_after(cmd.args, "--") {
+                .Some(u) => u,
+                .None => fail std.sys.io(std.sys.IoKind.Invalid, "curl"),
+            }
+            MockHttpLog.record("curl", req_url)
+            let out_opt = find_arg_after(cmd.args, "-o")
+            for route in routes {
+                if route.url == req_url {
+                    let meta_line = "${route.http_code}\t${route.redirect_url}"
+                    if out_opt is .Some(out_path) {
+                        std.sys.Fs.write(out_path, std.bytes.of_str(route.body))?
+                        return std.sys.Output {
+                            status: std.sys.Exit.Code { code: 0u8 },
+                            stdout: meta_line,
+                            stderr: "",
+                            timed_out: false,
+                        }
+                    }
+                    return std.sys.Output {
+                        status: std.sys.Exit.Code { code: 0u8 },
+                        stdout: "${route.body}${CURL_META_MARKER}${meta_line}",
+                        stderr: "",
+                        timed_out: false,
+                    }
+                }
+            }
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 22u8 },
+                stdout: "",
+                stderr: "curl: (22) The requested URL returned error: 404",
+                timed_out: false,
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    ..
+}
+
+fn make_oversized_text(len: u64) -> str {
+    let chunk_b = std.text.Builder.with_capacity(1024u64)
+    let j: u64 = 0u64
+    while j < 1024u64 {
+        chunk_b.push_byte(65u8)
+        j += 1u64
+    }
+    let chunk = chunk_b.finish()
+    let out = std.text.Builder.with_capacity(len)
+    let remaining = len
+    while remaining >= 1024u64 {
+        out.push_str(chunk)
+        remaining -= 1024u64
+    }
+    while remaining > 0u64 {
+        out.push_byte(65u8)
+        remaining -= 1u64
+    }
+    out.finish()
+}
+
+test "curl transport allows 1-hop and 3-hop in-policy redirects for text fetch, verified text, and file download" {
+    let final_body = "<packages>ok-payload</packages>"
+    let expected_sha = mock_fnv_digest(std.bytes.of_str(final_body).view_of())
+
+    // 1-hop redirect
+    let one_hop_routes: Vec<MockHttpRoute> = [
+        MockHttpRoute {
+            url: "https://download.lenovo.com/catalog/start.xml",
+            http_code: 302u64,
+            redirect_url: "https://download.lenovo.com/catalog/final.xml",
+            body: "partial-302-body",
+        },
+        MockHttpRoute {
+            url: "https://download.lenovo.com/catalog/final.xml",
+            http_code: 200u64,
+            redirect_url: "",
+            body: final_body.clone(),
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockHttpProcess(one_hop_routes),
+        PolicyCurlTransport(lenovo_url_policy()),
+    } {
+        let got_text = Transport.fetch_text("https://download.lenovo.com/catalog/start.xml")?
+        assert got_text == final_body
+        let urls = MockHttpLog.curl_urls()
+        assert urls == [
+            "https://download.lenovo.com/catalog/start.xml",
+            "https://download.lenovo.com/catalog/final.xml",
+        ]
+
+        let got_ver = Transport.fetch_verified_text(VerifiedFetch {
+            url: "https://download.lenovo.com/catalog/start.xml",
+            expected_sha256: expected_sha.clone(),
+        })?
+        assert got_ver == final_body
+
+        let got_len = Transport.download_verified_file(VerifiedDownload {
+            url: "https://download.lenovo.com/catalog/start.xml",
+            dest_path: "/cache/one-hop.bin",
+            expected_sha256: expected_sha.clone(),
+            max_bytes: 4096u64,
+        })?
+        assert got_len == final_body.len()
+        assert std.sys.Fs.read_text("/cache/one-hop.bin")? == final_body
+        // Staging temp directory inside /cache must be cleaned up.
+        let entries = std.sys.Fs.list("/cache")?
+        assert entries.len() == 1u64
+        assert entries[0].name == "one-hop.bin"
+    }
+
+    // 3-hop redirect (exact MAX_REDIRECT_HOPS limit)
+    let three_hop_routes: Vec<MockHttpRoute> = [
+        MockHttpRoute {
+            url: "https://download.lenovo.com/r/0",
+            http_code: 301u64,
+            redirect_url: "https://download.lenovo.com/r/1",
+            body: "redir-0",
+        },
+        MockHttpRoute {
+            url: "https://download.lenovo.com/r/1",
+            http_code: 307u64,
+            redirect_url: "https://download.lenovo.com/r/2",
+            body: "redir-1",
+        },
+        MockHttpRoute {
+            url: "https://download.lenovo.com/r/2",
+            http_code: 308u64,
+            redirect_url: "https://download.lenovo.com/r/3",
+            body: "redir-2",
+        },
+        MockHttpRoute {
+            url: "https://download.lenovo.com/r/3",
+            http_code: 200u64,
+            redirect_url: "",
+            body: final_body.clone(),
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockHttpProcess(three_hop_routes),
+        PolicyCurlTransport(lenovo_url_policy()),
+    } {
+        let txt = Transport.fetch_text("https://download.lenovo.com/r/0")?
+        assert txt == final_body
+        assert MockHttpLog.curl_urls().len() == 4u64
+
+        let sz = Transport.download_verified_file(VerifiedDownload {
+            url: "https://download.lenovo.com/r/0",
+            dest_path: "/cache/three-hop.bin",
+            expected_sha256: expected_sha.clone(),
+            max_bytes: 4096u64,
+        })?
+        assert sz == final_body.len()
+        assert std.sys.Fs.read_text("/cache/three-hop.bin")? == final_body
+    }
+}
+
+test "curl transport rejects off-allowlist redirects, HTTP downgrades, and max-hop overflow without issuing disallowed requests" {
+    let dummy_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    // 1. Redirect to untrusted host must fail with Error.InvalidUrl and never invoke curl on the evil URL.
+    let evil_routes: Vec<MockHttpRoute> = [
+        MockHttpRoute {
+            url: "https://download.lenovo.com/a",
+            http_code: 302u64,
+            redirect_url: "https://evil.example.com/b",
+            body: "",
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockHttpProcess(evil_routes),
+        PolicyCurlTransport(lenovo_url_policy()),
+    } {
+        let err = try {
+            let _ = Transport.fetch_text("https://download.lenovo.com/a")?
+            Error.Io { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.InvalidUrl { .. }
+        assert MockHttpLog.curl_urls() == ["https://download.lenovo.com/a"]
+    }
+
+    // 2. HTTPS -> HTTP downgrade redirect must fail with Error.InvalidUrl before requesting http://.
+    let http_routes: Vec<MockHttpRoute> = [
+        MockHttpRoute {
+            url: "https://download.lenovo.com/a",
+            http_code: 302u64,
+            redirect_url: "http://download.lenovo.com/b",
+            body: "partial-junk",
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockHttpProcess(http_routes),
+        PolicyCurlTransport(lenovo_url_policy()),
+    } {
+        let err = try {
+            let _ = Transport.download_verified_file(VerifiedDownload {
+                url: "https://download.lenovo.com/a",
+                dest_path: "/cache/out.bin",
+                expected_sha256: dummy_sha,
+                max_bytes: 4096u64,
+            })?
+            Error.Io { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.InvalidUrl { .. }
+        assert MockHttpLog.curl_urls() == ["https://download.lenovo.com/a"]
+        assert !std.sys.Fs.exists("/cache/out.bin")?
+        // Staging temp directory must be removed on failure too.
+        assert std.sys.Fs.list("/cache")?.is_empty()
+    }
+
+    // 3. 4th redirect hop exceeds MAX_REDIRECT_HOPS (3) and fails cleanly without a 5th request.
+    let too_many_routes: Vec<MockHttpRoute> = [
+        MockHttpRoute { url: "https://download.lenovo.com/h/0", http_code: 302u64, redirect_url: "https://download.lenovo.com/h/1", body: "" },
+        MockHttpRoute { url: "https://download.lenovo.com/h/1", http_code: 302u64, redirect_url: "https://download.lenovo.com/h/2", body: "" },
+        MockHttpRoute { url: "https://download.lenovo.com/h/2", http_code: 302u64, redirect_url: "https://download.lenovo.com/h/3", body: "" },
+        MockHttpRoute { url: "https://download.lenovo.com/h/3", http_code: 302u64, redirect_url: "https://download.lenovo.com/h/4", body: "" },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockHttpProcess(too_many_routes),
+        PolicyCurlTransport(lenovo_url_policy()),
+    } {
+        let err = try {
+            let _ = Transport.fetch_text("https://download.lenovo.com/h/0")?
+            Error.Io { detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err is Error.CommandFailed { .. }
+        assert MockHttpLog.curl_urls().len() == 4u64
+        assert !MockHttpLog.curl_urls().contains("https://download.lenovo.com/h/4")
+    }
+}
+
+test "curl transport enforces post-fetch MAX_TEXT_DOWNLOAD_BYTES bound even when curl exits 0" {
+    let huge = make_oversized_text(MAX_TEXT_DOWNLOAD_BYTES + 1u64)
+    let dummy_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let routes: Vec<MockHttpRoute> = [
+        MockHttpRoute {
+            url: "https://download.lenovo.com/catalog/huge.xml",
+            http_code: 200u64,
+            redirect_url: "",
+            body: huge,
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockHttpProcess(routes),
+        PolicyCurlTransport(lenovo_url_policy()),
+    } {
+        let err_text = try {
+            let _ = Transport.fetch_text("https://download.lenovo.com/catalog/huge.xml")?
+            Error.CommandFailed { program: "none", detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_text is Error.Io { .. }
+
+        let err_ver = try {
+            let _ = Transport.fetch_verified_text(VerifiedFetch {
+                url: "https://download.lenovo.com/catalog/huge.xml",
+                expected_sha256: dummy_sha,
+            })?
+            Error.CommandFailed { program: "none", detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_ver is Error.Io { .. }
+        // Size check must reject before hashing.
+        assert MockHttpLog.sha_paths().is_empty()
+    }
+}
+
+test "curl_download_verified_file_with_policy refuses symlink destination before cache reuse or hashing" {
+    let payload = "firmware-bytes"
+    let expected_sha = mock_fnv_digest(std.bytes.of_str(payload).view_of())
+    let routes: Vec<MockHttpRoute> = [
+        MockHttpRoute {
+            url: "https://download.lenovo.com/pccbbs/mobiles/fw.cap",
+            http_code: 200u64,
+            redirect_url: "",
+            body: payload.clone(),
+        },
+    ]
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        MockHttpLogLayer,
+        MockHttpProcess(routes),
+        PolicyCurlTransport(lenovo_url_policy()),
+    } {
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        std.sys.Fs.write("/elsewhere/real.cap", std.bytes.of_str(payload))?
+        std.sys.Fs.symlink("/elsewhere/real.cap", "/cache/live-link.cap")?
+        std.sys.Fs.symlink("/elsewhere/missing.cap", "/cache/dangling-link.cap")?
+
+        let err_live = try {
+            let _ = Transport.download_verified_file(VerifiedDownload {
+                url: "https://download.lenovo.com/pccbbs/mobiles/fw.cap",
+                dest_path: "/cache/live-link.cap",
+                expected_sha256: expected_sha.clone(),
+                max_bytes: 4096u64,
+            })?
+            Error.CommandFailed { program: "none", detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_live is Error.Io { .. }
+        assert err_live.describe().contains("symlink")
+        assert MockHttpLog.sha_paths().is_empty()
+        assert MockHttpLog.curl_urls().is_empty()
+
+        let err_dangling = try {
+            let _ = Transport.download_verified_file(VerifiedDownload {
+                url: "https://download.lenovo.com/pccbbs/mobiles/fw.cap",
+                dest_path: "/cache/dangling-link.cap",
+                expected_sha256: expected_sha,
+                max_bytes: 4096u64,
+            })?
+            Error.CommandFailed { program: "none", detail: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert err_dangling is Error.Io { .. }
+        assert err_dangling.describe().contains("symlink")
+        assert MockHttpLog.sha_paths().is_empty()
+        assert MockHttpLog.curl_urls().is_empty()
+    }
 }

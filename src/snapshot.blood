@@ -345,7 +345,7 @@ fn has_parent_traversal(path: str) -> bool {
     false
 }
 
-fn reject_symlink_if_exists(path: str) -> () needs { std.sys.Fs } fails { Error } {
+priv fn check_no_symlink_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
     let st_opt: Option<std.sys.Stat> = try {
         Option.Some(std.sys.Fs.lstat(path)?)
     } catch {
@@ -354,8 +354,158 @@ fn reject_symlink_if_exists(path: str) -> () needs { std.sys.Fs } fails { Error 
             _ => fail Error.Io { path: path.clone(), detail: "failed to lstat output path" },
         },
     }
-    if st_opt is .Some(st) && st.kind == std.sys.FileKind.Symlink {
-        fail Error.InvalidArg { field: "path", detail: "refusing to follow symlink at '$path'" }
+    match st_opt {
+        .Some(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail Error.InvalidArg { field: "path", detail: "refusing to follow symlink at '$path'" }
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    path[0u64..end].clone()
+}
+
+priv fn ensure_ancestors_no_symlinks(clean: str) -> () needs { std.sys.Fs } fails { Error } {
+    let segs: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    if segs.len() <= 1u64 {
+        return
+    }
+    let is_abs = clean.starts_with("/")
+    let cur = if is_abs { "/" } else { "" }
+    let i: u64 = 0u64
+    let last_anc = segs.len() - 1u64
+    while i < last_anc {
+        cur = if cur.is_empty() { segs[i].clone() } else { join_p(cur, segs[i]) }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .NotFound => Option.None,
+                _ => fail Error.Io { path: cur.clone(), detail: "failed to lstat ancestor directory" },
+            },
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail Error.InvalidArg { field: "path", detail: "refusing to follow symlink at '$cur'" }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.InvalidArg { field: "path", detail: "ancestor path '$cur' exists and is not a directory" }
+                }
+            }
+            .None => {
+                try {
+                    std.sys.Fs.create_dir(cur)?
+                } catch {
+                    std.sys.IoError { kind, path } => match kind {
+                        .Exists => {
+                            let st2 = try {
+                                std.sys.Fs.lstat(cur)?
+                            } catch {
+                                _ => fail Error.Io { path: cur.clone(), detail: "failed to verify ancestor directory" },
+                            }
+                            if st2.kind == std.sys.FileKind.Symlink {
+                                fail Error.InvalidArg { field: "path", detail: "refusing to follow symlink at '$cur'" }
+                            }
+                            if st2.kind != std.sys.FileKind.Dir {
+                                fail Error.InvalidArg { field: "path", detail: "ancestor path '$cur' exists and is not a directory" }
+                            }
+                        }
+                        _ => fail Error.Io {
+                            path: if path.is_empty() { cur } else { path },
+                            detail: "failed to create parent directory",
+                        },
+                    },
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn create_root_dir_0700(dir: str) -> () needs { std.sys.Fs } fails { Error } {
+    let clean = trim_trailing_slashes(dir)
+    ensure_ancestors_no_symlinks(clean)?
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(clean)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => Option.None,
+            _ => fail Error.Io { path: clean.clone(), detail: "failed to lstat output directory" },
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.InvalidArg { field: "path", detail: "refusing to follow symlink at '$clean'" }
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            return
+        }
+        fail Error.InvalidArg { field: "path", detail: "output path '$clean' exists and is not a directory" }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(clean, 448u32)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .Exists => {
+                let st = try {
+                    std.sys.Fs.lstat(clean)?
+                } catch {
+                    e => fail Error.Io { path: e.path.clone(), detail: "failed to lstat output directory" },
+                }
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail Error.InvalidArg { field: "path", detail: "refusing to follow symlink at '$clean'" }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.InvalidArg { field: "path", detail: "output path '$clean' exists and is not a directory" }
+                }
+            }
+            _ => fail Error.Io {
+                path: if path.is_empty() { clean } else { path },
+                detail: "failed to create 0700 output directory",
+            },
+        },
+    }
+}
+
+priv fn reject_symlinks_under(dst_root: str, rel: str) -> () needs { std.sys.Fs } fails { Error } {
+    if rel.starts_with("/") {
+        fail Error.InvalidArg {
+            field: "path",
+            detail: "refusing absolute relative path '$rel'",
+        }
+    }
+    let root_clean = trim_trailing_slashes(dst_root)
+    let parent_exists = check_no_symlink_exists(root_clean)?
+    let cur = root_clean
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail Error.InvalidArg {
+                field: "path",
+                detail: "refusing parent-traversal segment in relative path '$rel'",
+            }
+        }
+        if parent_exists {
+            cur = join_p(cur, seg)
+            parent_exists = check_no_symlink_exists(cur)?
+        }
     }
 }
 
@@ -392,24 +542,31 @@ fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
     }
 }
 
-fn write_text_file(path: str, text: str) -> () needs { std.sys.Fs } fails { Error } {
-    ensure_parent_dir(path)?
-    reject_symlink_if_exists(path)?
+priv fn write_text_file(dst_root: str, rel: str, text: str) -> () needs { std.sys.Fs } fails { Error } {
+    reject_symlinks_under(dst_root, rel)?
+    let full = join_p(dst_root, rel)
+    ensure_parent_dir(full)?
     try {
-        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        std.sys.Fs.write(full, std.bytes.of_str(text))?
     } catch {
         e => fail Error.Io { path: e.path.clone(), detail: "failed to write file" },
     }
 }
 
-fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { Error } {
-    ensure_parent_dir(path)?
-    reject_symlink_if_exists(path)?
+priv fn write_atomic_bytes_file(dst_root: str, rel: str, data: [u8]) -> () needs { std.sys.Fs } fails { Error } {
+    reject_symlinks_under(dst_root, rel)?
+    let full = join_p(dst_root, rel)
+    ensure_parent_dir(full)?
     try {
-        std.sys.Fs.write(path, data)?
+        std.sys.Fs.write_atomic(full, data)?
     } catch {
-        e => fail Error.Io { path: e.path.clone(), detail: "failed to write binary file" },
+        e => fail Error.Io { path: e.path.clone(), detail: "failed to write file atomically" },
     }
+}
+
+priv fn write_atomic_text_file(dst_root: str, rel: str, text: str) -> () needs { std.sys.Fs } fails { Error } {
+    let raw = std.bytes.of_str(text)
+    write_atomic_bytes_file(dst_root, rel, raw.view_of())?
 }
 
 fn encode_pretty<T: std.Json>(val: T) -> str {
@@ -449,7 +606,7 @@ fn copy_text_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats
         | prana.sysfs.Error.Io { .. } => Option.None,
     }
     if text_opt is .Some(text) {
-        write_text_file(join_p(dst_root, rel), text)?
+        write_atomic_text_file(dst_root, rel, text)?
         stats.copied = stats.copied + 1u64
     }
 }
@@ -468,7 +625,7 @@ fn copy_sanitized_nvidia_rel_ro(src_root: str, dst_root: str, rel: str, mut stat
         | prana.sysfs.Error.Io { .. } => Option.None,
     }
     if text_opt is .Some(text) {
-        write_text_file(join_p(dst_root, rel), sanitize_nvidia_text(text))?
+        write_atomic_text_file(dst_root, rel, sanitize_nvidia_text(text))?
         stats.copied = stats.copied + 1u64
     }
 }
@@ -487,7 +644,7 @@ fn copy_bytes_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStat
         | prana.sysfs.Error.Io { .. } => Option.None,
     }
     if bytes_opt is .Some(data) {
-        write_bytes_file(join_p(dst_root, rel), data)?
+        write_atomic_bytes_file(dst_root, rel, data.view_of())?
         stats.copied = stats.copied + 1u64
     }
 }
@@ -506,6 +663,7 @@ fn copy_symlink_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopySt
         | prana.sysfs.Error.Io { .. } => Option.None,
     }
     if target_opt is .Some(target) {
+        reject_symlinks_under(dst_root, rel)?
         let dst = join_p(dst_root, rel)
         ensure_parent_dir(dst)?
         let _ = try { std.sys.Fs.remove(dst)?; true } catch { std.sys.IoError { .. } => false }
@@ -520,7 +678,7 @@ fn copy_symlink_rel_ro(src_root: str, dst_root: str, rel: str, mut stats: CopySt
 
 fn copy_presence_marker_ro(src_root: str, dst_root: str, rel: str, mut stats: CopyStats) needs { prana.sysfs.Read, std.sys.Fs } fails { Error } {
     if prana.sysfs.exists_quiet_ro(join_p(src_root, rel)) {
-        write_text_file(join_p(dst_root, rel), "")?
+        write_atomic_text_file(dst_root, rel, "")?
         stats.copied = stats.copied + 1u64
     }
 }
@@ -535,7 +693,8 @@ fn is_mains_supply_name(name: str) -> bool {
     false
 }
 
-fn sanitize_cpuinfo_text(text: str) -> str {
+/// Strips any `Serial` line from `/proc/cpuinfo` (e.g. ARM/SoC board serials).
+pub fn sanitize_cpuinfo_text(text: str) -> str {
     let out = std.text.Builder.new()
     for line in text.lines() {
         let low = std.text.ascii_lower_str(line.trim())
@@ -561,7 +720,7 @@ fn copy_sanitized_cpuinfo_rel_ro(src_root: str, dst_root: str, rel: str, mut sta
         | prana.sysfs.Error.Io { .. } => Option.None,
     }
     if text_opt is .Some(text) {
-        write_text_file(join_p(dst_root, rel), sanitize_cpuinfo_text(text))?
+        write_atomic_text_file(dst_root, rel, sanitize_cpuinfo_text(text))?
         stats.copied = stats.copied + 1u64
     }
 }
@@ -658,12 +817,7 @@ fn create_snapshot_internal_ro(
 ) -> Meta needs { prana.sysfs.Read, std.sys.Fs, std.sys.Clock } fails { Error } {
     let src_root = if root.trim().is_empty() { "/" } else { root.trim() }
     let dst_root = validate_dir_arg("--out", out_dir, true)?
-    reject_symlink_if_exists(dst_root)?
-    try {
-        std.sys.Fs.make_dir_all(dst_root)?
-    } catch {
-        e => fail Error.Io { path: e.path.clone(), detail: "failed to create snapshot output directory" },
-    }
+    create_root_dir_0700(dst_root)?
 
     let stats = CopyStats {}
 
@@ -736,8 +890,8 @@ fn create_snapshot_internal_ro(
         || inv.platform.kind == "cros_ec"
     {
         if inv.platform.device_path is .Some(dev_rel) {
+            reject_symlinks_under(dst_root, dev_rel)?
             let dst_dev = join_p(dst_root, dev_rel)
-            reject_symlink_if_exists(dst_dev)?
             try {
                 std.sys.Fs.make_dir_all(dst_dev)?
             } catch {
@@ -849,7 +1003,8 @@ fn create_snapshot_internal_ro(
         copy_text_rel_ro(src_root, dst_root, "sys/bus/pci/devices/$tas_bdf/power/control", mut stats)?
         copy_symlink_rel_ro(src_root, dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node", mut stats)?
         if tas_resolved_bdf is .Some(resolved_bdf) {
-            let acpi_phys = join_p(dst_root, "sys/bus/acpi/devices/TIAS2781:00/physical_node")
+            let acpi_phys_rel = "sys/bus/acpi/devices/TIAS2781:00/physical_node"
+            let acpi_phys = join_p(dst_root, acpi_phys_rel)
             let phys_copied = try {
                 let _ = std.sys.Fs.read_link(acpi_phys)?
                 true
@@ -857,6 +1012,7 @@ fn create_snapshot_internal_ro(
                 std.sys.IoError { .. } => false,
             }
             if !phys_copied {
+                reject_symlinks_under(dst_root, acpi_phys_rel)?
                 ensure_parent_dir(acpi_phys)?
                 let _ = try {
                     std.sys.Fs.symlink("../../../../devices/pci0000:00/$resolved_bdf/i2c-TIAS2781:00", acpi_phys)?
@@ -995,14 +1151,12 @@ fn create_snapshot_internal_ro(
         }
         copy_text_rel_ro(src_root, dst_root, "$rel_dir/name", mut stats)?
         copy_symlink_rel_ro(src_root, dst_root, "$rel_dir/device", mut stats)?
-        let gpu_hw_suspended = if hname == "amdgpu" || hname == "nouveau" {
-            match prana.sysfs.opt_link_basename_ro(join_p(src_root, "$rel_dir/device")) {
-                .Some(bdf) => pci_device_suspended_ro(src_root, bdf),
-                .None => false,
-            }
-        } else {
-            false
-        }
+        let gpu_hw_suspended = prana.hw.power.is_gpu_fan_hwmon_suspended_ro(
+            src_root,
+            join_p(src_root, rel_dir),
+            hw.name,
+            inv,
+        )
         if gpu_hw_suspended {
             continue
         }
@@ -1095,11 +1249,7 @@ fn create_snapshot_internal_ro(
     }
     let ev_rel = "sys/firmware/efi/efivars"
     for ev in prana.sysfs.list_sorted_names_ro(join_p(src_root, ev_rel)) {
-        if ev.starts_with("OsIndications-")
-            || ev.starts_with("OsIndicationsSupported-")
-            || ev.starts_with("CapsuleLast-")
-            || ev.starts_with("Capsule0")
-        {
+        if prana.hw.efivars.is_prana_tracked_efivar_name(ev) {
             copy_bytes_rel_ro(src_root, dst_root, "$ev_rel/$ev", mut stats)?
         }
     }
@@ -1128,7 +1278,7 @@ fn create_snapshot_internal_ro(
         bios_version: dmi.bios_version.clone(),
         redaction: prana.envelope.default_redaction(),
     }
-    write_text_file(join_p(dst_root, "meta.json"), encode_pretty<Meta>(meta))?
+    write_text_file(dst_root, "meta.json", encode_pretty<Meta>(meta))?
     meta
 }
 
@@ -1354,12 +1504,7 @@ pub fn diff_sysroots(
 pub fn create_bundle_ro(req: BundleReq) -> BundleReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock } fails { Error } {
     let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
     let out_dir = validate_dir_arg("--out", req.out_dir, true)?
-    reject_symlink_if_exists(out_dir)?
-    try {
-        std.sys.Fs.make_dir_all(out_dir)?
-    } catch {
-        e => fail Error.Io { path: e.path.clone(), detail: "failed to create bundle directory" },
-    }
+    create_root_dir_0700(out_dir)?
 
     let doc = prana.doctor.probe_at_with_home_ro(base, req.home_dir)
     let inv = prana.hw.discovery.probe_inventory_ro(base)
@@ -1414,11 +1559,11 @@ pub fn create_bundle_ro(req: BundleReq) -> BundleReport needs { prana.sysfs.Read
         redaction: redaction.clone(),
     }
 
-    write_text_file(join_p(out_dir, "status.json"), encode_pretty<prana.status.Report>(status_rep))?
-    write_text_file(join_p(out_dir, "doctor_issues.json"), encode_pretty<prana.doctor.IssuesReport>(issues_rep))?
-    write_text_file(join_p(out_dir, "explain.json"), encode_pretty<prana.explain.Report>(explain_rep))?
-    write_text_file(join_p(out_dir, "remediation_plan.json"), encode_pretty<RemediationPlan>(plan))?
-    write_text_file(join_p(out_dir, "redaction.json"), encode_pretty<BundleRedactionFile>(redaction_file))?
+    write_text_file(out_dir, "status.json", encode_pretty<prana.status.Report>(status_rep))?
+    write_text_file(out_dir, "doctor_issues.json", encode_pretty<prana.doctor.IssuesReport>(issues_rep))?
+    write_text_file(out_dir, "explain.json", encode_pretty<prana.explain.Report>(explain_rep))?
+    write_text_file(out_dir, "remediation_plan.json", encode_pretty<RemediationPlan>(plan))?
+    write_text_file(out_dir, "redaction.json", encode_pretty<BundleRedactionFile>(redaction_file))?
 
     BundleReport {
         schema_version: prana.envelope.SCHEMA_VERSION,
@@ -1764,12 +1909,7 @@ priv fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.P
 pub fn run_reboot_verify(req: RebootVerifyReq) -> RebootVerifyReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
     let bdir = validate_dir_arg("--bundle", req.bundle_dir, true)?
-    reject_symlink_if_exists(bdir)?
-    try {
-        std.sys.Fs.make_dir_all(bdir)?
-    } catch {
-        e => fail Error.Io { path: e.path.clone(), detail: "failed to create reboot-verify bundle directory" },
-    }
+    create_root_dir_0700(bdir)?
 
     let snap_dir = join_p(bdir, "pre-reboot-snapshot")
     let meta = create_snapshot(base, snap_dir)?
@@ -1800,7 +1940,7 @@ pub fn run_reboot_verify(req: RebootVerifyReq) -> RebootVerifyReport needs { std
     md.push_str("- **NEVER** modify `/boot/EFI/UpdateCapsule`, UEFI `OsIndications`, or `/usr/share/omarchy/`.\n")
     md.push_str("- If `prana fw unstage --json` shows leftover staged capsules or an armed `OsIndications` bit, report the exact findings and ask the human user to explicitly run `sudo prana fw unstage --apply`.\n")
     let prompt_text = md.finish()
-    write_text_file(prompt_file, prompt_text)?
+    write_text_file(bdir, "post-reboot.md", prompt_text)?
 
     let register_argv: Vec<str> = [
         "agent",

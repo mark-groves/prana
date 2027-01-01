@@ -4,9 +4,12 @@ pub const LENOVO_DOWNLOAD_PREFIX: str = "https://download.lenovo.com/"
 pub const LVFS_CDN_PREFIX: str = "https://cdn.fwupd.org/"
 pub const LVFS_MIRROR_PREFIX: str = "https://fwupd.org/downloads/"
 pub const MAX_TEXT_DOWNLOAD_BYTES: u64 = 2097152u64
+pub const MAX_REDIRECT_HOPS: u64 = 3u64
 pub const CURL_TIMEOUT_NS: u64 = 25000000000u64
 pub const FILE_CURL_TIMEOUT_NS: u64 = 125000000000u64
 pub const HASH_TIMEOUT_NS: u64 = 30000000000u64
+
+const CURL_META_MARKER: str = "\n__PRANA_CURL_META__:"
 
 /// Explicit HTTPS URL prefix allowlist policy for a firmware metadata/download provider.
 @derive(std.Eq, std.Show)
@@ -146,6 +149,12 @@ pub fn validate_url_with_prefixes(url: str, allowed_prefixes: Vec<str>) fails { 
             detail: "backslash in URL path rejected",
         }
     }
+    if path_part.contains("{") || path_part.contains("}") || path_part.contains("[") || path_part.contains("]") {
+        fail Error.InvalidUrl {
+            url: url.clone(),
+            detail: "unencoded glob metacharacter in URL rejected",
+        }
+    }
     let lower_part = std.text.ascii_lower_str(path_part)
     if lower_part.contains("%2e")
         || lower_part.contains("%2f")
@@ -258,21 +267,32 @@ fn format_exit_failure(program: str, out: std.sys.Output) -> Error {
 
 priv fn make_curl_args(url: str, out_file: Option<str>) -> Vec<str> {
     let args: Vec<str> = [
+        "-q",
+        "-g",
         "--proto",
         "=https",
+        "--proto-redir",
+        "=https",
         "--tlsv1.2",
+        "--max-redirs",
+        "0",
         "--max-time",
         "20",
         "--max-filesize",
         "$MAX_TEXT_DOWNLOAD_BYTES",
-        "-fsSL",
+        "-fsS",
     ]
     match out_file {
         .Some(p) => {
             args.push("-o")
             args.push(p.clone())
+            args.push("-w")
+            args.push("%{http_code}\t%{redirect_url}")
         }
-        .None => {}
+        .None => {
+            args.push("-w")
+            args.push("${CURL_META_MARKER}%{http_code}\t%{redirect_url}")
+        }
     }
     args.push("--")
     args.push(url.clone())
@@ -281,19 +301,95 @@ priv fn make_curl_args(url: str, out_file: Option<str>) -> Vec<str> {
 
 priv fn make_file_curl_args(req: VerifiedDownload, out_file: str) -> Vec<str> {
     [
+        "-q",
+        "-g",
         "--proto",
         "=https",
+        "--proto-redir",
+        "=https",
         "--tlsv1.2",
+        "--max-redirs",
+        "0",
         "--max-time",
         "120",
         "--max-filesize",
         "${req.max_bytes}",
-        "-fsSL",
+        "-fsS",
         "-o",
         out_file.clone(),
+        "-w",
+        "%{http_code}\t%{redirect_url}",
         "--",
         req.url.clone(),
     ]
+}
+
+struct CurlMeta {
+    http_code: u64,
+    redirect_url: str,
+}
+
+priv fn parse_curl_meta(raw: str) -> CurlMeta fails { Error } {
+    let pair = try {
+        std.text.split_once(raw, "\t")?
+    } catch {
+        std.NotFound {} => fail Error.CommandFailed {
+            program: "curl",
+            detail: "malformed curl metadata '$raw'",
+        },
+    }
+    let code_str = pair.before.trim()
+    if !prana.util.is_ascii_digits(code_str) {
+        fail Error.CommandFailed {
+            program: "curl",
+            detail: "invalid HTTP status code '$code_str'",
+        }
+    }
+    let code = try {
+        std.num.parse_u64(code_str)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Error.CommandFailed {
+            program: "curl",
+            detail: "invalid HTTP status code '$code_str'",
+        },
+    }
+    if code < 100u64 || code > 599u64 {
+        fail Error.CommandFailed {
+            program: "curl",
+            detail: "out-of-range HTTP status code $code",
+        }
+    }
+    CurlMeta {
+        http_code: code,
+        redirect_url: pair.after.trim(),
+    }
+}
+
+priv fn is_redirect_status(code: u64) -> bool {
+    code == 301u64 || code == 302u64 || code == 303u64 || code == 307u64 || code == 308u64
+}
+
+priv fn resolve_redirect_url(
+    cur_url: str,
+    meta: CurlMeta,
+    hops: u64,
+    policy: UrlPolicy,
+) -> str fails { Error } {
+    if hops >= MAX_REDIRECT_HOPS {
+        fail Error.CommandFailed {
+            program: "curl",
+            detail: "too many redirects (exceeded max $MAX_REDIRECT_HOPS hops)",
+        }
+    }
+    let next_url = meta.redirect_url.trim()
+    if next_url.is_empty() {
+        fail Error.InvalidUrl {
+            url: cur_url.clone(),
+            detail: "HTTP ${meta.http_code} redirect missing Location URL",
+        }
+    }
+    validate_url_for_policy(next_url, policy)?
+    next_url
 }
 
 fn run_sha256sum(path: str) -> str needs { std.sys.Process } fails { Error } {
@@ -313,23 +409,70 @@ fn run_sha256sum(path: str) -> str needs { std.sys.Process } fails { Error } {
 
 fn curl_fetch_text_with_policy(url: str, policy: UrlPolicy) -> str needs { std.sys.Process } fails { Error } {
     validate_url_for_policy(url, policy)?
-    let cmd = std.sys.command("curl")
-    cmd.args = make_curl_args(url, .None)
-    cmd.timeout_ns = CURL_TIMEOUT_NS
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        e => fail Error.CommandFailed { program: "curl", detail: e.path.clone() },
+    let cur_url = url.clone()
+    let hops: u64 = 0u64
+    while hops <= MAX_REDIRECT_HOPS {
+        let cmd = std.sys.command("curl")
+        cmd.args = make_curl_args(cur_url, .None)
+        cmd.timeout_ns = CURL_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail Error.CommandFailed { program: "curl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {}
+            _ => fail format_exit_failure("curl", out),
+        }
+        let split = try {
+            std.text.rsplit_once(out.stdout, CURL_META_MARKER)?
+        } catch {
+            std.NotFound {} => fail Error.CommandFailed {
+                program: "curl",
+                detail: "missing curl response metadata marker",
+            },
+        }
+        let meta = parse_curl_meta(split.after)?
+        if is_redirect_status(meta.http_code) {
+            cur_url = resolve_redirect_url(cur_url, meta, hops, policy)?
+            hops += 1u64
+            continue
+        }
+        if meta.http_code < 200u64 || meta.http_code >= 300u64 {
+            fail Error.CommandFailed {
+                program: "curl",
+                detail: "unexpected HTTP status ${meta.http_code}",
+            }
+        }
+        if split.before.len() > MAX_TEXT_DOWNLOAD_BYTES {
+            fail Error.Io {
+                detail: "downloaded ${split.before.len()} bytes exceeding MAX_TEXT_DOWNLOAD_BYTES ($MAX_TEXT_DOWNLOAD_BYTES)",
+            }
+        }
+        return split.before
     }
-    match out.status {
-        .Code { code } if code == 0u8 && !out.timed_out => out.stdout,
-        _ => fail format_exit_failure("curl", out),
+    fail Error.CommandFailed {
+        program: "curl",
+        detail: "too many redirects (exceeded max $MAX_REDIRECT_HOPS hops)",
     }
 }
 
 fn curl_fetch_verified_text_with_policy(req: VerifiedFetch, policy: UrlPolicy) -> str needs { std.sys.Process, std.sys.Fs } fails { Error } {
     validate_url_for_policy(req.url, policy)?
     let expected = normalize_sha256_hex(req.expected_sha256)?
+    let tmp_root_exists = try {
+        std.sys.Fs.exists("/tmp")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !tmp_root_exists {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/tmp")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
     let (pid, nonce) = std.sys.Fs.temp_seed("prana-fw")
     let tmp_dir = "/tmp/prana-fw-$pid-$nonce"
     try {
@@ -347,17 +490,61 @@ fn curl_fetch_verified_text_with_policy(req: VerifiedFetch, policy: UrlPolicy) -
         let _ = removed
     }
     let tmp_file = "$tmp_dir/payload.xml"
-    let cmd = std.sys.command("curl")
-    cmd.args = make_curl_args(req.url, .Some(tmp_file.clone()))
-    cmd.timeout_ns = CURL_TIMEOUT_NS
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        e => fail Error.CommandFailed { program: "curl", detail: e.path.clone() },
+    let cur_url = req.url.clone()
+    let hops: u64 = 0u64
+    let downloaded = false
+    while hops <= MAX_REDIRECT_HOPS {
+        let cmd = std.sys.command("curl")
+        cmd.args = make_curl_args(cur_url, .Some(tmp_file.clone()))
+        cmd.timeout_ns = CURL_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail Error.CommandFailed { program: "curl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {}
+            _ => fail format_exit_failure("curl", out),
+        }
+        let meta = parse_curl_meta(out.stdout)?
+        if is_redirect_status(meta.http_code) {
+            let _ = try {
+                std.sys.Fs.remove(tmp_file)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            cur_url = resolve_redirect_url(cur_url, meta, hops, policy)?
+            hops += 1u64
+            continue
+        }
+        if meta.http_code < 200u64 || meta.http_code >= 300u64 {
+            fail Error.CommandFailed {
+                program: "curl",
+                detail: "unexpected HTTP status ${meta.http_code}",
+            }
+        }
+        downloaded = true
+        break
     }
-    match out.status {
-        .Code { code } if code == 0u8 && !out.timed_out => {}
-        _ => fail format_exit_failure("curl", out),
+    if !downloaded {
+        fail Error.CommandFailed {
+            program: "curl",
+            detail: "too many redirects (exceeded max $MAX_REDIRECT_HOPS hops)",
+        }
+    }
+    let st = try {
+        std.sys.Fs.lstat(tmp_file)?
+    } catch {
+        e => fail Error.Io { detail: "lstat temp file ${e.path}" },
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail Error.Io { detail: "downloaded temp file is not a regular file: $tmp_file" }
+    }
+    if st.len > MAX_TEXT_DOWNLOAD_BYTES {
+        fail Error.Io {
+            detail: "downloaded ${st.len} bytes exceeding MAX_TEXT_DOWNLOAD_BYTES ($MAX_TEXT_DOWNLOAD_BYTES)",
+        }
     }
     let actual = run_sha256sum(tmp_file)?
     if actual != expected {
@@ -396,16 +583,17 @@ fn curl_download_verified_file_with_policy(req: VerifiedDownload, policy: UrlPol
         _ => {}
     }
 
-    let exists = try {
-        std.sys.Fs.exists(req.dest_path)?
+    let existing_st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(req.dest_path)?)
     } catch {
-        e => fail Error.Io { detail: "stat ${e.path}" },
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => .None,
+            _ => fail Error.Io { detail: "lstat $path" },
+        },
     }
-    if exists {
-        let st = try {
-            std.sys.Fs.stat(req.dest_path)?
-        } catch {
-            e => fail Error.Io { detail: "stat ${e.path}" },
+    if existing_st is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail Error.Io { detail: "refusing symlink destination: ${req.dest_path}" }
         }
         if st.kind != std.sys.FileKind.File {
             fail Error.Io { detail: "destination is not a regular file: ${req.dest_path}" }
@@ -419,57 +607,99 @@ fn curl_download_verified_file_with_policy(req: VerifiedDownload, policy: UrlPol
     }
 
     let (pid, nonce) = std.sys.Fs.temp_seed("prana-dl")
-    let tmp_name = ".prana-tmp-$pid-$nonce"
-    let tmp_path = match parent_opt {
+    let stage_name = ".prana-dl-$pid-$nonce"
+    let stage_dir = match parent_opt {
         .Some(parent) if !parent.is_empty() && parent != "." => {
-            std.path.join_in(std.path.PathFlavor.Posix, parent, tmp_name)
+            std.path.join_in(std.path.PathFlavor.Posix, parent, stage_name)
         }
-        _ => tmp_name,
+        _ => stage_name,
     }
-    let committed = false
+    try {
+        std.sys.Fs.create_dir_mode(stage_dir, 448u32)?
+    } catch {
+        e => fail Error.Io { detail: "create staging dir ${e.path}" },
+    }
     defer {
-        if !committed {
-            let removed = try {
-                std.sys.Fs.remove(tmp_path)?
+        let removed = try {
+            std.sys.Fs.remove_tree(stage_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = removed
+    }
+    let tmp_file = std.path.join_in(std.path.PathFlavor.Posix, stage_dir, "payload.tmp")
+
+    let cur_url = req.url.clone()
+    let hops: u64 = 0u64
+    let downloaded = false
+    while hops <= MAX_REDIRECT_HOPS {
+        let hop_req = VerifiedDownload {
+            url: cur_url.clone(),
+            dest_path: req.dest_path.clone(),
+            expected_sha256: req.expected_sha256.clone(),
+            max_bytes: req.max_bytes,
+        }
+        let cmd = std.sys.command("curl")
+        cmd.args = make_file_curl_args(hop_req, tmp_file)
+        cmd.timeout_ns = FILE_CURL_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail Error.CommandFailed { program: "curl", detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {}
+            _ => fail format_exit_failure("curl", out),
+        }
+        let meta = parse_curl_meta(out.stdout)?
+        if is_redirect_status(meta.http_code) {
+            let _ = try {
+                std.sys.Fs.remove(tmp_file)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            let _ = removed
+            cur_url = resolve_redirect_url(cur_url, meta, hops, policy)?
+            hops += 1u64
+            continue
+        }
+        if meta.http_code < 200u64 || meta.http_code >= 300u64 {
+            fail Error.CommandFailed {
+                program: "curl",
+                detail: "unexpected HTTP status ${meta.http_code}",
+            }
+        }
+        downloaded = true
+        break
+    }
+    if !downloaded {
+        fail Error.CommandFailed {
+            program: "curl",
+            detail: "too many redirects (exceeded max $MAX_REDIRECT_HOPS hops)",
         }
     }
 
-    let cmd = std.sys.command("curl")
-    cmd.args = make_file_curl_args(req, tmp_path)
-    cmd.timeout_ns = FILE_CURL_TIMEOUT_NS
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        e => fail Error.CommandFailed { program: "curl", detail: e.path.clone() },
-    }
-    match out.status {
-        .Code { code } if code == 0u8 && !out.timed_out => {}
-        _ => fail format_exit_failure("curl", out),
-    }
-
     let dl_stat = try {
-        std.sys.Fs.stat(tmp_path)?
+        std.sys.Fs.lstat(tmp_file)?
     } catch {
-        e => fail Error.Io { detail: "stat temp file ${e.path}" },
+        e => fail Error.Io { detail: "lstat temp file ${e.path}" },
+    }
+    if dl_stat.kind != std.sys.FileKind.File {
+        fail Error.Io { detail: "downloaded temp file is not a regular file: $tmp_file" }
     }
     if dl_stat.len > req.max_bytes {
         fail Error.Io { detail: "downloaded ${dl_stat.len} bytes exceeding max_bytes ${req.max_bytes}" }
     }
-    let actual = run_sha256sum(tmp_path)?
+    let actual = run_sha256sum(tmp_file)?
     if actual != expected {
         fail Error.ChecksumMismatch { expected, actual }
     }
     try {
-        std.sys.Fs.rename(tmp_path, req.dest_path)?
+        std.sys.Fs.rename(tmp_file, req.dest_path)?
     } catch {
         e => fail Error.Io { detail: "rename temp file to ${req.dest_path} (${e.path})" },
     }
-    committed = true
     dl_stat.len
 }
 

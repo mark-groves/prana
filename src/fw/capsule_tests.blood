@@ -16,10 +16,15 @@ fn make_direct_capsule(guid_str: str, header_size: u32, flags: u32, body_len: u6
     w
 }
 
-fn make_fmp_capsule(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fails { prana.sysfs.Error } {
+fn make_fmp_capsule_with_cert(
+    type_guid_str: str,
+    cert_guid_str: str,
+    fw_ver: u32,
+    lsv: u32,
+) -> Vec<u8> fails { prana.sysfs.Error } {
     let fmp_g = prana.hw.esrt.EfiGuid.parse(FMP_CAPSULE_GUID)?
     let type_g = prana.hw.esrt.EfiGuid.parse(type_guid_str)?
-    let pkcs7_g = prana.hw.esrt.EfiGuid.parse(PKCS7_CERT_GUID)?
+    let cert_g = prana.hw.esrt.EfiGuid.parse(cert_guid_str)?
 
     // Build payload image: 8B monotonic + 28B WIN_CERT + 16B MSS1 + 4B dummy data = 56B.
     let img = Vec.new<u8>()
@@ -27,7 +32,7 @@ fn make_fmp_capsule(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fails 
     img.push_u32_le(28u32)
     img.push_u16_le(WIN_CERT_REVISION_2)
     img.push_u16_le(WIN_CERT_TYPE_EFI_GUID)
-    img.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(pkcs7_g).view_of())
+    img.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(cert_g).view_of())
     img.push_u32_le(0xdeadbeefu32)
     // MSS1 header
     img.push_u32_le(MSS1_SIGNATURE)
@@ -66,6 +71,10 @@ fn make_fmp_capsule(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fails 
     cap
 }
 
+fn make_fmp_capsule(type_guid_str: str, fw_ver: u32, lsv: u32) -> Vec<u8> fails { prana.sysfs.Error } {
+    make_fmp_capsule_with_cert(type_guid_str, PKCS7_CERT_GUID, fw_ver, lsv)?
+}
+
 test "parse_uefi_capsule handles direct capsule and flags" {
     let raw = make_direct_capsule("12345678-1234-5678-9abc-def012345678", 28u32, FLAG_PERSIST_ACROSS_RESET, 64u64)?
     let info = parse_uefi_capsule(raw.view_of())?
@@ -92,9 +101,95 @@ test "parse_uefi_capsule parses FMP v2 payload with PKCS7 auth and MSS1 versions
     assert p.image_index == 1u8
     assert p.hardware_instance == .Some(0x42u64)
     assert p.has_pkcs7_auth
+    assert p.auth_cert_guid == .Some(PKCS7_CERT_GUID)
     assert p.auth_monotonic_count == .Some(7u64)
     assert p.fmp_fw_version == .Some(35u32)
     assert p.fmp_lowest_supported_version == .Some(30u32)
+}
+
+test "parse_uefi_capsule parses FMP payload with RSA2048-SHA256 cert GUID and MSS1 version header" {
+    let raw = make_fmp_capsule_with_cert(
+        "aaaaaaaa-bbbb-cccc-ddee-ff0011223344",
+        RSA2048_SHA256_CERT_GUID,
+        42u32,
+        38u32,
+    )?
+    let info = parse_uefi_capsule(raw.view_of())?
+    assert info.is_fmp_capsule
+    assert info.payloads.len() == 1u64
+    let p = info.payloads[0]
+    assert p.has_pkcs7_auth
+    assert p.auth_cert_guid == .Some(RSA2048_SHA256_CERT_GUID)
+    assert p.auth_monotonic_count == .Some(7u64)
+    assert p.fmp_fw_version == .Some(42u32)
+    assert p.fmp_lowest_supported_version == .Some(38u32)
+}
+
+test "parse_uefi_capsule rejects unsupported FMP capsule version and overlapping item offsets" {
+    // 1. FMP header version != 1 (0 and 2) must fail with Error.InvalidFmp.
+    let bad_ver0 = make_fmp_capsule("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+    bad_ver0.put_u32_le(28u64, 0u32)
+    let err_v0 = try {
+        let _ = parse_uefi_capsule(bad_ver0.view_of())?
+        false
+    } catch {
+        Error.InvalidFmp { .. } => true,
+        other => fail other,
+    }
+    assert err_v0
+
+    let bad_ver2 = make_fmp_capsule("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+    bad_ver2.put_u32_le(28u64, 2u32)
+    let err_v2 = try {
+        let _ = parse_uefi_capsule(bad_ver2.view_of())?
+        false
+    } catch {
+        Error.InvalidFmp { .. } => true,
+        other => fail other,
+    }
+    assert err_v2
+
+    // 2. Payload offset inside FMP capsule header or offset table (rel_off < 8 + total_items * 8).
+    let low_offsets: Vec<u64> = [0u64, 4u64, 8u64, 15u64]
+    for off in low_offsets {
+        let bad_off = make_fmp_capsule("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+        bad_off.put_u64_le(36u64, off)
+        let rejected = try {
+            let _ = parse_uefi_capsule(bad_off.view_of())?
+            false
+        } catch {
+            Error.InvalidFmp { .. } => true,
+            other => fail other,
+        }
+        assert rejected
+    }
+
+    // 3. Embedded driver + 1 payload item => min_rel_off = 8 + 2 * 8 = 24; rel_off = 16 must fail.
+    let fmp_g = prana.hw.esrt.EfiGuid.parse(FMP_CAPSULE_GUID)?
+    let bad_drv_off = Vec.new<u8>()
+    bad_drv_off.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fmp_g).view_of())
+    bad_drv_off.push_u32_le(28u32)
+    bad_drv_off.push_u32_le(0u32)
+    let total_sz: u32 = 28u32 + 8u32 + 16u32 + 40u32
+    bad_drv_off.push_u32_le(total_sz)
+    bad_drv_off.push_u32_le(1u32)
+    bad_drv_off.push_u16_le(1u16)
+    bad_drv_off.push_u16_le(1u16)
+    bad_drv_off.push_u64_le(24u64)
+    bad_drv_off.push_u64_le(16u64)
+    let pad: u64 = 0u64
+    while pad < 40u64 {
+        bad_drv_off.push(0u8)
+        pad += 1u64
+    }
+    let drv_err = try {
+        let _ = parse_uefi_capsule(bad_drv_off.view_of())?
+        false
+    } catch {
+        Error.InvalidFmp { .. } => true,
+        other => fail other,
+    }
+    assert drv_err
 }
 
 test "parse_uefi_capsule rejects truncated and out-of-bounds headers" {
@@ -216,4 +311,67 @@ test "wrap_capsule_header preserves exact Lenovo SystemFirmware GUID and default
     assert parsed.capsule_image_size == 32u32
     assert wrapped[28u64] == 0x4du8
     assert wrapped[31u64] == 0x00u8
+}
+
+test "parse_uefi_capsule enforces FMP header version and offset lower-bound invariants across tape inputs" (seed: u64, mut t: std.Tape) {
+    let fmp_g = prana.hw.esrt.EfiGuid.parse(FMP_CAPSULE_GUID)?
+    let trial: u64 = 0u64
+    while trial < 32u64 {
+        let fmp_ver = t.uint_span(0u64, 4u64).to_u32()
+        let drv_count = t.uint_span(0u64, 2u64).to_u16()
+        let pay_count = t.uint_span(1u64, 2u64).to_u16()
+        let total_items = drv_count.to_u64() + pay_count.to_u64()
+        let min_rel = 8u64 + total_items * 8u64
+        let extra_len = t.uint_span(0u64, 96u64)
+        let fmp_len = min_rel + extra_len
+        let total_len = 28u64 + fmp_len
+
+        let buf = Vec.with_capacity<u8>(total_len)
+        buf.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(fmp_g).view_of())
+        buf.push_u32_le(28u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(total_len.to_u32())
+        buf.push_u32_le(fmp_ver)
+        buf.push_u16_le(drv_count)
+        buf.push_u16_le(pay_count)
+
+        let d: u64 = 0u64
+        while d < drv_count.to_u64() {
+            buf.push_u64_le(t.uint_span(0u64, fmp_len + 16u64))
+            d += 1u64
+        }
+        let any_below_min = false
+        let p: u64 = 0u64
+        while p < pay_count.to_u64() {
+            let rel_off = t.uint_span(0u64, fmp_len + 16u64)
+            if rel_off < min_rel {
+                any_below_min = true
+            }
+            buf.push_u64_le(rel_off)
+            p += 1u64
+        }
+        let k: u64 = 0u64
+        while k < extra_len {
+            buf.push(t.uint_span(0u64, 255u64).to_u8())
+            k += 1u64
+        }
+
+        let res: Result<UefiCapsuleInfo, Error> = try {
+            Result.Ok(parse_uefi_capsule(buf.view_of())?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(info) => {
+                assert fmp_ver == 1u32
+                assert !any_below_min
+                assert info.is_fmp_capsule
+                assert info.file_size == total_len
+            }
+            .Err(err) => {
+                assert err is Error.InvalidFmp { .. } || err is Error.Truncated { .. }
+            }
+        }
+        trial += 1u64
+    }
 }

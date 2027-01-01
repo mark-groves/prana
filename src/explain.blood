@@ -71,6 +71,7 @@ pub struct ProbeBurstReport {
     interval_ms: u64,
     mean_power_uw: Option<u64>,
     p95_power_uw: Option<u64>,
+    rapl_mean_power_uw: Option<u64> = Option.None,
     dgpu_active_duty_pct: u64,
     new_gpu_clients: Vec<ProbeBurstClient>,
     persistent_gpu_clients: Vec<ProbeBurstClient>,
@@ -247,11 +248,21 @@ fn build_thermal_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
             evidence.push("effective PL1=$eff_w")
         }
     }
+    let raw_drv = opt_str_or(doc.thermal.cpu_freq.scaling_driver, "intel_pstate")
+    let drv = if raw_drv.is_empty() { "intel_pstate" } else { raw_drv }
     if clamp.max_perf_pct is .Some(pct) && pct < 100u64 {
-        evidence.push("intel_pstate max_perf_pct=$pct%")
+        if drv == "intel_pstate" {
+            evidence.push("intel_pstate max_perf_pct=$pct%")
+        } else {
+            evidence.push("$drv max_perf_pct=$pct%")
+        }
     }
     if clamp.no_turbo == Option.Some(true) {
-        evidence.push("intel_pstate no_turbo=1")
+        if drv == "intel_pstate" {
+            evidence.push("intel_pstate no_turbo=1")
+        } else {
+            evidence.push("cpufreq/boost=0 ($drv)")
+        }
     }
     if clamp.tcc_offset_c is .Some(tcc) && tcc > 0u64 {
         evidence.push("TCC offset=${tcc}C")
@@ -1081,6 +1092,37 @@ fn find_burst_dgpu_power_dir(root: str, inv: prana.hw.discovery.SysfsInventory) 
     Option.None
 }
 
+fn find_burst_rapl_pkg_paths_ro(root: str) -> (Option<str>, Option<u64>) needs { prana.sysfs.Read } {
+    let pc_dir = std.path.join_in(std.path.PathFlavor.Posix, root, "sys/class/powercap")
+    let names = prana.sysfs.list_sorted_names_ro(pc_dir)
+    let selected: Option<str> = Option.None
+    for name in names {
+        if name == "intel-rapl:0" {
+            selected = Option.Some("intel-rapl:0")
+            break
+        }
+        if (name == "amd-rapl:0"
+            || (std.text.ends_with(name, ":0")
+                && std.text.contains(name, "rapl")
+                && !std.text.contains(name, "mmio")))
+            && selected.is_none()
+        {
+            selected = Option.Some(name.clone())
+        }
+    }
+    match selected {
+        .Some(dom) => {
+            let dom_dir = std.path.join_in(std.path.PathFlavor.Posix, pc_dir, dom)
+            let energy_path = std.path.join_in(std.path.PathFlavor.Posix, dom_dir, "energy_uj")
+            let max_uj = prana.sysfs.opt_u64_ro(
+                std.path.join_in(std.path.PathFlavor.Posix, dom_dir, "max_energy_range_uj"),
+            )
+            (Option.Some(energy_path), max_uj)
+        }
+        .None => (Option.None, Option.None),
+    }
+}
+
 /// Runs a short active micro-experiment across `req.seconds` (bounded `1..=10`) via strictly
 /// read-only `SysfsRead` + `AccessProbe`, sampling power draw, dGPU duty cycle, transient vs
 /// persistent GPU clients, and package temperature delta using injectable `std.sys.Clock`.
@@ -1101,9 +1143,14 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
     let bat_dirs = find_burst_battery_dirs(base, inv)
     let pkg_temp_path = find_burst_pkg_temp_path_ro(base, inv)
     let dgpu_power_dir = find_burst_dgpu_power_dir(base, inv)
+    let (rapl_energy_path, rapl_max_uj) = find_burst_rapl_pkg_paths_ro(base)
 
     let powers: Vec<u64> = []
     let power_sum: u64 = 0u64
+    let prev_rapl_uj: Option<u64> = Option.None
+    let prev_rapl_ns: Option<u64> = Option.None
+    let rapl_power_sum: u64 = 0u64
+    let rapl_power_count: u64 = 0u64
     let active_samples: u64 = 0u64
     let first_act_ms: Option<u64> = Option.None
     let last_act_ms: Option<u64> = Option.None
@@ -1121,15 +1168,38 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
             let sample_pw: u64 = 0u64
             let saw_pw = false
             for bdir in bat_dirs {
-                if prana.hw.power.read_battery_power_uw_ro(bdir) is .Some(pw) {
-                    sample_pw = sample_pw + pw
-                    saw_pw = true
+                let bat_status = prana.sysfs.opt_trimmed_ro(
+                    std.path.join_in(std.path.PathFlavor.Posix, bdir, "status"),
+                )
+                if bat_status == Option.Some("Discharging") {
+                    if prana.hw.power.read_battery_power_uw_ro(bdir) is .Some(pw) {
+                        sample_pw = sample_pw + pw
+                        saw_pw = true
+                    }
                 }
             }
             if saw_pw {
                 powers.push(sample_pw)
                 power_sum = power_sum + sample_pw
             }
+        }
+        if rapl_energy_path is .Some(ep) {
+            let now_ns = std.sys.Clock.now()
+            let cur_uj = prana.sysfs.opt_u64_ro(ep)
+            match (prev_rapl_ns, prev_rapl_uj, cur_uj) {
+                (.Some(p_ns), .Some(p_uj), .Some(c_uj)) if now_ns > p_ns => {
+                    let delta_ns = now_ns - p_ns
+                    if prana.watch.rapl_delta_uj(p_uj, c_uj, rapl_max_uj) is .Some(duj) {
+                        if prana.watch.energy_delta_to_uw(duj, delta_ns) is .Some(rw) {
+                            rapl_power_sum = rapl_power_sum + rw
+                            rapl_power_count = rapl_power_count + 1u64
+                        }
+                    }
+                }
+                _ => {}
+            }
+            prev_rapl_uj = cur_uj
+            prev_rapl_ns = Option.Some(now_ns)
         }
         if pkg_temp_path is .Some(tp) {
             if prana.sysfs.opt_i64_ro(tp) is .Some(tmc) {
@@ -1189,6 +1259,11 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
         Option.None
     }
     let p95_power_uw = compute_p95_u64(powers)
+    let rapl_mean_power_uw: Option<u64> = if rapl_power_count > 0u64 {
+        Option.Some(rapl_power_sum / rapl_power_count)
+    } else {
+        Option.None
+    }
 
     let delta_act: u64 = match (first_act_ms, last_act_ms) {
         (.Some(a0), .Some(a1)) if a1 >= a0 => a1 - a0,
@@ -1231,18 +1306,33 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
 
     let exp = explain_at_with_home_ro(base, req.home_dir)
     let chains = exp.chains
-    // Enrich or append GPU_WAKE_LOCK if burst observed new/persistent clients or active dGPU duty.
+    let burst_observed_dgpu = dgpu_active_duty_pct > 0u64
+        || !new_gpu_clients.is_empty()
+        || !persistent_gpu_clients.is_empty()
+    // Enrich existing GPU_WAKE_LOCK or append a new one if burst observed active dGPU duty or clients.
     let has_gpu_chain = false
-    for c in chains {
-        if c.id == "GPU_WAKE_LOCK" {
+    let ci: u64 = 0u64
+    while ci < chains.len() {
+        if chains[ci].id == "GPU_WAKE_LOCK" {
             has_gpu_chain = true
+            if burst_observed_dgpu {
+                let updated = chains[ci].clone()
+                updated.evidence.push(
+                    "burst dGPU active duty=${dgpu_active_duty_pct}% across $sample_count samples (${clamped_secs}s)",
+                )
+                updated.evidence.push(
+                    "burst clients: persistent=${persistent_gpu_clients.len()}, new=${new_gpu_clients.len()}",
+                )
+                chains[ci] = updated
+            }
         }
+        ci = ci + 1u64
     }
     let is_desktop_burst = caps.is_desktop && bat_dirs.is_empty()
-    if !has_gpu_chain && !is_desktop_burst && (dgpu_active_duty_pct > 0u64 || !new_gpu_clients.is_empty() || !persistent_gpu_clients.is_empty()) {
+    if !has_gpu_chain && !is_desktop_burst && burst_observed_dgpu {
         let ev: Vec<str> = [
             "burst dGPU active duty=${dgpu_active_duty_pct}% across $sample_count samples (${clamped_secs}s)",
-            "persistent_clients=${persistent_gpu_clients.len()}, new_clients=${new_gpu_clients.len()}",
+            "burst clients: persistent=${persistent_gpu_clients.len()}, new=${new_gpu_clients.len()}",
         ]
         chains.push(CausalChain {
             id: "GPU_WAKE_LOCK",
@@ -1275,6 +1365,7 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
         interval_ms,
         mean_power_uw,
         p95_power_uw,
+        rapl_mean_power_uw,
         dgpu_active_duty_pct,
         new_gpu_clients,
         persistent_gpu_clients,
@@ -1331,7 +1422,10 @@ pub fn format_probe_burst_text(r: ProbeBurstReport) -> str {
     out.push_str("prana probe-burst (${r.seconds}s, ${r.sample_count} samples @ ${r.interval_ms}ms)\n")
     let mean_w = match r.mean_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
     let p95_w = match r.p95_power_uw { .Some(w) => prana.util.format_watts_uw(w), .None => "n/a" }
-    out.push_str("Power : mean=$mean_w, p95=$p95_w\n")
+    match r.rapl_mean_power_uw {
+        .Some(rw) => out.push_str("Power : mean=$mean_w, p95=$p95_w, rapl_pkg=${prana.util.format_watts_uw(rw)}\n"),
+        .None => out.push_str("Power : mean=$mean_w, p95=$p95_w\n"),
+    }
     out.push_str("dGPU  : active_duty=${r.dgpu_active_duty_pct}%, persistent_clients=${r.persistent_gpu_clients.len()}, new_clients=${r.new_gpu_clients.len()}\n")
     let t_start = match r.pkg_temp_start_mc { .Some(v) => "${v / 1000i64}C", .None => "n/a" }
     let t_end = match r.pkg_temp_end_mc { .Some(v) => "${v / 1000i64}C", .None => "n/a" }

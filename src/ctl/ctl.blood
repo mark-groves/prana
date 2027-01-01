@@ -2599,14 +2599,6 @@ pub fn apply_and_verify(
     }
 }
 
-fn basename_or(path: str, fallback: str) -> str {
-    try {
-        std.path.file_name_in(std.path.PathFlavor.Posix, path)?
-    } catch {
-        std.NotFound {} => fallback.clone(),
-    }
-}
-
 priv fn default_yoga_inventory() -> prana.hw.discovery.SysfsInventory {
     prana.hw.discovery.SysfsInventory {
         pci_devices: [],
@@ -2650,18 +2642,40 @@ priv fn default_yoga_inventory() -> prana.hw.discovery.SysfsInventory {
 }
 
 fn is_safe_udev_attr_val(s: str) -> bool {
-    if s.is_empty() {
+    if s.is_empty() || s == "." || s == ".." || s.contains("..") {
+        return false
+    }
+    let first = s.byte(0u64)
+    if first == 45u8 || first == 46u8 {
         return false
     }
     let i: u64 = 0u64
     while i < s.len() {
         let b = s.byte(i)
-        if b < 32u8 || b >= 127u8 || b == 34u8 || b == 92u8 {
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 58u8 || b == 45u8
+        if !is_upper && !is_lower && !is_digit && !is_punct {
             return false
         }
         i = i + 1u64
     }
     true
+}
+
+fn is_safe_udev_sysfs_rel_path(rel: str) -> bool {
+    if !rel.starts_with("sys/") || rel.ends_with("/") {
+        return false
+    }
+    let count: u64 = 0u64
+    for seg in std.text.split(rel, "/") {
+        if seg.is_empty() || seg == "." || seg == ".." || !is_safe_udev_attr_val(seg) {
+            return false
+        }
+        count = count + 1u64
+    }
+    count >= 2u64
 }
 
 fn discovered_batteries_for_rules(inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
@@ -2706,19 +2720,34 @@ fn discovered_mains_for_rules(inv: prana.hw.discovery.SysfsInventory) -> Vec<str
 /// and CPU `energy_performance_preference`.
 pub fn generate_udev_rules_for_inventory(inv: prana.hw.discovery.SysfsInventory) -> str {
     let caps = prana.hw.discovery.capabilities_from_inventory(inv)
+    let platform_kind_label = if is_safe_udev_attr_val(inv.platform.kind) {
+        inv.platform.kind.clone()
+    } else {
+        "unknown"
+    }
     let out = std.text.Builder.new()
     out.push_str("# /etc/udev/rules.d/90-prana.rules\n")
-    out.push_str("# Minimal privilege boundary for prana (platform backend: ${inv.platform.kind}).\n")
+    out.push_str("# Minimal privilege boundary for prana (platform backend: $platform_kind_label).\n")
     out.push_str("# Grants GROUP=\"wheel\", MODE=\"0664\" equivalent strictly on the managed sysfs files\n")
     out.push_str("# (udev GROUP=/MODE= keys only apply to /dev nodes, so chgrp/chmod are invoked).\n")
 
     if caps.platform_backend == prana.hw.discovery.PlatformBackendKind.IdeapadAcpi {
         let dir_rel = caps.ideapad_dir ?? ideapad_dir_rel()
-        let dev_name = basename_or(dir_rel, "VPC2004:00")
-        let base_sys = "/$dir_rel"
-        let paths = "$base_sys/conservation_mode $base_sys/camera_power $base_sys/fn_lock $base_sys/usb_charging"
-        out.push_str("\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\n")
-        out.push_str("ACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"$dev_name\", DRIVER==\"ideapad_acpi\", RUN+=\"/usr/bin/chgrp wheel $paths\", RUN+=\"/usr/bin/chmod 0664 $paths\"\n")
+        let ideapad_prefix = "sys/bus/platform/drivers/ideapad_acpi/"
+        let dev_name = if dir_rel.starts_with(ideapad_prefix) {
+            dir_rel[ideapad_prefix.len()..dir_rel.len()].clone()
+        } else {
+            ""
+        }
+        if is_safe_udev_sysfs_rel_path(dir_rel) && is_safe_udev_attr_val(dev_name) {
+            let base_sys = "/$dir_rel"
+            let ideapad_attrs: Vec<str> = ["conservation_mode", "camera_power", "fn_lock", "usb_charging"]
+            out.push_str("\n# ideapad_acpi toggles (excludes fan_mode, driver_override, uevent, and all other nodes)\n")
+            for attr in ideapad_attrs {
+                let attr_path = "$base_sys/$attr"
+                out.push_str("ACTION==\"add|bind|change\", SUBSYSTEM==\"platform\", KERNEL==\"$dev_name\", DRIVER==\"ideapad_acpi\", TEST==\"$attr_path\", RUN+=\"/usr/bin/chgrp wheel -- $attr_path\", RUN+=\"/usr/bin/chmod 0664 -- $attr_path\"\n")
+            }
+        }
     } else if caps.platform_backend == prana.hw.discovery.PlatformBackendKind.CrosEc {
         out.push_str("\n# cros_ec platform backend detected (standard power_supply/leds/platform-profile rules apply below)\n")
     }
@@ -2733,47 +2762,60 @@ pub fn generate_udev_rules_for_inventory(inv: prana.hw.discovery.SysfsInventory)
             }
         }
         if profile_names.is_empty() {
-            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel -- /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 -- /sys/firmware/acpi/platform_profile\"\n")
         } else {
             for pname in profile_names {
-                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"$pname\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 /sys/firmware/acpi/platform_profile\"\n")
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"platform-profile\", ATTR{name}==\"$pname\", TEST==\"/sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chgrp wheel -- /sys/firmware/acpi/platform_profile\", RUN+=\"/usr/bin/chmod 0664 -- /sys/firmware/acpi/platform_profile\"\n")
             }
         }
     }
 
     if caps.kbd_backlight_path is .Some(kbd_rel) {
-        let led_name = basename_or(kbd_rel, "platform::kbd_backlight")
-        let bright = "/sys/class/leds/$led_name/brightness"
-        out.push_str("\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\n")
-        out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"$led_name\", TEST==\"$bright\", RUN+=\"/usr/bin/chgrp wheel $bright\", RUN+=\"/usr/bin/chmod 0664 $bright\"\n")
+        let led_prefix = "sys/class/leds/"
+        let led_name = if kbd_rel.starts_with(led_prefix) {
+            kbd_rel[led_prefix.len()..kbd_rel.len()].clone()
+        } else {
+            ""
+        }
+        if is_safe_udev_attr_val(led_name) {
+            let bright = "/sys/class/leds/$led_name/brightness"
+            out.push_str("\n# Keyboard backlight brightness (excludes trigger and all other LED devices)\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"$led_name\", TEST==\"$bright\", RUN+=\"/usr/bin/chgrp wheel -- $bright\", RUN+=\"/usr/bin/chmod 0664 -- $bright\"\n")
+        }
     }
 
-    let bats = discovered_batteries_for_rules(inv)
+    let raw_bats = discovered_batteries_for_rules(inv)
+    let safe_bats: Vec<str> = []
+    for bat in raw_bats {
+        if is_safe_udev_attr_val(bat) && !safe_bats.contains(bat) {
+            safe_bats.push(bat.clone())
+        }
+    }
     if caps.has_charge_thresholds || caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.StartEndThresholds {
         out.push_str("\n# Standard Linux battery charge thresholds\n")
-        if bats.is_empty() {
+        if safe_bats.is_empty() {
             let start_p = "/sys/class/power_supply/%k/charge_control_start_threshold"
             let end_p = "/sys/class/power_supply/%k/charge_control_end_threshold"
-            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel $start_p\", RUN+=\"/usr/bin/chmod 0664 $start_p\"\n")
-            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel $end_p\", RUN+=\"/usr/bin/chmod 0664 $end_p\"\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel -- $start_p\", RUN+=\"/usr/bin/chmod 0664 -- $start_p\"\n")
+            out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel -- $end_p\", RUN+=\"/usr/bin/chmod 0664 -- $end_p\"\n")
         } else {
-            for bat in bats {
+            for bat in safe_bats {
                 let start_p = "/sys/class/power_supply/$bat/charge_control_start_threshold"
                 let end_p = "/sys/class/power_supply/$bat/charge_control_end_threshold"
-                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel $start_p\", RUN+=\"/usr/bin/chmod 0664 $start_p\"\n")
-                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel $end_p\", RUN+=\"/usr/bin/chmod 0664 $end_p\"\n")
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$start_p\", RUN+=\"/usr/bin/chgrp wheel -- $start_p\", RUN+=\"/usr/bin/chmod 0664 -- $start_p\"\n")
+                out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$bat\", TEST==\"$end_p\", RUN+=\"/usr/bin/chgrp wheel -- $end_p\", RUN+=\"/usr/bin/chmod 0664 -- $end_p\"\n")
             }
         }
     }
 
     out.push_str("\n# CPU energy_performance_preference (all cpu[0-9]* policies)\n")
-    out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n")
+    out.push_str("ACTION==\"add|change\", SUBSYSTEM==\"cpu\", KERNEL==\"cpu[0-9]*\", TEST==\"/sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chgrp wheel -- /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\", RUN+=\"/usr/bin/chmod 0664 -- /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference\"\n")
 
     if caps.has_charge_types
         || caps.charge_threshold_kind == prana.hw.discovery.ChargeThresholdKind.ChargeTypes
         || caps.platform_backend == prana.hw.discovery.PlatformBackendKind.IdeapadAcpi
     {
-        let bat_label = if bats.is_empty() { "BAT0" } else { bats[0u64].clone() }
+        let bat_label = if safe_bats.is_empty() { "BAT0" } else { safe_bats[0u64].clone() }
         out.push_str("\n# Optional (disabled by default): /sys/class/power_supply/$bat_label/charge_types (Fast/Standard/Long_Life)\n")
         out.push_str("# Add a scoped power_supply rule manually only if you opt in to non-root charge_types writes.\n")
     }
@@ -2822,11 +2864,17 @@ pub fn generate_auto_power_udev_rules_for_inventory(
             allowed: "quiet balanced performance",
         },
     }
-    let mains = discovered_mains_for_rules(inv)
-    let kernel_match = if mains.is_empty() {
+    let raw_mains = discovered_mains_for_rules(inv)
+    let safe_mains: Vec<str> = []
+    for m in raw_mains {
+        if is_safe_udev_attr_val(m) && !safe_mains.contains(m) {
+            safe_mains.push(m.clone())
+        }
+    }
+    let kernel_match = if safe_mains.is_empty() {
         "ADP*|AC*|ACAD"
     } else {
-        std.text.join(mains, "|")
+        std.text.join(safe_mains, "|")
     }
     "# /etc/udev/rules.d/91-prana-auto-power.rules\n# Automatic AC/battery power preset switching for Linux systems with AC power_supply events.\n# Security: /usr/local/bin/prana MUST be a root-owned 0755 binary (never a symlink\n# to a user-writable path), because udev RUN+= executes as root.\nACTION==\"change\", SUBSYSTEM==\"power_supply\", KERNEL==\"$kernel_match\", TEST==\"/usr/local/bin/prana\", RUN+=\"/usr/local/bin/prana ctl auto-power --ac ${ac_spec.name} --battery ${bat_spec.name}\"\n"
 }

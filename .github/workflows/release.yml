@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: Build & Publish Linux x86_64 Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_LINUX_X64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install host prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld jq
+          clang --version | head -n 1
+          ld.lld --version | head -n 1
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/blood-v${{ env.BLOOD_VERSION }}
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dest="$HOME/.local/blood-v${BLOOD_VERSION}"
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+            printf "%s  %s\n" "$BLOOD_LINUX_X64_SHA256" "$archive" | sha256sum -c -
+          )
+
+          mkdir -p "$HOME/.local" "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          test -x "$tmp/install/blood"
+          test -s "$tmp/install/std-store/sysroot.k2"
+          rm -rf "$dest"
+          mv "$tmp/install" "$dest"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/blood-v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Run full verification suite
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood lint
+          blood lint --dead
+          BLOOD_TEST_VM=1 blood test
+          blood test --release
+          blood test --guard
+          blood test --asan
+          blood test --tsan
+          blood test --fuzz 100
+
+      - name: Build portable release binary
+        run: |
+          set -euo pipefail
+          BLOOD_CPU=generic blood build --opt z --lto thin -o ./prana
+          ls -lh ./prana
+
+      - name: Smoke-test binary and stage release archive
+        run: |
+          set -euo pipefail
+          ./prana --version
+          ./prana --help >/dev/null
+
+          rm -rf dist
+          mkdir -p dist/docs dist/completions
+          install -m 0755 ./prana dist/prana
+          install -m 0644 docs/prana.1 dist/docs/prana.1
+          install -m 0644 LICENSE dist/LICENSE
+          install -m 0644 README.md dist/README.md
+
+          ./prana completions bash > dist/completions/prana.bash
+          ./prana completions zsh > dist/completions/_prana
+          ./prana completions fish > dist/completions/prana.fish
+          test -s dist/completions/prana.bash
+          test -s dist/completions/_prana
+          test -s dist/completions/prana.fish
+
+          tar -czf prana-linux-x86_64.tar.gz -C dist .
+          sha256sum prana-linux-x86_64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            prana-linux-x86_64.tar.gz
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" prana-linux-x86_64.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" \
+              prana-linux-x86_64.tar.gz \
+              SHA256SUMS.txt \
+              --title "prana ${tag}" \
+              --generate-notes
+          fi

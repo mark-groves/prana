@@ -221,6 +221,11 @@ priv fn parse_bsdtar_tv_entry(line: str) -> (u8, u64) fails { ArchiveError } {
     (entry.mode_kind, entry.size)
 }
 
+struct WalkDir {
+    fs_path: str,
+    rel_prefix: str,
+}
+
 /// Live `ArchiveExtractor` backed by already-installed host `bsdtar` (`libarchive`).
 /// Uses a single `-tvf --numeric-owner` inspection pass before `-xf` (2 forks instead of 3).
 pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -338,11 +343,11 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs,
         }
 
         let members: Vec<ExtractedMember> = []
-        let total_read: u64 = 0
-        let stack: Vec<str> = [out_dir.clone()]
+        let total_read: u64 = 0u64
+        let stack: Vec<WalkDir> = [WalkDir { fs_path: out_dir.clone(), rel_prefix: "" }]
         let visited_dirs: u64 = 0u64
         while !stack.is_empty() {
-            let cur_dir = try {
+            let cur = try {
                 stack.pop()?
             } catch {
                 std.NotFound {} => break,
@@ -352,7 +357,7 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs,
                 fail ArchiveError.Io { detail: "extracted directory count exceeds $MAX_ARCHIVE_MEMBERS limit" }
             }
             let entries = try {
-                std.sys.Fs.list(cur_dir)?
+                std.sys.Fs.list(cur.fs_path)?
             } catch {
                 e => fail ArchiveError.Io { detail: "list ${e.path}" },
             }
@@ -362,25 +367,31 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs,
             }
             // Deterministic lexical sort for reproducible firmware member selection.
             sorted_names.sort()
+            let child_dirs: Vec<WalkDir> = []
             for ename in sorted_names {
-                let full = std.path.join_in(std.path.PathFlavor.Posix, cur_dir, ename)
+                let full = std.path.join_in(std.path.PathFlavor.Posix, cur.fs_path, ename)
+                let rel_name = if cur.rel_prefix.is_empty() {
+                    ename.clone()
+                } else {
+                    "${cur.rel_prefix}/$ename"
+                }
                 let st = try {
                     std.sys.Fs.lstat(full)?
                 } catch {
                     err => fail ArchiveError.Io { detail: "lstat ${err.path}" },
                 }
                 if st.kind == std.sys.FileKind.Dir {
-                    stack.push(full)
+                    child_dirs.push(WalkDir { fs_path: full, rel_prefix: rel_name })
                     continue
                 }
                 if st.kind != std.sys.FileKind.File {
                     continue
                 }
-                if !is_firmware_member(ename) {
+                if !is_firmware_member(rel_name) {
                     continue
                 }
                 if st.len > MAX_MEMBER_BYTES {
-                    fail ArchiveError.Io { detail: "member '$ename' exceeds $MAX_MEMBER_BYTES bytes" }
+                    fail ArchiveError.Io { detail: "member '$rel_name' exceeds $MAX_MEMBER_BYTES bytes" }
                 }
                 if total_read > MAX_ARCHIVE_TOTAL_BYTES - st.len {
                     fail ArchiveError.Io { detail: "extracted members exceed $MAX_ARCHIVE_TOTAL_BYTES bytes" }
@@ -391,17 +402,180 @@ pub layer BsdtarExtractor: ArchiveExtractor needs { std.sys.Process, std.sys.Fs,
                     err => fail ArchiveError.Io { detail: "read ${err.path}" },
                 }
                 total_read += data.len()
-                members.push(ExtractedMember { name: ename.clone(), bytes: data })
+                members.push(ExtractedMember { name: rel_name, bytes: data })
+            }
+            // Push subdirectories in reverse order onto LIFO stack so DFS visits them lexically.
+            while !child_dirs.is_empty() {
+                let d = try {
+                    child_dirs.pop()?
+                } catch {
+                    std.NotFound {} => break,
+                }
+                stack.push(move d)
             }
         }
         members
     }
 }
 
-fn find_member_by_ext(members: Vec<ExtractedMember>, ext: str) -> Option<ExtractedMember> {
+struct MemberIndex {
+    idx: u64,
+    name: str,
+}
+
+fn cmp_member_index(a: MemberIndex, b: MemberIndex) -> std.Ordering {
+    std.text.cmp(a.name, b.name)
+}
+
+fn sorted_member_indices(members: Vec<ExtractedMember>) -> Vec<MemberIndex> {
+    let order: Vec<MemberIndex> = []
+    let i: u64 = 0u64
+    while i < members.len() {
+        order.push(MemberIndex { idx: i, name: members[i].name.clone() })
+        i += 1u64
+    }
+    order.sort_by(cmp_member_index)
+    order
+}
+
+priv fn is_strict_direct_bin_capsule(info: prana.fw.capsule.UefiCapsuleInfo) -> bool {
+    info.header_size == prana.fw.capsule.EFI_CAPSULE_HEADER_SIZE
+        && info.trailing_bytes == 0u64
+        && info.capsule_guid != "00000000-0000-0000-0000-000000000000"
+        && (info.flags & 0x00010000u32) != 0u32
+}
+
+/// Selects the primary non-UX UEFI capsule payload from extracted archive members.
+/// Considers `.cap` members first (skipping `UX_CAPSULE_GUID` and preferring FMP capsules),
+/// then `.bin` FMP capsules, and (when `allow_direct_bin` is true) strict non-FMP `.bin`
+/// direct capsules. Surfaces `.cap` parse errors only if no valid capsule exists.
+priv fn select_capsule_member_opts(
+    members: Vec<ExtractedMember>,
+    allow_direct_bin: bool,
+) -> Result<Option<(ExtractedMember, prana.fw.capsule.UefiCapsuleInfo)>, prana.fw.capsule.Error> {
+    let order = sorted_member_indices(members)
+
+    let first_cap_fmp: Option<(u64, prana.fw.capsule.UefiCapsuleInfo)> = .None
+    let first_cap_direct: Option<(u64, prana.fw.capsule.UefiCapsuleInfo)> = .None
+    let first_cap_err: Option<prana.fw.capsule.Error> = .None
+
+    for item in order {
+        let lower = std.text.ascii_lower_str(item.name)
+        if !lower.ends_with(".cap") {
+            continue
+        }
+        let res: Result<prana.fw.capsule.UefiCapsuleInfo, prana.fw.capsule.Error> = try {
+            Result.Ok(prana.fw.capsule.parse_uefi_capsule(members[item.idx].bytes.view_of())?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(info) => {
+                if info.capsule_guid == prana.fw.capsule.UX_CAPSULE_GUID {
+                    continue
+                }
+                if info.is_fmp_capsule {
+                    if first_cap_fmp.is_none() {
+                        first_cap_fmp = .Some((item.idx, info))
+                    }
+                } else if first_cap_direct.is_none() {
+                    first_cap_direct = .Some((item.idx, info))
+                }
+            }
+            .Err(err) => {
+                if first_cap_err.is_none() {
+                    first_cap_err = .Some(err)
+                }
+            }
+        }
+    }
+
+    match move first_cap_fmp {
+        .Some((idx, info)) => return Result.Ok(.Some((members[idx].clone(), info))),
+        .None => {}
+    }
+    match move first_cap_direct {
+        .Some((idx, info)) => return Result.Ok(.Some((members[idx].clone(), info))),
+        .None => {}
+    }
+
+    let first_bin_fmp: Option<(u64, prana.fw.capsule.UefiCapsuleInfo)> = .None
+    let first_bin_direct: Option<(u64, prana.fw.capsule.UefiCapsuleInfo)> = .None
+
+    for item in order {
+        let lower = std.text.ascii_lower_str(item.name)
+        if !lower.ends_with(".bin") {
+            continue
+        }
+        let res: Result<prana.fw.capsule.UefiCapsuleInfo, prana.fw.capsule.Error> = try {
+            Result.Ok(prana.fw.capsule.parse_uefi_capsule(members[item.idx].bytes.view_of())?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(info) => {
+                if info.capsule_guid == prana.fw.capsule.UX_CAPSULE_GUID {
+                    continue
+                }
+                if info.is_fmp_capsule {
+                    if first_bin_fmp.is_none() {
+                        first_bin_fmp = .Some((item.idx, info))
+                    }
+                } else if allow_direct_bin && is_strict_direct_bin_capsule(info) && first_bin_direct.is_none() {
+                    first_bin_direct = .Some((item.idx, info))
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    match move first_bin_fmp {
+        .Some((idx, info)) => return Result.Ok(.Some((members[idx].clone(), info))),
+        .None => {}
+    }
+    match move first_bin_direct {
+        .Some((idx, info)) => return Result.Ok(.Some((members[idx].clone(), info))),
+        .None => {}
+    }
+    match move first_cap_err {
+        .Some(err) => return Result.Err(err),
+        .None => {}
+    }
+    Result.Ok(.None)
+}
+
+priv fn select_capsule_member(
+    members: Vec<ExtractedMember>,
+) -> Result<Option<(ExtractedMember, prana.fw.capsule.UefiCapsuleInfo)>, prana.fw.capsule.Error> {
+    select_capsule_member_opts(members, true)
+}
+
+priv fn has_ux_capsule_member(members: Vec<ExtractedMember>) -> bool {
     for m in members {
-        if std.text.ascii_lower_str(m.name).ends_with(ext) {
-            return .Some(m.clone())
+        let lower = std.text.ascii_lower_str(m.name)
+        if !lower.ends_with(".cap") && !lower.ends_with(".bin") {
+            continue
+        }
+        let is_ux = try {
+            let info = prana.fw.capsule.parse_uefi_capsule(m.bytes.view_of())?
+            info.capsule_guid == prana.fw.capsule.UX_CAPSULE_GUID
+        } catch {
+            prana.fw.capsule.Error.Truncated { .. }
+            | prana.fw.capsule.Error.InvalidHeader { .. }
+            | prana.fw.capsule.Error.InvalidFmp { .. } => false,
+        }
+        if is_ux {
+            return true
+        }
+    }
+    false
+}
+
+fn find_member_by_ext(members: Vec<ExtractedMember>, ext: str) -> Option<ExtractedMember> {
+    let order = sorted_member_indices(members)
+    for item in order {
+        if std.text.ascii_lower_str(item.name).ends_with(ext) {
+            return .Some(members[item.idx].clone())
         }
     }
     .None
@@ -553,10 +727,15 @@ fn eval_capsule_checks(
                     hint: "Verify vendor signing envelope before staging",
                 })
             } else {
+                let auth_label = if p.auth_cert_guid == Option.Some(prana.fw.capsule.RSA2048_SHA256_CERT_GUID) {
+                    "RSA2048-SHA256"
+                } else {
+                    "PKCS#7"
+                }
                 add_check(mut checks, CheckSpec {
                     severity: "ok",
                     name: "fmp_auth",
-                    detail: "FMP payload #${p.index} carries PKCS#7 auth envelope",
+                    detail: "FMP payload #${p.index} carries $auth_label auth envelope",
                 })
             }
             match find_esrt_by_guid(esrt, p.image_type_guid) {
@@ -1003,13 +1182,12 @@ fn parse_firmware_slice(
     if is_cab {
         let members = ArchiveExtractor.extract_archive_bytes(bytes, "cab")?
         platform_ini = find_platform_ini(members)
-        match find_member_by_ext(members, ".cap") {
-            .Some(cap_m) => {
-                let parsed = try {
-                    prana.fw.capsule.parse_uefi_capsule(cap_m.bytes.view_of())?
-                } catch {
-                    e => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
-                }
+        let cap_sel = match select_capsule_member(members) {
+            .Ok(sel) => sel,
+            .Err(e) => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
+        }
+        match move cap_sel {
+            .Some((cap_m, parsed)) => {
                 detected_format = "cab_uefi_capsule"
                 container_note = "CAB member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
                 uefi_capsule = .Some(parsed)
@@ -1031,7 +1209,16 @@ fn parse_firmware_slice(
                         payload_bytes = move fd_m.bytes
                     }
                 }
-                .None => fail ArchiveError.ExtractFailed { detail: "CAB archive contains no .cap or .fd member" },
+                .None => {
+                    if has_ux_capsule_member(members) {
+                        fail ArchiveError.ExtractFailed {
+                            detail: "CAB archive contains only UEFI UX splash capsule(s) and no primary firmware payload",
+                        }
+                    }
+                    fail ArchiveError.ExtractFailed {
+                        detail: "CAB archive contains no .cap, UEFI capsule .bin, or .fd member",
+                    }
+                }
             },
         }
     } else if is_mz {
@@ -1041,13 +1228,14 @@ fn parse_firmware_slice(
                 let members = ArchiveExtractor.extract_archive_bytes(arc_slice, "7z")?
                 platform_ini = find_platform_ini(members)
                 sfx_7z = .Some(sfx)
-                match find_member_by_ext(members, ".cap") {
-                    .Some(cap_m) => {
-                        let parsed = try {
-                            prana.fw.capsule.parse_uefi_capsule(cap_m.bytes.view_of())?
-                        } catch {
-                            e => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
-                        }
+                // In 7z-SFX bundles, prefer `.cap` / FMP `.bin` first, then `.fd` (Insyde SecureFlash),
+                // and only fall back to strict non-FMP `.bin` capsules if no `.fd` is present.
+                let cap_sel = match select_capsule_member_opts(members, false) {
+                    .Ok(sel) => sel,
+                    .Err(e) => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
+                }
+                match move cap_sel {
+                    .Some((cap_m, parsed)) => {
                         detected_format = "sfx7z_uefi_capsule"
                         container_note = "7z-SFX member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
                         uefi_capsule = .Some(parsed)
@@ -1069,7 +1257,32 @@ fn parse_firmware_slice(
                                 payload_bytes = move fd_m.bytes
                             }
                         }
-                        .None => fail ArchiveError.ExtractFailed { detail: "7z-SFX archive contains no .cap or .fd member" },
+                        .None => {
+                            let direct_bin = match select_capsule_member_opts(members, true) {
+                                .Ok(sel) => sel,
+                                .Err(e) => fail prana.sysfs.Error.Malformed { path: path.clone(), detail: e.describe() },
+                            }
+                            match move direct_bin {
+                                .Some((cap_m, parsed)) => {
+                                    detected_format = "sfx7z_uefi_capsule"
+                                    container_note = "7z-SFX member '${cap_m.name}' (${cap_m.bytes.len()} bytes)"
+                                    uefi_capsule = .Some(parsed)
+                                    if include_payload {
+                                        payload_bytes = move cap_m.bytes
+                                    }
+                                }
+                                .None => {
+                                    if has_ux_capsule_member(members) {
+                                        fail ArchiveError.ExtractFailed {
+                                            detail: "7z-SFX archive contains only UEFI UX splash capsule(s) and no primary firmware payload",
+                                        }
+                                    }
+                                    fail ArchiveError.ExtractFailed {
+                                        detail: "7z-SFX archive contains no .cap, UEFI capsule .bin, or .fd member",
+                                    }
+                                }
+                            }
+                        }
                     },
                 }
             }
@@ -1143,14 +1356,62 @@ fn read_bounded_bytes(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.
     out
 }
 
+priv fn hash_bytes_via_temp(bytes: [u8]) -> str needs {
+    std.sys.Fs,
+    prana.fw.transport.Transport,
+} fails {
+    prana.sysfs.Error,
+    prana.fw.transport.Error,
+} {
+    let tmp_root_exists = try {
+        std.sys.Fs.exists("/tmp")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !tmp_root_exists {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/tmp")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("prana-hash")
+    let tmp_dir = "/tmp/prana-hash-$pid-$nonce"
+    try {
+        std.sys.Fs.create_dir_mode(tmp_dir, 448u32)?
+    } catch {
+        e => fail prana.sysfs.map_io_error(e),
+    }
+    defer {
+        let removed = try {
+            std.sys.Fs.remove_tree(tmp_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = removed
+    }
+    let tmp_file = "$tmp_dir/source.bin"
+    let owned = std.slice.to_vec(bytes)
+    try {
+        std.sys.Fs.write(tmp_file, owned)?
+    } catch {
+        e => fail prana.sysfs.map_io_error(e),
+    }
+    prana.fw.transport.Transport.sha256_file(tmp_file)?
+}
+
 fn load_and_parse_image(
     path: str,
     include_payload: bool,
-) -> ParsedImage needs {
+) -> (ParsedImage, str) needs {
     std.sys.Fs,
+    prana.fw.transport.Transport,
     ArchiveExtractor,
 } fails {
     prana.sysfs.Error,
+    prana.fw.transport.Error,
     ArchiveError,
 } {
     let st = try {
@@ -1165,8 +1426,19 @@ fn load_and_parse_image(
         }
     }
 
-    // Zero-copy read-only mmap fast path for regular files, with clean bounded fallback
-    // on non-regular files or filesystems that decline mmap (EINVAL, ENODEV=19, EOPNOTSUPP=95, ENOSYS=38).
+    // Staging path (`include_payload == true`) avoids mmap SIGBUS on concurrent truncation
+    // and eliminates source-file TOCTOU by reading once into memory, parsing that exact
+    // buffer, and hashing a 0700 temp copy of the same buffer via `Transport.sha256_file`.
+    if include_payload {
+        let raw = read_bounded_bytes(path, MAX_INPUT_BYTES)?
+        let img = parse_firmware_slice(path, raw.view_of(), true)?
+        let sha256 = hash_bytes_via_temp(raw.view_of())?
+        return (img, sha256)
+    }
+
+    // Zero-copy read-only mmap fast path for regular files during read-only inspection,
+    // with clean bounded fallback on non-regular files or filesystems that decline mmap
+    // (EINVAL, ENODEV=19, EOPNOTSUPP=95, ENOSYS=38).
     if st.kind == std.sys.FileKind.File {
         let mapped_res: Result<std.ReadMap, std.sys.IoError> = try {
             Result.Ok(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
@@ -1176,7 +1448,9 @@ fn load_and_parse_image(
         match mapped_res {
             .Ok(map) => {
                 defer close_read_map_quiet(move map)
-                return parse_firmware_slice(path, map.view_of(), include_payload)?
+                let img = parse_firmware_slice(path, map.view_of(), false)?
+                let sha256 = prana.fw.transport.Transport.sha256_file(path)?
+                return (img, sha256)
             }
             .Err(err) => {
                 let can_fallback = match err.kind {
@@ -1192,7 +1466,9 @@ fn load_and_parse_image(
     }
 
     let raw = read_bounded_bytes(path, MAX_INPUT_BYTES)?
-    parse_firmware_slice(path, raw.view_of(), include_payload)?
+    let img = parse_firmware_slice(path, raw.view_of(), false)?
+    let sha256 = hash_bytes_via_temp(raw.view_of())?
+    (img, sha256)
 }
 
 fn inspect_file_inner(path: str, sysroot: str, include_payload: bool) -> LoadedFirmware needs {
@@ -1205,8 +1481,7 @@ fn inspect_file_inner(path: str, sysroot: str, include_payload: bool) -> LoadedF
     prana.fw.transport.Error,
     ArchiveError,
 } {
-    let img = load_and_parse_image(path, include_payload)?
-    let sha256 = prana.fw.transport.Transport.sha256_file(path)?
+    let (img, sha256) = load_and_parse_image(path, include_payload)?
     let root = if sysroot.is_empty() { "/" } else { sysroot }
 
     let dmi = prana.hw.dmi.probe_at_ro(root)

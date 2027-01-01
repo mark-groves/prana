@@ -68,6 +68,8 @@ pub struct State {
     cached_ideapad_conservation_path: Option<str>,
     cached_fan1_path: Option<str>,
     cached_fan2_path: Option<str>,
+    cached_fan_hwmon_dir: Option<str>,
+    cached_fan_hwmon_name: Option<str>,
     cached_pkg_temp_path: Option<str>,
     cached_rapl_energy_path: Option<str>,
     cached_rapl_max_uj: Option<u64>,
@@ -98,6 +100,8 @@ pub fn State.with_ring(ring_size: u64) -> State {
         cached_ideapad_conservation_path: Option.None,
         cached_fan1_path: Option.None,
         cached_fan2_path: Option.None,
+        cached_fan_hwmon_dir: Option.None,
+        cached_fan_hwmon_name: Option.None,
         cached_pkg_temp_path: Option.None,
         cached_rapl_energy_path: Option.None,
         cached_rapl_max_uj: Option.None,
@@ -314,21 +318,37 @@ fn parse_fan_input_index(name: str) -> Option<u64> {
     prana.util.parse_u64_opt(name[3u64..(name.len() - 6u64)])
 }
 
+fn is_gpu_hwmon_name(name: Option<str>) -> bool {
+    match name {
+        .Some(n) => prana.hw.power.is_gpu_hwmon_name(n),
+        .None => false,
+    }
+}
+
 fn fan_hwmon_priority(name: Option<str>) -> u64 {
+    if is_gpu_hwmon_name(name) {
+        return 30u64
+    }
     match name {
         .Some("yogafan") => 0u64,
         .Some("thinkpad") => 1u64,
         .Some("dell_smm") => 2u64,
-        .Some("asus-ec-sensors") => 3u64,
+        .Some("asus-ec-sensors") | .Some("asus_ec_sensors") => 3u64,
         .Some("cros_ec") => 4u64,
+        .Some("hp") => 5u64,
+        .Some("nct6775") | .Some("it87") => 6u64,
         .Some(_) => 10u64,
         .None => 20u64,
     }
 }
 
-fn discover_fan_inputs_from_inv(base: str, inv: prana.hw.discovery.SysfsInventory) -> (Option<str>, Option<str>) {
+fn discover_fan_inputs_from_inv(
+    base: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (Option<str>, Option<str>, Option<str>, Option<str>) {
     let best_prio: u64 = 999u64
     let best_dir: Option<str> = Option.None
+    let best_name: Option<str> = Option.None
     let best_files: Vec<str> = []
     for h in inv.hwmons {
         if !h.has_fan_input {
@@ -338,12 +358,13 @@ fn discover_fan_inputs_from_inv(base: str, inv: prana.hw.discovery.SysfsInventor
         if best_dir.is_none() || prio < best_prio {
             best_prio = prio
             best_dir = Option.Some(join_root(base, "sys/class/hwmon/${h.entry}"))
+            best_name = h.name.clone()
             best_files = h.entries.clone()
         }
     }
     let dir = match best_dir {
         .Some(d) => d,
-        .None => return (Option.None, Option.None),
+        .None => return (Option.None, Option.None, Option.None, Option.None),
     }
     let indexed: Vec<IndexedFanFile> = []
     for f in best_files {
@@ -362,7 +383,7 @@ fn discover_fan_inputs_from_inv(base: str, inv: prana.hw.discovery.SysfsInventor
     } else {
         Option.None
     }
-    (f1, f2)
+    (f1, f2, Option.Some(dir), best_name)
 }
 
 fn discover_cpu_package_input_ro(dir: str, entries: Vec<str>, is_amd: bool) -> Option<str> needs { prana.sysfs.Read } {
@@ -572,7 +593,7 @@ fn ensure_static_cache_ro(base: str, mut state: State) needs { prana.sysfs.Read 
         .Some(rel) => Option.Some(join_root(base, "$rel/conservation_mode")),
         .None => Option.None,
     }
-    let (fan1_path, fan2_path) = discover_fan_inputs_from_inv(base, inv)
+    let (fan1_path, fan2_path, fan_hwmon_dir, fan_hwmon_name) = discover_fan_inputs_from_inv(base, inv)
     let pkg_temp_path = discover_pkg_temp_from_inv_ro(base, inv)
     let (rapl_energy_path, rapl_max_uj) = discover_rapl_pkg_paths_ro(base)
     let (dgpu_power_dir, drm_nodes) = discover_dgpu_from_inv_ro(base, inv)
@@ -588,6 +609,8 @@ fn ensure_static_cache_ro(base: str, mut state: State) needs { prana.sysfs.Read 
     state.cached_ideapad_conservation_path = ideapad_conservation_path
     state.cached_fan1_path = fan1_path
     state.cached_fan2_path = fan2_path
+    state.cached_fan_hwmon_dir = fan_hwmon_dir
+    state.cached_fan_hwmon_name = fan_hwmon_name
     state.cached_pkg_temp_path = pkg_temp_path
     state.cached_rapl_energy_path = rapl_energy_path
     state.cached_rapl_max_uj = rapl_max_uj
@@ -763,13 +786,52 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
     let platform_profile = prana.sysfs.opt_trimmed_ro(join_root(base, "sys/firmware/acpi/platform_profile"))
     let cpu_epp = prana.sysfs.opt_trimmed_ro(join_root(base, "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
 
-    let fan1_rpm: Option<u64> = match state.cached_fan1_path {
-        .Some(p) => prana.sysfs.opt_u64_ro(p),
-        .None => Option.None,
+    let (dgpu_status, dgpu_power_control, dgpu_active_ms, dgpu_suspended_ms):
+        (Option<str>, Option<str>, Option<u64>, Option<u64>) = match state.cached_dgpu_power_dir {
+        .Some(dgpu_power_dir) => (
+            prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_status")),
+            prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "control")),
+            prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_active_time")),
+            prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_suspended_time")),
+        ),
+        .None => (Option.None, Option.None, Option.None, Option.None),
     }
-    let fan2_rpm: Option<u64> = match state.cached_fan2_path {
-        .Some(p) => prana.sysfs.opt_u64_ro(p),
-        .None => Option.None,
+
+    let skip_gpu_fan_reads = if is_gpu_hwmon_name(state.cached_fan_hwmon_name) {
+        if dgpu_status == Option.Some("suspended") {
+            true
+        } else {
+            match (state.cached_fan_hwmon_dir, state.cached_inventory) {
+                (.Some(hdir), .Some(inv)) => {
+                    prana.hw.power.is_gpu_fan_hwmon_suspended_ro(
+                        base,
+                        hdir,
+                        state.cached_fan_hwmon_name,
+                        inv,
+                    )
+                }
+                _ => false,
+            }
+        }
+    } else {
+        false
+    }
+
+    let fan1_rpm: Option<u64> = if skip_gpu_fan_reads {
+        Option.None
+    } else {
+        match state.cached_fan1_path {
+            .Some(p) => prana.sysfs.opt_u64_ro(p),
+            .None => Option.None,
+        }
+    }
+    let fan2_rpm: Option<u64> = if skip_gpu_fan_reads {
+        Option.None
+    } else {
+        match state.cached_fan2_path {
+            .Some(p) => prana.sysfs.opt_u64_ro(p),
+            .None => Option.None,
+        }
     }
 
     let pkg_temp_mc: Option<i64> = match state.cached_pkg_temp_path {
@@ -793,17 +855,6 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
             .None => Option.None,
         },
         .None => Option.None,
-    }
-
-    let (dgpu_status, dgpu_power_control, dgpu_active_ms, dgpu_suspended_ms):
-        (Option<str>, Option<str>, Option<u64>, Option<u64>) = match state.cached_dgpu_power_dir {
-        .Some(dgpu_power_dir) => (
-            prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_status")),
-            prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "control")),
-            prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_active_time")),
-            prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dgpu_power_dir, "runtime_suspended_time")),
-        ),
-        .None => (Option.None, Option.None, Option.None, Option.None),
     }
 
     let skip_proc_scan = state.cached_dgpu_power_dir.is_none()

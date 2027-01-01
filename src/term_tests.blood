@@ -1,0 +1,143 @@
+namespace prana.term
+
+layer FakeTtyStdio: std.sys.Stdio needs { std.sys.Stdio } {
+    fn is_tty(fd: i32) -> bool {
+        fd == 1i32 || fd == 2i32
+    }
+    ..
+}
+
+fn strip_ansi(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let len = s.len()
+    let plain_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        if s.byte(i) == 0x1bu8 && i + 1u64 < len && s.byte(i + 1u64) == 91u8 {
+            if i > plain_start {
+                out.push_str(s[plain_start..i])
+            }
+            i = i + 2u64
+            while i < len && s.byte(i) != 109u8 {
+                i = i + 1u64
+            }
+            if i < len {
+                i = i + 1u64
+            }
+            plain_start = i
+            continue
+        }
+        i = i + 1u64
+    }
+    if plain_start < len {
+        out.push_str(s[plain_start..len])
+    }
+    out.finish()
+}
+
+test "parse_color_mode accepts auto, always, and never case-insensitively with whitespace" {
+    assert parse_color_mode("auto") == Option.Some(ColorMode.Auto)
+    assert parse_color_mode("  AUTO \n") == Option.Some(ColorMode.Auto)
+    assert parse_color_mode("always") == Option.Some(ColorMode.Always)
+    assert parse_color_mode("\tAlWaYs ") == Option.Some(ColorMode.Always)
+    assert parse_color_mode("never") == Option.Some(ColorMode.Never)
+    assert parse_color_mode(" NEVER") == Option.Some(ColorMode.Never)
+
+    assert parse_color_mode("") == Option.None
+    assert parse_color_mode("   ") == Option.None
+    assert parse_color_mode("yes") == Option.None
+    assert parse_color_mode("true") == Option.None
+    assert parse_color_mode("on") == Option.None
+}
+
+test "should_color respects TTY detection, Always/Never overrides, NO_COLOR, and TERM=dumb" {
+    // Non-TTY via Stdio.Capture: Auto disables color, Always forces on, Never forces off.
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        assert !should_color(ColorMode.Auto, 1i32)
+        assert should_color(ColorMode.Always, 1i32)
+        assert !should_color(ColorMode.Never, 1i32)
+    }
+
+    // TTY fd with clean environment enables Auto; non-TTY fd stays disabled.
+    provide { std.sys.Stdio.Capture, FakeTtyStdio, std.sys.Env.Empty } {
+        assert should_color(ColorMode.Auto, 1i32)
+        assert should_color(ColorMode.Auto, 2i32)
+        assert !should_color(ColorMode.Auto, 3i32)
+        assert should_color(ColorMode.Always, 1i32)
+        assert !should_color(ColorMode.Never, 1i32)
+    }
+
+    // NO_COLOR=1 disables Auto even on a TTY, while Always still forces color.
+    let env_no_color = std.sys.EnvMap.from([("NO_COLOR", "1")])?
+    provide { std.sys.Stdio.Capture, FakeTtyStdio, std.sys.Env.Fixed(move env_no_color) } {
+        assert !should_color(ColorMode.Auto, 1i32)
+        assert should_color(ColorMode.Always, 1i32)
+        assert !should_color(ColorMode.Never, 1i32)
+    }
+
+    // Empty NO_COLOR="" does NOT disable color per the no-color.org specification.
+    let env_empty_no_color = std.sys.EnvMap.from([("NO_COLOR", "")])?
+    provide { std.sys.Stdio.Capture, FakeTtyStdio, std.sys.Env.Fixed(move env_empty_no_color) } {
+        assert should_color(ColorMode.Auto, 1i32)
+    }
+
+    // TERM=dumb disables Auto on a TTY; normal TERM values allow color.
+    let env_dumb = std.sys.EnvMap.from([("TERM", "dumb")])?
+    provide { std.sys.Stdio.Capture, FakeTtyStdio, std.sys.Env.Fixed(move env_dumb) } {
+        assert !should_color(ColorMode.Auto, 1i32)
+        assert should_color(ColorMode.Always, 1i32)
+    }
+
+    let env_xterm = std.sys.EnvMap.from([("TERM", "xterm-256color")])?
+    provide { std.sys.Stdio.Capture, FakeTtyStdio, std.sys.Env.Fixed(move env_xterm) } {
+        assert should_color(ColorMode.Auto, 1i32)
+    }
+}
+
+test "colorize_output emits zero ANSI escapes when disabled and styles semantic tokens when enabled" {
+    let sb = std.text.Builder.new()
+    sb.push_str("prana doctor\n")
+    sb.push_str("  [OK  ] dmi: Target laptop detected — LENOVO 83DN\n")
+    sb.push_str("  [WARN] gpu: dGPU active while discharging — status=active\n")
+    sb.push_str("  [FAIL] esrt: Malformed entry — error\n")
+    sb.push_str("  [ROOT] power: RAPL counters require root\n")
+    sb.push_str("  [ok] [warn] [fail] [needs_root]\n")
+    sb.push_str("Thermal: eff_pl1=45.00 W (CLAMPED) | ppd=balanced (DRIFT) | bios=CHANGED | note=UNCHANGED\n")
+    let sample = sb.finish()
+
+    let plain = colorize_output(sample, false)
+    assert plain == sample
+    assert !plain.contains("\x1b")
+
+    let colored = colorize_output(sample, true)
+    assert colored.starts_with("\x1b[1;36mprana doctor\x1b[0m\n")
+    assert colored.contains("\x1b[32m[OK  ]\x1b[0m")
+    assert colored.contains("\x1b[32m[ok]\x1b[0m")
+    assert colored.contains("\x1b[33m[WARN]\x1b[0m")
+    assert colored.contains("\x1b[33m[warn]\x1b[0m")
+    assert colored.contains("\x1b[1;31m[FAIL]\x1b[0m")
+    assert colored.contains("\x1b[1;31m[fail]\x1b[0m")
+    assert colored.contains("\x1b[36m[ROOT]\x1b[0m")
+    assert colored.contains("\x1b[36m[needs_root]\x1b[0m")
+    assert colored.contains("(\x1b[33mCLAMPED\x1b[0m)")
+    assert colored.contains("(\x1b[33mDRIFT\x1b[0m)")
+    assert colored.contains("bios=\x1b[33mCHANGED\x1b[0m")
+    assert colored.contains("note=UNCHANGED")
+    assert !colored.contains("UN\x1b[33mCHANGED\x1b[0m")
+    assert colored.ends_with("\n")
+    assert strip_ansi(colored) == sample
+}
+
+test "colorize_output preserves empty input, blank lines, and absence of trailing newline" {
+    assert colorize_output("", true) == ""
+    assert colorize_output("", false) == ""
+
+    let no_nl = "prana status"
+    assert colorize_output(no_nl, true) == "\x1b[1;36mprana status\x1b[0m"
+    assert colorize_output(no_nl, false) == no_nl
+
+    let multi = "prana tables\n\nStatus: [OK  ]\n"
+    let colored_multi = colorize_output(multi, true)
+    assert colored_multi == "\x1b[1;36mprana tables\x1b[0m\n\nStatus: \x1b[32m[OK  ]\x1b[0m\n"
+    assert strip_ansi(colored_multi) == multi
+}

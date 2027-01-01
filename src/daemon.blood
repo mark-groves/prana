@@ -920,7 +920,6 @@ priv fn revert_all_leases(mut core: Core) -> Vec<LeaseRollbackEvent> needs { std
 pub fn Core.tick_cap(
     mut core: Core,
 ) -> prana.watch.Sample needs {
-    std.sys.Fs,
     prana.sysfs.Read,
     prana.sysfs.Write,
     prana.sysfs.AccessProbe,
@@ -929,7 +928,7 @@ pub fn Core.tick_cap(
 } {
     let _ = expire_due_leases_cap(mut core)
     core.tick_count = core.tick_count + 1u64
-    let sample = prana.watch.sample_once(core.sysroot, core.tick_count, mut core.watch_state)
+    let sample = prana.watch.sample_once_ro(core.sysroot, core.tick_count, mut core.watch_state)
 
     let active_now = sample.dgpu_status == Option.Some("active")
     let delta_ms = match sample.dgpu_delta_active_ms {
@@ -2390,6 +2389,147 @@ fn cleanup_stale_socket_if_dead(
     }
 }
 
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    path[0u64..end].clone()
+}
+
+priv fn ensure_ancestors_no_symlinks(clean: str) needs { std.sys.Fs } fails { Error } {
+    let segs: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    if segs.len() <= 1u64 {
+        return
+    }
+    let cur = if clean.starts_with("/") { "/" } else { "" }
+    let i: u64 = 0u64
+    let last_anc = segs.len() - 1u64
+    while i < last_anc {
+        cur = if cur.is_empty() {
+            segs[i].clone()
+        } else {
+            std.path.join_in(std.path.PathFlavor.Posix, cur, segs[i])
+        }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .NotFound => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { cur.clone() } else { path },
+                    detail: "failed to inspect socket ancestor directory: ${std.sys.IoKind.message(other)}",
+                },
+            },
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "refusing to follow symlink in socket parent path",
+                    }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "socket ancestor path exists and is not a directory",
+                    }
+                }
+            }
+            .None => {
+                try {
+                    std.sys.Fs.create_dir(cur)?
+                } catch {
+                    std.sys.IoError { kind, path } => match kind {
+                        .Exists => {
+                            let st2 = try {
+                                std.sys.Fs.lstat(cur)?
+                            } catch {
+                                std.sys.IoError { kind: k2, path: p2 } => fail Error.Io {
+                                    path: if p2.is_empty() { cur.clone() } else { p2 },
+                                    detail: "failed to verify socket ancestor directory: ${std.sys.IoKind.message(k2)}",
+                                },
+                            }
+                            if st2.kind != std.sys.FileKind.Dir {
+                                fail Error.Io {
+                                    path: cur,
+                                    detail: "socket ancestor path exists and is not a directory",
+                                }
+                            }
+                        }
+                        other => fail Error.Io {
+                            path: if path.is_empty() { cur } else { path },
+                            detail: "failed to create ancestor directory: ${std.sys.IoKind.message(other)}",
+                        },
+                    },
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn ensure_dir_mode_0700(dir: str) needs { std.sys.Fs } fails { Error } {
+    let clean = trim_trailing_slashes(dir)
+    if clean.is_empty() || clean == "." || clean == "/" {
+        return
+    }
+    ensure_ancestors_no_symlinks(clean)?
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(clean)?)
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => Option.None,
+            other => fail Error.Io {
+                path: if path.is_empty() { clean.clone() } else { path },
+                detail: "failed to inspect socket parent directory: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            return
+        }
+        fail Error.Io {
+            path: clean,
+            detail: "socket parent path exists and is not a directory",
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(clean, 448u32)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .Exists => {
+                let st = try {
+                    std.sys.Fs.lstat(clean)?
+                } catch {
+                    std.sys.IoError { kind: k2, path: p2 } => fail Error.Io {
+                        path: if p2.is_empty() { clean.clone() } else { p2 },
+                        detail: "failed to verify socket parent directory: ${std.sys.IoKind.message(k2)}",
+                    },
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.Io {
+                        path: clean,
+                        detail: "socket parent path exists and is not a directory",
+                    }
+                }
+            }
+            other => fail Error.Io {
+                path: if path.is_empty() { clean } else { path },
+                detail: "failed to create 0700 socket parent directory: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+}
+
 /// Injectable daemon entrypoint that returns typed `Error` on startup/config failures
 /// so callers (such as `prana daemon --json`) can render structured error envelopes.
 pub fn run_daemon_checked_with(
@@ -2413,6 +2553,32 @@ pub fn run_daemon_checked_with(
             detail: "failed to determine daemon UID via Unix.peer; refusing to start",
         }
     }
+
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, config.socket_path)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    if parent_opt is .Some(parent) {
+        ensure_dir_mode_0700(parent)?
+    }
+
+    let lock_opt = try {
+        std.sys.Fs.try_lock_path(config.socket_path, std.sys.Fs.Lock.Kind.Exclusive)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
+            detail: "failed to acquire daemon lock: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+    let lock = match move lock_opt {
+        .Some(l) => l,
+        .None => fail Error.Io {
+            path: config.socket_path.clone(),
+            detail: "another prana daemon is already running (lock held for ${config.socket_path})",
+        },
+    }
+    defer std.sys.Fs.Lock.release(move lock)
 
     if !cleanup_stale_socket_if_dead(config.socket_path) {
         fail Error.Io {

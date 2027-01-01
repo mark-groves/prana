@@ -1998,3 +1998,127 @@ test "daemon rejects overlapping threshold leases that would break independent r
         }
     }
 }
+
+priv fn tick_cap_without_fs(
+    mut core: Core,
+) -> prana.watch.Sample needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.Log,
+} {
+    Core.tick_cap(mut core)
+}
+
+test "Core.tick_cap runs under Fs.Empty with SysfsRead.Replay without requiring std.sys.Fs" {
+    let bundle = prana.flight.TraceBundle {
+        version: prana.flight.TRACE_VERSION,
+        model: "83DN",
+        events: [],
+    }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        populate_daemon_sysfs("/d_tick_ro")?
+        std.sim.ClockCtrl.advance(1000000000u64)
+        let ws = prana.watch.State.with_ring(4u64)
+        bundle = provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Record } {
+            let _ = prana.watch.sample_once_ro("/d_tick_ro", 1u64, mut ws)
+            prana.sysfs.Read.Record.bundle("83DN")
+        }
+    }
+    assert !bundle.events.is_empty()
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.sys.Fs.Empty,
+        prana.sysfs.Read.Replay,
+        DenyAllSysfsWrites(),
+        prana.sysfs.AccessProbe.ReadOnly,
+        std.Log.Null,
+    } {
+        prana.sysfs.Read.Replay.load(bundle)
+        let core = Core.new(Config {
+            socket_path: "/tmp/unused-tick-ro.sock",
+            sysroot: "/d_tick_ro",
+            interval_ms: 1000u64,
+            ring_size: 4u64,
+        })
+        std.sim.ClockCtrl.advance(1000000000u64)
+        let s = tick_cap_without_fs(mut core)
+        assert s.sample_index == 1u64
+        assert s.battery_pct == Option.Some(82u64)
+        assert s.platform_profile == Option.Some("balanced")
+        assert s.dgpu_status == Option.Some("suspended")
+        assert Core.ring_len(core) == 1u64
+        assert prana.sysfs.Read.Replay.remaining() == 0u64
+    }
+}
+
+test "run_daemon_checked_with creates 0700 socket parent dir and fails cleanly when sibling lock is held" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Net.Live, std.Log.Null } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("prana-lock")
+        let dir = "/tmp/prana-lock-dir-$pid-$nonce"
+        let sock_path = "$dir/daemon.sock"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. Fresh run creates missing parent directory with mode 0700 and removes socket on exit.
+        let rc1 = run_daemon_checked_with(Config {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 15u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+        })?
+        assert rc1 == 0u8
+        let dir_st = std.sys.Fs.lstat(dir)?
+        assert dir_st.kind == std.sys.FileKind.Dir
+        assert (dir_st.mode & 0o777u16) == 0o700u16
+        assert !std.sys.Fs.exists(sock_path)?
+
+        // 2. Plant a stale socket and hold the exclusive sibling lock: startup MUST fail with a
+        // clear lock error before touching or unlinking the existing socket file.
+        let stale_l = std.sys.Unix.listen_with_mode(sock_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+        std.sys.Net.close_quiet(move stale_l)
+        assert std.sys.Fs.exists(sock_path)?
+
+        {
+            let held_opt = std.sys.Fs.try_lock_path(sock_path, std.sys.Fs.Lock.Kind.Exclusive)?
+            let held = match move held_opt {
+                .Some(l) => l,
+                .None => fail std.sys.io(std.sys.IoKind.WouldBlock, sock_path),
+            }
+            defer std.sys.Fs.Lock.release(move held)
+
+            let lock_err = try {
+                let _ = run_daemon_checked_with(Config {
+                    socket_path: sock_path.clone(),
+                    sysroot: "/nonexistent-prana-test-root",
+                    interval_ms: 15u64,
+                    ring_size: 4u64,
+                    max_ticks: 1u64,
+                })?
+                Error.LeaseNotFound { id: 0u64 }
+            } catch {
+                e => e,
+            }
+            assert lock_err is .Io { .. }
+            assert lock_err.describe().contains("already running")
+            assert std.sys.Fs.exists(sock_path)?
+        }
+
+        // 3. After releasing the sibling lock, startup cleans up the stale socket and succeeds.
+        let rc2 = run_daemon_checked_with(Config {
+            socket_path: sock_path.clone(),
+            sysroot: "/nonexistent-prana-test-root",
+            interval_ms: 15u64,
+            ring_size: 4u64,
+            max_ticks: 1u64,
+        })?
+        assert rc2 == 0u8
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}

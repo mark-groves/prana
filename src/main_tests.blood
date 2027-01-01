@@ -66,6 +66,12 @@ test "XDG resolvers honor explicit args, XDG env vars, HOME fallbacks, and empty
             assert resolve_config_dir("") == Option.Some("/home/dev/.config")
         }
 
+        // All-slash HOME="/" must not be treated as a user home prefix for trace/Omarchy paths.
+        let root_slash_env = std.sys.EnvMap.from([("HOME", "/")])?
+        provide { std.sys.Env.Fixed(move root_slash_env) } {
+            assert resolve_live_home("/") == Option.None
+        }
+
         assert resolve_live_home("/") == Option.None
         assert resolve_fw_out_dir("") == Option.None
         assert resolve_audio_assets_dir("") == Option.None
@@ -314,7 +320,7 @@ test "dispatch_fw check uses check_catalog_for_device for clean LVFS guidance on
         let rc = dispatch_fw(prana.cli.FwCommand.Check {
             json: true,
             sysroot: "/fw_non83",
-        })
+        }, false)
         assert rc == prana.envelope.EXIT_OK
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("\"provider\": \"lvfs_generic\"")
@@ -338,15 +344,19 @@ test "dispatch_trace record and replay capture Omarchy PPD drift when live HOME 
             path: "/tmp/home-drift.prana-trace",
             json: true,
             sysroot: "/",
-        })
+        }, false)
         assert rc_rec == prana.envelope.EXIT_OK
 
-        let rc_rep = dispatch_trace(prana.cli.TraceCommand.Replay {
-            path: "/tmp/home-drift.prana-trace",
-            json: true,
-            sysroot: "/",
-        })
-        assert rc_rep == prana.envelope.EXIT_OK
+        // Replay under a different HOME (/root in CI!) still reproduces identical Omarchy drift.
+        let ci_root_env = std.sys.EnvMap.from([("HOME", "/root")])?
+        provide { std.sys.Env.Fixed(move ci_root_env) } {
+            let rc_rep = dispatch_trace(prana.cli.TraceCommand.Replay {
+                path: "/tmp/home-drift.prana-trace",
+                json: true,
+                sysroot: "/",
+            }, false)
+            assert rc_rep == prana.envelope.EXIT_OK
+        }
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("\"omarchy_ac_profile\": \"performance\"")
         assert out.contains("\"expected_omarchy_profile\": \"performance\"")
@@ -384,13 +394,44 @@ test "format_daemon_client_text formats ping, status, shutdown, and daemon error
     )
     assert !err_ok
     assert err_txt.contains("force DMI override refused")
+
+    // Tabular ring, leases, lease create, and lease extend formatters.
+    let ring_json = "{\"ok\":true,\"cmd\":\"ring\",\"samples\":[{\"sample_index\":1,\"monotonic_ns\":1000,\"elapsed_ms\":0,\"delta_ms\":null,\"local_time\":\"12:00:01\",\"model\":\"83DN\",\"ac_online\":false,\"battery_status\":\"Discharging\",\"battery_pct\":78,\"battery_power_uw\":11500000,\"conservation_mode\":false,\"rapl_pkg_power_uw\":null,\"rapl_needs_root\":false,\"pkg_temp_mc\":54000,\"platform_profile\":\"balanced\",\"cpu_epp\":\"balance_performance\",\"active_preset\":\"balanced\",\"fan1_rpm\":null,\"fan2_rpm\":null,\"dgpu_status\":\"suspended\",\"dgpu_power_control\":\"auto\",\"dgpu_suspended_ms\":1000,\"dgpu_active_ms\":0,\"dgpu_delta_active_ms\":0,\"dgpu_delta_suspended_ms\":1000,\"dgpu_clients\":[],\"dgpu_unreadable_pids\":0,\"dgpu_observability_gap\":null,\"alerts\":[]}],\"wake_bursts\":[{\"sample_index\":1,\"monotonic_ns\":1000,\"delta_active_ms\":250,\"clients\":[\"vkcube(42)\"]}]}"
+    let (ring_txt, ring_ok) = format_daemon_client_text("ring", ring_json)
+    assert ring_ok
+    assert ring_txt.contains("IDX")
+    assert ring_txt.contains("12:00:01")
+    assert ring_txt.contains("78%")
+    assert ring_txt.contains("54C")
+    assert ring_txt.contains("suspended")
+    assert ring_txt.contains("vkcube(42)")
+
+    let leases_json = "{\"ok\":true,\"cmd\":\"leases\",\"leases\":[{\"id\":4,\"knob\":\"platform_profile\",\"previous\":\"balanced\",\"applied\":\"performance\",\"created_at_ns\":100,\"expires_at_ns\":30100}],\"expired_rollbacks\":1,\"failed_rollbacks\":0,\"rollback_history\":[{\"id\":2,\"knob\":\"cpu_epp\",\"restored_to\":\"power\",\"succeeded\":true,\"error\":null,\"reason\":\"expired\"}]}"
+    let (leases_txt, leases_ok) = format_daemon_client_text("lease list", leases_json)
+    assert leases_ok
+    assert leases_txt.contains("1 active, 1 expired, 0 failed")
+    assert leases_txt.contains("#4")
+    assert leases_txt.contains("platform_profile")
+    assert leases_txt.contains("Rollback history (1)")
+
+    let lc_json = "{\"ok\":true,\"cmd\":\"lease_create\",\"lease\":{\"id\":5,\"knob\":\"platform_profile\",\"previous\":\"balanced\",\"applied\":\"low-power\",\"created_at_ns\":100,\"expires_at_ns\":15100}}"
+    let (lc_txt, lc_ok) = format_daemon_client_text("lease create", lc_json)
+    assert lc_ok
+    assert lc_txt.contains("created lease #5")
+    assert lc_txt.contains("balanced -> low-power")
+
+    let le_json = "{\"ok\":true,\"cmd\":\"lease_extend\",\"lease\":{\"id\":5,\"knob\":\"platform_profile\",\"previous\":\"balanced\",\"applied\":\"low-power\",\"created_at_ns\":100,\"expires_at_ns\":45100}}"
+    let (le_txt, le_ok) = format_daemon_client_text("lease extend", le_json)
+    assert le_ok
+    assert le_txt.contains("extended lease #5")
+    assert le_txt.contains("45100")
 }
 
 test "daemon client formatting and emit_daemon_client_response propagate rollback failures and route human errors to stderr" {
     provide { std.sys.Stdio.Capture } {
         // 1. lease_revert success -> stdout + exit 0
         let rev_ok_json = "{\"ok\":true,\"cmd\":\"lease_revert\",\"rollback\":{\"id\":3,\"knob\":\"platform_profile\",\"restored_to\":\"balanced\",\"succeeded\":true,\"error\":null,\"reason\":\"manual_revert\"}}"
-        let rc1 = emit_daemon_client_response("lease revert", rev_ok_json, false)
+        let rc1 = emit_daemon_client_response("lease revert", rev_ok_json, false, false)
         assert rc1 == prana.envelope.EXIT_OK
         assert std.sys.Stdio.Capture.stdout_text()?.contains("reverted lease #3")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -399,7 +440,7 @@ test "daemon client formatting and emit_daemon_client_response propagate rollbac
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let rev_fail_json = "{\"ok\":false,\"cmd\":\"lease_revert\",\"rollback\":{\"id\":3,\"knob\":\"platform_profile\",\"restored_to\":\"balanced\",\"succeeded\":false,\"error\":\"permission denied\",\"reason\":\"manual_revert\"}}"
-        let rc2 = emit_daemon_client_response("lease revert", rev_fail_json, false)
+        let rc2 = emit_daemon_client_response("lease revert", rev_fail_json, false, false)
         assert rc2 == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err2 = std.sys.Stdio.Capture.stderr_text()?
@@ -409,7 +450,7 @@ test "daemon client formatting and emit_daemon_client_response propagate rollbac
         // 3. lease_revert rollback failure (--json mode) -> pretty JSON on stdout + exit 1
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let rc3 = emit_daemon_client_response("lease revert", rev_fail_json, true)
+        let rc3 = emit_daemon_client_response("lease revert", rev_fail_json, true, false)
         assert rc3 == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"succeeded\": false")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -419,7 +460,7 @@ test "daemon client formatting and emit_daemon_client_response propagate rollbac
         assert !daemon_response_succeeded("lease revert", rev_inconsistent)
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let rc4 = emit_daemon_client_response("lease revert", rev_inconsistent, false)
+        let rc4 = emit_daemon_client_response("lease revert", rev_inconsistent, false, false)
         assert rc4 == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("verify mismatch")
@@ -428,7 +469,7 @@ test "daemon client formatting and emit_daemon_client_response propagate rollbac
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let shut_fail_json = "{\"ok\":false,\"cmd\":\"shutdown\",\"shutting_down\":true,\"reverted_leases\":2,\"rollbacks\":[{\"id\":2,\"knob\":\"conservation_mode\",\"restored_to\":\"0\",\"succeeded\":true,\"error\":null,\"reason\":\"shutdown\"},{\"id\":1,\"knob\":\"platform_profile\",\"restored_to\":\"balanced\",\"succeeded\":false,\"error\":\"EACCES\",\"reason\":\"shutdown\"}]}"
-        let rc5 = emit_daemon_client_response("shutdown", shut_fail_json, false)
+        let rc5 = emit_daemon_client_response("shutdown", shut_fail_json, false, false)
         assert rc5 == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err5 = std.sys.Stdio.Capture.stderr_text()?
@@ -438,7 +479,7 @@ test "daemon client formatting and emit_daemon_client_response propagate rollbac
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let rc6 = emit_daemon_client_response("shutdown", shut_fail_json, true)
+        let rc6 = emit_daemon_client_response("shutdown", shut_fail_json, true, false)
         assert rc6 == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"EACCES\"")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -447,7 +488,7 @@ test "daemon client formatting and emit_daemon_client_response propagate rollbac
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let generic_err = "{\"ok\":false,\"cmd\":\"lease_create\",\"error\":\"force DMI override refused\"}"
-        let rc7 = emit_daemon_client_response("lease create", generic_err, false)
+        let rc7 = emit_daemon_client_response("lease create", generic_err, false, false)
         assert rc7 == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("force DMI override refused")
@@ -466,7 +507,12 @@ test "dispatch_daemon Run honors --json on daemon startup errors" {
         std.sys.Net.Live,
     } {
         let (pid, nonce) = std.sys.Fs.temp_seed("prana-daemon-json-err")
-        let reg_file = "/tmp/prana-daemon-json-err-$pid-$nonce.txt"
+        let tmp_dir = "/tmp/prana-daemon-json-err-$pid-$nonce"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let reg_file = "$tmp_dir/not-a-sock.txt"
         std.sys.Fs.write(reg_file, std.bytes.of_str("not a socket"))?
 
         // --json: emits structured ErrorEnvelope on stdout and leaves stderr empty.
@@ -477,7 +523,7 @@ test "dispatch_daemon Run honors --json on daemon startup errors" {
             max_ticks: 1u64,
             sysroot: "/",
             json: true,
-        })
+        }, false)
         assert rc_json == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
@@ -497,12 +543,110 @@ test "dispatch_daemon Run honors --json on daemon startup errors" {
             max_ticks: 1u64,
             sysroot: "/",
             json: false,
-        })
+        }, false)
         assert rc_human == prana.envelope.EXIT_FAIL
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("already active or unsafe")
+    }
+}
 
-        let _ = try { std.sys.Fs.remove(reg_file)?; true } catch { std.sys.IoError { .. } => false }
+test "dispatch_ctl udev-rules and auto-power-rules honor --sysroot and --json cleanly" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        write_main_test_mem("/m_tp/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_main_test_mem("/m_tp/sys/class/dmi/id/product_name", "21K5\n")?
+        write_main_test_mem("/m_tp/sys/class/power_supply/ACAD/type", "Mains\n")?
+        write_main_test_mem("/m_tp/sys/class/power_supply/ACAD/online", "1\n")?
+        write_main_test_mem("/m_tp/sys/class/power_supply/BAT0/type", "Battery\n")?
+        write_main_test_mem("/m_tp/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+        let rc1 = dispatch_ctl(prana.cli.CtlCommand.UdevRules {
+            json: true,
+            sysroot: "/m_tp",
+        }, true)
+        assert rc1 == prana.envelope.EXIT_OK
+        let udev_rep = std.json.decode<UdevRulesReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert udev_rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert udev_rep.sysroot == "/m_tp"
+        assert udev_rep.rules.contains("charge_control_end_threshold")
+        assert udev_rep.rules.contains("/usr/bin/chgrp wheel -- ")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = dispatch_ctl(prana.cli.CtlCommand.AutoPowerRules {
+            ac: "performance",
+            battery: "quiet",
+            json: true,
+            sysroot: "/m_tp",
+        }, true)
+        assert rc2 == prana.envelope.EXIT_OK
+        let ap_rep = std.json.decode<AutoPowerRulesReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert ap_rep.schema_version == prana.envelope.SCHEMA_VERSION
+        assert ap_rep.ac_preset == "performance"
+        assert ap_rep.battery_preset == "quiet"
+        assert ap_rep.rules.contains("KERNEL==\"ACAD\"")
+
+        // Raw udev-rules text is NEVER polluted with ANSI color codes even when color_enabled=true.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc3 = dispatch_ctl(prana.cli.CtlCommand.UdevRules {
+            json: false,
+            sysroot: "/m_tp",
+        }, true)
+        assert rc3 == prana.envelope.EXIT_OK
+        let raw_rules = std.sys.Stdio.Capture.stdout_text()?
+        assert !raw_rules.contains("\x1b[")
+        assert raw_rules.contains("90-prana.rules")
+    }
+}
+
+test "dispatch_cli enforces --color validation, never colors JSON, and serves completions" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Env.Empty,
+        std.sys.Clock.Test,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        // Invalid --color emits INVALID_VALUE exit 2.
+        let rc_bad = dispatch_cli(prana.cli.Cli {
+            color: "rainbow",
+            command: prana.cli.Command.Tables { json: true, sysroot: "/empty" },
+        }, true)
+        assert rc_bad == prana.envelope.EXIT_INVALID
+        let bad_env = std.json.decode<prana.envelope.ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert bad_env.error.code == "INVALID_VALUE"
+
+        // --color always styles human output; --json is never styled.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_col = dispatch_cli(prana.cli.Cli {
+            color: "always",
+            command: prana.cli.Command.Tables { json: false, sysroot: "/empty" },
+        }, false)
+        assert rc_col == prana.envelope.EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\x1b[")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_json = dispatch_cli(prana.cli.Cli {
+            color: "always",
+            command: prana.cli.Command.Tables { json: true, sysroot: "/empty" },
+        }, true)
+        assert rc_json == prana.envelope.EXIT_OK
+        let tables_json = std.sys.Stdio.Capture.stdout_text()?
+        assert !tables_json.contains("\x1b[")
+        assert tables_json.contains("\"smbios_status\": \"missing\"")
+
+        // Completions output raw bash script without ANSI escapes even when --color always.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_comp = dispatch_cli(prana.cli.Cli {
+            color: "always",
+            command: prana.cli.Command.Completions { shell: "bash" },
+        }, false)
+        assert rc_comp == prana.envelope.EXIT_OK
+        let comp_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !comp_out.contains("\x1b[")
+        assert comp_out.contains("complete ")
     }
 }
 

@@ -39,6 +39,24 @@ pub struct ApprovalPlan {
 @std.Json(deny_unknown_fields: true)
 pub struct EmptyToolArgs {}
 
+/// Arguments for `prana_doctor` (read-only full or issues-only hardware diagnostics).
+@derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct DoctorArgs {
+    /// When true, return a compact IssuesReport omitting passing 'ok' checks.
+    only_issues: bool = false,
+}
+
+/// Arguments for `prana_plan_tier2` (read-only Tier-2 human-approval plan generator).
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct PlanTier2Args {
+    /// Tier-2 action to plan (e.g. `fw_stage`, `fw_unstage`, `udev_rules`, `auto_power_rules`, `ctl_force_override`, `bios`, `efivars`, `esp`, `bootloader`, `kernel_params`).
+    action: str,
+    /// Optional target path, knob, or argument for the approval plan.
+    target: Option<str> = Option.None,
+}
+
 /// Supported Tier-1 hardware control knobs for `prana_ctl_set`.
 @derive(std.Copy, std.Eq, std.Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
@@ -140,6 +158,7 @@ pub struct RoToolReq {
     assets_dir: str = "",
     config_dir: str = "",
     home_dir: Option<str> = Option.None,
+    only_issues: bool = false,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -182,14 +201,25 @@ fn join_posix(a: str, b: str) -> str {
     std.path.join_in(std.path.PathFlavor.Posix, a, b)
 }
 
+priv fn encode_mcp_error_envelope(env: prana.envelope.ErrorEnvelope) -> str {
+    std.json.encode<prana.envelope.ErrorEnvelope>(env)
+}
+
+priv fn mcp_err(spec: prana.envelope.ErrorSpec) -> str {
+    encode_mcp_error_envelope(prana.envelope.error_envelope(spec))
+}
+
 /// Statically capability-isolated read-only MCP tool dispatcher.
-/// Because this function requires ONLY `prana.sysfs.SysfsRead` + `prana.sysfs.AccessProbe`
-/// (never `std.sys.Fs`, `prana.sysfs.SysfsWrite`, `std.sys.Process`, or `std.sys.Env`),
+/// Because this function requires ONLY `prana.sysfs.Read`, `prana.sysfs.AccessProbe`,
+/// and `std.tasks.Tasks` (pure concurrency, zero I/O — never `std.sys.Fs`,
+/// `prana.sysfs.Write`, `std.sys.Process`, or `std.sys.Env`),
 /// it is compile-time impossible for any read-only MCP tool to mutate `/sys` or `/boot`,
 /// spawn subprocesses, or perform network I/O. Offline firmware inventory is exposed via
 /// `prana_esrt`; online Lenovo catalog checks (`prana fw check`) require network/`Process`
 /// and are intentionally excluded from pure-RO MCP tools.
-pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
+pub fn dispatch_ro_tool(
+    req: RoToolReq,
+) -> Result<str, str> needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.tasks.Tasks } {
     let base = if req.sysroot.is_empty() { "/" } else { req.sysroot.clone() }
     match req.tool_name {
         "prana_status" => {
@@ -252,14 +282,29 @@ pub fn dispatch_ro_tool(req: RoToolReq) -> Result<str, str> needs { prana.sysfs.
             Result.Ok(std.json.encode<prana.audio.StatusReport>(report))
         }
         "prana_doctor" => {
-            let report = prana.doctor.probe_at_with_home_ro(base, req.home_dir)
-            Result.Ok(std.json.encode<prana.doctor.Report>(report))
+            let report = prana.doctor.probe_at_with_home_parallel_ro(base, req.home_dir)
+            if req.only_issues {
+                Result.Ok(std.json.encode<prana.doctor.IssuesReport>(prana.doctor.to_issues_report(report)))
+            } else {
+                Result.Ok(std.json.encode<prana.doctor.Report>(report))
+            }
         }
-        other => Result.Err("unknown read-only tool '$other'"),
+        "prana_plan_tier2" => Result.Err(mcp_err(prana.envelope.ErrorSpec {
+            command: "prana_plan_tier2",
+            code: "INVALID_PARAMS",
+            message: "prana_plan_tier2 requires 'action' parameter; invoke via handle_jsonrpc_line or plan_tier2_action",
+            detail: "RoToolReq does not carry Tier-2 action/target parameters",
+        })),
+        other => Result.Err(mcp_err(prana.envelope.ErrorSpec {
+            command: other.clone(),
+            code: "UNKNOWN_TOOL",
+            message: "unknown read-only tool '$other'",
+            detail: "tool '$other' is not a registered read-only MCP tool",
+        })),
     }
 }
 
-/// Returns `true` when `tool_name` is one of the 11 strictly read-only MCP tools.
+/// Returns `true` when `tool_name` is one of the 12 strictly read-only MCP tools.
 pub fn is_ro_tool(tool_name: str) -> bool {
     match tool_name {
         "prana_status"
@@ -272,7 +317,8 @@ pub fn is_ro_tool(tool_name: str) -> bool {
         | "prana_thermal"
         | "prana_omarchy"
         | "prana_edid"
-        | "prana_tables" => true,
+        | "prana_tables"
+        | "prana_plan_tier2" => true,
         _ => false,
     }
 }
@@ -283,7 +329,7 @@ pub fn is_write_tool(tool_name: str) -> bool {
 }
 
 fn is_tier2_target(knob: str) -> bool {
-    match knob {
+    match std.text.ascii_lower_str(knob) {
         "fw_stage"
         | "fw_unstage"
         | "fw_flash"
@@ -293,6 +339,8 @@ fn is_tier2_target(knob: str) -> bool {
         | "bios"
         | "udev_rules"
         | "auto_power_rules"
+        | "ctl_force_override"
+        | "audio_set_full_restart"
         | "bootloader"
         | "grub"
         | "systemd_boot"
@@ -301,30 +349,85 @@ fn is_tier2_target(knob: str) -> bool {
     }
 }
 
-fn build_tier2_plan(knob: str, value: str) -> ApprovalPlan {
-    let cmd = match knob {
-        "fw_stage" => if value.is_empty() {
-            "sudo prana fw stage <capsule.cap> --apply"
-        } else {
-            "sudo prana fw stage $value --apply"
-        },
-        "fw_unstage" => "sudo prana fw unstage --apply",
-        "udev_rules" => "prana ctl udev-rules | sudo tee /etc/udev/rules.d/90-prana.rules",
-        "auto_power_rules" => "prana ctl auto-power-rules | sudo tee /etc/udev/rules.d/91-prana-auto-power.rules",
-        other => if value.is_empty() {
-            "human review required before mutating Tier-2 target '$other'"
-        } else {
-            "human review required before mutating Tier-2 target '$other' (value='$value')"
-        },
+priv fn is_safe_tier2_plan_token(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        if b == 59u8 || b == 124u8 || b == 38u8 || b == 36u8 || b == 96u8
+            || b == 60u8 || b == 62u8 || b == 40u8 || b == 41u8 || b == 92u8
+            || b == 34u8 || b == 39u8 || b == 42u8 || b == 63u8 || b == 35u8
+            || b == 126u8 || b == 33u8
+        {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Builds a non-executing Tier-2 human-approval plan for privileged firmware/system actions.
+/// Pure function requiring zero filesystem, write, environment, or process capabilities.
+pub fn plan_tier2_action(action: str, target: Option<str>) -> ApprovalPlan {
+    let act_raw = std.text.ascii_lower_str(action.trim())
+    let act = if is_safe_tier2_plan_token(act_raw) { act_raw } else { "unsafe_action" }
+    let raw_target = match target {
+        .Some(t) => t.trim(),
+        .None => "",
+    }
+    let target_safe = !raw_target.is_empty() && is_safe_tier2_plan_token(raw_target)
+    let target_val = if target_safe { raw_target } else { "" }
+    let default_reason = "Tier-2 system/firmware mutations are never executed autonomously by MCP; review and execute manually"
+    let (cmd, reason) = match act {
+        "fw_stage" => (
+            if target_val.is_empty() {
+                "sudo prana fw stage <capsule.cap> --apply"
+            } else {
+                "sudo prana fw stage $target_val --apply"
+            },
+            default_reason,
+        ),
+        "fw_unstage" => ("sudo prana fw unstage --apply", default_reason),
+        "udev_rules" => ("prana ctl udev-rules | sudo tee /etc/udev/rules.d/90-prana.rules", default_reason),
+        "auto_power_rules" => (
+            "prana ctl auto-power-rules | sudo tee /etc/udev/rules.d/91-prana-auto-power.rules",
+            default_reason,
+        ),
+        "ctl_force_override" => (
+            if target_val.is_empty() {
+                "prana ctl <knob> <value> --force"
+            } else {
+                "prana ctl $target_val --force"
+            },
+            "--force DMI overrides are Tier-2 human-gated and never execute autonomously over MCP",
+        ),
+        "audio_set_full_restart" => (
+            if target_val.is_empty() {
+                "prana audio set <music|dynamic>"
+            } else {
+                "prana audio set $target_val"
+            },
+            "full PipeWire/WirePlumber stack restart is Tier-2 human-gated; install prana-speaker-tuning.service for restart-free switching or pass no_restart=true",
+        ),
+        other => (
+            if target_val.is_empty() {
+                "human review required before mutating Tier-2 target '$other'"
+            } else {
+                "human review required before mutating Tier-2 target '$other' (target='$target_val')"
+            },
+            default_reason,
+        ),
     }
     ApprovalPlan {
         tier: 2u8,
-        action: knob.clone(),
-        target: value.clone(),
+        action: act.clone(),
+        target: target_val.clone(),
         command: cmd,
         requires_human_approval: true,
         executed: false,
-        reason: "Tier-2 system/firmware mutations are never executed autonomously by MCP; review and execute manually",
+        reason,
     }
 }
 
@@ -362,8 +465,8 @@ fn build_tool_list(allow_write: bool) -> ToolListResult {
         },
         ToolDef {
             name: "prana_doctor",
-            description: "Run read-only hardware diagnostics across DMI, ESRT, power, GPU, audio, sleep, efivars, thermal, Omarchy, and EDID",
-            inputSchema: empty_schema.clone(),
+            description: "Run read-only hardware diagnostics across DMI, ESRT, power, GPU, audio, sleep, efivars, thermal, Omarchy, and EDID (set only_issues=true for compact IssuesReport)",
+            inputSchema: std.JsonSchema.json_schema<DoctorArgs>(),
             annotations: ro_ann,
         },
         ToolDef {
@@ -420,13 +523,19 @@ fn build_tool_list(allow_write: bool) -> ToolListResult {
             inputSchema: empty_schema,
             annotations: ro_ann,
         },
+        ToolDef {
+            name: "prana_plan_tier2",
+            description: "Generate a non-executing Tier-2 human-approval plan (ApprovalPlan) for privileged firmware/system actions (fw_stage, fw_unstage, udev_rules, auto_power_rules, ctl_force_override, audio_set_full_restart, bios, efivars, esp, bootloader, kernel_params)",
+            inputSchema: std.JsonSchema.json_schema<PlanTier2Args>(),
+            annotations: ro_ann,
+        },
     ]
 
     if allow_write {
         let write_ann = tier1_write_annotations()
         tools.push(ToolDef {
             name: "prana_ctl_set",
-            description: "Apply or dry-run a Tier-1 hardware control change (defaults to dry_run=true, supports expect_previous; Tier-2 targets return an ApprovalPlan without executing)",
+            description: "Apply or dry-run a Tier-1 hardware control change (defaults to dry_run=true, supports expect_previous; use prana_plan_tier2 for Tier-2 approval plans)",
             inputSchema: std.JsonSchema.json_schema<CtlSetArgs>(),
             annotations: write_ann,
         })
@@ -591,14 +700,6 @@ fn cursor_opt_bool_strict(obj: std.json.Cursor, key: str) -> Result<Option<bool>
     }
 }
 
-fn cursor_opt_u64_strict(obj: std.json.Cursor, key: str) -> Result<Option<u64>, str> {
-    try {
-        Result.Ok(obj.opt_u64(key)?)
-    } catch {
-        std.json.Bad { .. } => Result.Err("parameter '$key' must be an unsigned integer"),
-    }
-}
-
 fn cursor_opt_preset(obj: std.json.Cursor) -> Result<Option<CtlPreset>, str> {
     try {
         match obj.opt_field("preset")? {
@@ -614,91 +715,130 @@ priv fn dispatch_ctl_set_cap(
     args: std.json.Cursor,
     cfg: Config,
 ) -> Result<str, str> needs { prana.sysfs.Read, prana.sysfs.Write, prana.sysfs.AccessProbe } {
-    match find_unknown_field(args, ["knob", "value", "preset", "dry_run", "expect_previous", "tier", "force"]) {
-        .Ok(.Some(bad_key)) => return Result.Err("unknown parameter '$bad_key' for prana_ctl_set"),
-        .Err(msg) => return Result.Err(msg),
+    match find_unknown_field(args, ["knob", "value", "preset", "dry_run", "expect_previous"]) {
+        .Ok(.Some(bad_key)) => {
+            if bad_key == "tier" || bad_key == "force" {
+                return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                    command: "prana_ctl_set",
+                    code: "INVALID_PARAMS",
+                    message: "unknown parameter '$bad_key' for prana_ctl_set (use prana_plan_tier2 for Tier-2 approval plans)",
+                    detail: "field '$bad_key' is not in CtlSetArgs schema; call prana_plan_tier2 for Tier-2 human-approval plans",
+                }))
+            }
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: "unknown parameter '$bad_key' for prana_ctl_set",
+                detail: "field '$bad_key' is not in CtlSetArgs schema",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
         .Ok(.None) => {}
     }
 
     let knob_raw = match cursor_opt_str_strict(args, "knob") {
         .Ok(.Some(k)) => k.trim(),
-        .Ok(.None) => return Result.Err("missing required string parameter 'knob'"),
-        .Err(_) => return Result.Err("missing required string parameter 'knob'"),
+        .Ok(.None) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: "missing required string parameter 'knob'",
+                detail: "required field 'knob' was omitted",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: "missing required string parameter 'knob'",
+                detail: msg,
+            }))
+        }
     }
+
+    let knob = match parse_ctl_knob(knob_raw) {
+        .Some(k) => k,
+        .None => {
+            let msg = if is_tier2_target(knob_raw) {
+                "Tier-2 action '$knob_raw' is not accepted by prana_ctl_set; call prana_plan_tier2 for a Tier-2 approval plan"
+            } else {
+                "unsupported knob '$knob_raw'; pass a Tier-1 CtlKnob or call prana_plan_tier2 for Tier-2 approval plans"
+            }
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_VALUE",
+                message: msg,
+                detail: "knob='$knob_raw' is not a supported Tier-1 CtlKnob; use prana_plan_tier2 for Tier-2 actions",
+            }))
+        }
+    }
+
     let preset_opt = match cursor_opt_preset(args) {
         .Ok(p) => p,
-        .Err(msg) => return Result.Err(msg),
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
     }
     let value_opt = match cursor_opt_str_strict(args, "value") {
         .Ok(v) => v,
-        .Err(msg) => return Result.Err(msg),
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
     }
-    let tier_arg = match cursor_opt_u64_strict(args, "tier") {
-        .Ok(v) => v,
-        .Err(msg) => return Result.Err(msg),
-    }
-
     let dry_run = match cursor_opt_bool_strict(args, "dry_run") {
         .Ok(.Some(b)) => b,
         .Ok(.None) => true,
-        .Err(msg) => return Result.Err(msg.clone()),
-    }
-    let force_req = match cursor_opt_bool_strict(args, "force") {
-        .Ok(.Some(b)) => b,
-        .Ok(.None) => false,
-        .Err(msg) => return Result.Err(msg.clone()),
-    }
-
-    // Check Tier-2 targets BEFORE requiring `value` so requesting a Tier-2 target without
-    // `value` (e.g. `fw_unstage`, `udev_rules`, `bios`) still returns a structured `ApprovalPlan`.
-    if is_tier2_target(knob_raw) || tier_arg == Option.Some(2u64) {
-        let target_val = match value_opt {
-            .Some(v) => v.trim(),
-            .None => match preset_opt {
-                .Some(p) => preset_wire_name(p),
-                .None => "",
-            },
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg.clone(),
+            }))
         }
-        let plan = build_tier2_plan(knob_raw, target_val)
-        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
     }
-    if tier_arg is .Some(other_tier) {
-        return Result.Err("unknown parameter 'tier' ($other_tier): only tier=2 is accepted for Tier-2 approval plans")
-    }
-    if force_req {
-        let target_val = match value_opt {
-            .Some(v) => v.trim(),
-            .None => match preset_opt {
-                .Some(p) => preset_wire_name(p),
-                .None => "",
-            },
+    let expect_previous = match cursor_opt_str_strict(args, "expect_previous") {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_ctl_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
         }
-        let target_str = if target_val.is_empty() { knob_raw.clone() } else { "$knob_raw=$target_val" }
-        let cmd_str = if target_val.is_empty() {
-            "prana ctl $knob_raw <value> --force"
-        } else {
-            "prana ctl $knob_raw $target_val --force"
-        }
-        let plan = ApprovalPlan {
-            tier: 2u8,
-            action: "ctl_force_override",
-            target: target_str,
-            command: cmd_str,
-            requires_human_approval: true,
-            executed: false,
-            reason: "--force DMI overrides are Tier-2 human-gated and never execute autonomously over MCP",
-        }
-        return Result.Ok(std.json.encode<ApprovalPlan>(plan))
     }
 
     let value = match value_opt {
         .Some(v) => {
             let trimmed = v.trim()
-            if knob_raw == "preset" {
+            if knob is .Preset {
                 if preset_opt is .Some(p) {
                     let pname = preset_wire_name(p)
                     if !trimmed.is_empty() && std.text.ascii_lower_str(trimmed) != pname {
-                        return Result.Err("conflicting preset values: value='$trimmed' vs preset='$pname'")
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "conflicting preset values: value='$trimmed' vs preset='$pname'",
+                            detail: "value='$trimmed' disagrees with preset='$pname'",
+                        }))
                     }
                     pname
                 } else {
@@ -709,27 +849,30 @@ priv fn dispatch_ctl_set_cap(
             }
         }
         .None => {
-            if knob_raw == "preset" {
+            if knob is .Preset {
                 match preset_opt {
                     .Some(p) => preset_wire_name(p),
-                    .None => return Result.Err("missing required string parameter 'value'"),
+                    .None => {
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "missing required string parameter 'value'",
+                            detail: "preset knob requires 'value' or 'preset'",
+                        }))
+                    }
                 }
             } else {
-                return Result.Err("missing required string parameter 'value'")
+                return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                    command: "prana_ctl_set",
+                    code: "INVALID_PARAMS",
+                    message: "missing required string parameter 'value'",
+                    detail: "knob '$knob_raw' requires string parameter 'value'",
+                }))
             }
         }
     }
     let force = false
-    let expect_previous = match cursor_opt_str_strict(args, "expect_previous") {
-        .Ok(v) => v,
-        .Err(msg) => return Result.Err(msg),
-    }
     let root = if cfg.sysroot.is_empty() { "/" } else { cfg.sysroot.clone() }
-
-    let knob = match parse_ctl_knob(knob_raw) {
-        .Some(k) => k,
-        .None => return Result.Err("unsupported knob '$knob_raw'"),
-    }
 
     if knob is .Preset {
         let rep = try {
@@ -741,7 +884,10 @@ priv fn dispatch_ctl_set_cap(
                 expect_previous,
             })?
         } catch {
-            e => return Result.Err(e.describe()),
+            e => {
+                let (env, _) = prana.envelope.map_ctl_write_error("prana_ctl_set", e)
+                return Result.Err(encode_mcp_error_envelope(env))
+            }
         }
         return Result.Ok(std.json.encode<prana.ctl.PresetActionReport>(rep))
     }
@@ -751,7 +897,14 @@ priv fn dispatch_ctl_set_cap(
             .ConservationMode => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
+                    .None => {
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "invalid boolean value '$value' for $knob_raw",
+                            detail: "expected on/off, 1/0, or true/false",
+                        }))
+                    }
                 }
                 prana.ctl.set_conservation_checked_cap(prana.ctl.BoolCtlReq {
                     root,
@@ -764,7 +917,14 @@ priv fn dispatch_ctl_set_cap(
             .CameraPower => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
+                    .None => {
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "invalid boolean value '$value' for $knob_raw",
+                            detail: "expected on/off, 1/0, or true/false",
+                        }))
+                    }
                 }
                 prana.ctl.set_camera_checked_cap(prana.ctl.BoolCtlReq {
                     root,
@@ -777,7 +937,14 @@ priv fn dispatch_ctl_set_cap(
             .FnLock => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
+                    .None => {
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "invalid boolean value '$value' for $knob_raw",
+                            detail: "expected on/off, 1/0, or true/false",
+                        }))
+                    }
                 }
                 prana.ctl.set_fn_lock_checked_cap(prana.ctl.BoolCtlReq {
                     root,
@@ -790,7 +957,14 @@ priv fn dispatch_ctl_set_cap(
             .UsbCharging => {
                 let b = match parse_bool_val(value) {
                     .Some(v) => v,
-                    .None => return Result.Err("invalid boolean value '$value' for $knob_raw"),
+                    .None => {
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "invalid boolean value '$value' for $knob_raw",
+                            detail: "expected on/off, 1/0, or true/false",
+                        }))
+                    }
                 }
                 prana.ctl.set_usb_charging_checked_cap(prana.ctl.BoolCtlReq {
                     root,
@@ -832,7 +1006,12 @@ priv fn dispatch_ctl_set_cap(
                     std.num.parse_u64(value)?
                 } catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
-                        return Result.Err("invalid integer '$value' for charge_control_start_threshold")
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "invalid integer '$value' for charge_control_start_threshold",
+                            detail: "expected unsigned integer percentage",
+                        }))
                     }
                 }
                 prana.ctl.set_charge_start_threshold_checked_cap(prana.ctl.U64CtlReq {
@@ -848,7 +1027,12 @@ priv fn dispatch_ctl_set_cap(
                     std.num.parse_u64(value)?
                 } catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
-                        return Result.Err("invalid integer '$value' for charge_control_end_threshold")
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "invalid integer '$value' for charge_control_end_threshold",
+                            detail: "expected unsigned integer percentage",
+                        }))
                     }
                 }
                 prana.ctl.set_charge_end_threshold_checked_cap(prana.ctl.U64CtlReq {
@@ -864,7 +1048,12 @@ priv fn dispatch_ctl_set_cap(
                     std.num.parse_u64(value)?
                 } catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
-                        return Result.Err("invalid integer '$value' for kbd_backlight")
+                        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                            command: "prana_ctl_set",
+                            code: "INVALID_PARAMS",
+                            message: "invalid integer '$value' for kbd_backlight",
+                            detail: "expected unsigned integer brightness level",
+                        }))
                     }
                 }
                 prana.ctl.set_kbd_backlight_checked_cap(prana.ctl.U64CtlReq {
@@ -875,10 +1064,20 @@ priv fn dispatch_ctl_set_cap(
                     expect_previous,
                 })?
             }
-            .Preset => return Result.Err("unreachable preset dispatch"),
+            .Preset => {
+                return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                    command: "prana_ctl_set",
+                    code: "INVALID_PARAMS",
+                    message: "unreachable preset dispatch",
+                    detail: "internal preset dispatch error",
+                }))
+            }
         }
     } catch {
-        e => return Result.Err(e.describe()),
+        e => {
+            let (env, _) = prana.envelope.map_ctl_write_error("prana_ctl_set", e)
+            return Result.Err(encode_mcp_error_envelope(env))
+        }
     }
     Result.Ok(std.json.encode<prana.ctl.ActionReport>(action))
 }
@@ -888,42 +1087,108 @@ priv fn dispatch_audio_set(
     cfg: Config,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if cursor_has_field(args, "assets_dir") || cursor_has_field(args, "config_dir") {
-        return Result.Err("client-supplied assets_dir/config_dir overrides are refused for security")
+        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+            command: "prana_audio_set",
+            code: "INVALID_PARAMS",
+            message: "client-supplied assets_dir/config_dir overrides are refused for security",
+            detail: "assets_dir and config_dir must come from server configuration or host XDG/HOME environment",
+        }))
     }
     match find_unknown_field(args, ["mode", "dry_run", "no_restart", "expect_previous"]) {
-        .Ok(.Some(bad_key)) => return Result.Err("unknown parameter '$bad_key' for prana_audio_set"),
-        .Err(msg) => return Result.Err(msg),
+        .Ok(.Some(bad_key)) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: "unknown parameter '$bad_key' for prana_audio_set",
+                detail: "field '$bad_key' is not in AudioSetArgs schema",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
         .Ok(.None) => {}
     }
     let mode_raw = match cursor_opt_str_strict(args, "mode") {
         .Ok(.Some(m)) => m.trim(),
-        .Ok(.None) => return Result.Err("missing required string parameter 'mode'"),
-        .Err(_) => return Result.Err("missing required string parameter 'mode'"),
+        .Ok(.None) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: "missing required string parameter 'mode'",
+                detail: "required field 'mode' was omitted",
+            }))
+        }
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: "missing required string parameter 'mode'",
+                detail: msg,
+            }))
+        }
     }
     let mode_enum = match std.text.ascii_lower_str(mode_raw) {
         "music" => AudioMode.Music,
         "dynamic" => AudioMode.Dynamic,
-        _ => return Result.Err("unsupported audio mode '$mode_raw' (expected 'music' or 'dynamic')"),
+        _ => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: "unsupported audio mode '$mode_raw' (expected 'music' or 'dynamic')",
+                detail: "mode='$mode_raw', allowed='music dynamic'",
+            }))
+        }
     }
     let mode = audio_mode_name(mode_enum)
     let dry_run = match cursor_opt_bool_strict(args, "dry_run") {
         .Ok(.Some(b)) => b,
         .Ok(.None) => true,
-        .Err(msg) => return Result.Err(msg.clone()),
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg.clone(),
+            }))
+        }
     }
     let no_restart = match cursor_opt_bool_strict(args, "no_restart") {
         .Ok(.Some(b)) => b,
         .Ok(.None) => false,
-        .Err(msg) => return Result.Err(msg.clone()),
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg.clone(),
+            }))
+        }
     }
     let expect_previous = match cursor_opt_str_strict(args, "expect_previous") {
         .Ok(v) => v,
-        .Err(msg) => return Result.Err(msg),
+        .Err(msg) => {
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "INVALID_PARAMS",
+                message: msg.clone(),
+                detail: msg,
+            }))
+        }
     }
     let assets_dir = resolve_assets_dir(cfg)
     let config_dir = resolve_config_dir(cfg)
     if assets_dir.is_empty() || config_dir.is_empty() {
-        return Result.Err("assets_dir and config_dir could not be resolved from config or XDG/HOME env")
+        return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+            command: "prana_audio_set",
+            code: "INVALID_PARAMS",
+            message: "assets_dir and config_dir could not be resolved from config or XDG/HOME env",
+            detail: "configure --assets-dir/--config-dir or set XDG/HOME environment variables",
+        }))
     }
 
     let st = prana.audio.probe_status(prana.audio.StatusReq {
@@ -933,15 +1198,7 @@ priv fn dispatch_audio_set(
     })
 
     if !dry_run && !no_restart && !st.restart_free {
-        let plan = ApprovalPlan {
-            tier: 2u8,
-            action: "audio_set_full_restart",
-            target: mode.clone(),
-            command: "prana audio set $mode",
-            requires_human_approval: true,
-            executed: false,
-            reason: "full PipeWire/WirePlumber stack restart is Tier-2 human-gated; install prana-speaker-tuning.service for restart-free switching or pass no_restart=true",
-        }
+        let plan = plan_tier2_action("audio_set_full_restart", Option.Some(mode.clone()))
         return Result.Ok(std.json.encode<ApprovalPlan>(plan))
     }
 
@@ -952,7 +1209,12 @@ priv fn dispatch_audio_set(
             .None => "none",
         }
         if actual != exp {
-            return Result.Err("state conflict on audio mode: expected previous '$exp', actual '$actual'")
+            return Result.Err(mcp_err(prana.envelope.ErrorSpec {
+                command: "prana_audio_set",
+                code: "STATE_CONFLICT",
+                message: "state conflict on audio mode: expected previous '$exp', actual '$actual'",
+                detail: "knob=audio_mode, expected='$exp', actual='$actual'",
+            }))
         }
     }
 
@@ -966,7 +1228,10 @@ priv fn dispatch_audio_set(
                 no_restart,
             })?
         } catch {
-            e => return Result.Err(e.describe()),
+            e => {
+                let (env, _) = prana.envelope.map_audio_error("prana_audio_set", e)
+                return Result.Err(encode_mcp_error_envelope(env))
+            }
         }
     }
     Result.Ok(std.json.encode<prana.audio.SetReport>(rep))
@@ -1041,7 +1306,7 @@ priv fn make_tool_result(payload_json: str, is_error: bool) -> ToolCallResult {
 pub fn handle_jsonrpc_line(
     line: str,
     config: Config,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return Option.None
@@ -1253,18 +1518,95 @@ pub fn handle_jsonrpc_line(
                         "client-supplied assets_dir/config_dir overrides are refused for security",
                     ))
                 }
-                match find_unknown_field(args, []) {
-                    .Ok(.Some(bad_key)) => {
+                if name == "prana_plan_tier2" {
+                    match find_unknown_field(args, ["action", "target"]) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_plan_tier2'",
+                            ))
+                        }
+                        .Err(msg) => {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                        }
+                        .Ok(.None) => {}
+                    }
+                    let action_raw = match cursor_opt_str_strict(args, "action") {
+                        .Ok(.Some(a)) => a.trim(),
+                        .Ok(.None) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "prana_plan_tier2 requires non-empty string parameter 'action'",
+                            ))
+                        }
+                        .Err(msg) => {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                        }
+                    }
+                    if action_raw.is_empty() || !is_safe_tier2_plan_token(action_raw) {
                         return Option.Some(build_jsonrpc_err(
                             id_raw,
                             ERR_INVALID_PARAMS,
-                            "unknown parameter '$bad_key' for read-only tool '$name'",
+                            "prana_plan_tier2 requires safe non-empty string parameter 'action' without control or shell metacharacters",
                         ))
                     }
-                    .Err(msg) => {
-                        return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                    let target_opt = match cursor_opt_str_strict(args, "target") {
+                        .Ok(t) => t,
+                        .Err(msg) => {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                        }
                     }
-                    .Ok(.None) => {}
+                    if target_opt is .Some(t) && !is_safe_tier2_plan_token(t.trim()) {
+                        return Option.Some(build_jsonrpc_err(
+                            id_raw,
+                            ERR_INVALID_PARAMS,
+                            "prana_plan_tier2 parameter 'target' contains disallowed control or shell metacharacters",
+                        ))
+                    }
+                    let plan = plan_tier2_action(action_raw, target_opt)
+                    return Option.Some(build_jsonrpc_ok(
+                        id_raw,
+                        make_tool_result(std.json.encode<ApprovalPlan>(plan), false),
+                    ))
+                }
+                let only_issues = if name == "prana_doctor" {
+                    match find_unknown_field(args, ["only_issues"]) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool 'prana_doctor'",
+                            ))
+                        }
+                        .Err(msg) => {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                        }
+                        .Ok(.None) => {}
+                    }
+                    match cursor_opt_bool_strict(args, "only_issues") {
+                        .Ok(.Some(b)) => b,
+                        .Ok(.None) => false,
+                        .Err(msg) => {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                        }
+                    }
+                } else {
+                    match find_unknown_field(args, []) {
+                        .Ok(.Some(bad_key)) => {
+                            return Option.Some(build_jsonrpc_err(
+                                id_raw,
+                                ERR_INVALID_PARAMS,
+                                "unknown parameter '$bad_key' for read-only tool '$name'",
+                            ))
+                        }
+                        .Err(msg) => {
+                            return Option.Some(build_jsonrpc_err(id_raw, ERR_INVALID_PARAMS, msg))
+                        }
+                        .Ok(.None) => {}
+                    }
+                    false
                 }
                 let assets_dir = resolve_assets_dir(config)
                 let config_dir = resolve_config_dir(config)
@@ -1279,6 +1621,7 @@ pub fn handle_jsonrpc_line(
                         assets_dir,
                         config_dir,
                         home_dir,
+                        only_issues,
                     })
                 }
                 return match ro_res {
@@ -1358,7 +1701,7 @@ fn emit_response(
 
 priv fn run_mcp_logged(
     config: Config,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.Log } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.Log } {
     let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_JSONRPC_LINE_BYTES))
     let out = std.io.StdoutWriter.new()
 
@@ -1496,7 +1839,7 @@ layer StderrWarnLog: std.Log needs { std.sys.Stdio } {
 /// Runs the pure-`std` stdio JSON-RPC 2.0 MCP server loop until clean EOF or broken pipe.
 pub fn run_mcp(
     config: Config,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     provide { StderrWarnLog } {
         run_mcp_logged(config)
     }

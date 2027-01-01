@@ -666,3 +666,162 @@ test "create_snapshot_ro captures proc/cpuinfo, non-IdeaPad backends, hwmon/devi
         assert !(std.sys.Fs.exists("/mh_snap/sys/bus/pci/devices/0000:03:00.0/pp_dpm_sclk")?)
     }
 }
+
+layer RecordCreateDirModeFs(
+    calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(calls, |mut xs: Vec<str>| {
+            xs.push("$path:$mode")
+        })
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+test "create_snapshot and create_bundle reject pre-planted intermediate and leaf symlinks without writing through them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_snapshot_source("/sym_src", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        std.sys.Fs.make_dir_all("/sym_out/sys")?
+        std.sys.Fs.symlink("/elsewhere", "/sym_out/sys/class")?
+
+        let err = try {
+            let _ = create_snapshot("/sym_src", "/sym_out")?
+            Error.Missing { path: "" }
+        } catch {
+            e => e,
+        }
+        assert err is .InvalidArg { .. }
+        assert err.describe().contains("symlink")
+        assert std.sys.Fs.list("/elsewhere")?.is_empty()
+
+        // Also reject a pre-planted symlink at a bundle manifest leaf.
+        std.sys.Fs.make_dir_all("/sym_bundle")?
+        std.sys.Fs.symlink("/elsewhere/pwned.json", "/sym_bundle/status.json")?
+        let b_err = try {
+            let _ = create_bundle(BundleReq {
+                root: "/sym_src",
+                out_dir: "/sym_bundle",
+            })?
+            Error.Missing { path: "" }
+        } catch {
+            e => e,
+        }
+        assert b_err is .InvalidArg { .. }
+        assert b_err.describe().contains("symlink")
+        assert !(std.sys.Fs.exists("/elsewhere/pwned.json")?)
+    }
+}
+
+test "create_snapshot filters efivars by exact GUID and copies Capsule0000..FFFF while skipping spoofed names" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_snapshot_source("/ev_src", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        let ev_dir = "/ev_src/sys/firmware/efi/efivars"
+        std.sys.Fs.make_dir_all(ev_dir)?
+        let dummy: Vec<u8> = [0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+        let ok_os_ind = "OsIndications-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+        let ok_os_sup = "OsIndicationsSupported-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+        let ok_cap_last = "CapsuleLast-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}"
+        let ok_cap_ffff = "CapsuleFFFF-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}"
+        let bad_os_ind = "OsIndications-00000000-0000-0000-0000-000000000000"
+        let bad_cap_guid = "Capsule0000-wrong-guid"
+        let bad_cap_hex = "CapsuleGGGG-${prana.hw.efivars.EFI_CAPSULE_REPORT_GUID}"
+        let bad_cap_last = "CapsuleLast-${prana.hw.efivars.EFI_GLOBAL_GUID}"
+
+        for name in [
+            ok_os_ind.clone(),
+            ok_os_sup.clone(),
+            ok_cap_last.clone(),
+            ok_cap_ffff.clone(),
+            bad_os_ind.clone(),
+            bad_cap_guid.clone(),
+            bad_cap_hex.clone(),
+            bad_cap_last.clone(),
+        ] {
+            std.sys.Fs.write("$ev_dir/$name", dummy)?
+        }
+
+        let meta = create_snapshot("/ev_src", "/ev_snap")?
+        assert meta.ok
+        let out_ev = "/ev_snap/sys/firmware/efi/efivars"
+        assert std.sys.Fs.exists("$out_ev/$ok_os_ind")?
+        assert std.sys.Fs.exists("$out_ev/$ok_os_sup")?
+        assert std.sys.Fs.exists("$out_ev/$ok_cap_last")?
+        assert std.sys.Fs.exists("$out_ev/$ok_cap_ffff")?
+        assert !(std.sys.Fs.exists("$out_ev/$bad_os_ind")?)
+        assert !(std.sys.Fs.exists("$out_ev/$bad_cap_guid")?)
+        assert !(std.sys.Fs.exists("$out_ev/$bad_cap_hex")?)
+        assert !(std.sys.Fs.exists("$out_ev/$bad_cap_last")?)
+    }
+}
+
+test "create_snapshot, create_bundle, and run_reboot_verify create fresh root dirs via create_dir_mode 0o700" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_snapshot_source("/m_src", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        let calls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+
+        let _ = provide { RecordCreateDirModeFs(calls) } {
+            let _ = create_snapshot("/m_src", "/mode_snap")?
+            let _ = create_bundle(BundleReq {
+                root: "/m_src",
+                out_dir: "/mode_bundle",
+            })?
+            let proc_log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move proc_log)
+            let _ = provide { std.sys.SystemProcess } {
+                provide { RecordingProcess(proc_log, true) } {
+                    run_reboot_verify(RebootVerifyReq {
+                        root: "/m_src",
+                        bundle_dir: "/mode_rb",
+                        register: false,
+                        dry_run: true,
+                    })?
+                }
+            }
+            true
+        }
+
+        let created = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(calls, |mut xs: Vec<str>| xs.clone())
+        assert created.contains("/mode_snap:448")
+        assert created.contains("/mode_bundle:448")
+        assert created.contains("/mode_bundle/snapshot:448")
+        assert created.contains("/mode_rb:448")
+        assert created.contains("/mode_rb/pre-reboot-snapshot:448")
+    }
+}
+
+test "create_snapshot rejects multi-level ancestor symlinks and guards suspended xe GPU hwmon" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_snapshot_source("/xe_src", "NKCN34WW", "balanced", "80000000", "suspended", "85")?
+        std.sys.Fs.make_dir_all("/xe_src/sys/bus/pci/devices/0000:03:00.0/power")?
+        write_mem("/xe_src/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")?
+        write_mem("/xe_src/sys/bus/pci/devices/0000:03:00.0/vendor", "0x8086\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "/xe_src/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_mem("/xe_src/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "suspended\n")?
+        std.sys.Fs.make_dir_all("/xe_src/sys/class/hwmon/hwmon9")?
+        write_mem("/xe_src/sys/class/hwmon/hwmon9/name", "xe\n")?
+        write_mem("/xe_src/sys/class/hwmon/hwmon9/fan1_input", "2200\n")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "/xe_src/sys/class/hwmon/hwmon9/device")?
+
+        // Multi-level ancestor symlink (/tmp/evil_sym/a/out) must be rejected fail-closed.
+        std.sys.Fs.make_dir_all("/tmp/real_target")?
+        std.sys.Fs.symlink("/tmp/real_target", "/tmp/evil_sym")?
+        let sym_err = try {
+            let _ = create_snapshot("/xe_src", "/tmp/evil_sym/a/out")?
+            false
+        } catch {
+            Error.InvalidArg { detail, .. } => detail.contains("symlink"),
+            _ => ?,
+        }
+        assert sym_err
+        assert !std.sys.Fs.exists("/tmp/real_target/a")?
+
+        // Snapshot into clean dir skips suspended xe fan1_input to avoid waking D3cold GPU.
+        let meta = create_snapshot("/xe_src", "/xe_snap")?
+        assert meta.ok
+        assert std.sys.Fs.exists("/xe_snap/sys/class/hwmon/hwmon9/name")?
+        assert !std.sys.Fs.exists("/xe_snap/sys/class/hwmon/hwmon9/fan1_input")?
+    }
+}

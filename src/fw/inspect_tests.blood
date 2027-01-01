@@ -734,3 +734,293 @@ test "inspect_file_ro probes sysfs via injected SysfsRead capability" {
         assert r_ro.verdict == "ok"
     }
 }
+
+fn make_ux_cap() -> Vec<u8> fails { prana.sysfs.Error } {
+    let ux_g = prana.hw.esrt.EfiGuid.parse(prana.fw.capsule.UX_CAPSULE_GUID)?
+    let total = 28u64 + 16u64
+    let cap = Vec.with_capacity<u8>(total)
+    cap.push_bytes(prana.hw.esrt.EfiGuid.to_bytes_le(ux_g).view_of())
+    cap.push_u32_le(28u32)
+    cap.push_u32_le(prana.fw.capsule.FLAG_PERSIST_ACROSS_RESET)
+    cap.push_u32_le(total.to_u32())
+    let i: u64 = 0u64
+    while i < 16u64 {
+        cap.push(0x22u8)
+        i += 1u64
+    }
+    cap
+}
+
+test "inspect_file supports .cab .bin FMP payloads and skips UEFI UX splash capsules" {
+    provide { std.sys.MemFs, MockTransport, MockExtractor([]) } {
+        seed_sysroot("/sys", "NKCN32WW", "1", "80", "32", "30")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.write("/dl/lvfs.cab", [0x4du8, 0x53u8, 0x43u8, 0x46u8, 0u8, 0u8, 0u8, 0u8])?
+
+        let fmp_bin = make_fmp_cap("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+        let ux_cap = make_ux_cap()?
+
+        // 1. .cab with a .bin FMP capsule (LVFS layout) selects it as cab_uefi_capsule.
+        let bin_only_members: Vec<ExtractedMember> = [
+            ExtractedMember { name: "firmware.bin", bytes: fmp_bin.clone() },
+        ]
+        provide { MockExtractor(bin_only_members) } {
+            let loaded = inspect_and_load_file("/dl/lvfs.cab", "/sys")?
+            assert loaded.report.detected_format == "cab_uefi_capsule"
+            assert loaded.report.container_note == "CAB member 'firmware.bin' (${fmp_bin.len()} bytes)"
+            assert loaded.report.verdict == "ok"
+            assert loaded.payload_bytes == fmp_bin
+        }
+
+        // 2. .cab with UX splash (.cap + .bin), non-capsule metadata .bin, AND primary FMP .bin
+        //    must skip UX and non-capsule blobs and select the primary FMP payload.
+        let mixed_members: Vec<ExtractedMember> = [
+            ExtractedMember { name: "00-splash.cap", bytes: ux_cap.clone() },
+            ExtractedMember { name: "01-ux.bin", bytes: ux_cap.clone() },
+            ExtractedMember { name: "02-meta.bin", bytes: [0x01u8, 0x02u8, 0x03u8, 0x04u8] },
+            ExtractedMember { name: "subdir/firmware.bin", bytes: fmp_bin.clone() },
+        ]
+        provide { MockExtractor(mixed_members) } {
+            let loaded = inspect_and_load_file("/dl/lvfs.cab", "/sys")?
+            assert loaded.report.detected_format == "cab_uefi_capsule"
+            assert loaded.report.container_note == "CAB member 'subdir/firmware.bin' (${fmp_bin.len()} bytes)"
+            assert loaded.report.verdict == "ok"
+            assert loaded.payload_bytes == fmp_bin
+        }
+
+        // 3. .cab with ONLY UX splash capsule(s) and no .fd must fail cleanly with ArchiveError.ExtractFailed.
+        let ux_only_members: Vec<ExtractedMember> = [
+            ExtractedMember { name: "splash.cap", bytes: ux_cap },
+        ]
+        provide { MockExtractor(ux_only_members) } {
+            let ux_err = try {
+                let _ = inspect_file("/dl/lvfs.cab", "/sys")?
+                ""
+            } catch {
+                ArchiveError.ExtractFailed { detail } => detail,
+                other => fail other,
+            }
+            assert ux_err.contains("UX")
+        }
+    }
+}
+
+layer MockBsdtarNestedProcess(tv_stdout: str, files: Vec<ExtractedMember>): std.sys.Process needs { std.sys.Process, std.sys.Fs, MockBsdtarLog } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let args = cmd.args.clone()
+        MockBsdtarLog.record(args, cmd.env)
+        let is_tv = args.len() >= 1u64 && args[0] == "-tvf"
+        let is_xf = args.len() >= 4u64 && args[0] == "-xf" && args[2] == "-C"
+        if is_tv {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: tv_stdout.clone(),
+                stderr: "",
+                timed_out: false,
+            }
+        }
+        if is_xf {
+            let out_base = args[3].clone()
+            for f in files {
+                let out_path = std.path.join_in(std.path.PathFlavor.Posix, out_base, f.name)
+                let parent = try {
+                    std.path.parent_in(std.path.PathFlavor.Posix, out_path)?
+                } catch {
+                    std.NotFound {} => out_base,
+                }
+                std.sys.Fs.make_dir_all(parent)?
+                std.sys.Fs.write(out_path, f.bytes)?
+            }
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "",
+                stderr: "",
+                timed_out: false,
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    ..
+}
+
+test "BsdtarExtractor preserves relative paths in ExtractedMember.name for nested files" {
+    let fw_bytes: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    let ini_bytes = std.bytes.of_str("[AC_Adapter]\nBatteryBound=35\n")
+    let nested_files: Vec<ExtractedMember> = [
+        ExtractedMember { name: "subdir/fw.bin", bytes: fw_bytes.clone() },
+        ExtractedMember { name: "subdir/platform.ini", bytes: ini_bytes.clone() },
+        ExtractedMember { name: "root.cap", bytes: [1u8, 2u8] },
+    ]
+    let tv_out = "drwxr-xr-x  0 0      0           0 Dec 24 16:00 subdir/\n-rw-r--r--  0 0      0           4 Dec 24 16:00 subdir/fw.bin\n-rw-r--r--  0 0      0          29 Dec 24 16:00 subdir/platform.ini\n-rw-r--r--  0 0      0           2 Dec 24 16:00 root.cap\n"
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.SystemEnv,
+        MockBsdtarLogLayer,
+        MockBsdtarNestedProcess(tv_out, nested_files),
+        BsdtarExtractor,
+    } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let members = ArchiveExtractor.extract_archive_bytes([0x4du8, 0x53u8, 0x43u8, 0x46u8], "cab")?
+        assert members.len() == 3u64
+        assert members[0].name == "root.cap"
+        assert members[1].name == "subdir/fw.bin"
+        assert members[1].bytes == fw_bytes
+        assert members[2].name == "subdir/platform.ini"
+        assert members[2].bytes == ini_bytes
+    }
+}
+
+fn inspect_fnv_hex_64(bytes: [u8]) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_hex(h, 16u64, std.enc.Case.Lower)
+    out.push_hex(bytes.len(), 16u64, std.enc.Case.Lower)
+    out.push_hex(h ^ 0x55aa55aa55aa55aau64, 16u64, std.enc.Case.Lower)
+    out.push_hex(h + bytes.len(), 16u64, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+layer HashingMockTransport: prana.fw.transport.Transport needs { std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { prana.fw.transport.Error } {
+        let _ = url
+        ""
+    }
+    fn fetch_verified_text(req: prana.fw.transport.VerifiedFetch) -> str fails { prana.fw.transport.Error } {
+        let _ = req
+        ""
+    }
+    fn download_verified_file(req: prana.fw.transport.VerifiedDownload) -> u64 fails { prana.fw.transport.Error } {
+        let _ = req
+        0u64
+    }
+    fn sha256_file(path: str) -> str fails { prana.fw.transport.Error } {
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => fail prana.fw.transport.Error.Io { detail: e.path.clone() },
+        }
+        inspect_fnv_hex_64(data.view_of())
+    }
+}
+
+shareable service ToctouSpyLog {
+    fn bump_open();
+    fn bump_direct_read();
+    fn open_count() -> u64;
+    fn direct_read_count() -> u64;
+}
+
+layer ToctouSpyLogLayer: ToctouSpyLog {
+    let opens: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn bump_open() {
+        std.sync.Shared.with_mutex<u64, ()>(opens, |mut c: u64| {
+            c += 1u64
+        })
+    }
+    fn bump_direct_read() {
+        std.sync.Shared.with_mutex<u64, ()>(reads, |mut c: u64| {
+            c += 1u64
+        })
+    }
+    fn open_count() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(opens, |mut c: u64| {
+            c
+        })
+    }
+    fn direct_read_count() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(reads, |mut c: u64| {
+            c
+        })
+    }
+}
+
+layer MutateAfterFirstReadFs(target_path: str, replacement: Vec<u8>): std.sys.Fs needs { std.sys.Fs, ToctouSpyLog } {
+    let mutate_on_close: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path == target_path {
+            ToctouSpyLog.bump_open()
+            if ToctouSpyLog.open_count() == 1u64 {
+                std.sync.Shared.with_mutex<bool, ()>(mutate_on_close, |mut armed: bool| {
+                    armed = true
+                })
+            }
+        }
+        fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        let should_mutate = std.sync.Shared.with_mutex<bool, bool>(mutate_on_close, |mut armed: bool| {
+            if armed {
+                armed = false
+                true
+            } else {
+                false
+            }
+        })
+        if should_mutate {
+            std.sys.Fs.write(target_path, replacement)?
+        }
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == target_path {
+            ToctouSpyLog.bump_direct_read()
+        }
+        std.sys.Fs.read(path)?
+    }
+
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        if path.display_safe() == target_path {
+            fail std.sys.io(std.sys.IoKind.Denied, path.display_safe())
+        }
+        std.sys.Fs.mmap_ro_os(path)?
+    }
+    ..
+}
+
+test "inspect_and_load_file reads once without mmap and hashes the exact parsed buffer (TOCTOU-free)" {
+    let cap_a = make_fmp_cap("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 35u32, 30u32)?
+    let cap_b = make_fmp_cap("aaaaaaaa-bbbb-cccc-ddee-ff0011223344", 99u32, 30u32)?
+    let sha_a = inspect_fnv_hex_64(cap_a.view_of())
+    let sha_b = inspect_fnv_hex_64(cap_b.view_of())
+    assert sha_a != sha_b
+
+    provide {
+        std.sys.MemFs,
+        ToctouSpyLogLayer,
+        MutateAfterFirstReadFs("/dl/race.cap", cap_b.clone()),
+        HashingMockTransport,
+        MockExtractor([]),
+    } {
+        seed_sysroot("/sys", "NKCN32WW", "1", "80", "32", "30")?
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.write("/dl/race.cap", cap_a)?
+
+        let loaded = inspect_and_load_file("/dl/race.cap", "/sys")?
+        // Source file was opened strictly once, never mmapped, and never re-read by sha256_file.
+        assert ToctouSpyLog.open_count() == 1u64
+        assert ToctouSpyLog.direct_read_count() == 0u64
+        // Parsed payload, capsule metadata, and SHA-256 all match the original first read (cap_a).
+        assert loaded.payload_bytes == cap_a
+        assert loaded.report.sha256 == sha_a
+        if loaded.report.uefi_capsule is .Some(cap_info) {
+            assert cap_info.payloads.len() == 1u64
+            assert cap_info.payloads[0].fmp_fw_version == .Some(35u32)
+        } else {
+            assert false
+        }
+        // Confirm the underlying file really was mutated to cap_b right after the first read.
+        assert std.sys.Fs.read("/dl/race.cap")? == cap_b
+    }
+}
