@@ -71,6 +71,9 @@ pub struct Report {
     capabilities: prana.hw.discovery.DeviceCapabilities,
     quirks: prana.hw.quirks.DeviceQuirks,
     redaction: prana.envelope.RedactionAttestation,
+    radio: prana.hw.radio.Report = prana.hw.radio.empty_report(),
+    tables: prana.hw.tables.Report = prana.hw.tables.empty_report(),
+    display_connectors: Vec<prana.hw.edid.ConnectorTopology> = [],
 }
 
 /// Compact issues-only report emitted by `prana doctor --only-issues --json`.
@@ -343,10 +346,18 @@ fn is_discharging(power: prana.hw.power.Report) -> bool {
     false
 }
 
+@derive(Copy)
+struct HostFlags {
+    is_desktop: bool,
+    has_tas2781: bool,
+    is_yoga_83dn: bool,
+}
+
 fn eval_power(
     dmi: prana.hw.dmi.Report,
     power: prana.hw.power.Report,
     gpu: prana.hw.gpu.Report,
+    thermal: prana.hw.thermal.Report,
     caps: prana.hw.discovery.DeviceCapabilities,
     mut findings: Vec<Finding>,
     mut summary: Summary,
@@ -642,6 +653,128 @@ fn eval_power(
         })
     }
 
+    if power.cpu_epp.mixed_epp {
+        let epps = std.text.join(power.cpu_epp.distinct_epps, ", ")
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "PWR_CPU_MIXED_EPP",
+            category: "power",
+            title: "Per-CPU Energy Performance Preference diverges across cores",
+            detail: "distinct_epps=[$epps] across ${power.cpu_epp.cpu_count} CPUs",
+            hint: "Re-apply a uniform EPP across all online CPUs so one cluster is not stuck in performance or power mode",
+        })
+    }
+
+    if power.cpu_epp.scaling_max_freq_divergent {
+        let lo_txt = match power.cpu_epp.min_scaling_max_freq_khz {
+            .Some(khz) => "$khz kHz (${khz / 1000u64} MHz)",
+            .None => "?",
+        }
+        let hi_txt = match power.cpu_epp.max_scaling_max_freq_khz {
+            .Some(khz) => "$khz kHz (${khz / 1000u64} MHz)",
+            .None => "?",
+        }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "PWR_CPU_FREQ_DIVERGENCE",
+            category: "power",
+            title: "CPU scaling_max_freq diverges across cores",
+            detail: "min_scaling_max_freq=$lo_txt vs max_scaling_max_freq=$hi_txt across ${power.cpu_epp.cpu_count} CPUs",
+            hint: "Check for partial cpufreq ceiling clamps left on a subset of CPU policies",
+        })
+    }
+
+    if power.adp0.online == Option.Some(true) {
+        let underpowered_reasons: Vec<str> = []
+        for b in bats {
+            if b.status == Option.Some("Discharging") {
+                let bname = non_empty_or(b.name, "BAT0")
+                match b.power_now_uw {
+                    .Some(pw) if pw > 0u64 => {
+                        let w_txt = prana.util.format_watts_uw(pw)
+                        underpowered_reasons.push("$bname discharging ($w_txt) while AC online")
+                    }
+                    _ => underpowered_reasons.push("$bname discharging while AC online"),
+                }
+            }
+        }
+        let pkg_hot = match thermal.coretemp.package_mc {
+            .Some(mc) => mc >= 65000i64,
+            .None => false,
+        }
+        let has_separate_mains = match power.mains_supply {
+            .Some(m) => !prana.hw.power.is_usb_pd_supply(m, Option.None),
+            .None => false,
+        }
+        let best_pd_name: Option<str> = Option.None
+        let best_pd_contract_uw: Option<u64> = Option.None
+        for p in power.usb_pd_ports {
+            if p.online != Option.Some(true)
+                || !prana.hw.power.is_host_usb_pd_supply(p.name, p.supply_type, p.scope)
+            {
+                continue
+            }
+            if has_separate_mains && !discharging && p.status == Option.Some("Not charging") {
+                continue
+            }
+            let contract_opt: Option<u64> = match p.negotiated_max_power_uw {
+                .Some(v) if v > 0u64 => Option.Some(v),
+                _ => p.power_now_uw,
+            }
+            if contract_opt is .Some(contract_uw) && contract_uw > 0u64 {
+                let is_better = match best_pd_contract_uw {
+                    .Some(prev) => contract_uw > prev,
+                    .None => true,
+                }
+                if is_better {
+                    best_pd_contract_uw = Option.Some(contract_uw)
+                    best_pd_name = Option.Some(p.name.clone())
+                }
+            }
+        }
+        let has_adequate_pd = match best_pd_contract_uw {
+            .Some(uw) => uw >= 45000000u64,
+            .None => false,
+        }
+        if best_pd_contract_uw is .Some(contract_uw) {
+            let below_45w = contract_uw < 45000000u64
+            let below_pl1 = match thermal.rapl.effective_pl1_uw {
+                .Some(pl1) => contract_uw < pl1 && (pkg_hot || discharging),
+                .None => false,
+            }
+            if below_45w || below_pl1 {
+                let pname = prana.util.opt_str_or(best_pd_name, "usb-pd")
+                let w_txt = prana.util.format_watts_uw(contract_uw)
+                if below_pl1 {
+                    let pl1_txt = match thermal.rapl.effective_pl1_uw {
+                        .Some(pl1) => prana.util.format_watts_uw(pl1),
+                        .None => "?",
+                    }
+                    underpowered_reasons.push("$pname negotiated $w_txt (< effective PL1 $pl1_txt)")
+                } else {
+                    underpowered_reasons.push("$pname negotiated $w_txt (< 45.00 W)")
+                }
+            }
+        }
+        if !has_adequate_pd {
+            for tc in power.typec_ports {
+                if tc.power_role == Option.Some("sink")
+                    && tc.partner_present
+                    && tc.power_operation_mode == Option.Some("default")
+                {
+                    underpowered_reasons.push("typec ${tc.name} sink in default USB power mode")
+                }
+            }
+        }
+        if !underpowered_reasons.is_empty() {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "PWR_UNDERPOWERED_CHARGER",
+                category: "power",
+                title: "Connected AC/USB-C charger appears underpowered",
+                detail: std.text.join(underpowered_reasons, "; "),
+                hint: "Use a higher-wattage USB-C PD or OEM AC adapter and a 5A/100W+ e-marked cable to avoid battery drain and power throttling",
+            })
+        }
+    }
+
     let rapl_total = power.rapl_domains.len()
     let rapl_ok: u64 = 0
     let rapl_root: u64 = 0
@@ -785,14 +918,13 @@ fn eval_gpu(
     }
 }
 
-priv fn eval_audio(
+fn eval_audio(
     audio: prana.hw.audio.Report,
-    has_tas2781: bool,
-    is_yoga_83dn: bool,
+    host: HostFlags,
     mut findings: Vec<Finding>,
     mut summary: Summary,
 ) {
-    if !has_tas2781 {
+    if !host.has_tas2781 {
         if !audio.cards.is_empty() || audio.pci_driver.is_some() {
             let drv = prana.util.opt_str_or(audio.pci_driver, "none")
             push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
@@ -808,7 +940,7 @@ priv fn eval_audio(
     let fw_ok: u64 = 0u64
     let missing_fw: Vec<str> = []
     for f in audio.firmware {
-        if !is_yoga_83dn && f.name == "TAS2XXX38D6.bin" {
+        if !host.is_yoga_83dn && f.name == "TAS2XXX38D6.bin" {
             continue
         }
         fw_total = fw_total + 1u64
@@ -844,7 +976,7 @@ priv fn eval_audio(
     if !audio.i2c_tas2781.i2c_driver_bound || audio.snd_hda_scodec_tas2781_holders == 0u64 {
         if audio.tas2781_i2c_blacklisted {
             let cfg = prana.util.opt_str_or(audio.tas2781_blacklist_file, "modprobe.d")
-            let quad_missing = if is_yoga_83dn && audio.bypass_script_present && !audio.bypass_script_quad_amp {
+            let quad_missing = if host.is_yoga_83dn && audio.bypass_script_present && !audio.bypass_script_quad_amp {
                 match audio.cali_amp_count {
                     .Some(n) => n >= 4u64,
                     .None => false,
@@ -861,7 +993,7 @@ priv fn eval_audio(
                     detail: "CALI_DATA reports $amp_n calibrated amps, but /usr/local/bin/2pa-byps.sh lacks 0x3e/0x3d support",
                     hint: "Update /usr/local/bin/2pa-byps.sh to program 0x3f 0x38 0x3e 0x3d so all 4 woofers power on",
                 })
-            } else if is_yoga_83dn {
+            } else if host.is_yoga_83dn {
                 let byps = if audio.bypass_script_present { "present" } else { "absent" }
                 let hint = if audio.bypass_script_present {
                     ""
@@ -919,6 +1051,16 @@ fn eval_sleep(
     let is_desktop = is_desktop_host(dmi, power, caps)
     let is_intel_laptop = dmi.is_target_model
         || (caps.cpu_vendor == prana.hw.discovery.CpuVendor.Intel && !is_desktop)
+    let desktop_fadt_s2idle = sleep.expects_s2idle == Option.Some(true)
+        && sleep.expects_s2idle_reason == Option.Some("acpi_fadt_low_power_s0_idle")
+    let expects_s2idle = if is_desktop {
+        desktop_fadt_s2idle
+    } else {
+        match sleep.expects_s2idle {
+            .Some(v) => v,
+            .None => is_intel_laptop,
+        }
+    }
 
     if fail_count > 0u64 || last_errno != 0i64 {
         let dev = prana.util.opt_str_or(sleep.suspend_stats.last_failed_dev, "none")
@@ -937,7 +1079,7 @@ fn eval_sleep(
             title: "s2idle sleep mode active",
             detail: "mem_sleep=[s2idle], success=$success_count, fail=$fail_count",
         })
-    } else if !is_intel_laptop {
+    } else if !expects_s2idle {
         if sleep.mem_sleep.active.is_some() {
             push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
                 id: "SLEEP_MODE_OK",
@@ -949,24 +1091,32 @@ fn eval_sleep(
     } else {
         let s2idle_hint = if dmi.is_target_model {
             "Yoga Pro 9 16IMH9 uses Modern Standby (s2idle)"
+        } else if sleep.amd_pmc.present {
+            "AMD Modern Standby (amd_pmc) uses s2idle for S0ix"
         } else {
-            "Modern Intel laptops typically use Modern Standby (s2idle)"
+            "Modern Standby platform expects s2idle (S0ix)"
+        }
+        let reason_note = match sleep.expects_s2idle_reason {
+            .Some(r) => " (expects_s2idle=$r)",
+            .None => "",
         }
         push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
             id: "SLEEP_NOT_S2IDLE",
             category: "sleep",
             title: "Active sleep mode is not s2idle",
-            detail: "mem_sleep active='$active_mode'",
+            detail: "mem_sleep active='$active_mode'$reason_note",
             hint: s2idle_hint,
         })
     }
 
+    let low_history = false
     let sleep_hist_ok = match sleep.sleep_history {
         .Some(h) if h.present && h.s2idle_count > 0u64 => {
             let latest_txt = match h.latest_s0ix_pct { .Some(v) => "$v%", .None => "?" }
             let avg_txt = match h.avg_s0ix_pct_x10 { .Some(v) => format_tenths_pct(v), .None => "?" }
             let drain_txt = match h.latest_drain_w_mw { .Some(mw) => prana.util.format_watts_uw(mw * 1000u64), .None => "n/a" }
             if h.latest_s0ix_pct is .Some(lp) && lp < 50u64 {
+                low_history = true
                 push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
                     id: "SLEEP_HISTORY_LOW_S0IX",
                     category: "sleep",
@@ -987,9 +1137,11 @@ fn eval_sleep(
         _ => false,
     }
 
+    let s0ix_zero_after_suspend = false
     match sleep.low_power_idle_system_residency_us {
         .Some(res) => {
             if success_count > 0u64 && res == 0u64 && active_mode == "s2idle" {
+                s0ix_zero_after_suspend = true
                 push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
                     id: "SLEEP_S0IX_ZERO_AFTER_SUSPEND",
                     category: "sleep",
@@ -1014,7 +1166,7 @@ fn eval_sleep(
             }
         }
         .None => {
-            if is_intel_laptop && active_mode == "s2idle" {
+            if is_intel_laptop && expects_s2idle && active_mode == "s2idle" {
                 push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
                     id: "SLEEP_S0IX_UNAVAILABLE",
                     category: "sleep",
@@ -1025,15 +1177,39 @@ fn eval_sleep(
         }
     }
 
+    let sleep_degraded = s0ix_zero_after_suspend
+        || low_history
+        || (success_count > 0u64 && sleep.pmc_core.slp_s0_residency_usec == Option.Some(0u64))
+
     match sleep.pmc_core_status {
-        "ok" => push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
-            id: "SLEEP_PMC_CORE_OK",
-            category: "sleep",
-            title: "pmc_core debugfs accessible",
-            detail: "/sys/kernel/debug/pmc_core readable",
-        }),
+        "ok" => {
+            push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                id: "SLEEP_PMC_CORE_OK",
+                category: "sleep",
+                title: "pmc_core debugfs accessible",
+                detail: "/sys/kernel/debug/pmc_core readable",
+            })
+            let pmc_detail_parts: Vec<str> = []
+            if !sleep.pmc_core.blocking_ips.is_empty() {
+                let blockers = std.text.join(sleep.pmc_core.blocking_ips, ", ")
+                pmc_detail_parts.push("blocking_ips=[$blockers]")
+            }
+            if sleep_degraded && !sleep.pmc_core.ltr_blocking_ips.is_empty() {
+                let ltr_blockers = std.text.join(sleep.pmc_core.ltr_blocking_ips, ", ")
+                pmc_detail_parts.push("ltr_blocking_ips=[$ltr_blockers]")
+            }
+            if !pmc_detail_parts.is_empty() {
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    id: "SLEEP_PMC_CORE_BLOCKERS",
+                    category: "sleep",
+                    title: "Intel pmc_core reports IP blocks preventing S0ix",
+                    detail: std.text.join(pmc_detail_parts, "; "),
+                    hint: "Inspect /sys/kernel/debug/pmc_core substate status and LTR values for the listed IP blocks",
+                })
+            }
+        }
         "needs_root" => {
-            if is_intel_laptop {
+            if is_intel_laptop && expects_s2idle {
                 push_finding(mut findings, mut summary, Severity.NeedsRoot, FindingSpec {
                     id: "SLEEP_PMC_CORE_NEEDS_ROOT",
                     category: "sleep",
@@ -1044,7 +1220,7 @@ fn eval_sleep(
             }
         }
         "missing" => {
-            if is_intel_laptop {
+            if is_intel_laptop && expects_s2idle {
                 push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
                     id: "SLEEP_PMC_CORE_MISSING",
                     category: "sleep",
@@ -1054,7 +1230,7 @@ fn eval_sleep(
             }
         }
         other => {
-            if is_intel_laptop {
+            if is_intel_laptop && expects_s2idle {
                 push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
                     id: "SLEEP_PMC_CORE_UNEXPECTED",
                     category: "sleep",
@@ -1062,6 +1238,29 @@ fn eval_sleep(
                     detail: "status=$other",
                 })
             }
+        }
+    }
+
+    if sleep.amd_pmc.present {
+        let amd_dev = prana.util.opt_str_or(sleep.amd_pmc.device, "amd_pmc")
+        if active_mode == "s2idle"
+            && success_count > 0u64
+            && sleep.amd_pmc.s0ix_residency_us == Option.Some(0u64)
+        {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "SLEEP_AMD_PMC_ZERO_RESIDENCY",
+                category: "sleep",
+                title: "AMD S0ix residency stayed at 0 after suspend",
+                detail: "$amd_dev: success=$success_count, s0ix_residency_us=0",
+                hint: "Check amd_pmc s0ix_stats, wakeup sources, USB autosuspend, and PCIe ASPM",
+            })
+        } else if sleep.amd_pmc.s0ix_residency_us is .Some(res) && res > 0u64 {
+            push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
+                id: "SLEEP_AMD_PMC_OK",
+                category: "sleep",
+                title: "AMD S0ix residency accumulating",
+                detail: "$amd_dev: s0ix_residency_us=$res us",
+            })
         }
     }
 }
@@ -1148,8 +1347,74 @@ fn eval_efivars(
     }
 }
 
+fn max_temp_sensor(temps: Vec<prana.hw.thermal.TempSensor>) -> Option<prana.hw.thermal.TempSensor> {
+    let best: Option<prana.hw.thermal.TempSensor> = Option.None
+    for t in temps {
+        best = match best {
+            .Some(prev) => if t.temp_mc > prev.temp_mc { Option.Some(t.clone()) } else { Option.Some(prev) },
+            .None => Option.Some(t.clone()),
+        }
+    }
+    best
+}
+
+struct FanStallScan {
+    count: u64 = 0u64,
+    all_zero: bool = true,
+    sources: Vec<str> = [],
+}
+
+fn check_system_fan_info(
+    f: prana.hw.power.FanInfo,
+    mut scan: FanStallScan,
+) {
+    let is_gpu_fan = match f.name {
+        .Some(n) => prana.hw.power.is_gpu_hwmon_name(n),
+        .None => false,
+    }
+    if is_gpu_fan {
+        return
+    }
+    let src_name = prana.util.opt_str_or(f.name, prana.util.opt_str_or(f.hwmon, "hwmon"))
+    let saw_in_this = false
+    if !f.fans.is_empty() {
+        for nf in f.fans {
+            scan.count = scan.count + 1u64
+            saw_in_this = true
+            if nf.rpm > 0u64 {
+                scan.all_zero = false
+            }
+        }
+        if f.fan1_rpm is .Some(r1) && r1 > 0u64 {
+            scan.all_zero = false
+        }
+        if f.fan2_rpm is .Some(r2) && r2 > 0u64 {
+            scan.all_zero = false
+        }
+    } else {
+        if f.fan1_rpm is .Some(r1) {
+            scan.count = scan.count + 1u64
+            saw_in_this = true
+            if r1 > 0u64 {
+                scan.all_zero = false
+            }
+        }
+        if f.fan2_rpm is .Some(r2) {
+            scan.count = scan.count + 1u64
+            saw_in_this = true
+            if r2 > 0u64 {
+                scan.all_zero = false
+            }
+        }
+    }
+    if saw_in_this {
+        scan.sources.push(src_name)
+    }
+}
+
 fn eval_thermal(
     thermal: prana.hw.thermal.Report,
+    power: prana.hw.power.Report,
     mut findings: Vec<Finding>,
     mut summary: Summary,
 ) {
@@ -1172,7 +1437,143 @@ fn eval_thermal(
                 detail: "$sensor package=${pkg_c}C",
             })
         }
+
+        if pkg_mc >= 85000i64 {
+            let scan = FanStallScan {}
+            if !power.all_fans.is_empty() {
+                for f in power.all_fans {
+                    check_system_fan_info(f, mut scan)
+                }
+            } else {
+                check_system_fan_info(power.fans, mut scan)
+            }
+            if scan.count > 0u64 && scan.all_zero {
+                let srcs = std.text.join(scan.sources, ", ")
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    id: "THERMAL_FAN_STALL",
+                    category: "thermal",
+                    title: "System cooling fan stalled under high CPU temperature",
+                    detail: "package=${pkg_c}C with ${scan.count} system fan(s) at 0 RPM ($srcs)",
+                    hint: "Check EC fan control, fan curve overrides, or physical fan obstruction",
+                })
+            }
+        }
+
+        if pkg_mc < 75000i64 {
+            let clamp_evidence: Vec<str> = []
+            for gt in thermal.i915_gts {
+                if gt.throttle.prochot == Option.Some(true) {
+                    clamp_evidence.push("${gt.card}/${gt.gt}:prochot")
+                }
+                if gt.throttle.vr_thermalert == Option.Some(true) {
+                    clamp_evidence.push("${gt.card}/${gt.gt}:vr_thermalert")
+                }
+                if gt.throttle.vr_tdc == Option.Some(true) {
+                    clamp_evidence.push("${gt.card}/${gt.gt}:vr_tdc")
+                }
+            }
+            for g in thermal.gpu_telemetry {
+                let loc = match g.gt {
+                    .Some(gt_name) => "${g.card}/$gt_name",
+                    .None => g.card.clone(),
+                }
+                for reason in g.throttle_reasons {
+                    if reason == "prochot" || reason == "vr_thermalert" || reason == "vr_tdc" {
+                        let tag = "$loc:$reason"
+                        if !str_in_vec(tag, clamp_evidence) {
+                            clamp_evidence.push(tag)
+                        }
+                    }
+                }
+            }
+            if thermal.cpu_freq.scaling_max_freq_khz is .Some(smax)
+                && smax > 0u64
+                && smax <= 800000u64
+            {
+                let mhz = smax / 1000u64
+                clamp_evidence.push("cpu_scaling_max_freq=${mhz}MHz")
+            }
+            let pkg_throttled = match thermal.cpu_thermal_throttle.package_throttle_count {
+                .Some(c) => c > 0u64,
+                .None => false,
+            }
+            let core_throttled = match thermal.cpu_thermal_throttle.core_throttle_count_sum {
+                .Some(c) => c > 0u64,
+                .None => false,
+            }
+            if thermal.cpu_freq.scaling_cur_freq_khz is .Some(cur)
+                && cur > 0u64
+                && cur <= 800000u64
+                && power.cpu_epp.scaling_governor == Option.Some("performance")
+                && (pkg_throttled || core_throttled || thermal.thermald_clamp.active_clamp)
+            {
+                let mhz = cur / 1000u64
+                let why = if pkg_throttled || core_throttled {
+                    "cpu_thermal_throttle"
+                } else {
+                    "thermald_clamp"
+                }
+                clamp_evidence.push("cpu_freq=${mhz}MHz+$why")
+            }
+            if !clamp_evidence.is_empty() {
+                push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                    id: "THERMAL_BDPROCHOT_OR_VR_CLAMP",
+                    category: "thermal",
+                    title: "Possible BDPROCHOT or VR clamp at cool CPU temperature",
+                    detail: "package=${pkg_c}C with ${std.text.join(clamp_evidence, ", ")}",
+                    hint: "Throttling below 75C often indicates BDPROCHOT, VR thermal alert/TDC limit, or an underpowered charger/EC clamp",
+                })
+            }
+        }
     }
+
+    if max_temp_sensor(thermal.nvme_temps) is .Some(t) {
+        let tc = t.temp_mc / 1000i64
+        if t.temp_mc >= 80000i64 {
+            push_finding(mut findings, mut summary, Severity.Fail, FindingSpec {
+                id: "THERMAL_NVME_TEMP_CRIT",
+                category: "thermal",
+                title: "NVMe temperature critical",
+                detail: "${t.source} ${t.label}=${tc}C",
+                hint: "NVMe reached >= 80C critical threshold; check airflow, thermal pad contact, and APST power states",
+            })
+        } else if t.temp_mc >= 70000i64 {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "THERMAL_NVME_TEMP_HIGH",
+                category: "thermal",
+                title: "NVMe temperature elevated",
+                detail: "${t.source} ${t.label}=${tc}C",
+                hint: "NVMe reached >= 70C; verify airflow and NVMe APST / runtime PM",
+            })
+        }
+    }
+
+    if max_temp_sensor(thermal.gpu_temps) is .Some(t) {
+        if t.temp_mc >= 85000i64 {
+            let tc = t.temp_mc / 1000i64
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "THERMAL_GPU_TEMP_HIGH",
+                category: "thermal",
+                title: "GPU temperature elevated",
+                detail: "${t.source} ${t.label}=${tc}C",
+                hint: "GPU reached >= 85C; check GPU fan curve, workload, and chassis airflow",
+            })
+        }
+    }
+
+    if max_temp_sensor(thermal.wifi_temps) is .Some(t) {
+        if t.temp_mc >= 80000i64 {
+            let tc = t.temp_mc / 1000i64
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "THERMAL_WIFI_TEMP_HIGH",
+                category: "thermal",
+                title: "Wi-Fi module temperature elevated",
+                detail: "${t.source} ${t.label}=${tc}C",
+                hint: "Wi-Fi adapter reached >= 80C; check Wi-Fi power-save settings and chassis airflow",
+            })
+        }
+    }
+
     if thermal.thermald_clamp.active_clamp {
         let reasons = if thermal.thermald_clamp.reasons.is_empty() {
             "msr_pl1_below_mmio"
@@ -1233,18 +1634,65 @@ fn eval_thermal(
     }
 }
 
-priv fn eval_omarchy(
+fn is_pm_critical_endpoint_driver(driver: Option<str>) -> bool {
+    match driver {
+        .Some(drv) => drv == "rtsx_pci"
+            || drv == "mt7921e"
+            || drv == "mt7925e"
+            || drv == "ath11k_pci"
+            || drv == "ath12k"
+            || drv == "rtw89_pci"
+            || drv == "rtw88_pci",
+        .None => false,
+    }
+}
+
+fn eval_omarchy(
     omarchy: prana.hw.omarchy.Report,
-    has_tas2781: bool,
-    is_yoga_83dn: bool,
+    host: HostFlags,
     mut findings: Vec<Finding>,
     mut summary: Summary,
 ) {
-    if omarchy.power_profiles.drift_detected {
-        let reasons = if omarchy.power_profiles.drift_reasons.is_empty() {
-            "live profile differs from Omarchy/PPD state"
-        } else {
+    let active_daemons: Vec<str> = []
+    if omarchy.power_profiles.ppd_active {
+        active_daemons.push("power-profiles-daemon")
+    }
+    if omarchy.power_profiles.tuned_ppd_active {
+        active_daemons.push("tuned-ppd")
+    }
+    if omarchy.power_profiles.tlp_active {
+        active_daemons.push("tlp")
+    }
+    let has_daemon_conflict = active_daemons.len() >= 2u64
+    if has_daemon_conflict {
+        let competing = std.text.join(active_daemons, " + ")
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "POWER_DAEMON_CONFLICT",
+            category: "power",
+            title: "Conflicting power management daemons active",
+            detail: "competing daemons: $competing",
+            hint: "Keep only one power manager active (power-profiles-daemon, tuned-ppd, or tlp) so they do not fight over platform_profile and EPP",
+        })
+    }
+
+    let profile_drift_reasons: Vec<str> = []
+    for r in omarchy.power_profiles.drift_reasons {
+        if r != "conflicting_power_daemons" {
+            profile_drift_reasons.push(r.clone())
+        }
+    }
+    let should_emit_ppd_drift = if has_daemon_conflict {
+        !profile_drift_reasons.is_empty()
+    } else {
+        omarchy.power_profiles.drift_detected
+    }
+    if should_emit_ppd_drift {
+        let reasons = if !profile_drift_reasons.is_empty() {
+            std.text.join(profile_drift_reasons, "; ")
+        } else if !omarchy.power_profiles.drift_reasons.is_empty() {
             std.text.join(omarchy.power_profiles.drift_reasons, "; ")
+        } else {
+            "live profile differs from Omarchy/PPD state"
         }
         push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
             id: "PWR_POWERPROFILESD_CONFLICT",
@@ -1254,7 +1702,102 @@ priv fn eval_omarchy(
             hint: "Avoid running conflicting auto-switchers (power-profiles-daemon vs 91-prana-auto-power.rules)",
         })
     }
-    if has_tas2781 && omarchy.tas2781_i2c_pm.present {
+
+    if !host.is_desktop {
+        let nvme_ctrl_on: Vec<str> = []
+        let nvme_apst_off: Vec<str> = []
+        if !omarchy.nvme_pm.devices.is_empty() {
+            for d in omarchy.nvme_pm.devices {
+                if d.control == Option.Some("on") {
+                    nvme_ctrl_on.push("${d.name}/power/control=on")
+                }
+                if d.pm_qos_latency_tolerance_us == Option.Some(0i64) {
+                    nvme_apst_off.push("${d.name}/power/pm_qos_latency_tolerance_us=0")
+                }
+            }
+        } else {
+            if omarchy.nvme_pm.control == Option.Some("on") {
+                nvme_ctrl_on.push("nvme0/power/control=on")
+            }
+            if omarchy.nvme_pm.pm_qos_latency_tolerance_us == Option.Some(0i64) {
+                nvme_apst_off.push("nvme0/power/pm_qos_latency_tolerance_us=0")
+            }
+        }
+        if !nvme_ctrl_on.is_empty() {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "PM_NVME_POWER_ON",
+                category: "power",
+                title: "NVMe runtime PM pinned to on",
+                detail: std.text.join(nvme_ctrl_on, ", "),
+                hint: "Set /sys/class/nvme/nvme*/power/control to 'auto' to allow NVMe low-power states on battery",
+            })
+        }
+        if !nvme_apst_off.is_empty() {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "PM_NVME_APST_DISABLED",
+                category: "power",
+                title: "NVMe APST disabled by PM QoS latency tolerance",
+                detail: std.text.join(nvme_apst_off, ", "),
+                hint: "Set pm_qos_latency_tolerance_us to 'any' so NVMe APST can enter deep idle states",
+            })
+        }
+
+        let aspm_perf = omarchy.pcie_aspm.active == Option.Some("performance")
+        let bad_endpoints: Vec<str> = []
+        for ep in omarchy.pcie_endpoints {
+            let flags: Vec<str> = []
+            if is_pm_critical_endpoint_driver(ep.driver) && ep.power_control == Option.Some("on") {
+                flags.push("power/control=on")
+            }
+            let l1_disabled = ep.l1_aspm == Option.Some(false)
+            if l1_disabled {
+                flags.push("l1_aspm=0")
+            }
+            if l1_disabled || aspm_perf {
+                if ep.l1_2_aspm == Option.Some(false) {
+                    flags.push("l1_2_aspm=0")
+                }
+                if ep.clkpm == Option.Some(false) {
+                    flags.push("clkpm=0")
+                }
+            }
+            if !flags.is_empty() {
+                let drv = prana.util.opt_str_or(ep.driver, "unknown")
+                bad_endpoints.push("${ep.bdf}($drv: ${std.text.join(flags, ",")})")
+            }
+        }
+        if !bad_endpoints.is_empty() {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "PM_PCIE_ENDPOINT_PM",
+                category: "power",
+                title: "PCIe endpoint runtime PM or ASPM disabled",
+                detail: std.text.join(bad_endpoints, "; "),
+                hint: "Enable runtime PM (power/control=auto) and PCIe L1/L1.2 ASPM + CLKPM on laptop endpoints to unblock PC10/S0ix",
+            })
+        }
+
+        if omarchy.pcie_aspm.active == Option.Some("performance") {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "PM_PCIE_ASPM_PERF",
+                category: "power",
+                title: "PCIe ASPM policy set to performance",
+                detail: "pcie_aspm policy=[performance]",
+                hint: "Use 'powersave' or 'powersupersave' (or firmware default) on laptops to allow deep PCIe link power states",
+            })
+        }
+
+        if omarchy.usb_autosuspend.autosuspend_s == Option.Some(-1i64) {
+            push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+                id: "PM_USB_AUTOSUSPEND_OFF",
+                category: "power",
+                title: "USB core autosuspend disabled globally",
+                detail: "usbcore.autosuspend=-1",
+                hint: "Restore default usbcore.autosuspend=2 so idle USB controllers can suspend and avoid blocking PC10/S0ix",
+            })
+        }
+    }
+
+    if host.has_tas2781 && omarchy.tas2781_i2c_pm.present {
         let tas_bdf = omarchy.tas2781_i2c_pm.pci_bdf ?? "0000:00:15.2"
         match omarchy.tas2781_i2c_pm.control {
             .Some("on") => push_finding(mut findings, mut summary, Severity.Ok, FindingSpec {
@@ -1264,7 +1807,7 @@ priv fn eval_omarchy(
                 detail: "$tas_bdf/power/control=on",
             }),
             .Some(other) => {
-                let i2c_hint = if is_yoga_83dn {
+                let i2c_hint = if host.is_yoga_83dn {
                     "Runtime suspend on $tas_bdf can wipe TAS2781 amp bypass state"
                 } else {
                     "Runtime suspend on $tas_bdf can reset TAS2781 amp state"
@@ -1282,6 +1825,188 @@ priv fn eval_omarchy(
     }
 }
 
+fn is_soldered_lpddr(slot: prana.hw.tables.MemorySlotInfo) -> bool {
+    slot.memory_type_code == 0x1bu8
+        || slot.memory_type_code == 0x1cu8
+        || slot.memory_type_code == 0x1du8
+        || slot.memory_type_code == 0x1eu8
+        || slot.memory_type_code == 0x23u8
+        || slot.ddr_type.starts_with("LPDDR")
+}
+
+fn eval_memory(
+    tables: prana.hw.tables.Report,
+    mut findings: Vec<Finding>,
+    mut summary: Summary,
+) {
+    if tables.smbios_status != "ok" {
+        return
+    }
+    let sm = match tables.smbios {
+        .Some(info) => info,
+        .None => return,
+    }
+    let populated_count: u64 = 0u64
+    let single_is_lpddr = false
+    let slow_slots: Vec<str> = []
+    let single_locator = ""
+    for slot in sm.memory_slots {
+        if slot.size_mib == 0u32 {
+            continue
+        }
+        populated_count = populated_count + 1u64
+        let loc = non_empty_or(slot.locator, "slot")
+        if populated_count == 1u64 {
+            single_locator = loc.clone()
+            single_is_lpddr = is_soldered_lpddr(slot)
+        }
+        if slot.configured_speed_mts > 0u32
+            && slot.rated_speed_mts > 0u32
+            && slot.configured_speed_mts < slot.rated_speed_mts
+        {
+            slow_slots.push("$loc (${slot.configured_speed_mts}/${slot.rated_speed_mts} MT/s)")
+        }
+    }
+    if !slow_slots.is_empty() {
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "MEM_SPEED_BELOW_RATED",
+            category: "memory",
+            title: "Memory running below rated speed",
+            detail: std.text.join(slow_slots, ", "),
+            hint: "Check BIOS memory speed / XMP / EXPO settings or mixed-DIMM speed downgrade",
+        })
+    }
+    if populated_count == 1u64 && !single_is_lpddr && sm.total_mem_slots_seen >= 2u16 {
+        let loc_note = if single_locator.is_empty() { "" } else { " ($single_locator)" }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "MEM_SINGLE_CHANNEL",
+            category: "memory",
+            title: "Single-channel memory configuration detected",
+            detail: "1 populated slot$loc_note out of ${sm.total_mem_slots_seen} physical memory slots (${sm.total_memory_mib} MiB)",
+            hint: "Installing a matched second DIMM enables dual-channel bandwidth for CPU and integrated GPU workloads",
+        })
+    }
+}
+
+fn eval_display(
+    discovery: prana.hw.discovery.Report,
+    mut findings: Vec<Finding>,
+    mut summary: Summary,
+) {
+    let mismatches: Vec<str> = []
+    let names: Vec<str> = []
+    let has_firmware = false
+    let has_platform = false
+    let has_raw = false
+    for bl in discovery.backlights {
+        names.push(bl.name.clone())
+        if bl.backlight_type == Option.Some("firmware") || bl.name.starts_with("acpi_video") {
+            has_firmware = true
+        } else if bl.backlight_type == Option.Some("platform") {
+            has_platform = true
+        } else if bl.backlight_type == Option.Some("raw") {
+            has_raw = true
+        }
+        let is_blanked = match bl.bl_power {
+            .Some(bp) => bp != 0u64,
+            .None => false,
+        }
+        if !is_blanked {
+            if bl.brightness is .Some(want) {
+                if bl.actual_brightness is .Some(actual) {
+                    let diff = if actual > want { actual - want } else { want - actual }
+                    let max_b = bl.max_brightness ?? 0u64
+                    let pct_tol = max_b / 100u64
+                    let tol = if pct_tol > 2u64 { pct_tol } else { 2u64 }
+                    if diff > tol {
+                        mismatches.push("${bl.name} (brightness=$want, actual_brightness=$actual)")
+                    }
+                }
+            }
+        }
+    }
+    if !mismatches.is_empty() {
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "DISPLAY_BACKLIGHT_MISMATCH",
+            category: "display",
+            title: "Display backlight actual_brightness differs from requested brightness",
+            detail: std.text.join(mismatches, ", "),
+            hint: "Check ACPI vs native GPU backlight control (acpi_backlight kernel parameter) if dimming misbehaves",
+        })
+    }
+    let has_type_conflict = (has_firmware && (has_raw || has_platform))
+        || (has_platform && has_raw)
+    if has_type_conflict {
+        let joined = std.text.join(names, ", ")
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "DISPLAY_BACKLIGHT_CONFLICT",
+            category: "display",
+            title: "Multiple display backlight interfaces exposed",
+            detail: "${discovery.backlights.len()} backlight devices: $joined",
+            hint: "Multiple sysfs backlight drivers can cause conflicting brightness controls; consider acpi_backlight=native",
+        })
+    }
+}
+
+fn eval_radio(
+    radio: prana.hw.radio.Report,
+    host: HostFlags,
+    mut findings: Vec<Finding>,
+    mut summary: Summary,
+) {
+    if radio.any_hard_blocked {
+        let blocked: Vec<str> = []
+        for entry in radio.rfkill {
+            if entry.hard_blocked == Option.Some(true) {
+                let label = prana.util.opt_str_or(entry.name, entry.entry)
+                let rtype = prana.util.opt_str_or(entry.rfkill_type, "radio")
+                blocked.push("$label ($rtype)")
+            }
+        }
+        let detail = if blocked.is_empty() {
+            "one or more rfkill switches are hardware-blocked"
+        } else {
+            "hard-blocked: ${std.text.join(blocked, ", ")}"
+        }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "RADIO_RFKILL_HARD_BLOCKED",
+            category: "radio",
+            title: "Wireless radio hardware-blocked via rfkill",
+            detail,
+            hint: "Check physical wireless kill switch, Fn airplane-mode key, or BIOS wireless enable setting",
+        })
+    }
+
+    if !host.is_desktop && radio.wifi_power_save_disabled {
+        let reasons: Vec<str> = []
+        if radio.wifi_driver_pm is .Some(pm) {
+            if pm.power_save == Option.Some(false) {
+                reasons.push("${pm.driver}.power_save=N")
+            }
+            if pm.iwlmvm_power_scheme == Option.Some(1u64) {
+                reasons.push("iwlmvm.power_scheme=1")
+            }
+        }
+        for p in radio.pci_radios {
+            if p.driver != "iwlwifi" && p.power_control == Option.Some("on") {
+                reasons.push("${p.bdf}(${p.driver}: power/control=on)")
+            }
+        }
+        let detail = if reasons.is_empty() {
+            "Wi-Fi power saving disabled"
+        } else {
+            std.text.join(reasons, "; ")
+        }
+        push_finding(mut findings, mut summary, Severity.Warn, FindingSpec {
+            id: "RADIO_WIFI_POWERSAVE_OFF",
+            category: "radio",
+            title: "Wi-Fi power saving disabled on laptop",
+            detail,
+            hint: "Enable Wi-Fi driver power_save=Y, iwlmvm power_scheme=2, and PCI runtime PM power/control=auto",
+        })
+    }
+}
+
 /// Forwarding `SysfsRead` layer that suppresses duplicate reading/parsing of
 /// `var/lib/omarchy/sleep-history.tsv` when `sleep.probe_at_ro` has already parsed it.
 layer SkipSleepHistorySysfs: prana.sysfs.Read needs { prana.sysfs.Read } {
@@ -1294,23 +2019,49 @@ layer SkipSleepHistorySysfs: prana.sysfs.Read needs { prana.sysfs.Read } {
     ..
 }
 
-fn assemble_doctor_report(
-    move base: str,
-    move dmi: prana.hw.dmi.Report,
-    move esrt: prana.hw.esrt.Report,
-    move power: prana.hw.power.Report,
-    move gpu: prana.hw.gpu.Report,
-    move audio: prana.hw.audio.Report,
-    move sleep_raw: prana.hw.sleep.Report,
-    move efivars: prana.hw.efivars.Report,
-    move thermal: prana.hw.thermal.Report,
-    move omarchy_raw: prana.hw.omarchy.Report,
-    move sleep_hist: prana.hw.omarchy.SleepHistorySummary,
-    move edid: Vec<prana.hw.edid.ConnectorEdid>,
-    move discovery: prana.hw.discovery.Report,
-    move capabilities: prana.hw.discovery.DeviceCapabilities,
-    move quirks: prana.hw.quirks.DeviceQuirks,
-) -> Report {
+struct ProbeData {
+    base: str,
+    dmi: prana.hw.dmi.Report,
+    esrt: prana.hw.esrt.Report,
+    power: prana.hw.power.Report,
+    gpu: prana.hw.gpu.Report,
+    audio: prana.hw.audio.Report,
+    sleep_raw: prana.hw.sleep.Report,
+    efivars: prana.hw.efivars.Report,
+    thermal: prana.hw.thermal.Report,
+    omarchy_raw: prana.hw.omarchy.Report,
+    sleep_hist: prana.hw.omarchy.SleepHistorySummary,
+    edid: Vec<prana.hw.edid.ConnectorEdid>,
+    display_connectors: Vec<prana.hw.edid.ConnectorTopology>,
+    discovery: prana.hw.discovery.Report,
+    capabilities: prana.hw.discovery.DeviceCapabilities,
+    quirks: prana.hw.quirks.DeviceQuirks,
+    radio: prana.hw.radio.Report,
+    tables: prana.hw.tables.Report,
+}
+
+fn assemble_doctor_report(move data: ProbeData) -> Report {
+    let ProbeData {
+        base,
+        dmi,
+        esrt,
+        power,
+        gpu,
+        audio,
+        sleep_raw,
+        efivars,
+        thermal,
+        omarchy_raw,
+        sleep_hist,
+        edid,
+        display_connectors,
+        discovery,
+        capabilities,
+        quirks,
+        radio,
+        tables,
+    } = move data
+
     let sleep = if sleep_hist.present {
         prana.hw.sleep.Report {
             sleep_history: Option.Some(sleep_hist.clone()),
@@ -1331,21 +2082,27 @@ fn assemble_doctor_report(
 
     let findings: Vec<Finding> = []
     let summary = Summary { ok: 0, warn: 0, fail: 0, needs_root: 0 }
-    let has_tas2781 = capabilities.has_tas2781
-        || audio.acpi_tas2781.present
-        || audio.i2c_tas2781.present
-        || discovery.has_tas2781
-    let is_yoga_83dn = quirks.profile_id == "lenovo-yoga-pro-9-16imh9"
+    let host = HostFlags {
+        is_desktop: is_desktop_host(dmi, power, capabilities),
+        has_tas2781: capabilities.has_tas2781
+            || audio.acpi_tas2781.present
+            || audio.i2c_tas2781.present
+            || discovery.has_tas2781,
+        is_yoga_83dn: quirks.profile_id == "lenovo-yoga-pro-9-16imh9",
+    }
 
     eval_dmi(dmi, quirks, mut findings, mut summary)
     eval_esrt(esrt, mut findings, mut summary)
     eval_efivars(efivars, mut findings, mut summary)
-    eval_power(dmi, power, gpu, capabilities, mut findings, mut summary)
+    eval_power(dmi, power, gpu, thermal, capabilities, mut findings, mut summary)
     eval_gpu(dmi, gpu, power, capabilities, mut findings, mut summary)
-    eval_audio(audio, has_tas2781, is_yoga_83dn, mut findings, mut summary)
+    eval_audio(audio, host, mut findings, mut summary)
     eval_sleep(dmi, power, sleep, capabilities, mut findings, mut summary)
-    eval_thermal(thermal, mut findings, mut summary)
-    eval_omarchy(omarchy, has_tas2781, is_yoga_83dn, mut findings, mut summary)
+    eval_thermal(thermal, power, mut findings, mut summary)
+    eval_omarchy(omarchy, host, mut findings, mut summary)
+    eval_memory(tables, mut findings, mut summary)
+    eval_display(discovery, mut findings, mut summary)
+    eval_radio(radio, host, mut findings, mut summary)
 
     Report {
         schema_version: prana.envelope.SCHEMA_VERSION,
@@ -1367,6 +2124,9 @@ fn assemble_doctor_report(
         capabilities: move capabilities,
         quirks: move quirks,
         redaction: prana.envelope.default_redaction(),
+        radio: move radio,
+        tables: move tables,
+        display_connectors: move display_connectors,
     }
 }
 
@@ -1382,7 +2142,10 @@ struct ParallelProbeBundle {
     esrt: prana.hw.esrt.Report,
     efivars: prana.hw.efivars.Report,
     edid: Vec<prana.hw.edid.ConnectorEdid>,
+    display_connectors: Vec<prana.hw.edid.ConnectorTopology>,
     omarchy_raw: prana.hw.omarchy.Report,
+    radio: prana.hw.radio.Report,
+    tables: prana.hw.tables.Report,
 }
 
 fn finish_parallel_doctor(
@@ -1403,29 +2166,49 @@ fn finish_parallel_doctor(
         esrt,
         efivars,
         edid,
+        display_connectors,
         omarchy_raw,
+        radio,
+        tables,
     } = move bundle
     let inv = prana.hw.discovery.attach_power_supply_presents(inv_fast, presents)
     let capabilities = prana.hw.discovery.capabilities_from_inventory(inv)
     let discovery = prana.hw.discovery.report_from_inventory(inv)
-    let report = assemble_doctor_report(
-        move base,
-        move dmi,
-        move esrt,
-        move power,
-        move gpu,
-        move audio,
-        move sleep_raw,
-        move efivars,
-        move thermal,
-        move omarchy_raw,
-        move sleep_hist,
-        move edid,
-        move discovery,
-        move capabilities,
-        move quirks,
-    )
+    let report = assemble_doctor_report(ProbeData {
+        base: move base,
+        dmi: move dmi,
+        esrt: move esrt,
+        power: move power,
+        gpu: move gpu,
+        audio: move audio,
+        sleep_raw: move sleep_raw,
+        efivars: move efivars,
+        thermal: move thermal,
+        omarchy_raw: move omarchy_raw,
+        sleep_hist: move sleep_hist,
+        edid: move edid,
+        display_connectors: move display_connectors,
+        discovery: move discovery,
+        capabilities: move capabilities,
+        quirks: move quirks,
+        radio: move radio,
+        tables: move tables,
+    })
     (report, inv)
+}
+
+struct SeqProbeBundle {
+    gpu: prana.hw.gpu.Report,
+    power: prana.hw.power.Report,
+    thermal: prana.hw.thermal.Report,
+    audio: prana.hw.audio.Report,
+    sleep_raw: prana.hw.sleep.Report,
+    esrt: prana.hw.esrt.Report,
+    efivars: prana.hw.efivars.Report,
+    edid: Vec<prana.hw.edid.ConnectorEdid>,
+    display_connectors: Vec<prana.hw.edid.ConnectorTopology>,
+    omarchy_raw: prana.hw.omarchy.Report,
+    radio: prana.hw.radio.Report,
 }
 
 /// Probes all hardware subsystems sequentially under `root` via strictly read-only `prana.sysfs.Read`,
@@ -1443,45 +2226,75 @@ pub fn probe_doctor_with_inv_ro(
     let quirks = prana.hw.quirks.resolve_quirks(dmi, inv)
     let discovery = prana.hw.discovery.report_from_inventory(inv)
     let sleep_hist = prana.hw.omarchy.probe_sleep_history_at_ro(base)
+    let tables = prana.hw.tables.probe_at_ro(base)
+    let fadt_for_sleep = tables.fadt.clone()
 
-    let (gpu, power, thermal, audio, sleep_raw, esrt, efivars, edid, omarchy_raw) =
-        provide { SkipSleepHistorySysfs } {
-            (
-                prana.hw.gpu.probe_with_inventory_ro(base, inv),
-                prana.hw.power.probe_with_inventory_ro(base, inv),
-                prana.hw.thermal.probe_with_inventory_ro(base, inv, quirks),
-                prana.hw.audio.probe_with_inventory_ro(base, inv),
-                prana.hw.sleep.probe_at_ro(base),
-                prana.hw.esrt.probe_at_ro(base),
-                prana.hw.efivars.probe_at_ro(base),
-                prana.hw.edid.probe_connectors_at_ro(base),
-                prana.hw.omarchy.probe_at_with_home_ro(base, home_dir),
-            )
+    let seq = provide { SkipSleepHistorySysfs } {
+        let gpu = prana.hw.gpu.probe_with_inventory_ro(base, inv)
+        let power = prana.hw.power.probe_with_inventory_ro(base, inv)
+        let thermal = prana.hw.thermal.probe_with_inventory_ro(base, inv, quirks)
+        let audio = prana.hw.audio.probe_with_inventory_ro(base, inv)
+        let sleep_raw = prana.hw.sleep.probe_with_inventory_ro(base, inv, fadt_for_sleep)
+        let esrt = prana.hw.esrt.probe_at_ro(base)
+        let efivars = prana.hw.efivars.probe_at_ro(base)
+        let edid = prana.hw.edid.probe_connectors_with_inventory_ro(base, inv)
+        let display_connectors = prana.hw.edid.probe_connector_topology_with_inventory_ro(base, inv)
+        let omarchy_raw = prana.hw.omarchy.probe_with_inventory_and_home_ro(base, home_dir, inv)
+        let radio = prana.hw.radio.probe_with_inventory_ro(base, inv)
+        SeqProbeBundle {
+            gpu,
+            power,
+            thermal,
+            audio,
+            sleep_raw,
+            esrt,
+            efivars,
+            edid,
+            display_connectors,
+            omarchy_raw,
+            radio,
         }
+    }
+    let SeqProbeBundle {
+        gpu,
+        power,
+        thermal,
+        audio,
+        sleep_raw,
+        esrt,
+        efivars,
+        edid,
+        display_connectors,
+        omarchy_raw,
+        radio,
+    } = move seq
 
-    let report = assemble_doctor_report(
-        base.clone(),
-        move dmi,
-        move esrt,
-        move power,
-        move gpu,
-        move audio,
-        move sleep_raw,
-        move efivars,
-        move thermal,
-        move omarchy_raw,
-        move sleep_hist,
-        move edid,
-        move discovery,
-        move capabilities,
-        move quirks,
-    )
+    let report = assemble_doctor_report(ProbeData {
+        base: base.clone(),
+        dmi: move dmi,
+        esrt: move esrt,
+        power: move power,
+        gpu: move gpu,
+        audio: move audio,
+        sleep_raw: move sleep_raw,
+        efivars: move efivars,
+        thermal: move thermal,
+        omarchy_raw: move omarchy_raw,
+        sleep_hist: move sleep_hist,
+        edid: move edid,
+        display_connectors: move display_connectors,
+        discovery: move discovery,
+        capabilities: move capabilities,
+        quirks: move quirks,
+        radio: move radio,
+        tables: move tables,
+    })
     (report, inv)
 }
 
 /// Probes all hardware subsystems under `root` via strictly read-only `prana.sysfs.Read`,
 /// optionally consulting `home_dir` for `~/.local/state/omarchy/powerprofiles/{ac,battery}` PPD drift detection.
-/// Walks sysfs inventory once and passes it to `gpu`, `power`, `thermal`, `audio`, and `discovery`.
+/// Walks sysfs inventory once and passes it to `gpu`, `power`, `thermal`, `audio`, `sleep`, `edid`, `omarchy`, `radio`, and `discovery`.
 /// Avoids double-reading and double-parsing `sleep-history.tsv` by probing it once before `SkipSleepHistorySysfs`.
 pub fn probe_at_with_home_ro(root: str, home_dir: Option<str>) -> Report needs { prana.sysfs.Read } {
     let (report, _) = probe_doctor_with_inv_ro(root, home_dir)
@@ -1503,22 +2316,36 @@ pub fn probe_doctor_from_fast_inv_parallel_ro(
     let bundle = provide { SkipSleepHistorySysfs } {
         scope {
             let t_dmi = fork { prana.hw.dmi.probe_at_ro(base.clone()) }
+            let t_tables = fork { prana.hw.tables.probe_at_ro(base.clone()) }
             let t_ps_present = fork {
                 prana.hw.discovery.probe_power_supply_presents_ro(base.clone(), inv_fast.power_supplies.clone())
             }
             let t_gpu = fork { prana.hw.gpu.probe_with_inventory_ro(base.clone(), inv_fast.clone()) }
             let t_power = fork { prana.hw.power.probe_with_inventory_ro(base.clone(), inv_fast.clone()) }
             let t_audio = fork { prana.hw.audio.probe_with_inventory_ro(base.clone(), inv_fast.clone()) }
-            let t_sleep = fork { prana.hw.sleep.probe_at_ro(base.clone()) }
             let t_esrt = fork { prana.hw.esrt.probe_at_ro(base.clone()) }
             let t_efivars = fork { prana.hw.efivars.probe_at_ro(base.clone()) }
-            let t_edid = fork { prana.hw.edid.probe_connectors_at_ro(base.clone()) }
-            let t_omarchy = fork { prana.hw.omarchy.probe_at_with_home_ro(base.clone(), home_dir.clone()) }
+            let t_edid = fork {
+                prana.hw.edid.probe_connectors_with_inventory_ro(base.clone(), inv_fast.clone())
+            }
+            let t_display_conns = fork {
+                prana.hw.edid.probe_connector_topology_with_inventory_ro(base.clone(), inv_fast.clone())
+            }
+            let t_omarchy = fork {
+                prana.hw.omarchy.probe_with_inventory_and_home_ro(base.clone(), home_dir.clone(), inv_fast.clone())
+            }
+            let t_radio = fork { prana.hw.radio.probe_with_inventory_ro(base.clone(), inv_fast.clone()) }
 
             let dmi = std.tasks.Task.join_ok(move t_dmi)
             let quirks = prana.hw.quirks.resolve_quirks(dmi, inv_fast)
             let t_thermal = fork {
                 prana.hw.thermal.probe_with_inventory_ro(base.clone(), inv_fast.clone(), quirks.clone())
+            }
+
+            let tables = std.tasks.Task.join_ok(move t_tables)
+            let fadt_for_sleep = tables.fadt.clone()
+            let t_sleep = fork {
+                prana.hw.sleep.probe_with_inventory_ro(base.clone(), inv_fast.clone(), fadt_for_sleep)
             }
 
             let presents = std.tasks.Task.join_ok(move t_ps_present)
@@ -1530,7 +2357,9 @@ pub fn probe_doctor_from_fast_inv_parallel_ro(
             let esrt = std.tasks.Task.join_ok(move t_esrt)
             let efivars = std.tasks.Task.join_ok(move t_efivars)
             let edid = std.tasks.Task.join_ok(move t_edid)
+            let display_connectors = std.tasks.Task.join_ok(move t_display_conns)
             let omarchy_raw = std.tasks.Task.join_ok(move t_omarchy)
+            let radio = std.tasks.Task.join_ok(move t_radio)
 
             ParallelProbeBundle {
                 dmi,
@@ -1544,7 +2373,10 @@ pub fn probe_doctor_from_fast_inv_parallel_ro(
                 esrt,
                 efivars,
                 edid,
+                display_connectors,
                 omarchy_raw,
+                radio,
+                tables,
             }
         }
     }
@@ -1553,9 +2385,9 @@ pub fn probe_doctor_from_fast_inv_parallel_ro(
 }
 
 /// Probes all hardware subsystems concurrently via `std.tasks.Tasks` (wired with `std.tasks.PoolTasks`
-/// at `main` or in tests), overlapping `dmi`, `probe_inventory_without_present_parallel_ro`, and
-/// inventory-independent probes immediately, then launching `ps_present`, `gpu`, `power`, `thermal`,
-/// and `audio` concurrently with zero mid-scope barrier.
+/// at `main` or in tests), overlapping `dmi`, `probe_inventory_without_present_parallel_ro`, `tables`,
+/// `esrt`, and `efivars` immediately, then launching all inventory-dependent probes concurrently
+/// with zero duplicate PCI/hwmon/power_supply walks.
 /// Returns `(Report, SysfsInventory)` with `power_supplies[*].present` attached to `inv`.
 pub fn probe_doctor_with_inv_parallel_ro(
     root: str,
@@ -1570,15 +2402,15 @@ pub fn probe_doctor_with_inv_parallel_ro(
             let t_inv_fast = fork {
                 prana.hw.discovery.probe_inventory_without_present_parallel_ro(base.clone())
             }
+            let t_tables = fork { prana.hw.tables.probe_at_ro(base.clone()) }
             let t_esrt = fork { prana.hw.esrt.probe_at_ro(base.clone()) }
             let t_efivars = fork { prana.hw.efivars.probe_at_ro(base.clone()) }
-            let t_edid = fork { prana.hw.edid.probe_connectors_at_ro(base.clone()) }
-            let t_sleep = fork { prana.hw.sleep.probe_at_ro(base.clone()) }
-            let t_omarchy = fork { prana.hw.omarchy.probe_at_with_home_ro(base.clone(), home_dir.clone()) }
 
             let dmi = std.tasks.Task.join_ok(move t_dmi)
             let inv_fast = std.tasks.Task.join_ok(move t_inv_fast)
+            let tables = std.tasks.Task.join_ok(move t_tables)
             let quirks = prana.hw.quirks.resolve_quirks(dmi, inv_fast)
+            let fadt_for_sleep = tables.fadt.clone()
 
             let t_ps_present = fork {
                 prana.hw.discovery.probe_power_supply_presents_ro(base.clone(), inv_fast.power_supplies.clone())
@@ -1589,6 +2421,19 @@ pub fn probe_doctor_with_inv_parallel_ro(
                 prana.hw.thermal.probe_with_inventory_ro(base.clone(), inv_fast.clone(), quirks.clone())
             }
             let t_audio = fork { prana.hw.audio.probe_with_inventory_ro(base.clone(), inv_fast.clone()) }
+            let t_sleep = fork {
+                prana.hw.sleep.probe_with_inventory_ro(base.clone(), inv_fast.clone(), fadt_for_sleep)
+            }
+            let t_edid = fork {
+                prana.hw.edid.probe_connectors_with_inventory_ro(base.clone(), inv_fast.clone())
+            }
+            let t_display_conns = fork {
+                prana.hw.edid.probe_connector_topology_with_inventory_ro(base.clone(), inv_fast.clone())
+            }
+            let t_omarchy = fork {
+                prana.hw.omarchy.probe_with_inventory_and_home_ro(base.clone(), home_dir.clone(), inv_fast.clone())
+            }
+            let t_radio = fork { prana.hw.radio.probe_with_inventory_ro(base.clone(), inv_fast.clone()) }
 
             let presents = std.tasks.Task.join_ok(move t_ps_present)
             let gpu = std.tasks.Task.join_ok(move t_gpu)
@@ -1599,7 +2444,9 @@ pub fn probe_doctor_with_inv_parallel_ro(
             let esrt = std.tasks.Task.join_ok(move t_esrt)
             let efivars = std.tasks.Task.join_ok(move t_efivars)
             let edid = std.tasks.Task.join_ok(move t_edid)
+            let display_connectors = std.tasks.Task.join_ok(move t_display_conns)
             let omarchy_raw = std.tasks.Task.join_ok(move t_omarchy)
+            let radio = std.tasks.Task.join_ok(move t_radio)
 
             (
                 inv_fast.clone(),
@@ -1615,7 +2462,10 @@ pub fn probe_doctor_with_inv_parallel_ro(
                     esrt,
                     efivars,
                     edid,
+                    display_connectors,
                     omarchy_raw,
+                    radio,
+                    tables,
                 },
             )
         }
@@ -1752,6 +2602,29 @@ pub fn format_doctor_text(r: Report) -> str {
     let ppd_txt = prana.util.opt_str_or(r.omarchy.power_profiles.ppd_profile, "n/a")
     let aspm_txt = prana.util.opt_str_or(r.omarchy.pcie_aspm.active, "n/a")
     out.push_str("  Omarch: ppd=$ppd_txt, drift=${r.omarchy.power_profiles.drift_detected}, aspm=$aspm_txt, edid_panels=${r.edid.len()}\n")
+    if !r.radio.rfkill.is_empty() || r.radio.wifi_driver_pm.is_some() || !r.radio.pci_radios.is_empty() {
+        out.push_str("  Radio : rfkill=${r.radio.rfkill.len()} (hard_blocked=${r.radio.any_hard_blocked}), wifi_ps_off=${r.radio.wifi_power_save_disabled}, pci_radios=${r.radio.pci_radios.len()}\n")
+    }
+    if r.tables.smbios_status == "ok" || r.tables.fadt_status == "ok" {
+        let ram_txt = match r.tables.smbios {
+            .Some(sm) => "${sm.total_memory_mib} MiB (${sm.total_mem_slots_seen} slots)",
+            .None => "n/a",
+        }
+        let s0_txt = match r.tables.fadt {
+            .Some(f) => "${f.low_power_s0_idle_capable}",
+            .None => "n/a",
+        }
+        out.push_str("  Tables: smbios=${r.tables.smbios_status} ($ram_txt), fadt=${r.tables.fadt_status} (s0_idle=$s0_txt)\n")
+    }
+    if !r.display_connectors.is_empty() {
+        let connected_cnt: u64 = 0u64
+        for c in r.display_connectors {
+            if c.status == Option.Some("connected") {
+                connected_cnt = connected_cnt + 1u64
+            }
+        }
+        out.push_str("  Displ : connectors=${r.display_connectors.len()} ($connected_cnt connected), backlights=${r.discovery.backlights.len()}\n")
+    }
 
     out.push_str("\nSummary: ${r.summary.ok} ok, ${r.summary.warn} warn, ${r.summary.fail} fail, ${r.summary.needs_root} needs_root\n")
     if r.summary.needs_root > 0u64 {

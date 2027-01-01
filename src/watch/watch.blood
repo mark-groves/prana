@@ -3,6 +3,8 @@ namespace prana.watch
 pub const MIN_INTERVAL_MS: u64 = 250u64
 pub const MAX_INTERVAL_MS: u64 = 60000u64
 pub const HIGH_DRAW_ALERT_UW: u64 = 20000000u64
+const BDPROCHOT_MODERATE_TEMP_MC: i64 = 75000i64
+const UNDERPOWERED_CHARGER_UW: u64 = 45000000u64
 
 /// Structured alert emitted on a `WatchSample` for machine-readable diagnostics.
 @derive(std.Eq, std.Show, std.Json)
@@ -52,6 +54,10 @@ pub struct Sample {
     dgpu_unreadable_pids: u64,
     dgpu_observability_gap: Option<str>,
     alerts: Vec<Alert>,
+    usb_pd_power_uw: Option<u64> = Option.None,
+    usb_pd_negotiated_max_uw: Option<u64> = Option.None,
+    pkg_throttle_count_delta: Option<u64> = Option.None,
+    core_throttle_count_delta: Option<u64> = Option.None,
 }
 
 /// Rolling state and cached static topology across consecutive `prana watch` samples.
@@ -63,8 +69,11 @@ pub struct State {
     cached_inventory: Option<prana.hw.discovery.SysfsInventory>,
     cached_mains_online_path: Option<str>,
     cached_mains_online_paths: Vec<str>,
+    cached_has_separate_mains: bool,
     cached_battery_dir: Option<str>,
     cached_battery_dirs: Vec<str>,
+    cached_usb_pd_dirs: Vec<str>,
+    cached_typec_port_dirs: Vec<str>,
     cached_ideapad_conservation_path: Option<str>,
     cached_fan1_path: Option<str>,
     cached_fan2_path: Option<str>,
@@ -81,6 +90,8 @@ pub struct State {
     prev_dgpu_status: Option<str>,
     prev_dgpu_active_ms: Option<u64>,
     prev_dgpu_suspended_ms: Option<u64>,
+    prev_pkg_throttle_count: Option<u64>,
+    prev_core_throttle_count_sum: Option<u64>,
     ring_capacity: u64,
     ring: std.VecDeque<Sample>,
 }
@@ -95,8 +106,11 @@ pub fn State.with_ring(ring_size: u64) -> State {
         cached_inventory: Option.None,
         cached_mains_online_path: Option.None,
         cached_mains_online_paths: [],
+        cached_has_separate_mains: false,
         cached_battery_dir: Option.None,
         cached_battery_dirs: [],
+        cached_usb_pd_dirs: [],
+        cached_typec_port_dirs: [],
         cached_ideapad_conservation_path: Option.None,
         cached_fan1_path: Option.None,
         cached_fan2_path: Option.None,
@@ -113,6 +127,8 @@ pub fn State.with_ring(ring_size: u64) -> State {
         prev_dgpu_status: Option.None,
         prev_dgpu_active_ms: Option.None,
         prev_dgpu_suspended_ms: Option.None,
+        prev_pkg_throttle_count: Option.None,
+        prev_core_throttle_count_sum: Option.None,
         ring_capacity: ring_size,
         ring: std.VecDeque.with_capacity<Sample>(ring_size),
     }
@@ -211,7 +227,10 @@ fn read_rapl_energy_ro(path: str) -> (Option<u64>, bool) needs { prana.sysfs.Rea
     }
 }
 
-fn discover_mains_online_paths_from_inv(base: str, inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
+fn discover_mains_online_paths_from_inv(
+    base: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (Vec<str>, bool) {
     let caps = prana.hw.discovery.capabilities_from_inventory(inv)
     let names: Vec<str> = []
     if !caps.mains.is_empty() {
@@ -230,7 +249,7 @@ fn discover_mains_online_paths_from_inv(base: str, inv: prana.hw.discovery.Sysfs
             if s.scope == Option.Some("Device") {
                 continue
             }
-            if prana.util.is_mains_supply_name(s.name) {
+            if s.supply_type.is_none() && prana.util.is_mains_supply_name(s.name) {
                 if s.name == "ADP0" {
                     names.push("ADP0")
                 }
@@ -240,7 +259,15 @@ fn discover_mains_online_paths_from_inv(base: str, inv: prana.hw.discovery.Sysfs
             if s.scope == Option.Some("Device") {
                 continue
             }
-            if prana.util.is_mains_supply_name(s.name) && s.name != "ADP0" {
+            if s.supply_type.is_none() && prana.util.is_mains_supply_name(s.name) && s.name != "ADP0" {
+                names.push(s.name.clone())
+            }
+        }
+    }
+    let has_separate_mains = !names.is_empty()
+    if names.is_empty() {
+        for s in inv.power_supplies {
+            if prana.hw.power.is_host_usb_pd_supply(s.name, s.supply_type, s.scope) {
                 names.push(s.name.clone())
             }
         }
@@ -249,7 +276,7 @@ fn discover_mains_online_paths_from_inv(base: str, inv: prana.hw.discovery.Sysfs
     for n in names {
         out.push(prana.util.join_root(base, "sys/class/power_supply/$n/online"))
     }
-    out
+    (out, has_separate_mains)
 }
 
 fn discover_battery_dirs_from_inv(base: str, inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
@@ -303,27 +330,39 @@ fn parse_fan_input_index(name: str) -> Option<u64> {
     prana.util.parse_u64_opt(name[3u64..(name.len() - 6u64)])
 }
 
+fn discover_usb_pd_dirs_from_inv(base: str, inv: prana.hw.discovery.SysfsInventory) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in inv.power_supplies {
+        if prana.hw.power.is_host_usb_pd_supply(s.name, s.supply_type, s.scope) {
+            out.push(prana.util.join_root(base, "sys/class/power_supply/${s.name}"))
+        }
+    }
+    out
+}
+
+fn is_typec_port_name(name: str) -> bool {
+    if !name.starts_with("port") || name.len() <= 4u64 {
+        return false
+    }
+    prana.util.is_ascii_digits(name[4u64..name.len()])
+}
+
+fn discover_typec_port_dirs_ro(base: str) -> Vec<str> needs { prana.sysfs.Read } {
+    let typec_dir = prana.util.join_root(base, "sys/class/typec")
+    let names = prana.sysfs.list_sorted_names_ro(typec_dir)
+    let out: Vec<str> = []
+    for name in names {
+        if is_typec_port_name(name) {
+            out.push(std.path.join_in(std.path.PathFlavor.Posix, typec_dir, name))
+        }
+    }
+    out
+}
+
 fn is_gpu_hwmon_name(name: Option<str>) -> bool {
     match name {
         .Some(n) => prana.hw.power.is_gpu_hwmon_name(n),
         .None => false,
-    }
-}
-
-fn fan_hwmon_priority(name: Option<str>) -> u64 {
-    if is_gpu_hwmon_name(name) {
-        return 30u64
-    }
-    match name {
-        .Some("yogafan") => 0u64,
-        .Some("thinkpad") => 1u64,
-        .Some("dell_smm") => 2u64,
-        .Some("asus-ec-sensors") | .Some("asus_ec_sensors") => 3u64,
-        .Some("cros_ec") => 4u64,
-        .Some("hp") => 5u64,
-        .Some("nct6775") | .Some("it87") => 6u64,
-        .Some(_) => 10u64,
-        .None => 20u64,
     }
 }
 
@@ -339,7 +378,7 @@ fn discover_fan_inputs_from_inv(
         if !h.has_fan_input {
             continue
         }
-        let prio = fan_hwmon_priority(h.name)
+        let prio = prana.hw.power.fan_hwmon_priority(h.name)
         if best_dir.is_none() || prio < best_prio {
             best_prio = prio
             best_dir = Option.Some(prana.util.join_root(base, "sys/class/hwmon/${h.entry}"))
@@ -562,7 +601,7 @@ fn ensure_static_cache_ro(base: str, mut state: State) needs { prana.sysfs.Read 
     }
     let dmi = prana.hw.dmi.probe_at_ro(base)
     let inv = prana.hw.discovery.probe_inventory_ro(base)
-    let mains_online_paths = discover_mains_online_paths_from_inv(base, inv)
+    let (mains_online_paths, has_separate_mains) = discover_mains_online_paths_from_inv(base, inv)
     let mains_online_path: Option<str> = if !mains_online_paths.is_empty() {
         Option.Some(mains_online_paths[0u64].clone())
     } else {
@@ -574,6 +613,8 @@ fn ensure_static_cache_ro(base: str, mut state: State) needs { prana.sysfs.Read 
     } else {
         Option.None
     }
+    let usb_pd_dirs = discover_usb_pd_dirs_from_inv(base, inv)
+    let typec_port_dirs = discover_typec_port_dirs_ro(base)
     let ideapad_conservation_path: Option<str> = match inv.ideapad_dir {
         .Some(rel) => Option.Some(prana.util.join_root(base, "$rel/conservation_mode")),
         .None => Option.None,
@@ -589,8 +630,11 @@ fn ensure_static_cache_ro(base: str, mut state: State) needs { prana.sysfs.Read 
     state.cached_inventory = Option.Some(inv)
     state.cached_mains_online_path = mains_online_path
     state.cached_mains_online_paths = mains_online_paths
+    state.cached_has_separate_mains = has_separate_mains
     state.cached_battery_dir = battery_dir
     state.cached_battery_dirs = battery_dirs
+    state.cached_usb_pd_dirs = usb_pd_dirs
+    state.cached_typec_port_dirs = typec_port_dirs
     state.cached_ideapad_conservation_path = ideapad_conservation_path
     state.cached_fan1_path = fan1_path
     state.cached_fan2_path = fan2_path
@@ -736,9 +780,129 @@ fn sample_batteries_ro(dirs: Vec<str>) -> (Option<str>, Option<u64>, Option<u64>
     (agg_status, agg_pct, agg_power)
 }
 
+fn mul_div_u64(a: u64, b: u64, denom: u64) -> Option<u64> {
+    try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.mul_wide(a, b), denom)?
+        Option.Some(q)
+    } catch {
+        std.DivByZero {} | std.Overflow {} => Option.None,
+    }
+}
+
+fn power_from_vi_uw(voltage_uv: Option<u64>, current_ua: Option<i64>) -> Option<u64> {
+    match voltage_uv {
+        .Some(v) => match current_ua {
+            .Some(c) => mul_div_u64(v, prana.sysfs.abs_i64_to_u64(c), 1000000u64),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn opt_max_u64(acc: Option<u64>, next: Option<u64>) -> Option<u64> {
+    match next {
+        .Some(v) => match acc {
+            .Some(prev) => if v > prev { Option.Some(v) } else { Option.Some(prev) },
+            .None => Option.Some(v),
+        },
+        .None => acc,
+    }
+}
+
+priv fn sample_usb_pd_ro(
+    dirs: Vec<str>,
+    has_separate_mains_online: bool,
+    discharging: bool,
+) -> (Option<u64>, Option<u64>) needs { prana.sysfs.Read } {
+    let best_power_uw: Option<u64> = Option.None
+    let best_max_uw: Option<u64> = Option.None
+    let skip_secondary_non_charging = has_separate_mains_online && !discharging
+    for dir in dirs {
+        let online = prana.sysfs.opt_bool_01_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "online"))
+        if online != Option.Some(true) {
+            continue
+        }
+        if skip_secondary_non_charging {
+            let status = prana.sysfs.opt_trimmed_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "status"))
+            if status == Option.Some("Not charging") {
+                continue
+            }
+        }
+        let v_max = prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "voltage_max"))
+        let c_max = prana.sysfs.opt_i64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "current_max"))
+        let v_now = prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "voltage_now"))
+        let c_now = prana.sysfs.opt_i64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "current_now"))
+        best_max_uw = opt_max_u64(best_max_uw, power_from_vi_uw(v_max, c_max))
+        best_power_uw = opt_max_u64(best_power_uw, power_from_vi_uw(v_now, c_now))
+    }
+    (best_power_uw, best_max_uw)
+}
+
+fn parse_bracketed_or_raw(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                return Option.None
+            }
+            let (active, _) = prana.sysfs.parse_bracketed_list(trimmed)
+            match active {
+                .Some(val) => {
+                    if val.is_empty() {
+                        Option.Some(trimmed)
+                    } else {
+                        Option.Some(val)
+                    }
+                }
+                .None => Option.Some(trimmed),
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+fn sample_typec_default_sink_ro(port_dirs: Vec<str>) -> bool needs { prana.sysfs.Read } {
+    for port_dir in port_dirs {
+        if !prana.sysfs.exists_quiet_ro("${port_dir}-partner") {
+            continue
+        }
+        let role = parse_bracketed_or_raw(
+            prana.sysfs.opt_nonempty_ro(std.path.join_in(std.path.PathFlavor.Posix, port_dir, "power_role")),
+        )
+        if role != Option.Some("sink") {
+            continue
+        }
+        let op_mode = prana.sysfs.opt_nonempty_ro(
+            std.path.join_in(std.path.PathFlavor.Posix, port_dir, "power_operation_mode"),
+        )
+        if op_mode == Option.Some("default") {
+            return true
+        }
+    }
+    false
+}
+
+fn opt_u64_gt_zero(v: Option<u64>) -> bool {
+    match v {
+        .Some(n) => n > 0u64,
+        .None => false,
+    }
+}
+
+fn effective_usb_pd_uw(negotiated_max: Option<u64>, power_now: Option<u64>) -> Option<u64> {
+    match negotiated_max {
+        .Some(uw) if uw > 0u64 => Option.Some(uw),
+        _ => match power_now {
+            .Some(uw) if uw > 0u64 => Option.Some(uw),
+            _ => Option.None,
+        },
+    }
+}
+
 /// Collects a single hardware snapshot under `root` via strictly read-only `SysfsRead`,
-/// using cached `SysfsInventory` paths for ONLY the watch fields (skipping `fan_mode`,
-/// `camera_power`, LEDs, USB-PD, iGPU, NVIDIA proc, and DMI re-reads after tick 1).
+/// using cached `SysfsInventory` paths for watch fields (including lightweight USB-PD/Type-C
+/// and CPU `thermal_throttle` counters while skipping `fan_mode`, `camera_power`, LEDs,
+/// iGPU, NVIDIA proc, and DMI re-reads after tick 1).
 pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample needs { prana.sysfs.Read, std.sys.Clock } {
     let base = if root.is_empty() { "/" } else { root }
     let now_ns = std.sys.Clock.now()
@@ -764,6 +928,14 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
     // Fast direct sysfs reads via `SysfsRead` using discovered inventory paths.
     let ac_online = sample_ac_online_ro(state.cached_mains_online_paths)
     let (battery_status, battery_pct, battery_power_uw) = sample_batteries_ro(state.cached_battery_dirs)
+    let discharging = battery_status is .Some("Discharging")
+    let separate_mains_online = state.cached_has_separate_mains && ac_online == Option.Some(true)
+    let (usb_pd_power_uw, usb_pd_negotiated_max_uw) = sample_usb_pd_ro(
+        state.cached_usb_pd_dirs,
+        separate_mains_online,
+        discharging,
+    )
+    let typec_default_sink = sample_typec_default_sink_ro(state.cached_typec_port_dirs)
     let conservation_mode: Option<bool> = match state.cached_ideapad_conservation_path {
         .Some(p) => prana.sysfs.opt_bool_01_ro(p),
         .None => Option.None,
@@ -874,6 +1046,10 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
             (list, clients_rep.unreadable_pids, clients_rep.observability_gap)
         }
 
+    let cpu_tt = prana.hw.thermal.probe_cpu_thermal_throttle_ro(base)
+    let pkg_throttle_count_delta = counter_delta(state.prev_pkg_throttle_count, cpu_tt.package_throttle_count)
+    let core_throttle_count_delta = counter_delta(state.prev_core_throttle_count_sum, cpu_tt.core_throttle_count_sum)
+
     let dgpu_delta_active_ms = counter_delta(state.prev_dgpu_active_ms, dgpu_active_ms)
     let dgpu_delta_suspended_ms = counter_delta(state.prev_dgpu_suspended_ms, dgpu_suspended_ms)
 
@@ -882,6 +1058,8 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
     state.prev_dgpu_status = dgpu_status.clone()
     state.prev_dgpu_active_ms = dgpu_active_ms
     state.prev_dgpu_suspended_ms = dgpu_suspended_ms
+    state.prev_pkg_throttle_count = cpu_tt.package_throttle_count
+    state.prev_core_throttle_count_sum = cpu_tt.core_throttle_count_sum
 
     let epp_for_preset = match cpu_epp {
         .Some(s) => s,
@@ -889,7 +1067,6 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
     }
     let active_preset = prana.ctl.infer_active_preset(platform_profile, epp_for_preset)
 
-    let discharging = battery_status is .Some("Discharging")
     let dgpu_active = dgpu_status is .Some("active")
     let alerts: Vec<Alert> = []
     if discharging && dgpu_active {
@@ -914,6 +1091,53 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
                 id: "PERF_PROFILE_ON_BATTERY",
                 severity: "hint",
                 message: "On battery in performance mode — run 'prana ctl preset quiet'",
+            })
+        }
+    }
+    if opt_u64_gt_zero(pkg_throttle_count_delta) || opt_u64_gt_zero(core_throttle_count_delta) {
+        if pkg_temp_mc is .Some(mc) {
+            if mc < BDPROCHOT_MODERATE_TEMP_MC {
+                let temp_c = mc / 1000i64
+                let pkg_d = pkg_throttle_count_delta ?? 0u64
+                let core_d = core_throttle_count_delta ?? 0u64
+                alerts.push(Alert {
+                    id: "THERMAL_BDPROCHOT_OR_VR_CLAMP",
+                    severity: "alert",
+                    message: "CPU thermal throttle counter incremented (+${pkg_d} pkg / +${core_d} core) at moderate package temperature (${temp_c} C) — possible BDPROCHOT, VR thermalert, or underpowered charger clamp",
+                })
+            }
+        }
+    }
+    if ac_online == Option.Some(true) {
+        let eff_pd = effective_usb_pd_uw(usb_pd_negotiated_max_uw, usb_pd_power_uw)
+        let has_adequate_pd = match eff_pd {
+            .Some(uw) => uw >= UNDERPOWERED_CHARGER_UW,
+            .None => false,
+        }
+        let low_pd_uw: Option<u64> = match eff_pd {
+            .Some(uw) if uw < UNDERPOWERED_CHARGER_UW => Option.Some(uw),
+            _ => Option.None,
+        }
+        let effective_default_sink = !has_adequate_pd && typec_default_sink
+        if discharging || low_pd_uw.is_some() || effective_default_sink {
+            let msg = if discharging {
+                match low_pd_uw {
+                    .Some(uw) => "AC online while battery is discharging (USB-C PD ${prana.util.format_watts_uw(uw)} < 45 W)",
+                    .None => if effective_default_sink {
+                        "AC online while battery is discharging (Type-C sink in default USB power mode)"
+                    } else {
+                        "AC online while battery is discharging — charger may be underpowered for current load"
+                    },
+                }
+            } else if low_pd_uw is .Some(uw) {
+                "Underpowered USB-C PD charger (${prana.util.format_watts_uw(uw)} < 45 W) — may cause battery drain or power clamping under load"
+            } else {
+                "Type-C sink port fell back to default USB power mode (no USB-PD contract) — charger or cable may be underpowered"
+            }
+            alerts.push(Alert {
+                id: "PWR_UNDERPOWERED_CHARGER",
+                severity: "warn",
+                message: msg,
             })
         }
     }
@@ -948,6 +1172,10 @@ pub fn sample_once_ro(root: str, sample_index: u64, mut state: State) -> Sample 
         dgpu_unreadable_pids,
         dgpu_observability_gap,
         alerts,
+        usb_pd_power_uw,
+        usb_pd_negotiated_max_uw,
+        pkg_throttle_count_delta,
+        core_throttle_count_delta,
     }
     if state.ring_capacity > 0u64 {
         push_ring(mut state, sample.clone())

@@ -30,7 +30,67 @@ pub struct SuspendStats {
     last_failed_step: Option<str>,
 }
 
-/// Combined sleep mode, suspend stats, optional sleep history, S0ix residency, `pmc_core` access, and wake device snapshot.
+/// Parsed Intel `pmc_core` S0ix substate residency entry (e.g. `S0i2.0`, `S0i3.0`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct SubstateResidency {
+    name: str,
+    residency_us: u64,
+}
+
+/// Parsed Intel `pmc_core` package C-state residency counter (e.g. `PC2`, `PC8`, `PC10`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct PackageCstateResidency {
+    state: str,
+    value: u64,
+}
+
+/// Detailed Intel `pmc_core` debugfs residency, substate, and IP blocker telemetry.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PmcCoreDetails {
+    slp_s0_residency_usec: Option<u64> = Option.None,
+    package_cstates: Vec<PackageCstateResidency> = [],
+    substate_residencies: Vec<SubstateResidency> = [],
+    blocking_ips: Vec<str> = [],
+    ltr_blocking_ips: Vec<str> = [],
+}
+
+/// AMD `amd_pmc` S0ix residency, last-sleep duration, and SMU firmware probe details.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AmdPmcInfo {
+    present: bool = false,
+    device: Option<str> = Option.None,
+    s0ix_residency_us: Option<u64> = Option.None,
+    last_sleep_time_us: Option<u64> = Option.None,
+    s0i3_entry_count: Option<u64> = Option.None,
+    smu_fw_version: Option<str> = Option.None,
+    smu_program: Option<str> = Option.None,
+    debugfs_status: str = "missing",
+}
+
+/// Per-source Linux wakeup statistics from `/sys/class/wakeup/wakeup*`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeupSourceStat {
+    id: str,
+    name: str,
+    event_count: u64,
+    wakeup_count: u64,
+    prevent_suspend_time_ms: u64,
+    total_time_ms: u64,
+}
+
+/// Enabled `/proc/acpi/wakeup` entry resolved against PCI sysfs inventory and wakeup counters.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ResolvedAcpiWakeup {
+    device: str,
+    s_state: Option<str>,
+    sysfs_node: Option<str>,
+    pci_bdf: Option<str>,
+    pci_driver: Option<str>,
+    wakeup_count: Option<u64>,
+}
+
+/// Combined sleep mode, suspend stats, optional sleep history, S0ix residency, `pmc_core` & `amd_pmc`
+/// telemetry, wakeup forensics, and authoritative S0ix expectation snapshot.
 @derive(std.Json, std.Eq, std.Show)
 pub struct Report {
     mem_sleep: MemSleepInfo,
@@ -40,6 +100,13 @@ pub struct Report {
     low_power_idle_cpu_residency_us: Option<u64>,
     pmc_core_status: str,
     enabled_wakeup_devices: Vec<str>,
+    pmc_core: PmcCoreDetails = PmcCoreDetails {},
+    amd_pmc: AmdPmcInfo = AmdPmcInfo {},
+    top_wakeup_sources: Vec<WakeupSourceStat> = [],
+    top_prevent_suspend_source: Option<WakeupSourceStat> = Option.None,
+    resolved_wakeup_devices: Vec<ResolvedAcpiWakeup> = [],
+    expects_s2idle: Option<bool> = Option.None,
+    expects_s2idle_reason: Option<str> = Option.None,
 }
 
 fn is_indented(line: str) -> bool {
@@ -50,8 +117,482 @@ fn is_indented(line: str) -> bool {
     b == ' ' || b == '\t'
 }
 
+fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(std.text.find(haystack, needle)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+}
+
+fn push_unique_str(mut vec: Vec<str>, item: str) {
+    if item.is_empty() {
+        return
+    }
+    for existing in vec {
+        if std.text.eq_ignore_ascii_case(existing, item) {
+            return
+        }
+    }
+    vec.push(item.clone())
+}
+
+fn first_whitespace_token(s: str) -> Option<str> {
+    let parts = std.text.split_whitespace(s)
+    if parts.is_empty() {
+        Option.None
+    } else {
+        Option.Some(parts[0u64].clone())
+    }
+}
+
+fn parse_u64_dec_or_hex(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return Option.None
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let digits = s[2u64..s.len()]
+        if digits.is_empty() || digits.starts_with("+") {
+            return Option.None
+        }
+        return try {
+            Option.Some(std.num.parse_u64_radix(digits, 16u8)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None,
+        }
+    }
+    if s.starts_with("+") {
+        return Option.None
+    }
+    prana.util.parse_u64_opt(s)
+}
+
+fn normalize_package_cstate_name(raw_key: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw_key.trim())
+    let toks = std.text.split_whitespace(lower)
+    if toks.len() == 2u64 && toks[0u64] == "package" {
+        let cpart = toks[1u64]
+        if cpart.starts_with("c") && cpart.len() >= 2u64 {
+            let num = cpart[1u64..cpart.len()].clone()
+            if prana.util.is_ascii_digits(num) {
+                return Option.Some("PC$num")
+            }
+        }
+        return Option.None
+    }
+    if toks.len() == 1u64 {
+        let t = toks[0u64]
+        if t.starts_with("pc") && t.len() >= 3u64 {
+            let num = t[2u64..t.len()].clone()
+            if prana.util.is_ascii_digits(num) {
+                return Option.Some("PC$num")
+            }
+        }
+        if t.starts_with("package_c") && t.len() >= 10u64 {
+            let num = t[9u64..t.len()].clone()
+            if prana.util.is_ascii_digits(num) {
+                return Option.Some("PC$num")
+            }
+        }
+    }
+    Option.None
+}
+
+/// Parses Intel `pmc_core/package_cstate_show` output (hex or decimal counters) into normalized
+/// package C-state residency records (`"Package C2"` -> `"PC2"`, ..., `"Package C10"` -> `"PC10"`).
+pub fn parse_package_cstate_show(text: str) -> Vec<PackageCstateResidency> {
+    let out: Vec<PackageCstateResidency> = Vec.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let (key, val_raw): (str, str) = match prana.util.split_key_value(trimmed) {
+            Option.Some(kv) => kv,
+            Option.None => {
+                let parts = std.text.split_whitespace(trimmed)
+                if parts.len() == 3u64 && std.text.eq_ignore_ascii_case(parts[0u64], "package") {
+                    let p0 = parts[0u64].clone()
+                    let p1 = parts[1u64].clone()
+                    ("$p0 $p1", parts[2u64].clone())
+                } else if parts.len() == 2u64 {
+                    (parts[0u64].clone(), parts[1u64].clone())
+                } else {
+                    continue
+                }
+            }
+        }
+        let state = match normalize_package_cstate_name(key) {
+            Option.Some(st) => st,
+            Option.None => continue,
+        }
+        let val_tok = match first_whitespace_token(val_raw) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        }
+        match parse_u64_dec_or_hex(val_tok) {
+            Option.Some(value) => {
+                out.push(PackageCstateResidency { state, value })
+            }
+            Option.None => {}
+        }
+    }
+    out
+}
+
+fn parse_substate_residencies(text: str) -> Vec<SubstateResidency> {
+    let out: Vec<SubstateResidency> = Vec.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("S0i") {
+            continue
+        }
+        let (name, val_tok): (str, str) = match prana.util.split_key_value(trimmed) {
+            Option.Some((k, v)) => {
+                match first_whitespace_token(v) {
+                    Option.Some(t) => (k.clone(), t),
+                    Option.None => continue,
+                }
+            }
+            Option.None => {
+                let parts = std.text.split_whitespace(trimmed)
+                if parts.len() < 2u64 {
+                    continue
+                }
+                (parts[0u64].clone(), parts[1u64].clone())
+            }
+        }
+        if name.is_empty() {
+            continue
+        }
+        match parse_u64_dec_or_hex(val_tok) {
+            Option.Some(residency_us) => {
+                out.push(SubstateResidency { name, residency_us })
+            }
+            Option.None => {}
+        }
+    }
+    out
+}
+
+fn is_pmc_prefix_key(key: str) -> bool {
+    let low = std.text.ascii_lower_str(key.trim())
+    low.starts_with("pmc")
+        && low.len() > 3u64
+        && prana.util.is_ascii_digits(low[3u64..low.len()])
+}
+
+fn strip_pmc_prefix(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    let candidate = s.clone()
+    let parts = std.text.split_whitespace(s)
+    if parts.len() >= 2u64 && prana.util.is_ascii_digits(parts[0u64]) {
+        if prana.util.split_key_value(parts[1u64]) is .Some((pfx, _)) {
+            if is_pmc_prefix_key(pfx) {
+                let lead_len = parts[0u64].len()
+                if lead_len < s.len() {
+                    candidate = s[lead_len..s.len()].trim()
+                }
+            }
+        }
+    }
+    if prana.util.split_key_value(candidate) is .Some((pfx, tail)) {
+        if is_pmc_prefix_key(pfx) {
+            return tail.trim()
+        }
+    }
+    s.clone()
+}
+
+fn is_pmc_sep_or_section(trimmed: str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("-")
+        || trimmed.starts_with("=")
+        || trimmed.starts_with("+")
+        || trimmed.ends_with(":")
+}
+
+fn is_pmc_table_header(lower: str) -> bool {
+    lower.starts_with("element ")
+        || lower.starts_with("element\t")
+        || lower.starts_with("element|")
+        || lower == "element"
+        || lower.starts_with("substate")
+        || lower.starts_with("ip_block")
+        || lower.starts_with("ip block")
+        || lower.starts_with("name ")
+        || lower.starts_with("name|")
+        || lower.starts_with("bit ")
+        || lower.starts_with("bit|")
+}
+
+fn find_pmc_status_col(line: str) -> Option<u64> {
+    if find_opt(line, "|").is_none() {
+        return Option.None
+    }
+    let cols = std.text.split(line, "|")
+    let i: u64 = 1u64
+    while i < cols.len() {
+        if std.text.eq_ignore_ascii_case(cols[i].trim(), "status") {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn is_pmc_status_col_blocking(cell: str) -> bool {
+    let low = std.text.ascii_lower_str(cell.trim())
+    if low.is_empty()
+        || low == "no"
+        || low == "0"
+        || low == "blocking"
+        || low == "not ready"
+        || low == "not_ready"
+    {
+        return true
+    }
+    std.text.contains(low, "blocking")
+        && !std.text.contains(low, "not blocking")
+        && !std.text.contains(low, "non-blocking")
+}
+
+fn split_pmc_row_ip_and_rest(trimmed: str) -> (str, str) {
+    if find_opt(trimmed, "|") is .Some(pipe) {
+        let left = trimmed[0u64..pipe].trim()
+        let right = if pipe + 1u64 < trimmed.len() {
+            trimmed[(pipe + 1u64)..trimmed.len()].trim()
+        } else {
+            ""
+        }
+        let ip = match prana.util.split_key_value(left) {
+            Option.Some((pfx, tail)) => {
+                let pfx_low = std.text.ascii_lower_str(pfx)
+                if pfx_low.starts_with("pmc") && !tail.is_empty() {
+                    tail.clone()
+                } else {
+                    left.clone()
+                }
+            }
+            Option.None => left.clone(),
+        }
+        return (ip, right)
+    }
+
+    if prana.util.split_key_value(trimmed) is .Some((left, right)) {
+        let left_low = std.text.ascii_lower_str(left)
+        if !left_low.starts_with("pmc") && !left_low.starts_with("substate") {
+            return (left.clone(), right.clone())
+        }
+    }
+
+    let parts = std.text.split_whitespace(trimmed)
+    if parts.len() < 2u64 {
+        return ("", "")
+    }
+    let first = parts[0u64]
+    let pos = match find_opt(trimmed, first) {
+        Option.Some(p) => p,
+        Option.None => return (first.clone(), ""),
+    }
+    let rest_start = pos + first.len()
+    let rest = if rest_start < trimmed.len() {
+        trimmed[rest_start..trimmed.len()].trim()
+    } else {
+        ""
+    }
+    (first.clone(), rest)
+}
+
+fn clean_pmc_ip_name(raw: str) -> str {
+    let parts = std.text.split_whitespace(raw.trim())
+    if parts.is_empty() {
+        return ""
+    }
+    let tok = if prana.util.is_ascii_digits(parts[0u64]) && parts.len() >= 2u64 {
+        parts[1u64].clone()
+    } else {
+        parts[0u64].clone()
+    }
+    let trimmed = tok.trim()
+    if trimmed.ends_with(":") || trimmed.ends_with(",") {
+        if trimmed.len() <= 1u64 {
+            return ""
+        }
+        return trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    trimmed
+}
+
+fn rest_has_zero_status_token(rest: str) -> bool {
+    for seg in std.text.split(rest, "|") {
+        for tok in std.text.split_whitespace(seg) {
+            if tok == "0" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn parse_pmc_blocking_ips(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let status_col_idx: Option<u64> = Option.None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if is_pmc_sep_or_section(trimmed) {
+            continue
+        }
+        if find_pmc_status_col(trimmed) is .Some(idx) {
+            status_col_idx = Option.Some(idx)
+            continue
+        }
+        let lower = std.text.ascii_lower_str(trimmed)
+        if is_pmc_table_header(lower) {
+            status_col_idx = Option.None
+            continue
+        }
+        if status_col_idx is .Some(sidx) {
+            if find_opt(trimmed, "|").is_some() {
+                let cols = std.text.split(trimmed, "|")
+                if cols.len() <= sidx {
+                    continue
+                }
+                let col0 = cols[0u64].trim()
+                if col0.is_empty()
+                    || col0.starts_with("-")
+                    || col0.starts_with("=")
+                    || col0.starts_with("+")
+                {
+                    continue
+                }
+                let has_required = false
+                let c: u64 = 1u64
+                while c < sidx {
+                    let cell_low = std.text.ascii_lower_str(cols[c].trim())
+                    if std.text.contains(cell_low, "required") {
+                        has_required = true
+                        break
+                    }
+                    c = c + 1u64
+                }
+                if has_required && is_pmc_status_col_blocking(cols[sidx]) {
+                    let ip = strip_pmc_prefix(col0)
+                    push_unique_str(mut out, ip)
+                }
+                continue
+            }
+        }
+        let (raw_ip, rest) = split_pmc_row_ip_and_rest(trimmed)
+        if raw_ip.is_empty() || rest.is_empty() {
+            continue
+        }
+        let rest_lower = std.text.ascii_lower_str(rest)
+        let has_blocking = std.text.contains(rest_lower, "blocking")
+            && !std.text.contains(rest_lower, "not blocking")
+            && !std.text.contains(rest_lower, "non-blocking")
+        let has_required = std.text.contains(rest_lower, "required")
+        let has_not_ready = std.text.contains(rest_lower, "not ready")
+            || std.text.contains(rest_lower, "not_ready")
+        let has_zero = rest_has_zero_status_token(rest)
+        if has_blocking || (has_required && (has_zero || has_not_ready)) {
+            let ip = clean_pmc_ip_name(raw_ip)
+            push_unique_str(mut out, ip)
+        }
+    }
+    out
+}
+
+fn is_ltr_excluded_ip(ip: str) -> bool {
+    let low = std.text.ascii_lower_str(ip)
+    low.starts_with("southport_")
+        || low == "current_platform"
+        || low == "aggregated_system"
+}
+
+fn is_blocking_ltr_ns(ns: Option<u64>) -> bool {
+    match ns {
+        Option.Some(v) => v > 0u64 && v < 1000000u64,
+        Option.None => false,
+    }
+}
+
+fn has_ltr_ignore_set(line: str) -> bool {
+    let lower = std.text.ascii_lower_str(line)
+    let pos = match find_opt(lower, "ltr_ignore:") {
+        Option.Some(p) => p,
+        Option.None => return false,
+    }
+    let start = pos + 11u64
+    if start >= lower.len() {
+        return false
+    }
+    let after = lower[start..lower.len()]
+    match first_whitespace_token(after) {
+        Option.Some(tok) => parse_u64_dec_or_hex(tok) == Option.Some(1u64),
+        Option.None => false,
+    }
+}
+
+fn parse_ltr_blocking_ips(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || has_ltr_ignore_set(trimmed) {
+            continue
+        }
+        let ltr_pos = match find_opt(trimmed, "LTR:") {
+            Option.Some(pos) => pos,
+            Option.None => continue,
+        }
+        let ip = strip_pmc_prefix(trimmed[0u64..ltr_pos])
+        if ip.is_empty() || is_ltr_excluded_ip(ip) {
+            continue
+        }
+        let rest_start = ltr_pos + 4u64
+        if rest_start >= trimmed.len() {
+            continue
+        }
+        let rest = trimmed[rest_start..trimmed.len()]
+        let toks = std.text.split_whitespace(rest)
+        let non_snoop: Option<u64> = Option.None
+        let snoop: Option<u64> = Option.None
+        let i: u64 = 0u64
+        while i < toks.len() {
+            let tok = toks[i]
+            let tl = std.text.ascii_lower_str(tok)
+            if tl == "non-snoop(ns):" {
+                if i + 1u64 < toks.len() {
+                    non_snoop = parse_u64_dec_or_hex(toks[i + 1u64])
+                    i = i + 2u64
+                    continue
+                }
+            } else if tl.starts_with("non-snoop(ns):") && tok.len() > 14u64 {
+                non_snoop = parse_u64_dec_or_hex(tok[14u64..tok.len()])
+            } else if tl == "snoop(ns):" {
+                if i + 1u64 < toks.len() {
+                    snoop = parse_u64_dec_or_hex(toks[i + 1u64])
+                    i = i + 2u64
+                    continue
+                }
+            } else if tl.starts_with("snoop(ns):") && tok.len() > 10u64 {
+                snoop = parse_u64_dec_or_hex(tok[10u64..tok.len()])
+            }
+            i = i + 1u64
+        }
+        if is_blocking_ltr_ns(non_snoop) || is_blocking_ltr_ns(snoop) {
+            push_unique_str(mut out, ip)
+        }
+    }
+    out
+}
+
 fn probe_mem_sleep(root: str) -> MemSleepInfo needs { prana.sysfs.Read } {
-    let raw = prana.sysfs.opt_trimmed_ro(std.path.join(root, "sys/power/mem_sleep"))
+    let raw = prana.sysfs.opt_trimmed_ro(prana.util.join_root(root, "sys/power/mem_sleep"))
     let (active, available): (Option<str>, Vec<str>) = match raw {
         Option.Some(text) => prana.sysfs.parse_bracketed_list(text),
         Option.None => (Option.None, Vec.new<str>()),
@@ -60,7 +601,7 @@ fn probe_mem_sleep(root: str) -> MemSleepInfo needs { prana.sysfs.Read } {
 }
 
 fn probe_suspend_stats(root: str) -> SuspendStats needs { prana.sysfs.Read } {
-    let dir = std.path.join(root, "sys/power/suspend_stats")
+    let dir = prana.util.join_root(root, "sys/power/suspend_stats")
     SuspendStats {
         present: prana.sysfs.exists_quiet_ro(dir),
         success: prana.sysfs.opt_u64_ro(std.path.join(dir, "success")),
@@ -83,7 +624,7 @@ fn probe_suspend_stats(root: str) -> SuspendStats needs { prana.sysfs.Read } {
 }
 
 fn probe_pmc_core_status(root: str) -> str needs { prana.sysfs.Read } {
-    let path = std.path.join(root, "sys/kernel/debug/pmc_core")
+    let path = prana.util.join_root(root, "sys/kernel/debug/pmc_core")
     try {
         let _ = prana.sysfs.list_dir_ro(path)?
         "ok"
@@ -95,11 +636,383 @@ fn probe_pmc_core_status(root: str) -> str needs { prana.sysfs.Read } {
     }
 }
 
-fn probe_wakeup_devices(root: str) -> Vec<str> needs { prana.sysfs.Read } {
+fn probe_pmc_core_details_ro(root: str, pmc_core_status: str) -> PmcCoreDetails needs { prana.sysfs.Read } {
+    if pmc_core_status != "ok" {
+        return PmcCoreDetails {}
+    }
+    let dir = prana.util.join_root(root, "sys/kernel/debug/pmc_core")
+    let slp_s0_residency_usec = prana.sysfs.opt_u64_ro(std.path.join(dir, "slp_s0_residency_usec"))
+    let package_cstates: Vec<PackageCstateResidency> = match prana.sysfs.opt_text_ro(std.path.join(dir, "package_cstate_show")) {
+        Option.Some(text) => parse_package_cstate_show(text),
+        Option.None => Vec.new(),
+    }
+    let substate_residencies: Vec<SubstateResidency> = match prana.sysfs.opt_text_ro(std.path.join(dir, "substate_residencies")) {
+        Option.Some(text) => parse_substate_residencies(text),
+        Option.None => Vec.new(),
+    }
+    let blocking_ips: Vec<str> = match prana.sysfs.opt_text_ro(std.path.join(dir, "substate_live_status_registers")) {
+        Option.Some(text) => parse_pmc_blocking_ips(text),
+        Option.None => Vec.new(),
+    }
+    if blocking_ips.is_empty() {
+        if prana.sysfs.opt_text_ro(std.path.join(dir, "substate_requirements")) is .Some(req_text) {
+            blocking_ips = parse_pmc_blocking_ips(req_text)
+        }
+    }
+    let ltr_blocking_ips: Vec<str> = match prana.sysfs.opt_text_ro(std.path.join(dir, "ltr_show")) {
+        Option.Some(text) => parse_ltr_blocking_ips(text),
+        Option.None => Vec.new(),
+    }
+    PmcCoreDetails {
+        slp_s0_residency_usec,
+        package_cstates,
+        substate_residencies,
+        blocking_ips,
+        ltr_blocking_ips,
+    }
+}
+
+fn is_platform_driver_control_file(name: str) -> bool {
+    name == "bind" || name == "unbind" || name == "uevent" || name == "module"
+}
+
+fn find_amd_pmc_device_ro(root: str) -> Option<(str, str)> needs { prana.sysfs.Read } {
+    let drv_dir = prana.util.join_root(root, "sys/bus/platform/drivers/amd_pmc")
+    let names = prana.sysfs.list_sorted_names_ro(drv_dir)
+    for name in names {
+        if is_platform_driver_control_file(name) {
+            continue
+        }
+        return Option.Some((name.clone(), std.path.join(drv_dir, name)))
+    }
+    let fallbacks: Vec<str> = [
+        "AMDI0005:00",
+        "AMDI0006:00",
+        "AMDI0007:00",
+        "AMDI0008:00",
+        "AMDI0009:00",
+        "AMDI000A:00",
+    ]
+    for dev in fallbacks {
+        let dir = prana.util.join_root(root, "sys/devices/platform/$dev")
+        if prana.sysfs.exists_quiet_ro(dir) {
+            return Option.Some((dev.clone(), dir))
+        }
+    }
+    Option.None
+}
+
+fn parse_amd_s0ix_stats(text: str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let residency_us: Option<u64> = Option.None
+    let entry_time: Option<u64> = Option.None
+    let exit_time: Option<u64> = Option.None
+    let explicit_last_sleep: Option<u64> = Option.None
+    let entry_count: Option<u64> = Option.None
+
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let (key, val) = match prana.util.split_key_value(trimmed) {
+            Option.Some(kv) => kv,
+            Option.None => continue,
+        }
+        let val_tok = match first_whitespace_token(val) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        }
+        let parsed = parse_u64_dec_or_hex(val_tok)
+        if parsed.is_none() {
+            continue
+        }
+        let kl = std.text.ascii_lower_str(key)
+        if std.text.contains(kl, "residency time") || kl == "residency" {
+            residency_us = parsed
+        } else if std.text.contains(kl, "entry count") {
+            entry_count = parsed
+        } else if std.text.contains(kl, "entry time") {
+            entry_time = parsed
+        } else if std.text.contains(kl, "exit time") {
+            exit_time = parsed
+        } else if std.text.contains(kl, "last s0i3")
+            || std.text.contains(kl, "time in s0i3")
+            || (std.text.contains(kl, "time")
+                && std.text.contains(kl, "in s0i3")
+                && !std.text.contains(kl, "resume"))
+        {
+            explicit_last_sleep = parsed
+        }
+    }
+
+    let last_sleep_time_us: Option<u64> = match explicit_last_sleep {
+        Option.Some(v) => Option.Some(v),
+        Option.None => match (entry_time, exit_time) {
+            // S0ix Entry/Exit Time are raw 48 MHz FCH timer ticks; divide by 48 for microseconds.
+            (Option.Some(en), Option.Some(ex)) if ex >= en => Option.Some((ex - en) / 48u64),
+            _ => Option.None,
+        },
+    }
+    (residency_us, last_sleep_time_us, entry_count)
+}
+
+struct AmdSmuFwInfo {
+    smu_fw_version: Option<str> = Option.None,
+    smu_program: Option<str> = Option.None,
+    time_in_s0i3_us: Option<u64> = Option.None,
+    hint_count: Option<u64> = Option.None,
+}
+
+fn parse_amd_smu_fw_info(text: str) -> AmdSmuFwInfo {
+    let smu_fw_version: Option<str> = Option.None
+    let smu_program: Option<str> = Option.None
+    let time_in_s0i3_us: Option<u64> = Option.None
+    let hint_count: Option<u64> = Option.None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let (key, val) = match prana.util.split_key_value(trimmed) {
+            Option.Some(kv) => kv,
+            Option.None => continue,
+        }
+        if val.is_empty() {
+            continue
+        }
+        let kl = std.text.ascii_lower_str(key)
+        if std.text.contains(kl, "smu firmware version")
+            || kl == "firmware version"
+            || kl == "version"
+        {
+            smu_fw_version = Option.Some(val.clone())
+        } else if std.text.contains(kl, "smu program") {
+            smu_program = Option.Some(val.clone())
+        } else if kl == "time (in us) in s0i3"
+            || (std.text.contains(kl, "time")
+                && std.text.contains(kl, "in s0i3")
+                && !std.text.contains(kl, "resume"))
+        {
+            if first_whitespace_token(val) is .Some(tok) {
+                let parsed = parse_u64_dec_or_hex(tok)
+                if parsed.is_some() {
+                    time_in_s0i3_us = parsed
+                }
+            }
+        } else if kl == "hint count" || std.text.contains(kl, "hint count") {
+            if first_whitespace_token(val) is .Some(tok) {
+                let parsed = parse_u64_dec_or_hex(tok)
+                if parsed.is_some() {
+                    hint_count = parsed
+                }
+            }
+        }
+    }
+    AmdSmuFwInfo {
+        smu_fw_version,
+        smu_program,
+        time_in_s0i3_us,
+        hint_count,
+    }
+}
+
+fn read_amd_dev_attr_ro(
+    root: str,
+    device: Option<str>,
+    dev_dir: Option<str>,
+    attr: str,
+) -> Option<str> needs { prana.sysfs.Read } {
+    let out: Option<str> = Option.None
+    if dev_dir is .Some(dir) {
+        out = prana.sysfs.opt_nonempty_ro(std.path.join(dir, attr))
+    }
+    if out.is_none() {
+        if device is .Some(name) {
+            let plat_path = prana.util.join_root(root, "sys/devices/platform/$name/$attr")
+            let already_tried = match dev_dir {
+                Option.Some(d) => std.path.join(d, attr) == plat_path,
+                Option.None => false,
+            }
+            if !already_tried {
+                out = prana.sysfs.opt_nonempty_ro(plat_path)
+            }
+        }
+    }
+    out
+}
+
+fn probe_amd_pmc_ro(root: str) -> AmdPmcInfo needs { prana.sysfs.Read } {
+    let (device, dev_dir): (Option<str>, Option<str>) = match find_amd_pmc_device_ro(root) {
+        Option.Some((name, dir)) => (Option.Some(name), Option.Some(dir)),
+        Option.None => (Option.None, Option.None),
+    }
+
+    let sysfs_smu_fw_version = read_amd_dev_attr_ro(root, device, dev_dir, "smu_fw_version")
+    let sysfs_smu_program = read_amd_dev_attr_ro(root, device, dev_dir, "smu_program")
+
+    let stats_text: Option<str> = Option.None
+    if dev_dir is .Some(dir) {
+        stats_text = prana.sysfs.opt_text_ro(std.path.join(dir, "s0ix_stats"))
+    }
+    if stats_text.is_none() {
+        if device is .Some(name) {
+            let plat_stats = prana.util.join_root(root, "sys/devices/platform/$name/s0ix_stats")
+            let already_tried = match dev_dir {
+                Option.Some(d) => std.path.join(d, "s0ix_stats") == plat_stats,
+                Option.None => false,
+            }
+            if !already_tried {
+                stats_text = prana.sysfs.opt_text_ro(plat_stats)
+            }
+        }
+    }
+    if stats_text.is_none() {
+        stats_text = prana.sysfs.opt_text_ro(prana.util.join_root(root, "sys/kernel/debug/amd_pmc/s0ix_stats"))
+    }
+
+    let has_stats = stats_text.is_some()
+    let (stats_residency_us, stats_last_sleep_us, stats_entry_count): (Option<u64>, Option<u64>, Option<u64>) = match stats_text {
+        Option.Some(t) => parse_amd_s0ix_stats(t),
+        Option.None => (Option.None, Option.None, Option.None),
+    }
+
+    let smu_path = prana.util.join_root(root, "sys/kernel/debug/amd_pmc/smu_fw_info")
+    let (smu_text, raw_debugfs_status): (Option<str>, str) = try {
+        (Option.Some(prana.sysfs.Read.read_text(smu_path)?), "ok")
+    } catch {
+        prana.sysfs.Error.NeedsRoot { .. } => (Option.None, "needs_root"),
+        prana.sysfs.Error.Missing { .. } => (Option.None, "missing"),
+        prana.sysfs.Error.Malformed { .. }
+        | prana.sysfs.Error.Io { .. } => (Option.None, "error"),
+    }
+    let smu_info = match smu_text {
+        Option.Some(t) => parse_amd_smu_fw_info(t),
+        Option.None => AmdSmuFwInfo {},
+    }
+
+    let s0ix_residency_us: Option<u64> = match stats_residency_us {
+        Option.Some(v) => Option.Some(v),
+        Option.None => smu_info.time_in_s0i3_us,
+    }
+    let last_sleep_time_us: Option<u64> = match stats_last_sleep_us {
+        Option.Some(v) => Option.Some(v),
+        Option.None => smu_info.time_in_s0i3_us,
+    }
+    let s0i3_entry_count: Option<u64> = match stats_entry_count {
+        Option.Some(v) => Option.Some(v),
+        Option.None => smu_info.hint_count,
+    }
+    let smu_fw_version: Option<str> = match sysfs_smu_fw_version {
+        Option.Some(v) => Option.Some(v.clone()),
+        Option.None => smu_info.smu_fw_version.clone(),
+    }
+    let smu_program: Option<str> = match sysfs_smu_program {
+        Option.Some(v) => Option.Some(v.clone()),
+        Option.None => smu_info.smu_program.clone(),
+    }
+
+    let present = device.is_some() || has_stats || raw_debugfs_status == "ok"
+    let debugfs_status = if present { raw_debugfs_status } else { "missing" }
+
+    AmdPmcInfo {
+        present,
+        device,
+        s0ix_residency_us,
+        last_sleep_time_us,
+        s0i3_entry_count,
+        smu_fw_version,
+        smu_program,
+        debugfs_status,
+    }
+}
+
+fn cmp_wakeup_source(a: WakeupSourceStat, b: WakeupSourceStat) -> std.Ordering {
+    if a.prevent_suspend_time_ms > b.prevent_suspend_time_ms {
+        return std.Ordering.Less
+    }
+    if a.prevent_suspend_time_ms < b.prevent_suspend_time_ms {
+        return std.Ordering.Greater
+    }
+    if a.event_count > b.event_count {
+        return std.Ordering.Less
+    }
+    if a.event_count < b.event_count {
+        return std.Ordering.Greater
+    }
+    if a.total_time_ms > b.total_time_ms {
+        return std.Ordering.Less
+    }
+    if a.total_time_ms < b.total_time_ms {
+        return std.Ordering.Greater
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+fn probe_wakeup_sources_ro(
+    root: str,
+) -> (Vec<WakeupSourceStat>, Option<WakeupSourceStat>) needs { prana.sysfs.Read } {
+    let wakeup_dir = prana.util.join_root(root, "sys/class/wakeup")
+    let names = prana.sysfs.list_sorted_names_ro(wakeup_dir)
+    let sources: Vec<WakeupSourceStat> = Vec.new()
+    for id in names {
+        if !id.starts_with("wakeup") {
+            continue
+        }
+        let dir = std.path.join(wakeup_dir, id)
+        let name = prana.sysfs.opt_nonempty_ro(std.path.join(dir, "name")) ?? id.clone()
+        let event_count = prana.sysfs.opt_u64_ro(std.path.join(dir, "event_count")) ?? 0u64
+        let wakeup_count = prana.sysfs.opt_u64_ro(std.path.join(dir, "wakeup_count")) ?? 0u64
+        let prevent_suspend_time_ms = prana.sysfs.opt_u64_ro(std.path.join(dir, "prevent_suspend_time_ms")) ?? 0u64
+        let total_time_ms = prana.sysfs.opt_u64_ro(std.path.join(dir, "total_time_ms")) ?? 0u64
+        if event_count == 0u64 && wakeup_count == 0u64 && prevent_suspend_time_ms == 0u64 {
+            continue
+        }
+        sources.push(WakeupSourceStat {
+            id: id.clone(),
+            name,
+            event_count,
+            wakeup_count,
+            prevent_suspend_time_ms,
+            total_time_ms,
+        })
+    }
+    sources.sort_by(cmp_wakeup_source)
+    let top: Vec<WakeupSourceStat> = Vec.new()
+    let i: u64 = 0u64
+    while i < sources.len() && i < 10u64 {
+        top.push(sources[i].clone())
+        i = i + 1u64
+    }
+    let top_prevent: Option<WakeupSourceStat> = if !top.is_empty() && top[0u64].prevent_suspend_time_ms > 0u64 {
+        Option.Some(top[0u64].clone())
+    } else {
+        Option.None
+    }
+    (top, top_prevent)
+}
+
+fn resolve_pci_driver_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+    bdf: str,
+) -> Option<str> needs { prana.sysfs.Read } {
+    for p in inv.pci_devices {
+        if std.text.eq_ignore_ascii_case(p.bdf, bdf) {
+            return p.driver.clone()
+        }
+    }
+    prana.sysfs.opt_link_basename_ro(prana.util.join_root(root, "sys/bus/pci/devices/$bdf/driver"))
+}
+
+fn probe_acpi_wakeups_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (Vec<str>, Vec<ResolvedAcpiWakeup>) needs { prana.sysfs.Read } {
     let enabled: Vec<str> = Vec.new()
-    let text = match prana.sysfs.opt_trimmed_ro(std.path.join(root, "proc/acpi/wakeup")) {
+    let resolved: Vec<ResolvedAcpiWakeup> = Vec.new()
+    let text = match prana.sysfs.opt_text_ro(prana.util.join_root(root, "proc/acpi/wakeup")) {
         Option.Some(t) => t,
-        Option.None => return enabled,
+        Option.None => return (enabled, resolved),
     }
     for line in text.lines() {
         // Unnamed continuation lines start with whitespace and must not be parsed as device names.
@@ -110,36 +1023,147 @@ fn probe_wakeup_devices(root: str) -> Vec<str> needs { prana.sysfs.Read } {
         if parts.len() < 3u64 || parts[0u64] == "Device" {
             continue
         }
-        let is_enabled = false
-        for tok in parts {
-            if tok == "*enabled" {
-                is_enabled = true
+        let enabled_idx: Option<u64> = Option.None
+        let i: u64 = 0u64
+        while i < parts.len() {
+            if parts[i] == "*enabled" {
+                enabled_idx = Option.Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let idx = match enabled_idx {
+            Option.Some(k) => k,
+            Option.None => continue,
+        }
+        let device = parts[0u64].clone()
+        enabled.push(device.clone())
+
+        let s_state: Option<str> = if idx >= 2u64 {
+            Option.Some(parts[1u64].clone())
+        } else {
+            Option.None
+        }
+        let sysfs_node: Option<str> = if idx + 1u64 < parts.len() {
+            Option.Some(parts[idx + 1u64].clone())
+        } else {
+            Option.None
+        }
+        let pci_bdf: Option<str> = Option.None
+        let pci_driver: Option<str> = Option.None
+        let wakeup_count: Option<u64> = Option.None
+        if sysfs_node is .Some(node) {
+            let low_node = std.text.ascii_lower_str(node)
+            if low_node.starts_with("pci:") && node.len() > 4u64 {
+                let cand = node[4u64..node.len()].clone()
+                if prana.util.is_pci_bdf(cand) {
+                    pci_driver = resolve_pci_driver_ro(root, inv, cand)
+                    wakeup_count = prana.sysfs.opt_u64_ro(
+                        prana.util.join_root(root, "sys/bus/pci/devices/$cand/power/wakeup_count"),
+                    )
+                    pci_bdf = Option.Some(cand)
+                }
             }
         }
-        if is_enabled {
-            enabled.push(parts[0u64].clone())
-        }
+        resolved.push(ResolvedAcpiWakeup {
+            device,
+            s_state,
+            sysfs_node,
+            pci_bdf,
+            pci_driver,
+            wakeup_count,
+        })
     }
-    enabled
+    (enabled, resolved)
 }
 
-/// Probes sleep mode, suspend stats, optional sleep history, S0ix residency, `pmc_core`, and enabled ACPI wakeup devices under `root` via strictly read-only `SysfsRead`.
-pub fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
+fn derive_expects_s2idle(
+    fadt: Option<prana.hw.tables.FadtInfo>,
+    mem_sleep: MemSleepInfo,
+    amd_pmc: AmdPmcInfo,
+    low_power_idle_system_residency_us: Option<u64>,
+) -> (Option<bool>, Option<str>) {
+    match fadt {
+        Option.Some(f) => {
+            if f.low_power_s0_idle_capable {
+                return (Option.Some(true), Option.Some("acpi_fadt_low_power_s0_idle"))
+            }
+            return (Option.Some(false), Option.Some("acpi_fadt_no_s0ix"))
+        }
+        Option.None => {}
+    }
+    if mem_sleep.available.len() == 1u64 && mem_sleep.available[0u64] == "s2idle" {
+        return (Option.Some(true), Option.Some("mem_sleep_s2idle_only"))
+    }
+    if amd_pmc.present {
+        return (Option.Some(true), Option.Some("amd_pmc_present"))
+    }
+    if low_power_idle_system_residency_us.is_some() {
+        return (Option.Some(true), Option.Some("lpi_residency_present"))
+    }
+    if mem_sleep.active == Option.Some("deep") {
+        return (Option.Some(false), Option.Some("mem_sleep_deep_active"))
+    }
+    (Option.None, Option.None)
+}
+
+/// Probes sleep mode, suspend stats, optional sleep history, S0ix residency, `pmc_core` & `amd_pmc`
+/// details, wakeup source rankings, PCI-resolved ACPI wakeups, and authoritative S0ix expectation
+/// under `root` via strictly read-only `prana.sysfs.Read`, reusing `inv` and optional parsed `fadt`.
+pub fn probe_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+    fadt: Option<prana.hw.tables.FadtInfo>,
+) -> Report needs { prana.sysfs.Read } {
+    let mem_sleep = probe_mem_sleep(root)
+    let suspend_stats = probe_suspend_stats(root)
     let history = prana.hw.omarchy.probe_sleep_history_at_ro(root)
     let sleep_history: Option<prana.hw.omarchy.SleepHistorySummary> = if history.present {
         Option.Some(history)
     } else {
         Option.None
     }
+    let low_power_idle_system_residency_us = prana.sysfs.opt_u64_ro(
+        prana.util.join_root(root, "sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us"),
+    )
+    let low_power_idle_cpu_residency_us = prana.sysfs.opt_u64_ro(
+        prana.util.join_root(root, "sys/devices/system/cpu/cpuidle/low_power_idle_cpu_residency_us"),
+    )
+    let pmc_core_status = probe_pmc_core_status(root)
+    let pmc_core = probe_pmc_core_details_ro(root, pmc_core_status)
+    let amd_pmc = probe_amd_pmc_ro(root)
+    let (top_wakeup_sources, top_prevent_suspend_source) = probe_wakeup_sources_ro(root)
+    let (enabled_wakeup_devices, resolved_wakeup_devices) = probe_acpi_wakeups_ro(root, inv)
+    let (expects_s2idle, expects_s2idle_reason) = derive_expects_s2idle(
+        fadt,
+        mem_sleep,
+        amd_pmc,
+        low_power_idle_system_residency_us,
+    )
+
     Report {
-        mem_sleep: probe_mem_sleep(root),
-        suspend_stats: probe_suspend_stats(root),
+        mem_sleep,
+        suspend_stats,
         sleep_history,
-        low_power_idle_system_residency_us: prana.sysfs.opt_u64_ro(std.path.join(root, "sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us")),
-        low_power_idle_cpu_residency_us: prana.sysfs.opt_u64_ro(std.path.join(root, "sys/devices/system/cpu/cpuidle/low_power_idle_cpu_residency_us")),
-        pmc_core_status: probe_pmc_core_status(root),
-        enabled_wakeup_devices: probe_wakeup_devices(root),
+        low_power_idle_system_residency_us,
+        low_power_idle_cpu_residency_us,
+        pmc_core_status,
+        enabled_wakeup_devices,
+        pmc_core,
+        amd_pmc,
+        top_wakeup_sources,
+        top_prevent_suspend_source,
+        resolved_wakeup_devices,
+        expects_s2idle,
+        expects_s2idle_reason,
     }
+}
+
+/// Probes sleep mode, suspend stats, optional sleep history, S0ix residency, `pmc_core` & `amd_pmc`
+/// details, wakeup forensics, and enabled ACPI wakeup devices under `root` via strictly read-only `prana.sysfs.Read`.
+priv fn probe_at_ro(root: str) -> Report needs { prana.sysfs.Read } {
+    let inv = prana.hw.discovery.probe_inventory_ro(root)
+    probe_with_inventory_ro(root, inv, Option.None)
 }
 
 /// Probes sleep mode, suspend stats, optional sleep history, S0ix residency, `pmc_core`, and enabled ACPI wakeup devices under `root`.

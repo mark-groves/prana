@@ -11,44 +11,269 @@ pub struct DeviceQuirks {
     tas2781_i2c_pm_slot: Option<str>,
     lenovo_nkcn_firmware: bool,
     ideapad_vpc2004: bool,
+    vendor_family: str = "generic",
+    preferred_charge_control: str = "none",
+    notes: Vec<str> = [],
 }
 
-/// Resolves declarative `DeviceQuirks` from `dmi` and `inv`.
-/// `skip_acpitz_hang` is `true` ONLY for the Lenovo Yoga Pro 9 16IMH9 (`83DN`) profile.
+struct QuirkProfileRule {
+    profile_id: str,
+    vendor_family: str,
+    preferred_charge_control: str,
+    vendor_exact_ci: Vec<str> = [],
+    vendor_contains_ci: Vec<str> = [],
+    product_exact_ci: Vec<str> = [],
+    product_contains_ci: Vec<str> = [],
+    family_contains_ci: Vec<str> = [],
+    board_starts_with_ci: Vec<str> = [],
+    platform_match: Option<prana.hw.discovery.PlatformBackendKind> = Option.None,
+    vendor_required: bool = true,
+    require_non_desktop_or_platform: bool = false,
+    require_strict_non_desktop: bool = false,
+    skip_acpitz_hang: bool = false,
+    dptf_sen4_sentinel: bool = false,
+    lenovo_nkcn_firmware: bool = false,
+    force_ideapad_vpc2004: bool = false,
+    tas2781_i2c_fallback_slot: Option<str> = Option.None,
+    notes: Vec<str> = [],
+}
+
+fn any_exact(haystack: str, needles: Vec<str>) -> bool {
+    if haystack.is_empty() {
+        return false
+    }
+    for n in needles {
+        if !n.is_empty() && haystack == n {
+            return true
+        }
+    }
+    false
+}
+
+fn any_contains(haystack: str, needles: Vec<str>) -> bool {
+    if haystack.is_empty() {
+        return false
+    }
+    for n in needles {
+        if !n.is_empty() && std.text.contains(haystack, n) {
+            return true
+        }
+    }
+    false
+}
+
+fn any_starts_with(haystack: str, needles: Vec<str>) -> bool {
+    if haystack.is_empty() {
+        return false
+    }
+    for n in needles {
+        if !n.is_empty() && haystack.starts_with(n) {
+            return true
+        }
+    }
+    false
+}
+
+fn quirk_profile_table() -> Vec<QuirkProfileRule> {
+    [
+        QuirkProfileRule {
+            profile_id: "lenovo-yoga-pro-9-16imh9",
+            vendor_family: "lenovo",
+            preferred_charge_control: "charge_types",
+            vendor_exact_ci: ["lenovo"],
+            product_exact_ci: ["83dn"],
+            skip_acpitz_hang: true,
+            dptf_sen4_sentinel: true,
+            lenovo_nkcn_firmware: true,
+            force_ideapad_vpc2004: true,
+            tas2781_i2c_fallback_slot: Option.Some("0000:00:15.2"),
+            notes: [
+                "Lenovo Yoga Pro 9 16IMH9 (83DN): skip blocking acpitz reads, filter DPTF SEN4 sentinel, guard TAS2781 I2C PM slot",
+            ],
+        },
+        QuirkProfileRule {
+            profile_id: "lenovo-thinkpad",
+            vendor_family: "lenovo",
+            preferred_charge_control: "charge_control_thresholds",
+            vendor_exact_ci: ["lenovo"],
+            product_contains_ci: ["thinkpad"],
+            family_contains_ci: ["thinkpad"],
+            platform_match: Option.Some(prana.hw.discovery.PlatformBackendKind.ThinkpadAcpi),
+            notes: [
+                "Lenovo ThinkPad: native battery start/end charge thresholds via thinkpad_acpi",
+            ],
+        },
+        QuirkProfileRule {
+            profile_id: "framework-laptop",
+            vendor_family: "framework",
+            preferred_charge_control: "charge_control_end_threshold",
+            vendor_contains_ci: ["framework"],
+            board_starts_with_ci: ["fran"],
+            platform_match: Option.Some(prana.hw.discovery.PlatformBackendKind.FrameworkLaptop),
+            vendor_required: false,
+            require_non_desktop_or_platform: true,
+            notes: [
+                "Framework Laptop: EC charge_control_end_threshold via framework_laptop or cros_ec",
+            ],
+        },
+        QuirkProfileRule {
+            profile_id: "asus-laptop",
+            vendor_family: "asus",
+            preferred_charge_control: "charge_control_end_threshold",
+            vendor_contains_ci: ["asus"],
+            platform_match: Option.Some(prana.hw.discovery.PlatformBackendKind.AsusWmi),
+            require_non_desktop_or_platform: true,
+            notes: [
+                "ASUS laptop: battery charge_control_end_threshold via asus-nb-wmi",
+            ],
+        },
+        QuirkProfileRule {
+            profile_id: "dell-laptop",
+            vendor_family: "dell",
+            preferred_charge_control: "charge_control_thresholds",
+            vendor_contains_ci: ["dell"],
+            platform_match: Option.Some(prana.hw.discovery.PlatformBackendKind.DellLaptop),
+            require_non_desktop_or_platform: true,
+            notes: [
+                "Dell laptop: battery charge thresholds via dell-laptop",
+            ],
+        },
+        QuirkProfileRule {
+            profile_id: "hp-laptop",
+            vendor_family: "hp",
+            preferred_charge_control: "charge_control_end_threshold",
+            vendor_exact_ci: ["hp"],
+            vendor_contains_ci: ["hewlett-packard", "hp inc"],
+            platform_match: Option.Some(prana.hw.discovery.PlatformBackendKind.HpWmi),
+            require_strict_non_desktop: true,
+            notes: [
+                "HP laptop: platform profile and charge control via hp-wmi",
+            ],
+        },
+    ]
+}
+
+struct NormalizedDmi {
+    vendor: str,
+    product: str,
+    family: str,
+    board: str,
+    is_yoga_83dn: bool,
+}
+
+fn rule_matches(
+    rule: QuirkProfileRule,
+    id: NormalizedDmi,
+    caps: prana.hw.discovery.DeviceCapabilities,
+) -> bool {
+    if rule.profile_id == "lenovo-yoga-pro-9-16imh9" {
+        return id.is_yoga_83dn
+    }
+    let has_vendor_criteria = !rule.vendor_exact_ci.is_empty() || !rule.vendor_contains_ci.is_empty()
+    let vendor_ok = any_exact(id.vendor, rule.vendor_exact_ci) || any_contains(id.vendor, rule.vendor_contains_ci)
+    let platform_ok = match rule.platform_match {
+        Option.Some(expected) => caps.platform_backend == expected,
+        Option.None => false,
+    }
+    let has_model_criteria = !rule.product_exact_ci.is_empty()
+        || !rule.product_contains_ci.is_empty()
+        || !rule.family_contains_ci.is_empty()
+        || !rule.board_starts_with_ci.is_empty()
+    let board_match = any_starts_with(id.board, rule.board_starts_with_ci)
+    let board_ok = board_match && (!has_vendor_criteria || vendor_ok || platform_ok || id.vendor.is_empty())
+    let model_ok = any_exact(id.product, rule.product_exact_ci)
+        || any_contains(id.product, rule.product_contains_ci)
+        || any_contains(id.family, rule.family_contains_ci)
+        || board_ok
+
+    if rule.vendor_required {
+        if has_vendor_criteria && !vendor_ok {
+            return false
+        }
+        if has_model_criteria && !(model_ok || platform_ok) {
+            return false
+        }
+    } else if !(vendor_ok || model_ok || platform_ok) {
+        return false
+    }
+
+    if rule.require_strict_non_desktop && caps.is_desktop {
+        return false
+    }
+    if rule.require_non_desktop_or_platform && !(!caps.is_desktop || platform_ok) {
+        return false
+    }
+    true
+}
+
+fn generic_preferred_charge_control(caps: prana.hw.discovery.DeviceCapabilities) -> str {
+    if caps.has_charge_types {
+        "charge_types"
+    } else if caps.has_charge_thresholds {
+        "charge_control_thresholds"
+    } else {
+        "none"
+    }
+}
+
+/// Resolves declarative `DeviceQuirks` from `dmi` and `inv` using the multi-vendor profile table.
+/// `skip_acpitz_hang`, `dptf_sen4_sentinel`, and `lenovo_nkcn_firmware` are `true` ONLY for the
+/// Lenovo Yoga Pro 9 16IMH9 (`83DN`) profile.
 pub fn resolve_quirks(
     dmi: prana.hw.dmi.Report,
     inv: prana.hw.discovery.SysfsInventory,
 ) -> DeviceQuirks {
     let caps = prana.hw.discovery.capabilities_from_inventory(inv)
-    if prana.hw.dmi.is_yoga_pro_9_16imh9(dmi) {
-        let i2c_slot = match inv.tas2781_i2c_parent_slot {
-            Option.Some(s) => Option.Some(s.clone()),
-            Option.None => Option.Some("0000:00:15.2"),
-        }
-        return DeviceQuirks {
-            profile_id: "lenovo-yoga-pro-9-16imh9",
-            skip_acpitz_hang: true,
-            dptf_sen4_sentinel: true,
-            tas2781_i2c_pm_slot: i2c_slot,
-            lenovo_nkcn_firmware: true,
-            ideapad_vpc2004: true,
-        }
+    let norm = NormalizedDmi {
+        vendor: std.text.ascii_lower_str(dmi.sys_vendor.trim()),
+        product: std.text.ascii_lower_str(dmi.product_name.trim()),
+        family: std.text.ascii_lower_str(dmi.product_family.trim()),
+        board: std.text.ascii_lower_str(dmi.board_name.trim()),
+        is_yoga_83dn: prana.hw.dmi.is_yoga_pro_9_16imh9(dmi),
     }
+
     let has_vpc2004 = match caps.ideapad_dir {
         Option.Some(dir) => std.text.contains(dir, "VPC2004"),
         Option.None => false,
     }
-    let tas_slot: Option<str> = if caps.has_tas2781 {
+    let discovered_tas_slot: Option<str> = if caps.has_tas2781 {
         inv.tas2781_i2c_parent_slot.clone()
     } else {
         Option.None
     }
+
+    for rule in quirk_profile_table() {
+        if rule_matches(rule, norm, caps) {
+            let tas_slot: Option<str> = match rule.tas2781_i2c_fallback_slot {
+                Option.Some(fallback) => match inv.tas2781_i2c_parent_slot {
+                    Option.Some(s) => Option.Some(s.clone()),
+                    Option.None => Option.Some(fallback.clone()),
+                },
+                Option.None => discovered_tas_slot.clone(),
+            }
+            return DeviceQuirks {
+                profile_id: rule.profile_id.clone(),
+                skip_acpitz_hang: rule.skip_acpitz_hang,
+                dptf_sen4_sentinel: rule.dptf_sen4_sentinel,
+                tas2781_i2c_pm_slot: tas_slot,
+                lenovo_nkcn_firmware: rule.lenovo_nkcn_firmware,
+                ideapad_vpc2004: rule.force_ideapad_vpc2004 || has_vpc2004,
+                vendor_family: rule.vendor_family.clone(),
+                preferred_charge_control: rule.preferred_charge_control.clone(),
+                notes: rule.notes.clone(),
+            }
+        }
+    }
+
     DeviceQuirks {
         profile_id: "generic-linux",
         skip_acpitz_hang: false,
         dptf_sen4_sentinel: false,
-        tas2781_i2c_pm_slot: tas_slot,
+        tas2781_i2c_pm_slot: discovered_tas_slot,
         lenovo_nkcn_firmware: false,
         ideapad_vpc2004: has_vpc2004,
+        vendor_family: "generic",
+        preferred_charge_control: generic_preferred_charge_control(caps),
+        notes: [],
     }
 }

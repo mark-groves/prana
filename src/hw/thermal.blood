@@ -61,9 +61,23 @@ pub struct ThermaldClampInfo {
     min_perf_pct: Option<u64>,
     no_turbo: Option<bool>,
     tcc_offset_c: Option<u64>,
+    tcc_pci_bdf: Option<str> = Option.None,
     msr_pl1_below_mmio: bool,
     active_clamp: bool,
     reasons: Vec<str>,
+}
+
+/// World-readable CPU hardware thermal throttle counters from `cpu*/thermal_throttle/*`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CpuThermalThrottleInfo {
+    present: bool = false,
+    package_throttle_count: Option<u64> = Option.None,
+    package_throttle_total_time_ms: Option<u64> = Option.None,
+    package_throttle_max_time_ms: Option<u64> = Option.None,
+    core_throttle_count_sum: Option<u64> = Option.None,
+    core_throttle_total_time_ms_max: Option<u64> = Option.None,
+    core_throttle_max_time_ms: Option<u64> = Option.None,
+    throttled_cpu_count: u64 = 0u64,
 }
 
 /// Multi-vendor CPU scaling driver state (`intel_pstate`, `amd-pstate-epp`, `acpi-cpufreq`).
@@ -116,6 +130,8 @@ pub struct GpuThermalInfo {
     power_cap_uw: Option<u64>,
     power_dpm_state: Option<str>,
     throttle_active: bool,
+    gpu_busy_percent: Option<u64> = Option.None,
+    throttle_reasons: Vec<str> = [],
 }
 
 /// Intel hybrid CPU topology from `/sys/devices/cpu_core/cpus` and `cpu_atom/cpus`.
@@ -147,6 +163,7 @@ pub struct Report {
     i915_gts: Vec<I915GtInfo>,
     gpu_telemetry: Vec<GpuThermalInfo>,
     cpu_topology: HybridCpuTopology,
+    cpu_thermal_throttle: CpuThermalThrottleInfo = CpuThermalThrottleInfo {},
 }
 
 /// Returns true when a thermal reading is a known firmware sentinel
@@ -300,6 +317,16 @@ fn is_platform_hwmon(name: str) -> bool {
         || name == "cros_ec"
         || name == "asus-ec-sensors"
         || name == "asus_ec_sensors"
+        || name == "hp"
+        || name == "hp_wmi"
+        || name == "system76_acpi"
+        || name == "msi-ec"
+        || name == "msi_ec"
+        || name == "legion_hwmon"
+        || name == "framework_laptop"
+        || name == "steamdeck_hwmon"
+        || name == "nct6775"
+        || name == "it87"
 }
 
 struct HwmonProbeResult {
@@ -589,15 +616,51 @@ fn probe_dual_rapl(root: str) -> DualRaplInfo needs { prana.sysfs.Read } {
     }
 }
 
+fn is_proc_thermal_driver(driver: Option<str>) -> bool {
+    match driver {
+        Option.Some(d) => d == "proc_thermal_pci" || d == "proc_thermal" || d == "int3400_thermal",
+        Option.None => false,
+    }
+}
+
+fn probe_tcc_offset_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (Option<u64>, Option<str>) needs { prana.sysfs.Read } {
+    let pci_dir = std.path.join(root, "sys/bus/pci/devices")
+    let matched_driver = false
+    for p in inv.pci_devices {
+        if !is_proc_thermal_driver(p.driver) {
+            continue
+        }
+        matched_driver = true
+        let path = std.path.join(std.path.join(pci_dir, p.bdf), "tcc_offset_degree_celsius")
+        match prana.sysfs.opt_u64_ro(path) {
+            Option.Some(v) => return (Option.Some(v), Option.Some(p.bdf.clone())),
+            Option.None => {}
+        }
+    }
+    if !matched_driver {
+        let fallback_bdf = "0000:00:04.0"
+        let fallback_path = std.path.join(std.path.join(pci_dir, fallback_bdf), "tcc_offset_degree_celsius")
+        match prana.sysfs.opt_u64_ro(fallback_path) {
+            Option.Some(v) => return (Option.Some(v), Option.Some(fallback_bdf)),
+            Option.None => {}
+        }
+    }
+    (Option.None, Option.None)
+}
+
 fn probe_cpu_freq_and_clamp(
     root: str,
     msr_pl1_below_mmio: bool,
+    inv: prana.hw.discovery.SysfsInventory,
 ) -> (ThermaldClampInfo, CpuFreqThermalInfo) needs { prana.sysfs.Read } {
     let pstate = std.path.join(root, "sys/devices/system/cpu/intel_pstate")
     let pstate_max_perf = prana.sysfs.opt_u64_ro(std.path.join(pstate, "max_perf_pct"))
     let min_perf_pct = prana.sysfs.opt_u64_ro(std.path.join(pstate, "min_perf_pct"))
     let pstate_no_turbo = prana.sysfs.opt_bool_01_ro(std.path.join(pstate, "no_turbo"))
-    let tcc_offset_c = prana.sysfs.opt_u64_ro(std.path.join(root, "sys/bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius"))
+    let (tcc_offset_c, tcc_pci_bdf) = probe_tcc_offset_ro(root, inv)
 
     let cpufreq_dir = std.path.join(root, "sys/devices/system/cpu/cpu0/cpufreq")
     let scaling_driver = prana.sysfs.opt_trimmed_ro(std.path.join(cpufreq_dir, "scaling_driver"))
@@ -662,6 +725,7 @@ fn probe_cpu_freq_and_clamp(
         min_perf_pct,
         no_turbo,
         tcc_offset_c,
+        tcc_pci_bdf,
         msr_pl1_below_mmio,
         active_clamp,
         reasons,
@@ -687,6 +751,38 @@ fn is_any_throttle_set(t: I915GtThrottle) -> bool {
         || t.thermal == Option.Some(true)
         || t.vr_tdc == Option.Some(true)
         || t.vr_thermalert == Option.Some(true)
+}
+
+fn i915_throttle_reasons(t: I915GtThrottle) -> Vec<str> {
+    let reasons: Vec<str> = Vec.new()
+    if t.pl1 == Option.Some(true) {
+        reasons.push("pl1")
+    }
+    if t.pl2 == Option.Some(true) {
+        reasons.push("pl2")
+    }
+    if t.pl4 == Option.Some(true) {
+        reasons.push("pl4")
+    }
+    if t.prochot == Option.Some(true) {
+        reasons.push("prochot")
+    }
+    if t.ratl == Option.Some(true) {
+        reasons.push("ratl")
+    }
+    if t.thermal == Option.Some(true) {
+        reasons.push("thermal")
+    }
+    if t.vr_tdc == Option.Some(true) {
+        reasons.push("vr_tdc")
+    }
+    if t.vr_thermalert == Option.Some(true) {
+        reasons.push("vr_thermalert")
+    }
+    if reasons.is_empty() && t.status == Option.Some(true) {
+        reasons.push("status")
+    }
+    reasons
 }
 
 fn parse_mhz_token(line: str) -> Option<u64> {
@@ -771,15 +867,115 @@ fn resolve_drm_device_dir_ro(
     }
 }
 
+fn has_xe_tile_gt_ro(device_dir: str) -> bool needs { prana.sysfs.Read } {
+    let entries = prana.sysfs.list_sorted_names_ro(device_dir)
+    for e in entries {
+        if e.starts_with("tile") {
+            return true
+        }
+    }
+    false
+}
+
+fn read_xe_hwmon_power_ro(
+    root: str,
+    device_dir: str,
+    card_pci_slot: Option<str>,
+    xe_card_count: u64,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> (Option<u64>, Option<u64>) needs { prana.sysfs.Read } {
+    let power_uw: Option<u64> = Option.None
+    let power_cap_uw: Option<u64> = Option.None
+
+    // Check card-local device/hwmon/hwmon* first.
+    let hwmon_subdir = std.path.join(device_dir, "hwmon")
+    let local_hwmons = prana.sysfs.list_sorted_names_ro(hwmon_subdir)
+    for hname in local_hwmons {
+        if !hname.starts_with("hwmon") {
+            continue
+        }
+        let hdir = std.path.join(hwmon_subdir, hname)
+        if power_uw.is_none() {
+            power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
+                Option.Some(v) => Option.Some(v),
+                Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+            }
+        }
+        if power_cap_uw.is_none() {
+            power_cap_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap")) {
+                Option.Some(v) => Option.Some(v),
+                Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_rated_max")),
+            }
+        }
+        if power_uw.is_some() && power_cap_uw.is_some() {
+            break
+        }
+    }
+
+    if power_uw.is_none() || power_cap_uw.is_none() {
+        let card_pci = match card_pci_slot {
+            Option.Some(s) => Option.Some(s.clone()),
+            Option.None => prana.sysfs.opt_link_basename_ro(device_dir),
+        }
+        let global_hwmon = std.path.join(root, "sys/class/hwmon")
+        for h in inv.hwmons {
+            if h.name != Option.Some("xe") {
+                continue
+            }
+            let hdir = std.path.join(global_hwmon, h.entry)
+            if is_hwmon_gpu_suspended_ro(root, hdir, "xe", inv) {
+                continue
+            }
+            let hwmon_dev = prana.sysfs.opt_link_basename_ro(std.path.join(hdir, "device"))
+            let matches_card = match card_pci {
+                Option.Some(c) => match hwmon_dev {
+                    Option.Some(d) => c == d,
+                    Option.None => xe_card_count == 1u64,
+                },
+                Option.None => match hwmon_dev {
+                    Option.Some(_) => false,
+                    Option.None => xe_card_count == 1u64,
+                },
+            }
+            if !matches_card {
+                continue
+            }
+            if power_uw.is_none() {
+                power_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_average")) {
+                    Option.Some(v) => Option.Some(v),
+                    Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_input")),
+                }
+            }
+            if power_cap_uw.is_none() {
+                power_cap_uw = match prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_cap")) {
+                    Option.Some(v) => Option.Some(v),
+                    Option.None => prana.sysfs.opt_u64_ro(std.path.join(hdir, "power1_rated_max")),
+                }
+            }
+            if power_uw.is_some() && power_cap_uw.is_some() {
+                break
+            }
+        }
+    }
+
+    (power_uw, power_cap_uw)
+}
+
 fn probe_xe_card_gts(
     root: str,
     card: str,
     device_dir: str,
+    card_pci_slot: Option<str>,
+    xe_card_count: u64,
+    inv: prana.hw.discovery.SysfsInventory,
 ) -> Vec<GpuThermalInfo> needs { prana.sysfs.Read } {
     let out: Vec<GpuThermalInfo> = Vec.new()
-    if is_device_dir_suspended_ro(root, device_dir) {
+    if is_pci_slot_suspended_ro(root, card_pci_slot) || is_device_dir_suspended_ro(root, device_dir) {
         return out
     }
+    let power_loaded = false
+    let power_uw: Option<u64> = Option.None
+    let power_cap_uw: Option<u64> = Option.None
     let tiles = prana.sysfs.list_sorted_names_ro(device_dir)
     for tile in tiles {
         if !tile.starts_with("tile") {
@@ -791,6 +987,12 @@ fn probe_xe_card_gts(
             if !gt.starts_with("gt") {
                 continue
             }
+            if !power_loaded {
+                let (pw, cap) = read_xe_hwmon_power_ro(root, device_dir, card_pci_slot, xe_card_count, inv)
+                power_uw = pw
+                power_cap_uw = cap
+                power_loaded = true
+            }
             let gt_dir = std.path.join(tile_dir, gt)
             let freq_dir = std.path.join(gt_dir, "freq0")
             let throttle_dir = std.path.join(freq_dir, "throttle")
@@ -800,15 +1002,37 @@ fn probe_xe_card_gts(
             }
             let min_f = prana.sysfs.opt_u64_ro(std.path.join(freq_dir, "min_freq"))
             let max_f = prana.sysfs.opt_u64_ro(std.path.join(freq_dir, "max_freq"))
-            let throttled = prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "status")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl1")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl2")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl4")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_prochot")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_ratl")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_thermal")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_vr_tdc")) == Option.Some(true)
-                || prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_vr_thermalert")) == Option.Some(true)
+            let throttle_reasons: Vec<str> = Vec.new()
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl1")) == Option.Some(true) {
+                throttle_reasons.push("pl1")
+            }
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl2")) == Option.Some(true) {
+                throttle_reasons.push("pl2")
+            }
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_pl4")) == Option.Some(true) {
+                throttle_reasons.push("pl4")
+            }
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_prochot")) == Option.Some(true) {
+                throttle_reasons.push("prochot")
+            }
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_ratl")) == Option.Some(true) {
+                throttle_reasons.push("ratl")
+            }
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_thermal")) == Option.Some(true) {
+                throttle_reasons.push("thermal")
+            }
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_vr_tdc")) == Option.Some(true) {
+                throttle_reasons.push("vr_tdc")
+            }
+            if prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "reason_vr_thermalert")) == Option.Some(true) {
+                throttle_reasons.push("vr_thermalert")
+            }
+            if throttle_reasons.is_empty()
+                && prana.sysfs.opt_bool_01_ro(std.path.join(throttle_dir, "status")) == Option.Some(true)
+            {
+                throttle_reasons.push("status")
+            }
+            let throttle_active = !throttle_reasons.is_empty()
             out.push(GpuThermalInfo {
                 card: card.clone(),
                 driver: "xe",
@@ -816,14 +1040,57 @@ fn probe_xe_card_gts(
                 cur_freq_mhz: cur,
                 min_freq_mhz: min_f,
                 max_freq_mhz: max_f,
-                power_uw: Option.None,
-                power_cap_uw: Option.None,
+                power_uw,
+                power_cap_uw,
                 power_dpm_state: Option.None,
-                throttle_active: throttled,
+                throttle_active,
+                gpu_busy_percent: Option.None,
+                throttle_reasons,
             })
         }
     }
     out
+}
+
+fn is_near_or_above_crit(temp_mc: i64, crit_mc: i64) -> bool {
+    if crit_mc <= std.i64.MIN + 3000i64 {
+        return true
+    }
+    temp_mc >= crit_mc - 3000i64
+}
+
+fn scan_hwmon_thermal_crit_ro(
+    hdir: str,
+    entries: Vec<str>,
+) -> (bool, bool) needs { prana.sysfs.Read } {
+    let saw_pair = false
+    let crit_hit = false
+    for name in entries {
+        let idx = match parse_temp_input_index(name) {
+            Option.Some(i) => i,
+            Option.None => continue,
+        }
+        let crit_name = "temp${idx}_crit"
+        if !entries.contains(crit_name) {
+            continue
+        }
+        let temp_mc = match prana.sysfs.opt_i64_ro(std.path.join(hdir, name)) {
+            Option.Some(v) => v,
+            Option.None => continue,
+        }
+        let crit_mc = match prana.sysfs.opt_i64_ro(std.path.join(hdir, crit_name)) {
+            Option.Some(v) => v,
+            Option.None => continue,
+        }
+        if is_sentinel_temp("amdgpu", temp_mc) || is_sentinel_temp("amdgpu", crit_mc) || crit_mc < 40000i64 {
+            continue
+        }
+        saw_pair = true
+        if is_near_or_above_crit(temp_mc, crit_mc) {
+            crit_hit = true
+        }
+    }
+    (saw_pair, crit_hit)
 }
 
 fn probe_amdgpu_card(
@@ -838,6 +1105,7 @@ fn probe_amdgpu_card(
         return Option.None
     }
     let power_dpm_state = prana.sysfs.opt_trimmed_ro(std.path.join(device_dir, "power_dpm_force_performance_level"))
+    let gpu_busy_percent = prana.sysfs.opt_u64_ro(std.path.join(device_dir, "gpu_busy_percent"))
     let (cur_f, min_f, max_f): (Option<u64>, Option<u64>, Option<u64>) = match prana.sysfs.opt_text_ro(std.path.join(device_dir, "pp_dpm_sclk")) {
         Option.Some(text) => parse_amdgpu_pp_dpm_sclk(text),
         Option.None => (Option.None, Option.None, Option.None),
@@ -846,6 +1114,8 @@ fn probe_amdgpu_card(
     // Check card-local device/hwmon/hwmon* first, continuing past entries without readings.
     let power_uw: Option<u64> = Option.None
     let power_cap_uw: Option<u64> = Option.None
+    let saw_temp_crit_pair = false
+    let thermal_crit_hit = false
     let hwmon_subdir = std.path.join(device_dir, "hwmon")
     let local_hwmons = prana.sysfs.list_sorted_names_ro(hwmon_subdir)
     for hname in local_hwmons {
@@ -868,12 +1138,20 @@ fn probe_amdgpu_card(
                 Option.None => {}
             }
         }
-        if power_uw.is_some() && power_cap_uw.is_some() && cur_f.is_some() {
+        let local_entries = prana.sysfs.list_sorted_names_ro(hdir)
+        let (pair, hit) = scan_hwmon_thermal_crit_ro(hdir, local_entries)
+        if pair {
+            saw_temp_crit_pair = true
+        }
+        if hit {
+            thermal_crit_hit = true
+        }
+        if power_uw.is_some() && power_cap_uw.is_some() && cur_f.is_some() && thermal_crit_hit {
             break
         }
     }
 
-    if power_uw.is_none() && power_cap_uw.is_none() {
+    if (power_uw.is_none() && power_cap_uw.is_none()) || !saw_temp_crit_pair {
         let card_pci = match card_pci_slot {
             Option.Some(s) => Option.Some(s.clone()),
             Option.None => prana.sysfs.opt_link_basename_ro(device_dir),
@@ -914,16 +1192,65 @@ fn probe_amdgpu_card(
                         Option.None => {}
                     }
                 }
-                if power_uw.is_some() && power_cap_uw.is_some() && cur_f.is_some() {
+                let (pair, hit) = scan_hwmon_thermal_crit_ro(hdir, h.entries)
+                if pair {
+                    saw_temp_crit_pair = true
+                }
+                if hit {
+                    thermal_crit_hit = true
+                }
+                if power_uw.is_some() && power_cap_uw.is_some() && cur_f.is_some() && thermal_crit_hit {
                     break
                 }
             }
         }
     }
 
-    if cur_f.is_none() && power_uw.is_none() && power_cap_uw.is_none() && power_dpm_state.is_none() {
+    if cur_f.is_none()
+        && power_uw.is_none()
+        && power_cap_uw.is_none()
+        && power_dpm_state.is_none()
+        && gpu_busy_percent.is_none()
+        && !thermal_crit_hit
+    {
         return Option.None
     }
+
+    let throttle_reasons: Vec<str> = Vec.new()
+    if thermal_crit_hit {
+        throttle_reasons.push("thermal_crit")
+    }
+    let at_power_cap = match (power_uw, power_cap_uw) {
+        (Option.Some(p), Option.Some(cap)) if cap > 0u64 => p >= cap - (cap / 50u64),
+        _ => false,
+    }
+    let busy_high = match gpu_busy_percent {
+        Option.Some(pct) => pct >= 80u64,
+        Option.None => false,
+    }
+    let freq_below_max = match (cur_f, max_f) {
+        (Option.Some(c), Option.Some(m)) => c < m,
+        _ => false,
+    }
+    if at_power_cap && (busy_high || freq_below_max) {
+        throttle_reasons.push("power_cap")
+    }
+    let busy_very_high = match gpu_busy_percent {
+        Option.Some(pct) => pct >= 90u64,
+        Option.None => false,
+    }
+    let freq_clamped = match (cur_f, max_f) {
+        (Option.Some(c), Option.Some(m)) if m > 0u64 => {
+            let limit_60 = (m / 5u64) * 3u64 + ((m % 5u64) * 3u64) / 5u64
+            c <= limit_60
+        }
+        _ => false,
+    }
+    if busy_very_high && freq_clamped {
+        throttle_reasons.push("freq_clamped")
+    }
+    let throttle_active = !throttle_reasons.is_empty()
+
     Option.Some(GpuThermalInfo {
         card: card.clone(),
         driver: "amdgpu",
@@ -934,7 +1261,9 @@ fn probe_amdgpu_card(
         power_uw,
         power_cap_uw,
         power_dpm_state,
-        throttle_active: false,
+        throttle_active,
+        gpu_busy_percent,
+        throttle_reasons,
     })
 }
 
@@ -947,6 +1276,7 @@ fn probe_drm_gpu_telemetry(
     let gpu_telemetry: Vec<GpuThermalInfo> = Vec.new()
 
     let amd_card_count: u64 = 0u64
+    let xe_card_count: u64 = 0u64
     for entry in inv.drm_entries {
         if !entry.is_card {
             continue
@@ -955,6 +1285,10 @@ fn probe_drm_gpu_telemetry(
         let drv = find_driver_for_card(root, entry.name, entry.pci_slot, inv)
         if drv == Option.Some("amdgpu") {
             amd_card_count = amd_card_count + 1u64
+            continue
+        }
+        if drv == Option.Some("xe") {
+            xe_card_count = xe_card_count + 1u64
             continue
         }
         if is_pci_slot_suspended_ro(root, entry.pci_slot) {
@@ -966,8 +1300,11 @@ fn probe_drm_gpu_telemetry(
         }
         if prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "pp_dpm_sclk"))
             || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "power_dpm_force_performance_level"))
+            || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "gpu_busy_percent"))
         {
             amd_card_count = amd_card_count + 1u64
+        } else if has_xe_tile_gt_ro(device_dir) {
+            xe_card_count = xe_card_count + 1u64
         }
     }
 
@@ -1027,6 +1364,8 @@ fn probe_drm_gpu_telemetry(
                 power_cap_uw: Option.None,
                 power_dpm_state: Option.None,
                 throttle_active: any_throttling,
+                gpu_busy_percent: Option.None,
+                throttle_reasons: i915_throttle_reasons(throttle),
             })
         }
 
@@ -1034,7 +1373,7 @@ fn probe_drm_gpu_telemetry(
         if is_device_dir_suspended_ro(root, device_dir) {
             continue
         }
-        let xe_gts = probe_xe_card_gts(root, card, device_dir)
+        let xe_gts = probe_xe_card_gts(root, card, device_dir, entry.pci_slot, xe_card_count, inv)
         for xg in xe_gts {
             gpu_telemetry.push(xg.clone())
         }
@@ -1043,6 +1382,7 @@ fn probe_drm_gpu_telemetry(
         let is_amd = drv == Option.Some("amdgpu")
             || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "pp_dpm_sclk"))
             || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "power_dpm_force_performance_level"))
+            || prana.sysfs.exists_quiet_ro(std.path.join(device_dir, "gpu_busy_percent"))
         if is_amd {
             match probe_amdgpu_card(root, card, device_dir, entry.pci_slot, amd_card_count, inv) {
                 Option.Some(amd_info) => gpu_telemetry.push(amd_info),
@@ -1121,6 +1461,103 @@ fn probe_cpu_topology(root: str) -> HybridCpuTopology needs { prana.sysfs.Read }
     }
 }
 
+fn is_cpu_dir_name(name: str) -> bool {
+    name.starts_with("cpu")
+        && name.len() > 3u64
+        && prana.util.is_ascii_digits(name[3u64..name.len()])
+}
+
+fn opt_max_u64(acc: Option<u64>, next: Option<u64>) -> Option<u64> {
+    match next {
+        Option.Some(v) => match acc {
+            Option.Some(prev) => if v > prev { Option.Some(v) } else { Option.Some(prev) },
+            Option.None => Option.Some(v),
+        },
+        Option.None => acc,
+    }
+}
+
+fn opt_saturating_add_u64(acc: Option<u64>, next: Option<u64>) -> Option<u64> {
+    match next {
+        Option.Some(v) => match acc {
+            Option.Some(prev) => Option.Some(std.u64.saturating_add(prev, v)),
+            Option.None => Option.Some(v),
+        },
+        Option.None => acc,
+    }
+}
+
+/// Probes world-readable per-CPU thermal throttle counters from
+/// `sys/devices/system/cpu/cpu*/thermal_throttle/*` under `root`.
+pub fn probe_cpu_thermal_throttle_ro(root: str) -> CpuThermalThrottleInfo needs { prana.sysfs.Read } {
+    let cpu_dir = std.path.join(root, "sys/devices/system/cpu")
+    let names = prana.sysfs.list_sorted_names_ro(cpu_dir)
+    let present = false
+    let package_throttle_count: Option<u64> = Option.None
+    let package_throttle_total_time_ms: Option<u64> = Option.None
+    let package_throttle_max_time_ms: Option<u64> = Option.None
+    let core_throttle_count_sum: Option<u64> = Option.None
+    let core_throttle_total_time_ms_max: Option<u64> = Option.None
+    let core_throttle_max_time_ms: Option<u64> = Option.None
+    let throttled_cpu_count: u64 = 0u64
+
+    for name in names {
+        if !is_cpu_dir_name(name) {
+            continue
+        }
+        let tt_dir = std.path.join(std.path.join(cpu_dir, name), "thermal_throttle")
+        if !prana.sysfs.exists_quiet_ro(tt_dir) {
+            continue
+        }
+        let pkg_cnt = prana.sysfs.opt_u64_ro(std.path.join(tt_dir, "package_throttle_count"))
+        let pkg_total = prana.sysfs.opt_u64_ro(std.path.join(tt_dir, "package_throttle_total_time_ms"))
+        let pkg_max = prana.sysfs.opt_u64_ro(std.path.join(tt_dir, "package_throttle_max_time_ms"))
+        let core_cnt = prana.sysfs.opt_u64_ro(std.path.join(tt_dir, "core_throttle_count"))
+        let core_total = prana.sysfs.opt_u64_ro(std.path.join(tt_dir, "core_throttle_total_time_ms"))
+        let core_max = prana.sysfs.opt_u64_ro(std.path.join(tt_dir, "core_throttle_max_time_ms"))
+
+        if pkg_cnt.is_some()
+            || pkg_total.is_some()
+            || pkg_max.is_some()
+            || core_cnt.is_some()
+            || core_total.is_some()
+            || core_max.is_some()
+        {
+            present = true
+        }
+
+        package_throttle_count = opt_max_u64(package_throttle_count, pkg_cnt)
+        package_throttle_total_time_ms = opt_max_u64(package_throttle_total_time_ms, pkg_total)
+        package_throttle_max_time_ms = opt_max_u64(package_throttle_max_time_ms, pkg_max)
+        core_throttle_count_sum = opt_saturating_add_u64(core_throttle_count_sum, core_cnt)
+        core_throttle_total_time_ms_max = opt_max_u64(core_throttle_total_time_ms_max, core_total)
+        core_throttle_max_time_ms = opt_max_u64(core_throttle_max_time_ms, core_max)
+
+        let core_throttled = match core_cnt {
+            Option.Some(v) => v > 0u64,
+            Option.None => false,
+        }
+        let pkg_throttled = match pkg_cnt {
+            Option.Some(v) => v > 0u64,
+            Option.None => false,
+        }
+        if core_throttled || pkg_throttled {
+            throttled_cpu_count = throttled_cpu_count + 1u64
+        }
+    }
+
+    CpuThermalThrottleInfo {
+        present,
+        package_throttle_count,
+        package_throttle_total_time_ms,
+        package_throttle_max_time_ms,
+        core_throttle_count_sum,
+        core_throttle_total_time_ms_max,
+        core_throttle_max_time_ms,
+        throttled_cpu_count,
+    }
+}
+
 /// Probes read-only thermal sensors, dual-RAPL limits, CPU frequency/clamping, multi-vendor
 /// GPU telemetry, and CPU topology under `root` reusing `inv` and `quirks`.
 pub fn probe_with_inventory_ro(
@@ -1132,8 +1569,9 @@ pub fn probe_with_inventory_ro(
     let sentinels = hw.sentinels
     let (skin_temps, thermal_zones) = probe_thermal_zones(root, quirks, mut sentinels)
     let rapl = probe_dual_rapl(root)
-    let (thermald_clamp, cpu_freq) = probe_cpu_freq_and_clamp(root, rapl.msr_clamped_below_mmio)
+    let (thermald_clamp, cpu_freq) = probe_cpu_freq_and_clamp(root, rapl.msr_clamped_below_mmio, inv)
     let (i915_gts, gpu_telemetry) = probe_drm_gpu_telemetry(root, inv)
+    let cpu_thermal_throttle = probe_cpu_thermal_throttle_ro(root)
     Report {
         coretemp: hw.coretemp,
         cpu_sensor_name: hw.cpu_sensor_name,
@@ -1151,6 +1589,7 @@ pub fn probe_with_inventory_ro(
         i915_gts,
         gpu_telemetry,
         cpu_topology: probe_cpu_topology(root),
+        cpu_thermal_throttle,
     }
 }
 

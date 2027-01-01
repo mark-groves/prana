@@ -71,6 +71,9 @@ pub struct Report {
     audio_backend: str = "generic_pipewire",
     daemon_running: Option<bool> = Option.None,
     daemon_active_leases: Option<u64> = Option.None,
+    usb_pd_power_uw: Option<u64> = Option.None,
+    usb_pd_negotiated_max_uw: Option<u64> = Option.None,
+    usb_pd_underpowered: bool = false,
 }
 
 /// Options for probing `StatusReport` (allows injecting `$HOME` and audio XDG dirs in tests/CLI).
@@ -291,6 +294,145 @@ fn battery_is_present(b: prana.hw.power.BatteryInfo) -> bool {
     }
 }
 
+fn max_opt_u64(cur: Option<u64>, cand: Option<u64>) -> Option<u64> {
+    match (cur, cand) {
+        (.Some(a), .Some(b)) => Option.Some(if b > a { b } else { a }),
+        (.Some(a), .None) => Option.Some(a),
+        (.None, .Some(b)) => Option.Some(b),
+        (.None, .None) => Option.None,
+    }
+}
+
+fn usb_pd_port_contract_uw(p: prana.hw.power.UsbPdPort) -> Option<u64> {
+    match p.negotiated_max_power_uw {
+        .Some(v) if v > 0u64 => Option.Some(v),
+        _ => match p.power_now_uw {
+            .Some(v) if v > 0u64 => Option.Some(v),
+            _ => match p.negotiated_max_power_uw {
+                .Some(v) => Option.Some(v),
+                .None => p.power_now_uw,
+            },
+        },
+    }
+}
+
+fn summarize_usb_pd(
+    doc: prana.doctor.Report,
+    present_bats: Vec<prana.hw.power.BatteryInfo>,
+) -> (Option<u64>, Option<u64>, bool) {
+    let negotiated_max_uw: Option<u64> = Option.None
+    let power_now_max_uw: Option<u64> = Option.None
+    let pkg_hot = match doc.thermal.coretemp.package_mc {
+        .Some(mc) => mc >= 65000i64,
+        .None => false,
+    }
+    let has_separate_mains = match doc.power.mains_supply {
+        .Some(m) => {
+            if prana.hw.power.is_usb_pd_supply(m, Option.None) {
+                false
+            } else {
+                let is_pd_port = for p in doc.power.usb_pd_ports {
+                    if p.name == m {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                !is_pd_port
+            }
+        }
+        .None => false,
+    }
+    let bat_discharging = for b in present_bats {
+        if b.status == Option.Some("Discharging") {
+            break true
+        }
+    } else {
+        false
+    }
+    let skip_secondary_non_charging = has_separate_mains && !bat_discharging
+    let best_contract_uw: Option<u64> = Option.None
+    let all_best_contract_uw: Option<u64> = Option.None
+
+    for p in doc.power.usb_pd_ports {
+        if p.online != Option.Some(true)
+            || !prana.hw.power.is_host_usb_pd_supply(p.name, p.supply_type, p.scope)
+        {
+            continue
+        }
+        negotiated_max_uw = max_opt_u64(negotiated_max_uw, p.negotiated_max_power_uw)
+        power_now_max_uw = max_opt_u64(power_now_max_uw, p.power_now_uw)
+        if usb_pd_port_contract_uw(p) is .Some(contract_uw) && contract_uw > 0u64 {
+            all_best_contract_uw = max_opt_u64(all_best_contract_uw, Option.Some(contract_uw))
+            if !(skip_secondary_non_charging && p.status == Option.Some("Not charging")) {
+                best_contract_uw = max_opt_u64(best_contract_uw, Option.Some(contract_uw))
+            }
+        }
+    }
+
+    let pd_contract_low = match best_contract_uw {
+        .Some(contract_uw) => {
+            let below_45w = contract_uw < 45000000u64
+            let below_hot_pl1 = match doc.thermal.rapl.effective_pl1_uw {
+                .Some(pl1) => pkg_hot && contract_uw < pl1,
+                .None => false,
+            }
+            below_45w || below_hot_pl1
+        }
+        .None => false,
+    }
+    let has_adequate_pd = match all_best_contract_uw {
+        .Some(uw) => uw >= 45000000u64,
+        .None => false,
+    }
+
+    let power_uw: Option<u64> = match power_now_max_uw {
+        .Some(v) => Option.Some(v),
+        .None => negotiated_max_uw,
+    }
+
+    let underpowered = if doc.power.adp0.online == Option.Some(true) {
+        let typec_default_sink = if has_adequate_pd {
+            false
+        } else {
+            for tc in doc.power.typec_ports {
+                if tc.power_role == Option.Some("sink")
+                    && tc.partner_present
+                    && tc.power_operation_mode == Option.Some("default")
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        bat_discharging || pd_contract_low || typec_default_sink
+    } else {
+        false
+    }
+
+    (power_uw, negotiated_max_uw, underpowered)
+}
+
+fn format_usb_pd_suffix(
+    negotiated_max_uw: Option<u64>,
+    power_uw: Option<u64>,
+    underpowered: bool,
+) -> str {
+    let warn_txt = if underpowered { " (UNDERPOWERED)" } else { "" }
+    if negotiated_max_uw is .Some(max_uw) && max_uw > 0u64 {
+        let w = prana.util.format_watts_uw(max_uw)
+        " | PD=${w}${warn_txt}"
+    } else if power_uw is .Some(now_uw) && now_uw > 0u64 {
+        let w = prana.util.format_watts_uw(now_uw)
+        " | PD=${w}${warn_txt}"
+    } else if underpowered {
+        " | PD=underpowered"
+    } else {
+        ""
+    }
+}
+
 fn assemble_status_ro(
     doc: prana.doctor.Report,
     inv: prana.hw.discovery.SysfsInventory,
@@ -493,6 +635,8 @@ fn assemble_status_ro(
         }
     }
     let dgpu_present = doc.gpu.dgpu.present
+    let (usb_pd_power_uw, usb_pd_negotiated_max_uw, usb_pd_underpowered) =
+        summarize_usb_pd(doc, present_bats)
 
     let issues = prana.doctor.extract_issues(doc)
 
@@ -538,6 +682,9 @@ fn assemble_status_ro(
         charge_end_threshold,
         dgpu_present,
         audio_backend,
+        usb_pd_power_uw,
+        usb_pd_negotiated_max_uw,
+        usb_pd_underpowered,
     }
 }
 
@@ -700,11 +847,16 @@ pub fn format_status_text(r: Report) -> str {
         out.push_str("Model  : ${r.model} | BIOS: ${r.bios_version}\n")
     }
 
+    let pd_suffix = format_usb_pd_suffix(
+        r.usb_pd_negotiated_max_uw,
+        r.usb_pd_power_uw,
+        r.usb_pd_underpowered,
+    )
     if r.battery_count == 0u64 && r.battery_pct.is_none() && r.battery_status.is_none() {
         if r.ac_online == Option.Some(false) {
-            out.push_str("Power  : Desktop\n")
+            out.push_str("Power  : Desktop${pd_suffix}\n")
         } else {
-            out.push_str("Power  : Desktop (AC)\n")
+            out.push_str("Power  : Desktop (AC)${pd_suffix}\n")
         }
     } else {
         let ac_txt = match r.ac_online { .Some(true) => "AC", .Some(false) => "BAT", .None => "?" }
@@ -731,6 +883,9 @@ pub fn format_status_text(r: Report) -> str {
             .Some(true) => out.push_str(" | conserve=on"),
             .Some(false) => out.push_str(" | conserve=off"),
             .None => {}
+        }
+        if !pd_suffix.is_empty() {
+            out.push_str(pd_suffix)
         }
         out.push_str("\n")
     }

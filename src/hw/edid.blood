@@ -1,6 +1,6 @@
 namespace prana.hw.edid
 
-/// Error variants for zero-allocation EDID 1.4 / CEA-861 binary parsing.
+/// Error variants for zero-allocation EDID 1.4 / CEA-861 / DisplayID binary parsing.
 @derive(std.Copy, std.Eq, std.Show)
 pub enum Error {
     TooShort,
@@ -8,11 +8,12 @@ pub enum Error {
     BadChecksum,
     BadExtensionCount,
     BadCeaBlock,
+    BadDisplayIdBlock,
 }
 
-/// Zero-allocation parsed EDID 1.4 / CEA-861 core representation.
+/// Zero-allocation parsed EDID 1.4 / CEA-861 / DisplayID core representation.
 /// All strings are stored inline as fixed byte arrays so parsing allocates zero heap memory.
-@derive(std.Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct Core {
     manufacturer: [u8; 3],
     product_code: u16,
@@ -37,6 +38,16 @@ pub struct Core {
     hdr_static_metadata_present: bool,
     hdr_eotf_flags: u8,
     hdr_static_metadata_types: u8,
+    has_displayid: bool,
+    displayid_version_major: u8,
+    displayid_version_minor: u8,
+    has_displayid_timing: bool,
+    displayid_width: u16,
+    displayid_height: u16,
+    displayid_refresh_hz_x100: u32,
+    has_displayid_range_limits: bool,
+    displayid_vrr_min_hz: u16,
+    displayid_vrr_max_hz: u16,
 }
 
 /// JSON-serializable preferred video timing.
@@ -47,7 +58,7 @@ pub struct PreferredTiming {
     refresh_hz_x100: u32,
 }
 
-/// JSON-serializable EDID 1.4 / CEA-861 summary (`serial_number` intentionally omitted).
+/// JSON-serializable EDID 1.4 / CEA-861 / DisplayID summary (`serial_number` intentionally omitted).
 @derive(std.Json, std.Eq, std.Show)
 pub struct Info {
     manufacturer: str,
@@ -66,6 +77,11 @@ pub struct Info {
     hdr_static_metadata_present: bool,
     hdr_eotf_flags: Option<u8>,
     hdr_static_metadata_types: Option<u8>,
+    displayid_present: bool = false,
+    displayid_version: Option<str> = Option.None,
+    displayid_preferred_timing: Option<PreferredTiming> = Option.None,
+    displayid_vrr_min_hz: Option<u16> = Option.None,
+    displayid_vrr_max_hz: Option<u16> = Option.None,
 }
 
 /// Parsed EDID attached to a DRM connector (`/sys/class/drm/<connector>/edid`).
@@ -74,6 +90,32 @@ pub struct ConnectorEdid {
     connector: str,
     edid: Option<Info>,
     error: Option<str>,
+    card: Option<str> = Option.None,
+    pci_slot: Option<str> = Option.None,
+    gpu_driver: Option<str> = Option.None,
+    gpu_is_dgpu: Option<bool> = Option.None,
+    status: Option<str> = Option.None,
+    enabled: Option<str> = Option.None,
+    dpms: Option<str> = Option.None,
+    preferred_mode: Option<str> = Option.None,
+    is_internal: bool = false,
+}
+
+/// Mapping of a DRM connector (`cardX-<CONN>`) to its owning GPU and connection state.
+/// `enabled`, `dpms`, and `preferred_mode` are strictly only read when `status == "connected"`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectorTopology {
+    connector: str,
+    card: str,
+    port_name: str,
+    is_internal: bool,
+    pci_slot: Option<str>,
+    gpu_driver: Option<str>,
+    gpu_is_dgpu: bool,
+    status: Option<str>,
+    enabled: Option<str>,
+    dpms: Option<str>,
+    preferred_mode: Option<str>,
 }
 
 fn check_magic_header(bytes: [u8]) -> bool {
@@ -87,14 +129,28 @@ fn check_magic_header(bytes: [u8]) -> bool {
         && bytes[7] == 0x00u8
 }
 
-fn block_checksum_ok(bytes: [u8], base: u64) -> bool {
+fn range_checksum_ok(bytes: [u8], start: u64, count: u64) -> bool {
     let sum: u32 = 0u32
     let i: u64 = 0u64
-    while i < 128u64 {
-        sum = sum + bytes[base + i].to_u32()
+    while i < count {
+        sum = sum + bytes[start + i].to_u32()
         i = i + 1u64
     }
     (sum & 0xffu32) == 0u32
+}
+
+fn block_checksum_ok(bytes: [u8], base: u64) -> bool {
+    range_checksum_ok(bytes, base, 128u64)
+}
+
+fn u16_le(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64() | (bytes[off + 1u64].to_u64() << 8u64)
+}
+
+fn u24_le(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64()
+        | (bytes[off + 1u64].to_u64() << 8u64)
+        | (bytes[off + 2u64].to_u64() << 16u64)
 }
 
 fn decode_pnp_letter(v: u16) -> u8 {
@@ -148,7 +204,7 @@ fn buf_has_digit(buf: [u8; 13], len: u8) -> bool {
     false
 }
 
-/// Parses an EDID 1.4 base block and optional CEA-861 extension blocks with zero heap allocations.
+/// Parses an EDID 1.4 base block and optional CEA-861 / DisplayID extension blocks with zero heap allocations.
 pub fn parse_edid_core(bytes: [u8]) -> Core fails { Error } {
     if bytes.len() < 128u64 {
         fail Error.TooShort
@@ -257,6 +313,17 @@ pub fn parse_edid_core(bytes: [u8]) -> Core fails { Error } {
     let hdr_static_metadata_present = false
     let hdr_eotf_flags: u8 = 0u8
     let hdr_static_metadata_types: u8 = 0u8
+    let has_displayid = false
+    let displayid_version_major: u8 = 0u8
+    let displayid_version_minor: u8 = 0u8
+    let has_displayid_timing = false
+    let picked_displayid_preferred = false
+    let displayid_width: u16 = 0u16
+    let displayid_height: u16 = 0u16
+    let displayid_refresh_hz_x100: u32 = 0u32
+    let has_displayid_range_limits = false
+    let displayid_vrr_min_hz: u16 = 0u16
+    let displayid_vrr_max_hz: u16 = 0u16
 
     let k: u64 = 0u64
     while k < ext_to_scan_u64 {
@@ -266,7 +333,7 @@ pub fn parse_edid_core(bytes: [u8]) -> Core fails { Error } {
             k = k + 1u64
             continue
         }
-        // CEA-861 extension block tag is 0x02. Other extensions (e.g. DisplayID 0x70) are skipped safely.
+        // CEA-861 extension block tag is 0x02; DisplayID 1.x / 2.0 extension block tag is 0x70.
         if bytes[base] == 0x02u8 {
             let dtd_offset = bytes[base + 2u64].to_u64()
             if dtd_offset > 127u64 {
@@ -298,8 +365,106 @@ pub fn parse_edid_core(bytes: [u8]) -> Core fails { Error } {
                     pos = next_pos
                 }
             }
+        } else if bytes[base] == 0x70u8 {
+            // DisplayID 1.x / 2.0 section inside a 128-byte EDID extension block.
+            let sec = base + 1u64
+            let did_ver = bytes[sec]
+            let did_major: u8 = (did_ver >> 4u8) & 0x0fu8
+            let did_minor: u8 = did_ver & 0x0fu8
+            let did_payload_len = bytes[sec + 1u64].to_u64()
+            if did_payload_len > 121u64 {
+                fail Error.BadDisplayIdBlock
+            }
+            if !range_checksum_ok(bytes, sec, 5u64 + did_payload_len) {
+                ext_checksum_ok = false
+                k = k + 1u64
+                continue
+            }
+            if !has_displayid {
+                has_displayid = true
+                displayid_version_major = did_major
+                displayid_version_minor = did_minor
+            }
+            let payload_end = sec + 4u64 + did_payload_len
+            let pos = sec + 4u64
+            while pos + 3u64 <= payload_end {
+                let tag = bytes[pos]
+                let _rev = bytes[pos + 1u64]
+                let blk_len = bytes[pos + 2u64].to_u64()
+                if tag == 0u8 && blk_len == 0u64 {
+                    break
+                }
+                let data_start = pos + 3u64
+                let data_end = data_start + blk_len
+                if data_end > payload_end {
+                    fail Error.BadDisplayIdBlock
+                }
+                if tag == 0x03u8 || tag == 0x22u8 {
+                    // Type I (0x03, DisplayID 1.x, 10 kHz pclk) / Type VII (0x22, DisplayID 2.0, 1 kHz pclk).
+                    let pclk_unit_hz: u64 = if tag == 0x03u8 { 10000u64 } else { 1000u64 }
+                    let desc_off = data_start
+                    while desc_off + 20u64 <= data_end {
+                        let pclk_raw = u24_le(bytes, desc_off)
+                        let pclk_hz = (pclk_raw + 1u64) * pclk_unit_hz
+                        let is_preferred = (bytes[desc_off + 3u64] & 0x80u8) != 0u8
+                        let h_active = u16_le(bytes, desc_off + 4u64) + 1u64
+                        let h_blank = u16_le(bytes, desc_off + 6u64) + 1u64
+                        let v_active = u16_le(bytes, desc_off + 12u64) + 1u64
+                        let v_blank = u16_le(bytes, desc_off + 14u64) + 1u64
+                        let h_total = h_active + h_blank
+                        let v_total = v_active + v_blank
+                        let total_px = h_total * v_total
+                        if h_active > 0u64
+                            && h_active <= 65535u64
+                            && v_active > 0u64
+                            && v_active <= 65535u64
+                            && total_px > 0u64
+                        {
+                            let hz_x100_u64 = (pclk_hz * 100u64 + (total_px / 2u64)) / total_px
+                            let hz_x100 = if hz_x100_u64 <= std.u32.MAX_U64 {
+                                hz_x100_u64.to_u32()
+                            } else {
+                                0u32
+                            }
+                            if !has_displayid_timing || (!picked_displayid_preferred && is_preferred) {
+                                has_displayid_timing = true
+                                displayid_width = h_active.to_u16()
+                                displayid_height = v_active.to_u16()
+                                displayid_refresh_hz_x100 = hz_x100
+                                if is_preferred {
+                                    picked_displayid_preferred = true
+                                }
+                            }
+                        }
+                        desc_off = desc_off + 20u64
+                    }
+                } else if tag == 0x25u8 && blk_len >= 9u64 {
+                    // DisplayID 2.0 Dynamic Video Timing Range Limits (10-bit max vertical refresh).
+                    let min_v: u16 = bytes[data_start + 6u64].to_u16()
+                    let max_v: u16 = bytes[data_start + 7u64].to_u16()
+                        | ((bytes[data_start + 8u64].to_u16() & 0x03u16) << 8u16)
+                    if min_v > 0u16 && max_v >= min_v {
+                        has_displayid_range_limits = true
+                        displayid_vrr_min_hz = min_v
+                        displayid_vrr_max_hz = max_v
+                    }
+                }
+                pos = data_end
+            }
         }
         k = k + 1u64
+    }
+
+    if !has_preferred_timing && has_displayid_timing {
+        has_preferred_timing = true
+        preferred_width = displayid_width
+        preferred_height = displayid_height
+        preferred_refresh_hz_x100 = displayid_refresh_hz_x100
+    }
+    if !has_range_limits && has_displayid_range_limits {
+        has_range_limits = true
+        vrr_min_hz = displayid_vrr_min_hz
+        vrr_max_hz = displayid_vrr_max_hz
     }
 
     Core {
@@ -326,6 +491,16 @@ pub fn parse_edid_core(bytes: [u8]) -> Core fails { Error } {
         hdr_static_metadata_present,
         hdr_eotf_flags,
         hdr_static_metadata_types,
+        has_displayid,
+        displayid_version_major,
+        displayid_version_minor,
+        has_displayid_timing,
+        displayid_width,
+        displayid_height,
+        displayid_refresh_hz_x100,
+        has_displayid_range_limits,
+        displayid_vrr_min_hz,
+        displayid_vrr_max_hz,
     }
 }
 
@@ -337,7 +512,7 @@ fn pnp_to_str(mfg: [u8; 3]) -> str {
     std.text.from_utf8_lossy(mfg)
 }
 
-/// Converts a zero-alloc `EdidCore` into an owned JSON-serializable `EdidInfo`.
+/// Converts a zero-alloc `Core` into an owned JSON-serializable `Info`.
 pub fn core_to_info(c: Core) -> Info {
     let monitor_name: Option<str> = if c.has_monitor_name {
         Option.Some(fixed_ascii_to_str(c.monitor_name, c.monitor_name_len))
@@ -366,6 +541,30 @@ pub fn core_to_info(c: Core) -> Info {
     let vrr_max_hz: Option<u16> = if c.has_range_limits { Option.Some(c.vrr_max_hz) } else { Option.None }
     let hdr_eotf_flags: Option<u8> = if c.hdr_static_metadata_present { Option.Some(c.hdr_eotf_flags) } else { Option.None }
     let hdr_static_metadata_types: Option<u8> = if c.hdr_static_metadata_present { Option.Some(c.hdr_static_metadata_types) } else { Option.None }
+    let displayid_version: Option<str> = if c.has_displayid {
+        Option.Some("${c.displayid_version_major}.${c.displayid_version_minor}")
+    } else {
+        Option.None
+    }
+    let displayid_preferred_timing: Option<PreferredTiming> = if c.has_displayid_timing {
+        Option.Some(PreferredTiming {
+            width: c.displayid_width,
+            height: c.displayid_height,
+            refresh_hz_x100: c.displayid_refresh_hz_x100,
+        })
+    } else {
+        Option.None
+    }
+    let displayid_vrr_min_hz: Option<u16> = if c.has_displayid_range_limits {
+        Option.Some(c.displayid_vrr_min_hz)
+    } else {
+        Option.None
+    }
+    let displayid_vrr_max_hz: Option<u16> = if c.has_displayid_range_limits {
+        Option.Some(c.displayid_vrr_max_hz)
+    } else {
+        Option.None
+    }
 
     Info {
         manufacturer: pnp_to_str(c.manufacturer),
@@ -384,10 +583,15 @@ pub fn core_to_info(c: Core) -> Info {
         hdr_static_metadata_present: c.hdr_static_metadata_present,
         hdr_eotf_flags,
         hdr_static_metadata_types,
+        displayid_present: c.has_displayid,
+        displayid_version,
+        displayid_preferred_timing,
+        displayid_vrr_min_hz,
+        displayid_vrr_max_hz,
     }
 }
 
-/// Parses raw EDID bytes into `EdidInfo`.
+/// Parses raw EDID bytes into `Info`.
 pub fn parse_edid(bytes: [u8]) -> Info fails { Error } {
     core_to_info(parse_edid_core(bytes)?)
 }
@@ -399,31 +603,153 @@ fn describe_error(err: Error) -> str {
         .BadChecksum => "invalid edid base block checksum",
         .BadExtensionCount => "invalid edid extension count",
         .BadCeaBlock => "malformed cea-861 extension block",
+        .BadDisplayIdBlock => "malformed displayid extension block",
     }
 }
 
-/// Probes connected DRM connector EDIDs under `<root>/sys/class/drm/*/edid` via strictly read-only `SysfsRead`.
-/// Checks `<connector>/status == "connected"` BEFORE reading `edid` so disconnected ports
-/// (such as NVIDIA `card0-eDP-2`) are skipped without waking a suspended dGPU from D3cold.
-/// If `status` is absent (synthetic snapshots), falls back to reading `edid` cleanly.
-pub fn probe_connectors_at_ro(root: str) -> Vec<ConnectorEdid> needs { prana.sysfs.Read } {
-    let drm_dir = std.path.join(root, "sys/class/drm")
+fn split_connector_name(name: str) -> Option<(str, str)> {
+    if !name.starts_with("card") {
+        return Option.None
+    }
+    let dash = try {
+        std.text.find(name, "-")?
+    } catch {
+        std.NotFound {} => return Option.None,
+    }
+    if dash <= 4u64 || dash + 1u64 >= name.len() {
+        return Option.None
+    }
+    let card = name[0u64..dash].clone()
+    let port_name = name[(dash + 1u64)..name.len()].clone()
+    Option.Some((card, port_name))
+}
+
+fn is_internal_port(port_name: str) -> bool {
+    port_name.starts_with("eDP")
+        || port_name.starts_with("LVDS")
+        || port_name.starts_with("DSI")
+}
+
+fn first_nonempty_line(text: str) -> Option<str> {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            return Option.Some(trimmed)
+        }
+    }
+    Option.None
+}
+
+fn read_preferred_mode_ro(conn_dir: str) -> Option<str> needs { prana.sysfs.Read } {
+    match prana.sysfs.opt_text_ro(std.path.join(conn_dir, "modes")) {
+        Option.Some(text) => first_nonempty_line(text),
+        Option.None => Option.None,
+    }
+}
+
+fn find_gpu_for_card(
+    gpus: Vec<prana.hw.discovery.DiscoveredGpu>,
+    card: str,
+) -> Option<prana.hw.discovery.DiscoveredGpu> {
+    let target = Option.Some(card.clone())
+    for g in gpus {
+        if g.drm_card == target {
+            return Option.Some(g.clone())
+        }
+    }
+    Option.None
+}
+
+/// Probes DRM connector-to-GPU topology under `<root>/sys/class/drm/card*-*` using a pre-walked
+/// `SysfsInventory` via strictly read-only `SysfsRead`.
+/// Strictly reads `enabled`, `dpms`, and `modes` ONLY when `<connector>/status == "connected"` so
+/// disconnected connectors never wake a suspended dGPU from D3cold.
+pub fn probe_connector_topology_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Vec<ConnectorTopology> needs { prana.sysfs.Read } {
+    let gpus = prana.hw.discovery.discovered_gpus_from_inventory(inv)
+    let drm_dir = prana.util.join_root(root, "sys/class/drm")
+    let names = prana.sysfs.list_sorted_names_ro(drm_dir)
+    let out: Vec<ConnectorTopology> = Vec.new()
+    for name in names {
+        let (card, port_name): (str, str) = match split_connector_name(name) {
+            Option.Some(pair) => pair,
+            Option.None => continue,
+        }
+        let is_internal = is_internal_port(port_name)
+        let (pci_slot, gpu_driver, gpu_is_dgpu): (Option<str>, Option<str>, bool) = match find_gpu_for_card(gpus, card) {
+            Option.Some(g) => (Option.Some(g.pci_slot.clone()), g.driver.clone(), g.is_dgpu),
+            Option.None => (Option.None, Option.None, false),
+        }
+        let conn_dir = std.path.join(drm_dir, name)
+        let status = prana.sysfs.opt_nonempty_ro(std.path.join(conn_dir, "status"))
+        let is_connected = status == Option.Some("connected")
+        let enabled: Option<str> = if is_connected {
+            prana.sysfs.opt_nonempty_ro(std.path.join(conn_dir, "enabled"))
+        } else {
+            Option.None
+        }
+        let dpms: Option<str> = if is_connected {
+            prana.sysfs.opt_nonempty_ro(std.path.join(conn_dir, "dpms"))
+        } else {
+            Option.None
+        }
+        let preferred_mode: Option<str> = if is_connected {
+            read_preferred_mode_ro(conn_dir)
+        } else {
+            Option.None
+        }
+        out.push(ConnectorTopology {
+            connector: name.clone(),
+            card,
+            port_name,
+            is_internal,
+            pci_slot,
+            gpu_driver,
+            gpu_is_dgpu,
+            status,
+            enabled,
+            dpms,
+            preferred_mode,
+        })
+    }
+    out
+}
+
+/// Probes connected DRM connector EDIDs under `<root>/sys/class/drm/*/edid` using a pre-walked
+/// `SysfsInventory` via strictly read-only `SysfsRead`.
+/// Checks `<connector>/status == "connected"` BEFORE reading `edid`, `enabled`, `dpms`, or `modes`
+/// so disconnected ports (such as NVIDIA `card0-eDP-2`) never wake a suspended dGPU from D3cold.
+/// If `status` is absent (synthetic EDID-only snapshots), falls back to reading `edid` cleanly
+/// without reading `enabled`, `dpms`, or `modes`.
+pub fn probe_connectors_with_inventory_ro(
+    root: str,
+    inv: prana.hw.discovery.SysfsInventory,
+) -> Vec<ConnectorEdid> needs { prana.sysfs.Read } {
+    let gpus = prana.hw.discovery.discovered_gpus_from_inventory(inv)
+    let drm_dir = prana.util.join_root(root, "sys/class/drm")
     let names = prana.sysfs.list_sorted_names_ro(drm_dir)
     let out: Vec<ConnectorEdid> = Vec.new()
     for name in names {
-        if !name.starts_with("card") || !std.text.contains(name, "-") {
-            continue
+        let (card, port_name): (str, str) = match split_connector_name(name) {
+            Option.Some(pair) => pair,
+            Option.None => continue,
         }
         let conn_dir = std.path.join(drm_dir, name)
         let status_path = std.path.join(conn_dir, "status")
-        let skip_disconnected = try {
+        let (skip_disconnected, status_opt, is_connected): (bool, Option<str>, bool) = try {
             let st = prana.sysfs.read_trimmed_ro(status_path)?
-            st != "connected"
+            if st == "connected" {
+                (false, Option.Some(st), true)
+            } else {
+                (true, Option.None, false)
+            }
         } catch {
-            prana.sysfs.Error.Missing { .. } => false,
+            prana.sysfs.Error.Missing { .. } => (false, Option.None, false),
             prana.sysfs.Error.NeedsRoot { .. }
             | prana.sysfs.Error.Malformed { .. }
-            | prana.sysfs.Error.Io { .. } => true,
+            | prana.sysfs.Error.Io { .. } => (true, Option.None, false),
         }
         if skip_disconnected {
             continue
@@ -436,24 +762,59 @@ pub fn probe_connectors_at_ro(root: str) -> Vec<ConnectorEdid> needs { prana.sys
         if raw.is_empty() {
             continue
         }
+        let is_internal = is_internal_port(port_name)
+        let (pci_slot, gpu_driver, gpu_is_dgpu): (Option<str>, Option<str>, Option<bool>) = match find_gpu_for_card(gpus, card) {
+            Option.Some(g) => (Option.Some(g.pci_slot.clone()), g.driver.clone(), Option.Some(g.is_dgpu)),
+            Option.None => (Option.None, Option.None, Option.None),
+        }
+        let enabled: Option<str> = if is_connected {
+            prana.sysfs.opt_nonempty_ro(std.path.join(conn_dir, "enabled"))
+        } else {
+            Option.None
+        }
+        let dpms: Option<str> = if is_connected {
+            prana.sysfs.opt_nonempty_ro(std.path.join(conn_dir, "dpms"))
+        } else {
+            Option.None
+        }
+        let preferred_mode: Option<str> = if is_connected {
+            read_preferred_mode_ro(conn_dir)
+        } else {
+            Option.None
+        }
+        let edid_opt: Option<Info> = Option.None
+        let error_opt: Option<str> = Option.None
         try {
-            let info = parse_edid(raw.view_of())?
-            out.push(ConnectorEdid {
-                connector: name.clone(),
-                edid: Option.Some(info),
-                error: Option.None,
-            })
+            edid_opt = Option.Some(parse_edid(raw.view_of())?)
         } catch {
             e => {
-                out.push(ConnectorEdid {
-                    connector: name.clone(),
-                    edid: Option.None,
-                    error: Option.Some(describe_error(e)),
-                })
+                error_opt = Option.Some(describe_error(e))
             }
         }
+        out.push(ConnectorEdid {
+            connector: name.clone(),
+            edid: edid_opt,
+            error: error_opt,
+            card: Option.Some(card),
+            pci_slot,
+            gpu_driver,
+            gpu_is_dgpu,
+            status: status_opt,
+            enabled,
+            dpms,
+            preferred_mode,
+            is_internal,
+        })
     }
     out
+}
+
+/// Probes connected DRM connector EDIDs under `<root>/sys/class/drm/*/edid` via strictly read-only `SysfsRead`.
+/// Checks `<connector>/status == "connected"` BEFORE reading `edid` so disconnected ports
+/// (such as NVIDIA `card0-eDP-2`) are skipped without waking a suspended dGPU from D3cold.
+/// If `status` is absent (synthetic snapshots), falls back to reading `edid` cleanly.
+pub fn probe_connectors_at_ro(root: str) -> Vec<ConnectorEdid> needs { prana.sysfs.Read } {
+    probe_connectors_with_inventory_ro(root, prana.hw.discovery.probe_inventory_ro(root))
 }
 
 /// Probes connected DRM connector EDIDs under `<root>/sys/class/drm/*/edid`.

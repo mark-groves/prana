@@ -61,7 +61,7 @@ pub struct BatteryInfo {
     model_name: Option<str>,
 }
 
-/// USB-C Power Delivery port (`ucsi-source-psy-*`).
+/// USB-C Power Delivery / USB power supply port telemetry (UCSI, ChromeOS EC, TCPM, TPS6598x, etc.).
 @derive(std.Json, std.Eq, std.Show)
 pub struct UsbPdPort {
     name: str,
@@ -71,6 +71,32 @@ pub struct UsbPdPort {
     current_now_ua: Option<u64>,
     voltage_now_uv: Option<u64>,
     power_now_uw: Option<u64>,
+    supply_type: Option<str> = Option.None,
+    scope: Option<str> = Option.None,
+    voltage_max_uv: Option<u64> = Option.None,
+    current_max_ua: Option<u64> = Option.None,
+    negotiated_max_power_uw: Option<u64> = Option.None,
+}
+
+/// USB Type-C port state and connected partner alt-mode telemetry from `sys/class/typec/port*`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TypecPortInfo {
+    name: str,
+    power_role: Option<str>,
+    data_role: Option<str>,
+    power_operation_mode: Option<str>,
+    usb_pd_revision: Option<str>,
+    partner_present: bool,
+    partner_alt_modes: Vec<str>,
+}
+
+/// Thunderbolt / USB4 domain and attached device counts from `sys/bus/thunderbolt/devices/`.
+/// Device `unique_id` and serial attributes are intentionally never read.
+@derive(std.Copy, std.Json, std.Eq, std.Show)
+pub struct ThunderboltInfo {
+    present: bool = false,
+    domain_count: u64 = 0u64,
+    device_count: u64 = 0u64,
 }
 
 /// RAPL powercap domain under `sys/class/powercap/`.
@@ -113,18 +139,28 @@ pub struct LedInfo {
     max_brightness: Option<u64>,
 }
 
+/// Individual fan channel reading (RPM and optional PWM duty cycle percentage).
+@derive(std.Json, std.Eq, std.Show)
+pub struct NamedFan {
+    index: u64,
+    label: str,
+    rpm: u64,
+    pwm_pct: Option<u64> = Option.None,
+}
+
 /// Fan speeds reported by a fan-capable hwmon sensor (`yogafan`, `thinkpad`, `dell_smm`,
-/// `asus-ec-sensors`, `cros_ec`, etc.), when present.
+/// `asus-ec-sensors`, `cros_ec`, `nct6775`, etc.), when present.
 @derive(std.Json, std.Eq, std.Show)
 pub struct FanInfo {
     hwmon: Option<str>,
     name: Option<str>,
     fan1_rpm: Option<u64>,
     fan2_rpm: Option<u64>,
+    fans: Vec<NamedFan> = [],
 }
 
-/// CPU0 cpufreq scaling and Energy Performance Preference state.
-/// `epp_raw` holds symbolic or numeric values; `epp_numeric` is populated when `epp_raw` is numeric.
+/// CPU cpufreq scaling, Energy Performance Preference, and per-CPU cluster divergence state.
+/// `epp_raw` holds symbolic or numeric values from `cpu0`; `epp_numeric` is populated when `epp_raw` is numeric.
 @derive(std.Json, std.Eq, std.Show)
 pub struct CpuEppInfo {
     scaling_driver: Option<str>,
@@ -132,9 +168,15 @@ pub struct CpuEppInfo {
     epp_raw: Option<str>,
     epp_numeric: Option<u64>,
     epp_choices: Vec<str>,
+    cpu_count: u64 = 0u64,
+    mixed_epp: bool = false,
+    distinct_epps: Vec<str> = [],
+    scaling_max_freq_divergent: bool = false,
+    min_scaling_max_freq_khz: Option<u64> = Option.None,
+    max_scaling_max_freq_khz: Option<u64> = Option.None,
 }
 
-/// Combined power, multi-battery, USB-C PD, RAPL, EC, LED, fan, and CPU EPP snapshot.
+/// Combined power, multi-battery, USB-C PD, Type-C, Thunderbolt, RAPL, EC, LED, fan, and CPU EPP snapshot.
 @derive(std.Json, std.Eq, std.Show)
 pub struct Report {
     adp0: AdapterInfo,
@@ -149,6 +191,8 @@ pub struct Report {
     fans: FanInfo,
     all_fans: Vec<FanInfo>,
     cpu_epp: CpuEppInfo,
+    typec_ports: Vec<TypecPortInfo> = [],
+    thunderbolt: ThunderboltInfo = ThunderboltInfo {},
 }
 
 fn mul_div_u64(a: u64, b: u64, denom: u64) -> Option<u64> {
@@ -208,9 +252,45 @@ fn empty_battery(name: str) -> BatteryInfo {
     }
 }
 
+/// Returns `true` when a `sys/class/power_supply` entry represents a USB-C / USB-PD supply
+/// by `type` (`USB`, `USB_PD`, `USB_PD_DRP`, `USB_C`, `USB_DCP`, `USB_CDP`) or driver name prefix
+/// (`ucsi-source-psy-`, `CROS_USBPD_CHARGER`, `tcpm-source-psy-`, `tps6598x-`).
+pub fn is_usb_pd_supply(name: str, supply_type: Option<str>) -> bool {
+    let type_match = match supply_type {
+        Option.Some(t) => match t {
+            "USB" | "USB_PD" | "USB_PD_DRP" | "USB_C" | "USB_DCP" | "USB_CDP" => true,
+            _ => false,
+        },
+        Option.None => false,
+    }
+    type_match
+        || name.starts_with("ucsi-source-psy-")
+        || name.starts_with("CROS_USBPD_CHARGER")
+        || name.starts_with("tcpm-source-psy-")
+        || name.starts_with("tps6598x-")
+}
+
+/// Returns `true` when a USB-C/PD supply represents a host charging port rather than
+/// a `Device`-scoped plain USB peripheral (e.g. `mouse_dock` or `peripheral_usb`).
+/// Kernel USB-C PD controllers (`ucsi-source-psy-*`, `tcpm-source-psy-*`, `tps6598x-*`,
+/// `CROS_USBPD_CHARGER*`) are recognized even when Linux reports `scope=Device` (as `ucsi_acpi` does).
+pub fn is_host_usb_pd_supply(name: str, supply_type: Option<str>, scope: Option<str>) -> bool {
+    if !is_usb_pd_supply(name, supply_type) {
+        return false
+    }
+    if scope != Option.Some("Device") {
+        return true
+    }
+    name.starts_with("ucsi-source-psy-")
+        || name.starts_with("CROS_USBPD_CHARGER")
+        || name.starts_with("tcpm-source-psy-")
+        || name.starts_with("tps6598x-")
+}
+
 fn probe_mains_from_inventory(
     inv: prana.hw.discovery.SysfsInventory,
 ) -> (AdapterInfo, Option<str>) {
+    let saw_mains = false
     let any_online = false
     let saw_online = false
     let online_name: Option<str> = Option.None
@@ -225,6 +305,7 @@ fn probe_mains_from_inventory(
         if !is_mains {
             continue
         }
+        saw_mains = true
         if s.name == "ADP0" {
             adp0_name = Option.Some(s.name.clone())
         }
@@ -245,21 +326,62 @@ fn probe_mains_from_inventory(
             Option.None => {}
         }
     }
-    let agg_online: Option<bool> = if any_online {
-        Option.Some(true)
-    } else if saw_online {
-        Option.Some(false)
-    } else {
-        Option.None
+    if saw_mains {
+        let agg_online: Option<bool> = if any_online {
+            Option.Some(true)
+        } else if saw_online {
+            Option.Some(false)
+        } else {
+            Option.None
+        }
+        let chosen_name: Option<str> = if online_name.is_some() {
+            online_name
+        } else if adp0_name.is_some() {
+            adp0_name
+        } else {
+            first_name
+        }
+        return (AdapterInfo { online: agg_online }, chosen_name)
     }
-    let chosen_name: Option<str> = if online_name.is_some() {
-        online_name
-    } else if adp0_name.is_some() {
-        adp0_name
-    } else {
-        first_name
+
+    // Fallback on USB-C-only laptops & handhelds without a dedicated Mains supply:
+    // inspect host USB-PD / USB-C supplies (including ucsi_acpi Device-scoped ports)
+    // while ignoring Device-scoped peripherals.
+    let pd_any_online = false
+    let pd_saw_online = false
+    let pd_online_name: Option<str> = Option.None
+    let pd_first_name: Option<str> = Option.None
+    for s in inv.power_supplies {
+        if !is_host_usb_pd_supply(s.name, s.supply_type, s.scope) {
+            continue
+        }
+        match s.online {
+            Option.Some(true) => {
+                pd_saw_online = true
+                pd_any_online = true
+                if pd_online_name.is_none() {
+                    pd_online_name = Option.Some(s.name.clone())
+                }
+                if pd_first_name.is_none() {
+                    pd_first_name = Option.Some(s.name.clone())
+                }
+            }
+            Option.Some(false) => {
+                pd_saw_online = true
+                if pd_first_name.is_none() {
+                    pd_first_name = Option.Some(s.name.clone())
+                }
+            }
+            Option.None => {}
+        }
     }
-    (AdapterInfo { online: agg_online }, chosen_name)
+    if pd_any_online {
+        (AdapterInfo { online: Option.Some(true) }, pd_online_name)
+    } else if pd_saw_online {
+        (AdapterInfo { online: Option.Some(false) }, pd_first_name)
+    } else {
+        (AdapterInfo { online: Option.None }, Option.None)
+    }
 }
 
 fn probe_battery_dir(
@@ -434,7 +556,7 @@ fn probe_usb_pd_from_inventory(
     let ps_dir = std.path.join(root, "sys/class/power_supply")
     let ports: Vec<UsbPdPort> = Vec.new()
     for s in inv.power_supplies {
-        if !s.name.starts_with("ucsi-source-psy-") {
+        if !is_usb_pd_supply(s.name, s.supply_type) {
             continue
         }
         let dir = std.path.join(ps_dir, s.name)
@@ -444,6 +566,12 @@ fn probe_usb_pd_from_inventory(
             Option.None => Option.None,
         }
         let voltage_now_uv = prana.sysfs.opt_u64_ro(std.path.join(dir, "voltage_now"))
+        let voltage_max_uv = prana.sysfs.opt_u64_ro(std.path.join(dir, "voltage_max"))
+        let current_max_i64 = prana.sysfs.opt_i64_ro(std.path.join(dir, "current_max"))
+        let current_max_ua: Option<u64> = match current_max_i64 {
+            Option.Some(c) => Option.Some(prana.sysfs.abs_i64_to_u64(c)),
+            Option.None => Option.None,
+        }
         ports.push(UsbPdPort {
             name: s.name.clone(),
             online: s.online,
@@ -452,9 +580,137 @@ fn probe_usb_pd_from_inventory(
             current_now_ua,
             voltage_now_uv,
             power_now_uw: power_from_vi(voltage_now_uv, current_now_i64),
+            supply_type: s.supply_type.clone(),
+            scope: s.scope.clone(),
+            voltage_max_uv,
+            current_max_ua,
+            negotiated_max_power_uw: power_from_vi(voltage_max_uv, current_max_i64),
         })
     }
     ports
+}
+
+fn is_typec_port_name(name: str) -> bool {
+    if !name.starts_with("port") || name.len() <= 4u64 {
+        return false
+    }
+    prana.util.is_ascii_digits(name[4u64..name.len()])
+}
+
+fn parse_bracketed_or_raw(raw: Option<str>) -> Option<str> {
+    match raw {
+        Option.Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                return Option.None
+            }
+            let (active, _) = prana.sysfs.parse_bracketed_list(trimmed)
+            match active {
+                Option.Some(val) => {
+                    if val.is_empty() {
+                        Option.Some(trimmed)
+                    } else {
+                        Option.Some(val)
+                    }
+                }
+                Option.None => Option.Some(trimmed),
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+fn probe_typec_ports(root: str) -> Vec<TypecPortInfo> needs { prana.sysfs.Read } {
+    let typec_dir = std.path.join(root, "sys/class/typec")
+    let entries = prana.sysfs.list_sorted_names_ro(typec_dir)
+    let ports: Vec<TypecPortInfo> = Vec.new()
+    for name in entries {
+        if !is_typec_port_name(name) {
+            continue
+        }
+        let dir = std.path.join(typec_dir, name)
+        let power_role = parse_bracketed_or_raw(prana.sysfs.opt_nonempty_ro(std.path.join(dir, "power_role")))
+        let data_role = parse_bracketed_or_raw(prana.sysfs.opt_nonempty_ro(std.path.join(dir, "data_role")))
+        let power_operation_mode = prana.sysfs.opt_nonempty_ro(std.path.join(dir, "power_operation_mode"))
+        let usb_pd_revision = prana.sysfs.opt_nonempty_ro(std.path.join(dir, "usb_power_delivery_revision"))
+
+        let partner_name = "${name}-partner"
+        let partner_dir = std.path.join(typec_dir, partner_name)
+        let partner_present = prana.sysfs.exists_quiet_ro(partner_dir)
+        let partner_alt_modes: Vec<str> = Vec.new()
+        if partner_present {
+            let alt_prefix = "${partner_name}."
+            for sub in prana.sysfs.list_sorted_names_ro(partner_dir) {
+                if !sub.starts_with(alt_prefix) {
+                    continue
+                }
+                let sub_dir = std.path.join(partner_dir, sub)
+                let mode = match prana.sysfs.opt_nonempty_ro(std.path.join(sub_dir, "description")) {
+                    Option.Some(desc) => Option.Some(desc),
+                    Option.None => prana.sysfs.opt_nonempty_ro(std.path.join(sub_dir, "svid")),
+                }
+                if mode is .Some(val) {
+                    if !partner_alt_modes.contains(val) {
+                        partner_alt_modes.push(val.clone())
+                    }
+                }
+            }
+            partner_alt_modes.sort()
+        }
+        ports.push(TypecPortInfo {
+            name: name.clone(),
+            power_role,
+            data_role,
+            power_operation_mode,
+            usb_pd_revision,
+            partner_present,
+            partner_alt_modes,
+        })
+    }
+    ports
+}
+
+fn is_thunderbolt_external_device(name: str) -> bool {
+    if std.text.contains(name, ":") || std.text.contains(name, ".") {
+        return false
+    }
+    let parts = std.text.split(name, "-")
+    if parts.len() < 2u64 {
+        return false
+    }
+    for part in parts {
+        if !prana.util.is_ascii_digits(part) {
+            return false
+        }
+    }
+    // Exclude host router entries (`<digits>-0`, e.g. `0-0`, `1-0`).
+    if parts.len() == 2u64 && parts[1u64] == "0" {
+        return false
+    }
+    true
+}
+
+fn probe_thunderbolt(root: str) -> ThunderboltInfo needs { prana.sysfs.Read } {
+    let tb_dir = std.path.join(root, "sys/bus/thunderbolt/devices")
+    let entries = prana.sysfs.list_sorted_names_ro(tb_dir)
+    if entries.is_empty() {
+        return ThunderboltInfo {}
+    }
+    let domain_count: u64 = 0u64
+    let device_count: u64 = 0u64
+    for entry in entries {
+        if entry.starts_with("domain") {
+            domain_count = domain_count + 1u64
+        } else if is_thunderbolt_external_device(entry) {
+            device_count = device_count + 1u64
+        }
+    }
+    // Device unique_id and serials are intentionally never read.
+    ThunderboltInfo {
+        present: true,
+        domain_count,
+        device_count,
+    }
 }
 
 fn probe_rapl(root: str) -> Vec<RaplDomain> needs { prana.sysfs.Read } {
@@ -585,26 +841,62 @@ fn cmp_indexed_fan(a: IndexedFan, b: IndexedFan) -> std.Ordering {
     prana.util.cmp_u64(a.index, b.index)
 }
 
-fn fan_hwmon_priority(name: Option<str>) -> u64 {
+/// Returns a lower-is-better priority rank for choosing the primary chassis/EC fan hwmon
+/// (`0` = `yogafan`, `1` = OEM laptop EC/WMI, `2` = desktop Super-I/O & AIO,
+/// `3` = other non-GPU hwmons, `10` = GPU hwmons, `20` = unnamed hwmon).
+pub fn fan_hwmon_priority(name: Option<str>) -> u64 {
     match name {
         Option.Some(n) => {
-            if n == "yogafan" {
-                0u64
-            } else if n == "thinkpad"
-                || n == "dell_smm"
-                || n == "asus-ec-sensors"
-                || n == "asus_ec_sensors"
-                || n == "cros_ec"
-                || n == "hp"
-            {
-                1u64
-            } else if n == "nct6775" || n == "it87" {
-                2u64
+            if is_gpu_hwmon_name(n) {
+                10u64
             } else {
-                3u64
+                match n {
+                    "yogafan" => 0u64,
+                    "thinkpad"
+                    | "dell_smm"
+                    | "asus-ec-sensors"
+                    | "asus_ec_sensors"
+                    | "asus-nb-wmi"
+                    | "cros_ec"
+                    | "hp"
+                    | "hp_wmi"
+                    | "hp-wmi"
+                    | "system76_acpi"
+                    | "msi-ec"
+                    | "msi_ec"
+                    | "msi-wmi"
+                    | "acer"
+                    | "acer-wmi"
+                    | "lg-laptop"
+                    | "samsung-galaxybook"
+                    | "legion_hwmon"
+                    | "legion-laptop"
+                    | "lenovo_wmi_other"
+                    | "framework_laptop"
+                    | "tuxedo_nb02"
+                    | "clevo_acpi"
+                    | "steamdeck_hwmon"
+                    | "steamdeck-hwmon" => 1u64,
+                    "nct6775"
+                    | "nct6776"
+                    | "nct6779"
+                    | "nct6791"
+                    | "nct6792"
+                    | "nct6795"
+                    | "nct6798"
+                    | "it87"
+                    | "it8688"
+                    | "it8728"
+                    | "corsaircpro"
+                    | "corsairpsu"
+                    | "aquacomputer_d5next"
+                    | "nzxt_kraken2"
+                    | "nzxt_smart2" => 2u64,
+                    _ => 3u64,
+                }
             }
         }
-        Option.None => 4u64,
+        Option.None => 20u64,
     }
 }
 
@@ -690,22 +982,62 @@ fn probe_fans_from_inventory(
         if is_gpu_fan_hwmon_suspended_ro(root, dir, h.name, inv) {
             continue
         }
-        let fan1 = prana.sysfs.opt_u64_ro(std.path.join(dir, "fan1_input"))
-        let fan2 = prana.sysfs.opt_u64_ro(std.path.join(dir, "fan2_input"))
-        if fan1.is_none() && fan2.is_none() && h.has_fan_input {
-            let indexed: Vec<IndexedFan> = Vec.new()
-            for f in h.entries {
-                match parse_fan_input_index(f) {
-                    Option.Some(idx) => indexed.push(IndexedFan { index: idx, file: f.clone() }),
-                    Option.None => {}
+        let indexed: Vec<IndexedFan> = Vec.new()
+        for f in h.entries {
+            match parse_fan_input_index(f) {
+                Option.Some(idx) => indexed.push(IndexedFan { index: idx, file: f.clone() }),
+                Option.None => {}
+            }
+        }
+        if indexed.is_empty() && is_yogafan {
+            indexed.push(IndexedFan { index: 1u64, file: "fan1_input" })
+            indexed.push(IndexedFan { index: 2u64, file: "fan2_input" })
+        }
+        indexed.sort_by(cmp_indexed_fan)
+
+        let fan1: Option<u64> = Option.None
+        let fan2: Option<u64> = Option.None
+        let named_fans: Vec<NamedFan> = Vec.new()
+        for item in indexed {
+            match prana.sysfs.opt_u64_ro(std.path.join(dir, item.file)) {
+                Option.Some(rpm) => {
+                    let idx = item.index
+                    if idx == 1u64 {
+                        fan1 = Option.Some(rpm)
+                    } else if idx == 2u64 {
+                        fan2 = Option.Some(rpm)
+                    }
+                    let label = match prana.sysfs.opt_nonempty_ro(std.path.join(dir, "fan${idx}_label")) {
+                        Option.Some(l) => l,
+                        Option.None => "fan${idx}",
+                    }
+                    let pwm_pct: Option<u64> = match prana.sysfs.opt_u64_ro(std.path.join(dir, "pwm${idx}")) {
+                        Option.Some(val) => {
+                            if val <= 255u64 {
+                                let pct = (val * 100u64) / 255u64
+                                Option.Some(if pct > 100u64 { 100u64 } else { pct })
+                            } else {
+                                Option.None
+                            }
+                        }
+                        Option.None => Option.None,
+                    }
+                    named_fans.push(NamedFan {
+                        index: idx,
+                        label,
+                        rpm,
+                        pwm_pct,
+                    })
                 }
+                Option.None => {}
             }
-            indexed.sort_by(cmp_indexed_fan)
-            if indexed.len() >= 1u64 {
-                fan1 = prana.sysfs.opt_u64_ro(std.path.join(dir, indexed[0u64].file))
+        }
+        if fan1.is_none() && fan2.is_none() {
+            if named_fans.len() >= 1u64 {
+                fan1 = Option.Some(named_fans[0u64].rpm)
             }
-            if indexed.len() >= 2u64 {
-                fan2 = prana.sysfs.opt_u64_ro(std.path.join(dir, indexed[1u64].file))
+            if named_fans.len() >= 2u64 {
+                fan2 = Option.Some(named_fans[1u64].rpm)
             }
         }
         let info = FanInfo {
@@ -713,6 +1045,7 @@ fn probe_fans_from_inventory(
             name: h.name.clone(),
             fan1_rpm: fan1,
             fan2_rpm: fan2,
+            fans: named_fans,
         }
         let prio = fan_hwmon_priority(h.name)
         if best.is_none() || prio < best_prio {
@@ -729,24 +1062,178 @@ fn probe_fans_from_inventory(
             name: Option.None,
             fan1_rpm: Option.None,
             fan2_rpm: Option.None,
+            fans: [],
         },
     }
     (primary, all_fans)
 }
 
+fn is_cpu_dir_name(name: str) -> bool {
+    if !name.starts_with("cpu") || name.len() <= 3u64 {
+        return false
+    }
+    prana.util.is_ascii_digits(name[3u64..name.len()])
+}
+
+@derive(std.Copy)
+priv struct CpuFreqGroup {
+    cmax: u64,
+    min_smax: u64,
+    max_smax: u64,
+}
+
+fn is_cpu_capped(smax: u64, cmax: u64) -> bool {
+    if cmax <= 100000u64 || smax >= cmax - 100000u64 {
+        return false
+    }
+    match mul_div_u64(smax, 100u64, cmax) {
+        Option.Some(pct) => pct < 95u64,
+        Option.None => false,
+    }
+}
+
+fn is_cpu_uncapped(smax: u64, cmax: u64) -> bool {
+    if cmax == 0u64 {
+        return false
+    }
+    if smax >= cmax {
+        return true
+    }
+    match mul_div_u64(smax, 100u64, cmax) {
+        Option.Some(pct) => pct >= 99u64,
+        Option.None => false,
+    }
+}
+
 fn probe_cpu_epp(root: str) -> CpuEppInfo needs { prana.sysfs.Read } {
-    let dir = std.path.join(root, "sys/devices/system/cpu/cpu0/cpufreq")
+    let cpu_root = std.path.join(root, "sys/devices/system/cpu")
+    let dir = std.path.join(cpu_root, "cpu0/cpufreq")
     let epp_raw = prana.sysfs.opt_trimmed_ro(std.path.join(dir, "energy_performance_preference"))
     let epp_numeric: Option<u64> = match epp_raw {
         Option.Some(s) => prana.util.parse_u64_opt(s),
         Option.None => Option.None,
     }
+
+    let cpu_count: u64 = 0u64
+    let distinct_epps: Vec<str> = Vec.new()
+    let min_scaling_max_freq_khz: Option<u64> = Option.None
+    let max_scaling_max_freq_khz: Option<u64> = Option.None
+    let groups: Vec<CpuFreqGroup> = Vec.new()
+    let any_cpuinfo_max = false
+    let any_capped = false
+    let any_uncapped = false
+
+    for entry in prana.sysfs.list_sorted_names_ro(cpu_root) {
+        if !is_cpu_dir_name(entry) {
+            continue
+        }
+        let cpufreq_dir = std.path.join(std.path.join(cpu_root, entry), "cpufreq")
+        let epp = prana.sysfs.opt_nonempty_ro(std.path.join(cpufreq_dir, "energy_performance_preference"))
+        let smax = prana.sysfs.opt_u64_ro(std.path.join(cpufreq_dir, "scaling_max_freq"))
+        let cmax = prana.sysfs.opt_u64_ro(std.path.join(cpufreq_dir, "cpuinfo_max_freq"))
+        let has_cpufreq = epp.is_some()
+            || smax.is_some()
+            || cmax.is_some()
+            || prana.sysfs.exists_quiet_ro(cpufreq_dir)
+        if !has_cpufreq {
+            continue
+        }
+        cpu_count = cpu_count + 1u64
+
+        if epp is .Some(val) {
+            if !distinct_epps.contains(val) {
+                distinct_epps.push(val.clone())
+            }
+        }
+        if cmax is .Some(cm) {
+            if cm > 0u64 {
+                any_cpuinfo_max = true
+            }
+        }
+        if smax is .Some(sf) {
+            min_scaling_max_freq_khz = match min_scaling_max_freq_khz {
+                Option.Some(cur) => Option.Some(if sf < cur { sf } else { cur }),
+                Option.None => Option.Some(sf),
+            }
+            max_scaling_max_freq_khz = match max_scaling_max_freq_khz {
+                Option.Some(cur) => Option.Some(if sf > cur { sf } else { cur }),
+                Option.None => Option.Some(sf),
+            }
+            if cmax is .Some(cm) {
+                if cm > 0u64 {
+                    if is_cpu_capped(sf, cm) {
+                        any_capped = true
+                    }
+                    if is_cpu_uncapped(sf, cm) {
+                        any_uncapped = true
+                    }
+                    let found = false
+                    let gi: u64 = 0u64
+                    while gi < groups.len() {
+                        if groups[gi].cmax == cm {
+                            let cur_min = groups[gi].min_smax
+                            let cur_max = groups[gi].max_smax
+                            groups[gi] = CpuFreqGroup {
+                                cmax: cm,
+                                min_smax: if sf < cur_min { sf } else { cur_min },
+                                max_smax: if sf > cur_max { sf } else { cur_max },
+                            }
+                            found = true
+                            break
+                        }
+                        gi = gi + 1u64
+                    }
+                    if !found {
+                        groups.push(CpuFreqGroup {
+                            cmax: cm,
+                            min_smax: sf,
+                            max_smax: sf,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    distinct_epps.sort()
+    let mixed_epp = distinct_epps.len() >= 2u64
+
+    let scaling_max_freq_divergent = false
+    for g in groups {
+        if g.max_smax > g.min_smax && g.max_smax - g.min_smax > 100000u64 {
+            scaling_max_freq_divergent = true
+        }
+    }
+    if any_capped && any_uncapped {
+        scaling_max_freq_divergent = true
+    }
+    if !scaling_max_freq_divergent && !any_cpuinfo_max {
+        if min_scaling_max_freq_khz is .Some(lo) {
+            if max_scaling_max_freq_khz is .Some(hi) {
+                if hi > lo && hi - lo > 100000u64 {
+                    let has_hybrid_pmu =
+                        prana.sysfs.exists_quiet_ro(std.path.join(root, "sys/devices/cpu_core/cpus"))
+                            || prana.sysfs.exists_quiet_ro(std.path.join(root, "sys/devices/cpu_atom/cpus"))
+                    if !has_hybrid_pmu {
+                        scaling_max_freq_divergent = true
+                    }
+                }
+            }
+        }
+    }
+
     CpuEppInfo {
         scaling_driver: prana.sysfs.opt_trimmed_ro(std.path.join(dir, "scaling_driver")),
         scaling_governor: prana.sysfs.opt_trimmed_ro(std.path.join(dir, "scaling_governor")),
         epp_raw,
         epp_numeric,
         epp_choices: prana.sysfs.read_words_ro(std.path.join(dir, "energy_performance_available_preferences")),
+        cpu_count,
+        mixed_epp,
+        distinct_epps,
+        scaling_max_freq_divergent,
+        min_scaling_max_freq_khz,
+        max_scaling_max_freq_khz,
     }
 }
 
@@ -792,6 +1279,8 @@ pub fn probe_with_inventory_ro(
         fans,
         all_fans,
         cpu_epp: probe_cpu_epp(root),
+        typec_ports: probe_typec_ports(root),
+        thunderbolt: probe_thunderbolt(root),
     }
 }
 

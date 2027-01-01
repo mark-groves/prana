@@ -626,3 +626,1523 @@ test "explain_at_with_home_parallel_ro matches explain_at_with_home_ro under Det
         }
     }
 }
+
+fn write_mem_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent_in(std.path.PathFlavor.Posix, path)?
+    } catch {
+        std.NotFound {} => "/"
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, data)?
+}
+
+fn seed_basic_intel_laptop(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_mem("$root/sys/class/dmi/id/sys_vendor", "Framework\n")?
+    write_mem("$root/sys/class/dmi/id/product_name", "Laptop 13\n")?
+    write_mem("$root/sys/class/dmi/id/chassis_type", "10\n")?
+    write_mem("$root/proc/cpuinfo", "vendor_id\t: GenuineIntel\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "intel_pstate\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+    write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n")?
+    write_mem("$root/sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_mem("$root/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+    write_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+    write_mem("$root/sys/class/power_supply/ADP0/online", "0\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_mem("$root/sys/class/power_supply/BAT0/power_now", "8000000\n")?
+    write_mem("$root/sys/class/hwmon/hwmon1/name", "coretemp\n")?
+    write_mem("$root/sys/class/hwmon/hwmon1/temp1_label", "Package id 0\n")?
+    write_mem("$root/sys/class/hwmon/hwmon1/temp1_input", "50000\n")?
+    write_mem("$root/sys/power/mem_sleep", "[s2idle]\n")?
+    write_mem("$root/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "5000000\n")?
+}
+
+fn build_test_fadt_no_s0ix() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 276u64 {
+        out.push(0u8)
+        i = i + 1u64
+    }
+    out[0] = 'F'
+    out[1] = 'A'
+    out[2] = 'C'
+    out[3] = 'P'
+    out[4] = (276u32 & 0xffu32).to_u8()
+    out[5] = ((276u32 >> 8u32) & 0xffu32).to_u8()
+    out[8] = 6u8
+    out[131] = 4u8
+    out[10] = 'L'
+    out[11] = 'E'
+    out[12] = 'N'
+    out[13] = 'O'
+    out[14] = 'V'
+    out[15] = 'O'
+    out[45] = 2u8 // Mobile
+    // Bit 21 (LOW_POWER_S0_IDLE_CAPABLE) explicitly cleared (0).
+    let flags: u32 = 0x000084a5u32
+    out[112] = (flags & 0xffu32).to_u8()
+    out[113] = ((flags >> 8u32) & 0xffu32).to_u8()
+    out[114] = ((flags >> 16u32) & 0xffu32).to_u8()
+    out[115] = ((flags >> 24u32) & 0xffu32).to_u8()
+    let sum: u32 = 0u32
+    let k: u64 = 0u64
+    while k < out.len() {
+        sum = sum + out[k].to_u32()
+        k = k + 1u64
+    }
+    out[9] = ((256u32 - (sum & 0xffu32)) & 0xffu32).to_u8()
+    out
+}
+
+test "explain emits POWER_DAEMON_CONFLICT for active PPD + TLP without duplicate PWR_POWERPROFILESD_CONFLICT" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_daemon_conflict"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\n")?
+        write_mem("$root/run/systemd/units/invocation:power-profiles-daemon.service", "abc123\n")?
+        write_mem("$root/run/tlp/last_pwr", "0\n")?
+
+        let r = explain_at_with_home(root, Option.None)
+        let c = match find_chain(r.chains, "POWER_DAEMON_CONFLICT") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ev = std.text.join(c.evidence, "\n")
+        assert ev.contains("power-profiles-daemon")
+        assert ev.contains("tlp")
+        let has_observe = false
+        let has_human = false
+        for rem in c.remediations {
+            if rem.tier == "observe" { has_observe = true }
+            if rem.tier == "human_gated" && std.text.join(rem.argv, " ").contains("systemctl disable --now") {
+                has_human = true
+            }
+        }
+        assert has_observe && has_human
+        // Since live platform_profile and EPP match PPD, no duplicate profile-drift chain should fire.
+        assert find_chain(r.chains, "PWR_POWERPROFILESD_CONFLICT") is .None
+    }
+}
+
+test "explain enriches THERMAL_PL1_CLAMP with elevated skin sensor SEN1=52C and cluster divergence" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_skin_pl1"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/sys/class/hwmon/hwmon1/temp1_input", "62000\n")?
+        write_mem("$root/sys/class/powercap/intel-rapl:0/name", "package-0\n")?
+        write_mem("$root/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw", "18000000\n")?
+        write_mem("$root/sys/class/powercap/intel-rapl-mmio:0/name", "package-0\n")?
+        write_mem("$root/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw", "65000000\n")?
+        write_mem("$root/sys/class/thermal/thermal_zone0/type", "SEN1\n")?
+        write_mem("$root/sys/class/thermal/thermal_zone0/temp", "52000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+
+        let r = explain_at_with_home(root, Option.None)
+        let c = match find_chain(r.chains, "THERMAL_PL1_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ev = std.text.join(c.evidence, "\n")
+        assert ev.contains("elevated skin sensor SEN1=52C")
+        assert ev.contains("mixed CPU cluster EPP")
+    }
+}
+
+test "explain emits THERMAL_BDPROCHOT_OR_VR_CLAMP cross-correlated with underpowered charger and <=800MHz floor" {
+    provide { std.sys.MemFs } {
+        // 1. i915 PROCHOT + VR thermalert at 58C cross-correlated with 30W USB-PD + discharging on AC
+        let r1 = "/exp_bdprochot_i915"
+        seed_basic_intel_laptop(r1)?
+        write_mem("$r1/sys/class/hwmon/hwmon1/temp1_input", "58000\n")?
+        write_mem("$r1/sys/class/power_supply/ADP0/online", "1\n")?
+        write_mem("$r1/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        write_mem("$r1/sys/class/power_supply/BAT0/power_now", "14000000\n")?
+        write_mem("$r1/sys/class/power_supply/ucsi-source-psy-USBC000:001/type", "USB_PD\n")?
+        write_mem("$r1/sys/class/power_supply/ucsi-source-psy-USBC000:001/online", "1\n")?
+        write_mem("$r1/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_max", "15000000\n")?
+        write_mem("$r1/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "2000000\n")?
+        write_mem("$r1/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+        write_mem("$r1/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+        write_mem("$r1/sys/bus/pci/devices/0000:00:02.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/i915", "$r1/sys/bus/pci/devices/0000:00:02.0/driver")?
+        std.sys.Fs.make_dir_all("$r1/sys/class/drm/card0/gt/gt0")?
+        std.sys.Fs.symlink("../../../0000:00:02.0", "$r1/sys/class/drm/card0/device")?
+        write_mem("$r1/sys/class/drm/card0/gt/gt0/throttle_reason_prochot", "1\n")?
+        write_mem("$r1/sys/class/drm/card0/gt/gt0/throttle_reason_vr_thermalert", "1\n")?
+
+        let rep1 = explain_at_with_home(r1, Option.None)
+        let bdp1 = match find_chain(rep1.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let bdp_ev1 = std.text.join(bdp1.evidence, "\n")
+        assert bdp_ev1.contains("prochot")
+        assert bdp_ev1.contains("vr_thermalert")
+        assert bdp_ev1.contains("cross-correlated underpowered charger")
+        assert bdp_ev1.contains("30.00 W")
+
+        let chg1 = match find_chain(rep1.chains, "PWR_UNDERPOWERED_CHARGER") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let chg_ev1 = std.text.join(chg1.evidence, "\n")
+        assert chg_ev1.contains("BAT0 discharging")
+        assert chg_ev1.contains("30.00 W")
+        assert chg_ev1.contains("PROCHOT/VR")
+
+        // 2. <=800 MHz BDPROCHOT frequency floor on performance governor + cpu thermal_throttle counters at 60C
+        let r2 = "/exp_bdprochot_freq"
+        seed_basic_intel_laptop(r2)?
+        write_mem("$r2/sys/class/hwmon/hwmon1/temp1_input", "60000\n")?
+        write_mem("$r2/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "performance\n")?
+        write_mem("$r2/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "400000\n")?
+        write_mem("$r2/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "7\n")?
+
+        let rep2 = explain_at_with_home(r2, Option.None)
+        let bdp2 = match find_chain(rep2.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let bdp_ev2 = std.text.join(bdp2.evidence, "\n")
+        assert bdp_ev2.contains("400 MHz")
+        assert bdp_ev2.contains("package_throttle_count=7")
+
+        // 2b. <=800 MHz hard scaling_max_freq ceiling at 60C on powersave governor triggers even with 0 throttle counts
+        let r2b = "/exp_bdprochot_max_freq"
+        seed_basic_intel_laptop(r2b)?
+        write_mem("$r2b/sys/class/hwmon/hwmon1/temp1_input", "60000\n")?
+        write_mem("$r2b/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "600000\n")?
+
+        let rep2b = explain_at_with_home(r2b, Option.None)
+        let bdp2b = match find_chain(rep2b.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert std.text.join(bdp2b.evidence, "\n").contains("scaling_max_freq=600 MHz")
+
+        // 3. Intel xe GPU throttle reason_vr_tdc at 64C (<75C) -> THERMAL_BDPROCHOT_OR_VR_CLAMP
+        let r3 = "/exp_bdprochot_xe"
+        seed_basic_intel_laptop(r3)?
+        write_mem("$r3/sys/class/hwmon/hwmon1/temp1_input", "64000\n")?
+        write_mem("$r3/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+        write_mem("$r3/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+        write_mem("$r3/sys/bus/pci/devices/0000:00:02.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "$r3/sys/bus/pci/devices/0000:00:02.0/driver")?
+        std.sys.Fs.make_dir_all("$r3/sys/class/drm/card0/device/tile0/gt0/freq0/throttle")?
+        write_mem("$r3/sys/class/drm/card0/device/tile0/gt0/freq0/throttle/reason_vr_tdc", "1\n")?
+
+        let rep3 = explain_at_with_home(r3, Option.None)
+        let bdp3 = match find_chain(rep3.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert std.text.join(bdp3.evidence, "\n").contains("xe card0/tile0/gt0 (vr_tdc)")
+    }
+}
+
+test "explain emits GPU_DISPLAY_WIRED_WAKE listing iGPU ports and suppresses software GPU_WAKE_LOCK when no clients exist" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_gpu_wired"
+        seed_basic_intel_laptop(root)?
+        // iGPU card1 (0000:00:02.0) + dGPU card0 (0000:01:00.0)
+        write_mem("$root/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:00:02.0/boot_vga", "1\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/i915", "$root/sys/bus/pci/devices/0000:00:02.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+        std.sys.Fs.make_dir_all("$root/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../0000:01:00.0", "$root/sys/class/drm/card0/device")?
+        std.sys.Fs.make_dir_all("$root/sys/class/drm/card1")?
+        std.sys.Fs.symlink("../../../0000:00:02.0", "$root/sys/class/drm/card1/device")?
+
+        // External display wired to dGPU card0-DP-1 + available iGPU ports on card1
+        write_mem("$root/sys/class/drm/card0-DP-1/status", "connected\n")?
+        write_mem("$root/sys/class/drm/card0-DP-1/enabled", "enabled\n")?
+        write_mem("$root/sys/class/drm/card0-DP-1/dpms", "On\n")?
+        write_mem("$root/sys/class/drm/card0-DP-1/modes", "3840x2160\n1920x1080\n")?
+        write_mem("$root/sys/class/drm/card1-eDP-1/status", "connected\n")?
+        write_mem("$root/sys/class/drm/card1-eDP-1/enabled", "enabled\n")?
+        write_mem("$root/sys/class/drm/card1-DP-2/status", "disconnected\n")?
+        write_mem("$root/sys/class/drm/card1-HDMI-A-1/status", "disconnected\n")?
+
+        let r_wired_only = explain_at_with_home(root, Option.None)
+        let wired = match find_chain(r_wired_only.chains, "GPU_DISPLAY_WIRED_WAKE") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let wired_ev = std.text.join(wired.evidence, "\n")
+        assert wired_ev.contains("card0-DP-1")
+        assert wired_ev.contains("3840x2160")
+        assert wired_ev.contains("dpms=On")
+        assert wired_ev.contains("0000:01:00.0")
+        assert wired_ev.contains("nvidia")
+        assert wired_ev.contains("available iGPU-wired display ports: card1-DP-2 (disconnected), card1-HDMI-A-1 (disconnected)")
+        // No software clients + power/control=auto -> GPU_WAKE_LOCK cleanly suppressed.
+        assert find_chain(r_wired_only.chains, "GPU_WAKE_LOCK") is .None
+
+        // Now add a software GPU client -> BOTH chains emit and GPU_WAKE_LOCK cross-references GPU_DISPLAY_WIRED_WAKE.
+        std.sys.Fs.make_dir_all("$root/proc/777/fd")?
+        write_mem("$root/proc/777/comm", "blender\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "$root/proc/777/fd/3")?
+
+        let r_both = explain_at_with_home(root, Option.None)
+        assert find_chain(r_both.chains, "GPU_DISPLAY_WIRED_WAKE") is .Some(_)
+        let sw = match find_chain(r_both.chains, "GPU_WAKE_LOCK") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert std.text.join(sw.evidence, "\n").contains("GPU_DISPLAY_WIRED_WAKE")
+    }
+}
+
+test "explain emits PWR_UNDERPOWERED_CHARGER for Type-C default fallback and suppresses on 100W USB-PD" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_typec_default"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/sys/class/power_supply/ADP0/online", "1\n")?
+        write_mem("$root/sys/class/power_supply/BAT0/status", "Charging\n")?
+        write_mem("$root/sys/class/typec/port0/power_role", "[sink] source\n")?
+        write_mem("$root/sys/class/typec/port0/power_operation_mode", "default\n")?
+        std.sys.Fs.make_dir_all("$root/sys/class/typec/port0-partner")?
+
+        let r = explain_at_with_home(root, Option.None)
+        let chg = match find_chain(r.chains, "PWR_UNDERPOWERED_CHARGER") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert std.text.join(chg.evidence, "\n").contains("Type-C port0 sink negotiated 'default'")
+
+        // Upgrade to 100W USB-PD + usb_power_delivery -> chain clears.
+        write_mem("$root/sys/class/typec/port0/power_operation_mode", "usb_power_delivery\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/type", "USB_PD\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/online", "1\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_max", "20000000\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "5000000\n")?
+
+        let r_ok = explain_at_with_home(root, Option.None)
+        assert find_chain(r_ok.chains, "PWR_UNDERPOWERED_CHARGER") is .None
+    }
+}
+
+test "explain enriches SLEEP_S0IX_REGRESSION with pmc_core, amd_pmc, prevent_suspend, resolved PCI wakeups, and respects FADT bit 21 false" {
+    provide { std.sys.MemFs } {
+        // 1. Intel pmc_core blocking IPs + prevent_suspend + resolved PCI wakeup + laptop PM blockers
+        let r_intel = "/exp_sleep_intel"
+        seed_basic_intel_laptop(r_intel)?
+        write_mem("$r_intel/sys/power/suspend_stats/success", "2\n")?
+        write_mem("$r_intel/sys/power/suspend_stats/fail", "0\n")?
+        write_mem("$r_intel/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "0\n")?
+        write_mem("$r_intel/sys/kernel/debug/pmc_core/slp_s0_residency_usec", "0\n")?
+        write_mem("$r_intel/sys/kernel/debug/pmc_core/substate_live_status_registers", "PMC0:CNVI | Required | 0 | blocking\n")?
+        write_mem("$r_intel/sys/kernel/debug/pmc_core/ltr_show", "PCIE9 LTR: RAW: 0x883c Non-Snoop(ns): 61440 Snoop(ns): 61440\n")?
+        write_mem("$r_intel/sys/class/wakeup/wakeup5/name", "xhci_hcd\n")?
+        write_mem("$r_intel/sys/class/wakeup/wakeup5/event_count", "30\n")?
+        write_mem("$r_intel/sys/class/wakeup/wakeup5/wakeup_count", "12\n")?
+        write_mem("$r_intel/sys/class/wakeup/wakeup5/prevent_suspend_time_ms", "4200\n")?
+        write_mem("$r_intel/sys/class/wakeup/wakeup5/total_time_ms", "5000\n")?
+        write_mem("$r_intel/proc/acpi/wakeup", "Device\tS-state\t  Status   Sysfs node\nXHCI\t  S3\t*enabled   pci:0000:00:14.0\n")?
+        write_mem("$r_intel/sys/bus/pci/devices/0000:00:14.0/class", "0x0c0330\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xhci_hcd", "$r_intel/sys/bus/pci/devices/0000:00:14.0/driver")?
+        write_mem("$r_intel/sys/bus/pci/devices/0000:00:14.0/power/wakeup_count", "12\n")?
+        write_mem("$r_intel/sys/class/nvme/nvme0/power/control", "on\n")?
+        write_mem("$r_intel/sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us", "0\n")?
+        write_mem("$r_intel/sys/module/pcie_aspm/parameters/policy", "default [performance] powersave\n")?
+        write_mem("$r_intel/sys/module/usbcore/parameters/autosuspend", "-1\n")?
+
+        let rep_i = explain_at_with_home(r_intel, Option.None)
+        let sc_i = match find_chain(rep_i.chains, "SLEEP_S0IX_REGRESSION") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ev_i = std.text.join(sc_i.evidence, "\n")
+        assert ev_i.contains("pmc_core blocking IPs: CNVI")
+        assert ev_i.contains("pmc_core LTR blocking IPs: PCIE9")
+        assert ev_i.contains("top prevent_suspend wakeup source: xhci_hcd")
+        assert ev_i.contains("XHCI -> 0000:00:14.0 (xhci_hcd, wakeups=12)")
+        assert ev_i.contains("NVMe nvme0")
+        assert ev_i.contains("pcie_aspm=performance")
+        assert ev_i.contains("usbcore.autosuspend=-1")
+
+        // 2. AMD amd_pmc zero S0i3 residency after suspend
+        let r_amd = "/exp_sleep_amd_pmc"
+        write_mem("$r_amd/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("$r_amd/sys/class/dmi/id/product_name", "21K3\n")?
+        write_mem("$r_amd/sys/class/dmi/id/chassis_type", "10\n")?
+        write_mem("$r_amd/proc/cpuinfo", "vendor_id\t: AuthenticAMD\n")?
+        write_mem("$r_amd/sys/power/mem_sleep", "[s2idle]\n")?
+        write_mem("$r_amd/sys/power/suspend_stats/success", "2\n")?
+        write_mem("$r_amd/sys/power/suspend_stats/fail", "0\n")?
+        write_mem("$r_amd/sys/bus/platform/drivers/amd_pmc/AMDI0005:00/s0ix_stats", "Residency time: 0\n")?
+        write_mem("$r_amd/sys/kernel/debug/amd_pmc/smu_fw_info", "SMU Firmware Version: 0.84.10\n")?
+
+        let rep_a = explain_at_with_home(r_amd, Option.None)
+        let sc_a = match find_chain(rep_a.chains, "SLEEP_S0IX_REGRESSION") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ev_a = std.text.join(sc_a.evidence, "\n")
+        assert ev_a.contains("amd_pmc S0i3")
+        assert ev_a.contains("s0ix_residency_us=0")
+        assert ev_a.contains("smu_fw=0.84.10")
+
+        // 3. FADT bit 21 = false suppresses S0ix regression false alarms on non-S0ix firmware
+        let r_fadt = "/exp_sleep_fadt_no_s0ix"
+        seed_basic_intel_laptop(r_fadt)?
+        write_mem("$r_fadt/sys/power/mem_sleep", "s2idle [deep]\n")?
+        write_mem("$r_fadt/sys/power/suspend_stats/success", "3\n")?
+        write_mem("$r_fadt/sys/power/suspend_stats/fail", "0\n")?
+        write_mem("$r_fadt/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us", "0\n")?
+        write_mem_bytes("$r_fadt/sys/firmware/acpi/tables/FACP", build_test_fadt_no_s0ix())?
+
+        let rep_f = explain_at_with_home(r_fadt, Option.None)
+        assert find_chain(rep_f.chains, "SLEEP_S0IX_REGRESSION") is .None
+    }
+}
+
+test "explain enriches HIGH_IDLE_DRAW with NVMe, PCIe endpoint ASPM, USB autosuspend, high backlight, Wi-Fi PM, and mixed EPP" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_high_idle_rich"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/sys/class/power_supply/BAT0/power_now", "25000000\n")?
+        write_mem("$root/sys/class/nvme/nvme0/power/control", "on\n")?
+        write_mem("$root/sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us", "0\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:02:00.0/class", "0x028000\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/iwlwifi", "$root/sys/bus/pci/devices/0000:02:00.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:02:00.0/power/control", "on\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:02:00.0/link/l1_aspm", "0\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:02:00.0/link/l1_2_aspm", "0\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:02:00.0/link/clkpm", "0\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:03:00.0/class", "0xff0000\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/rtsx_pci", "$root/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:03:00.0/power/control", "on\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:03:00.0/link/l1_aspm", "0\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:04:00.0/class", "0x010802\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvme", "$root/sys/bus/pci/devices/0000:04:00.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:04:00.0/power/control", "on\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:04:00.0/link/l1_aspm", "1\n")?
+        write_mem("$root/sys/module/pcie_aspm/parameters/policy", "default [performance] powersave\n")?
+        write_mem("$root/sys/module/usbcore/parameters/autosuspend", "-1\n")?
+        write_mem("$root/sys/class/backlight/intel_backlight/actual_brightness", "900\n")?
+        write_mem("$root/sys/class/backlight/intel_backlight/max_brightness", "1000\n")?
+        write_mem("$root/sys/class/backlight/intel_backlight/bl_power", "0\n")?
+        write_mem("$root/sys/module/iwlwifi/parameters/power_save", "N\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "performance\n")?
+
+        let r = explain_at_with_home(root, Option.None)
+        let hid = match find_chain(r.chains, "HIGH_IDLE_DRAW") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ev = std.text.join(hid.evidence, "\n")
+        assert ev.contains("NVMe nvme0")
+        assert ev.contains("APST disabled")
+        assert ev.contains("PCIe endpoint 0000:02:00.0 (iwlwifi): l1_aspm=0, l1_2_aspm=0, clkpm=0")
+        assert !ev.contains("(iwlwifi): power/control=on")
+        assert !ev.contains("(iwlwifi) power/control=on")
+        assert ev.contains("PCIe endpoint 0000:03:00.0 (rtsx_pci): power/control=on, l1_aspm=0")
+        assert !ev.contains("PCIe endpoint 0000:04:00.0 (nvme)")
+        assert ev.contains("pcie_aspm=performance")
+        assert ev.contains("usbcore.autosuspend=-1")
+        assert ev.contains("intel_backlight=90%")
+        assert ev.contains("Wi-Fi power save disabled")
+        assert ev.contains("mixed CPU cluster EPP")
+    }
+}
+
+test "explain emits THERMAL_FAN_STALL, PWR_CPU_CLUSTER_DIVERGENCE, and RADIO_RFKILL_HARD_BLOCKED" {
+    provide { std.sys.MemFs } {
+        let root = "/exp_focused_chains"
+        seed_basic_intel_laptop(root)?
+        // 1. THERMAL_FAN_STALL: package 88C + non-GPU yogafan reporting 0 RPM
+        write_mem("$root/sys/class/hwmon/hwmon1/temp1_input", "88000\n")?
+        write_mem("$root/sys/class/hwmon/hwmon2/name", "yogafan\n")?
+        write_mem("$root/sys/class/hwmon/hwmon2/fan1_input", "0\n")?
+        write_mem("$root/sys/class/hwmon/hwmon2/fan2_input", "0\n")?
+        // 2. PWR_CPU_CLUSTER_DIVERGENCE: mixed EPP + divergent scaling_max_freq
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "5000000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "5000000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "power\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu1/cpufreq/scaling_max_freq", "2400000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu1/cpufreq/cpuinfo_max_freq", "5000000\n")?
+        // 3. RADIO_RFKILL_HARD_BLOCKED
+        write_mem("$root/sys/class/rfkill/rfkill0/name", "phy0\n")?
+        write_mem("$root/sys/class/rfkill/rfkill0/type", "wlan\n")?
+        write_mem("$root/sys/class/rfkill/rfkill0/soft", "0\n")?
+        write_mem("$root/sys/class/rfkill/rfkill0/hard", "1\n")?
+
+        let r = explain_at_with_home(root, Option.None)
+        let fs = match find_chain(r.chains, "THERMAL_FAN_STALL") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert fs.severity == "warn"
+        assert std.text.join(fs.evidence, "\n").contains("yogafan/fan1=0 RPM")
+
+        let cd = match find_chain(r.chains, "PWR_CPU_CLUSTER_DIVERGENCE") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let cd_ev = std.text.join(cd.evidence, "\n")
+        assert cd_ev.contains("mixed energy_performance_preference")
+        assert cd_ev.contains("divergent scaling_max_freq")
+
+        let rf = match find_chain(r.chains, "RADIO_RFKILL_HARD_BLOCKED") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert std.text.join(rf.evidence, "\n").contains("rfkill0 (phy0, type=wlan): hard=1")
+
+        // Spinning system fan clears THERMAL_FAN_STALL.
+        write_mem("$root/sys/class/hwmon/hwmon2/fan1_input", "2600\n")?
+        let r2 = explain_at_with_home(root, Option.None)
+        assert find_chain(r2.chains, "THERMAL_FAN_STALL") is .None
+    }
+}
+
+layer DiffMicroscopeRead(
+    root: str,
+    scenario: u64,
+): prana.sysfs.Read needs { prana.sysfs.Read, std.sys.Clock } {
+    fn read_text(path: str) -> str fails { prana.sysfs.Error } {
+        let ms = std.sys.Clock.now() / 1000000u64
+        let is_end = ms >= 1000u64
+
+        if scenario == 1u64 {
+            // Scenario 1: cpuidle shallow block + PMC C-states + 6 active procs (with spaces/parens comm)
+            // + unreadable PID 9001 + battery/RAPL/dGPU/backlight power_budget.
+            if path == "$root/sys/class/power_supply/BAT0/power_now" {
+                if ms == 0u64 { return "18000000\n" }
+                if ms < 1000u64 { return "20000000\n" }
+                return "22000000\n"
+            }
+            if path == "$root/sys/class/powercap/intel-rapl:0/energy_uj" {
+                if ms == 0u64 { return "10000000\n" }
+                if ms < 1000u64 { return "15000000\n" }
+                return "21000000\n"
+            }
+            if path == "$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time" {
+                if ms == 0u64 { return "1000\n" }
+                if ms < 1000u64 { return "1300\n" }
+                return "1600\n"
+            }
+            if path == "$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time" {
+                if ms == 0u64 { return "2000\n" }
+                if ms < 1000u64 { return "2200\n" }
+                return "2400\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state0/time"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state0/time"
+            {
+                return if is_end { "101000\n" } else { "1000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state0/usage"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state0/usage"
+            {
+                return if is_end { "110\n" } else { "10\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state1/time"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state1/time"
+            {
+                return if is_end { "505000\n" } else { "5000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state1/usage"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state1/usage"
+            {
+                return if is_end { "550\n" } else { "50\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state2/time"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state2/time"
+            {
+                return if is_end { "352000\n" } else { "2000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state2/usage"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state2/usage"
+            {
+                return if is_end { "120\n" } else { "20\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state3/time"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state3/time"
+            {
+                return if is_end { "51000\n" } else { "1000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state3/usage"
+                || path == "$root/sys/devices/system/cpu/cpu1/cpuidle/state3/usage"
+            {
+                return if is_end { "15\n" } else { "5\n" }
+            }
+            if path == "$root/sys/kernel/debug/pmc_core/package_cstate_show" {
+                return if is_end {
+                    "Package C2 : 0x140\nPackage C8 : 0x210\nPackage C10 : 0x300\n"
+                } else {
+                    "Package C2 : 0x100\nPackage C8 : 0x200\nPackage C10 : 0x300\n"
+                }
+            }
+            if path == "$root/proc/2001/stat" {
+                return if is_end {
+                    "2001 (Web Content (1)) R 1 2001 2001 0 -1 4194304 0 0 0 0 140 30 0 0\n"
+                } else {
+                    "2001 (Web Content (1)) R 1 2001 2001 0 -1 4194304 0 0 0 0 100 20 0 0\n"
+                }
+            }
+            if path == "$root/proc/2001/status" {
+                return if is_end { "voluntary_ctxt_switches:\t1400\n" } else { "voluntary_ctxt_switches:\t1000\n" }
+            }
+            if path == "$root/proc/2002/stat" {
+                return if is_end {
+                    "2002 (chatty-daemon) S 1 2002 2002 0 -1 4194304 0 0 0 0 15 7 0 0\n"
+                } else {
+                    "2002 (chatty-daemon) S 1 2002 2002 0 -1 4194304 0 0 0 0 10 5 0 0\n"
+                }
+            }
+            if path == "$root/proc/2002/status" {
+                return if is_end { "voluntary_ctxt_switches:\t2900\n" } else { "voluntary_ctxt_switches:\t2000\n" }
+            }
+            if path == "$root/proc/2003/stat" {
+                return if is_end {
+                    "2003 (worker-3) S 1 2003 2003 0 -1 4194304 0 0 0 0 14 0 0 0\n"
+                } else {
+                    "2003 (worker-3) S 1 2003 2003 0 -1 4194304 0 0 0 0 10 0 0 0\n"
+                }
+            }
+            if path == "$root/proc/2003/status" {
+                return if is_end { "voluntary_ctxt_switches:\t150\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+            if path == "$root/proc/2004/stat" {
+                return if is_end {
+                    "2004 (worker-4) S 1 2004 2004 0 -1 4194304 0 0 0 0 13 0 0 0\n"
+                } else {
+                    "2004 (worker-4) S 1 2004 2004 0 -1 4194304 0 0 0 0 10 0 0 0\n"
+                }
+            }
+            if path == "$root/proc/2004/status" {
+                return if is_end { "voluntary_ctxt_switches:\t140\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+            if path == "$root/proc/2005/stat" {
+                return if is_end {
+                    "2005 (worker-5) S 1 2005 2005 0 -1 4194304 0 0 0 0 12 0 0 0\n"
+                } else {
+                    "2005 (worker-5) S 1 2005 2005 0 -1 4194304 0 0 0 0 10 0 0 0\n"
+                }
+            }
+            if path == "$root/proc/2005/status" {
+                return if is_end { "voluntary_ctxt_switches:\t130\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+            if path == "$root/proc/2006/stat" {
+                return if is_end {
+                    "2006 (worker-6) S 1 2006 2006 0 -1 4194304 0 0 0 0 11 0 0 0\n"
+                } else {
+                    "2006 (worker-6) S 1 2006 2006 0 -1 4194304 0 0 0 0 10 0 0 0\n"
+                }
+            }
+            if path == "$root/proc/2006/status" {
+                return if is_end { "voluntary_ctxt_switches:\t120\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+            if path == "$root/proc/9001/stat" {
+                fail prana.sysfs.Error.NeedsRoot { path: path.clone() }
+            }
+        } else if scenario == 2u64 {
+            // Scenario 2: IRQ storm + wakeup storm
+            if path == "$root/proc/interrupts" {
+                return if is_end {
+                    "           CPU0       CPU1\n  9:       1600        800   IO-APIC   9-fasteoi   acpi\n 42:        120        110   PCI-MSI   524288-edge iwlwifi: default\n"
+                } else {
+                    "           CPU0       CPU1\n  9:       1000        500   IO-APIC   9-fasteoi   acpi\n 42:        100        100   PCI-MSI   524288-edge iwlwifi: default\n"
+                }
+            }
+            if path == "$root/sys/class/wakeup/wakeup3/event_count" {
+                return if is_end { "200\n" } else { "50\n" }
+            }
+        } else if scenario == 3u64 {
+            // Scenario 3: Rapid temperature climb (+10C in 1s)
+            if path == "$root/sys/class/hwmon/hwmon1/temp1_input" {
+                if ms == 0u64 { return "55000\n" }
+                if ms < 1000u64 { return "60000\n" }
+                return "65000\n"
+            }
+        } else if scenario == 4u64 {
+            // Scenario 4: Burst thermal_throttle increment at 60C (<75C) -> THERMAL_BDPROCHOT_OR_VR_CLAMP
+            if path == "$root/sys/class/hwmon/hwmon1/temp1_input" {
+                return "60000\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count" {
+                return if is_end { "15\n" } else { "10\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count" {
+                return if is_end { "6\n" } else { "2\n" }
+            }
+        }
+        prana.sysfs.Read.read_text(path)?
+    }
+    ..
+}
+
+test "probe_burst_ro v2 computes cpuidle/PMC deltas, top-5 procs with paren comms, unreadable gap, power_budget, and CPU_CSTATE_BLOCKED_BY_PROCESS" {
+    provide { std.sys.MemFs } {
+        let root = "/burst_v2_cstate"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/sys/class/powercap/intel-rapl:0/name", "package-0\n")?
+        write_mem("$root/sys/class/powercap/intel-rapl:0/max_energy_range_uj", "262143328850\n")?
+        write_mem("$root/sys/class/powercap/intel-rapl:0/energy_uj", "10000000\n")?
+        write_mem("$root/sys/class/backlight/intel_backlight/actual_brightness", "850\n")?
+        write_mem("$root/sys/class/backlight/intel_backlight/max_brightness", "1000\n")?
+        write_mem("$root/sys/class/backlight/intel_backlight/bl_power", "0\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "1000\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "2000\n")?
+
+        for cpu in ["cpu0", "cpu1"] {
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state0/name", "POLL\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state0/time", "1000\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state0/usage", "10\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state1/name", "C1\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state1/time", "5000\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state1/usage", "50\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state2/name", "C6\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state2/time", "2000\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state2/usage", "20\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state3/name", "C10\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state3/time", "1000\n")?
+            write_mem("$root/sys/devices/system/cpu/$cpu/cpuidle/state3/usage", "5\n")?
+        }
+        write_mem("$root/sys/kernel/debug/pmc_core/package_cstate_show", "Package C2 : 0x100\nPackage C8 : 0x200\nPackage C10 : 0x300\n")?
+        for pid in ["2001", "2002", "2003", "2004", "2005", "2006", "9001"] {
+            std.sys.Fs.make_dir_all("$root/proc/$pid")?
+        }
+
+        let r = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { DiffMicroscopeRead(root.clone(), 1u64) } {
+                probe_burst_ro(ProbeBurstReq {
+                    root: root.clone(),
+                    seconds: 1u64,
+                    home_dir: Option.None,
+                })
+            }
+        }
+
+        assert r.cpuidle_deltas.len() == 4u64
+        assert r.cpuidle_deltas[0u64].name == "POLL" && r.cpuidle_deltas[0u64].residency_pct_x10 == 100u64
+        assert r.cpuidle_deltas[1u64].name == "C1" && r.cpuidle_deltas[1u64].residency_pct_x10 == 500u64
+        assert r.cpuidle_deltas[2u64].name == "C6" && r.cpuidle_deltas[2u64].residency_pct_x10 == 350u64
+        assert r.cpuidle_deltas[3u64].name == "C10" && r.cpuidle_deltas[3u64].residency_pct_x10 == 50u64
+        assert r.cpuidle_deltas[1u64].wakeups_per_sec == 1000u64
+
+        assert r.pmc_cstate_deltas.len() == 3u64
+        assert r.pmc_cstate_deltas[0u64].state == "PC2" && r.pmc_cstate_deltas[0u64].delta == 64u64
+        assert r.pmc_cstate_deltas[1u64].state == "PC8" && r.pmc_cstate_deltas[1u64].delta == 16u64
+        assert r.pmc_cstate_deltas[2u64].state == "PC10" && r.pmc_cstate_deltas[2u64].delta == 0u64
+
+        assert r.top_cpu_procs.len() == 5u64
+        assert r.top_cpu_procs[0u64].pid == 2001u64
+        assert r.top_cpu_procs[0u64].comm == "Web Content (1)"
+        assert r.top_cpu_procs[0u64].cpu_ticks_delta == 50u64
+        assert r.top_cpu_procs[0u64].cpu_pct_x10 == 500u64
+
+        assert r.top_ctxt_switch_procs.len() == 5u64
+        assert r.top_ctxt_switch_procs[0u64].pid == 2002u64
+        assert r.top_ctxt_switch_procs[0u64].comm == "chatty-daemon"
+        assert r.top_ctxt_switch_procs[0u64].voluntary_ctxt_switches_per_sec == 900u64
+
+        assert r.proc_unreadable_pids == 1u64
+        assert r.observability_gap is .Some(gap) && gap.contains("1 /proc/<pid>/stat entries unreadable")
+
+        assert r.power_budget.battery_discharge_mean_uw == Option.Some(20000000u64)
+        assert r.power_budget.rapl_pkg_mean_uw == Option.Some(11000000u64)
+        assert r.power_budget.dgpu_active_duty_pct == 60u64
+        assert r.power_budget.backlight_pct == Option.Some(85u64)
+
+        let cs_chain = match find_chain(r.chains, "CPU_CSTATE_BLOCKED_BY_PROCESS") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let cs_ev = std.text.join(cs_chain.evidence, "\n")
+        assert cs_ev.contains("PID 2001 (Web Content (1))")
+        assert cs_ev.contains("50.0%")
+        assert cs_ev.contains("chatty-daemon")
+        assert cs_ev.contains("C1=50.0%")
+
+        let txt = format_probe_burst_text(r)
+        assert txt.contains("Idle  :")
+        assert txt.contains("PMC: PC2=+64, PC8=+16, PC10=+0")
+        assert txt.contains("Procs :")
+        assert txt.contains("Web Content (1)")
+
+        let enc = std.json.encode<ProbeBurstReport>(r)
+        let dec = std.json.decode<ProbeBurstReport>(enc)?
+        assert dec == r
+    }
+}
+
+test "probe_burst_ro v2 detects IRQ_STORM_WAKEUP, THERMAL_RAPID_CLIMB, and burst THERMAL_BDPROCHOT_OR_VR_CLAMP" {
+    provide { std.sys.MemFs } {
+        // 1. IRQ_STORM_WAKEUP
+        let r_irq = "/burst_v2_irq"
+        seed_basic_intel_laptop(r_irq)?
+        write_mem("$r_irq/proc/interrupts", "           CPU0       CPU1\n  9: 1000 500 IO-APIC 9-fasteoi acpi\n")?
+        write_mem("$r_irq/sys/class/wakeup/wakeup3/name", "gpe06\n")?
+        write_mem("$r_irq/sys/class/wakeup/wakeup3/event_count", "50\n")?
+
+        let rep_irq = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { DiffMicroscopeRead(r_irq.clone(), 2u64) } {
+                probe_burst_ro(ProbeBurstReq { root: r_irq.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        assert rep_irq.top_irq_deltas.len() == 2u64
+        assert rep_irq.top_irq_deltas[0u64].irq == "9"
+        assert rep_irq.top_irq_deltas[0u64].irqs_per_sec == 900u64
+        assert rep_irq.top_irq_deltas[0u64].description == "IO-APIC 9-fasteoi acpi"
+        assert rep_irq.top_wakeup_deltas.len() == 1u64
+        assert rep_irq.top_wakeup_deltas[0u64].id == "wakeup3"
+        assert rep_irq.top_wakeup_deltas[0u64].events_per_sec == 150u64
+        let irq_chain = match find_chain(rep_irq.chains, "IRQ_STORM_WAKEUP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let irq_ev = std.text.join(irq_chain.evidence, "\n")
+        assert irq_ev.contains("IRQ 9 (IO-APIC 9-fasteoi acpi): 900/s")
+        assert irq_ev.contains("wakeup wakeup3 (gpe06): 150 events/s")
+        assert format_probe_burst_text(rep_irq).contains("Wake  :")
+
+        // 2. THERMAL_RAPID_CLIMB (+10C in 1s)
+        let r_climb = "/burst_v2_climb"
+        seed_basic_intel_laptop(r_climb)?
+        let rep_climb = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { DiffMicroscopeRead(r_climb.clone(), 3u64) } {
+                probe_burst_ro(ProbeBurstReq { root: r_climb.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        assert rep_climb.pkg_temp_delta_mc == Option.Some(10000i64)
+        assert find_chain(rep_climb.chains, "THERMAL_RAPID_CLIMB") is .Some(tc)
+            && std.text.join(tc.evidence, "\n").contains("+10C")
+
+        // 3. Burst thermal_throttle increment at 60C (<75C) -> THERMAL_BDPROCHOT_OR_VR_CLAMP
+        let r_bdp = "/burst_v2_bdp"
+        seed_basic_intel_laptop(r_bdp)?
+        write_mem("$r_bdp/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "10\n")?
+        write_mem("$r_bdp/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count", "2\n")?
+        let rep_bdp = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { DiffMicroscopeRead(r_bdp.clone(), 4u64) } {
+                probe_burst_ro(ProbeBurstReq { root: r_bdp.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        assert rep_bdp.power_budget.pkg_throttle_count_delta == Option.Some(5u64)
+        assert rep_bdp.power_budget.core_throttle_count_delta == Option.Some(4u64)
+        let bdp_chain = match find_chain(rep_bdp.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        assert std.text.join(bdp_chain.evidence, "\n").contains("package_delta=+5, core_delta=+4")
+        assert format_probe_burst_text(rep_bdp).contains("Throt : pkg=+5, core=+4")
+    }
+}
+
+test "ProbeBurstReport JSON decode remains backward compatible with legacy v1 payloads omitting v2 fields" {
+    let legacy_json = "{\"schema_version\":2,\"ok\":true,\"root\":\"/\",\"seconds\":3,\"sample_count\":7,\"interval_ms\":500,\"mean_power_uw\":12000000,\"p95_power_uw\":14000000,\"dgpu_active_duty_pct\":0,\"new_gpu_clients\":[],\"persistent_gpu_clients\":[],\"pkg_temp_start_mc\":45000,\"pkg_temp_end_mc\":46000,\"pkg_temp_delta_mc\":1000,\"observability_gap\":null,\"chains\":[],\"redaction\":{\"omitted_fields\":[\"gpu_uuid\"],\"policy\":\"hardware serial numbers, UUIDs, and raw EDID serial descriptors are omitted\"}}"
+    let decoded = std.json.decode<ProbeBurstReport>(legacy_json)?
+    assert decoded.schema_version == 2u64
+    assert decoded.mean_power_uw == Option.Some(12000000u64)
+    assert decoded.rapl_mean_power_uw is .None
+    assert decoded.cpuidle_deltas.is_empty()
+    assert decoded.pmc_cstate_deltas.is_empty()
+    assert decoded.top_cpu_procs.is_empty()
+    assert decoded.top_ctxt_switch_procs.is_empty()
+    assert decoded.top_irq_deltas.is_empty()
+    assert decoded.top_wakeup_deltas.is_empty()
+    assert decoded.power_budget == BurstPowerBudget {}
+    assert decoded.proc_unreadable_pids == 0u64
+}
+
+layer ReviewRegressionRead(
+    root: str,
+    scenario: u64,
+): prana.sysfs.Read needs { prana.sysfs.Read, std.sys.Clock } {
+    fn read_text(path: str) -> str fails { prana.sysfs.Error } {
+        let ms = std.sys.Clock.now() / 1000000u64
+        let is_end = ms >= 1000u64
+
+        if scenario == 1u64 {
+            // Finding #1: High-rate LOC/RES/CAL/TLB/NMI/IPI0 software interrupts + quiet hardware IRQ 9
+            if path == "$root/proc/interrupts" {
+                return if is_end {
+                    "           CPU0       CPU1\n  9:       1015        510   IO-APIC   9-fasteoi   acpi\n 42:        105        105   PCI-MSI   524288-edge xhci_hcd\nNMI:        700        700   Non-maskable interrupts\nLOC:       3500       3500   Local timer interrupts\nRES:       1100       1100   Rescheduling interrupts\nCAL:        950        950   Function call interrupts\nTLB:        900        900   TLB shootdowns\nIPI0:       850        850   IPI interrupts\n"
+                } else {
+                    "           CPU0       CPU1\n  9:       1000        500   IO-APIC   9-fasteoi   acpi\n 42:        100        100   PCI-MSI   524288-edge xhci_hcd\nNMI:        400        400   Non-maskable interrupts\nLOC:       1000       1000   Local timer interrupts\nRES:        500        500   Rescheduling interrupts\nCAL:        500        500   Function call interrupts\nTLB:        500        500   TLB shootdowns\nIPI0:       500        500   IPI interrupts\n"
+                }
+            }
+        } else if scenario == 2u64 {
+            // Finding #4: Healthy AMD Ryzen acpi_idle (POLL 1%, C1 2%, C2 4%, C3 93%) + 15% CPU process
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state0/time" {
+                return if is_end { "11000\n" } else { "1000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state0/usage" {
+                return if is_end { "20\n" } else { "10\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state1/time" {
+                return if is_end { "25000\n" } else { "5000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state1/usage" {
+                return if is_end { "70\n" } else { "50\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state2/time" {
+                return if is_end { "45000\n" } else { "5000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state2/usage" {
+                return if is_end { "80\n" } else { "40\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state3/time" {
+                return if is_end { "940000\n" } else { "10000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state3/usage" {
+                return if is_end { "100\n" } else { "50\n" }
+            }
+            if path == "$root/proc/3001/stat" {
+                return if is_end {
+                    "3001 (firefox) S 1 3001 3001 0 -1 4194304 0 0 0 0 110 15 0 0 20 0 1 0 500\n"
+                } else {
+                    "3001 (firefox) S 1 3001 3001 0 -1 4194304 0 0 0 0 100 10 0 0 20 0 1 0 500\n"
+                }
+            }
+            if path == "$root/proc/3001/status" {
+                return if is_end { "voluntary_ctxt_switches:\t120\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+        } else if scenario == 3u64 {
+            // Finding #3 burst active-load frequency clamp (40% CPU process + 600 MHz at 60C, 0 throttle deltas)
+            if path == "$root/sys/class/hwmon/hwmon1/temp1_input" {
+                return "60000\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq" {
+                return "600000\n"
+            }
+            if path == "$root/proc/3002/stat" {
+                return if is_end {
+                    "3002 (cargo) R 1 3002 3002 0 -1 4194304 0 0 0 0 130 20 0 0 20 0 1 0 800\n"
+                } else {
+                    "3002 (cargo) R 1 3002 3002 0 -1 4194304 0 0 0 0 100 10 0 0 20 0 1 0 800\n"
+                }
+            }
+            if path == "$root/proc/3002/status" {
+                return if is_end { "voluntary_ctxt_switches:\t150\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+        } else if scenario == 4u64 {
+            // Finding #18 overflow-safe dgpu_active_duty_pct on huge runtime counters (6e18 active + 4e18 suspended -> 60%)
+            if path == "$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time" {
+                return if is_end { "6000000000000001000\n" } else { "1000\n" }
+            }
+            if path == "$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time" {
+                return if is_end { "4000000000000002000\n" } else { "2000\n" }
+            }
+        } else if scenario == 5u64 {
+            // Codex Finding 1(a): Loaded process on CPU4 (3200 MHz during mid-burst, drops to 600 MHz after)
+            // while CPU0 idles at 400 MHz -> must NOT emit THERMAL_BDPROCHOT_OR_VR_CLAMP.
+            if path == "$root/sys/class/hwmon/hwmon1/temp1_input" {
+                return "60000\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq" {
+                return "400000\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq" {
+                return if ms == 500u64 { "3200000\n" } else { "600000\n" }
+            }
+            if path == "$root/proc/3003/stat" {
+                return if is_end {
+                    "3003 (rustc) R 1 3003 3003 0 -1 4194304 0 0 0 0 140 15 0 0 20 0 1 0 900\n"
+                } else {
+                    "3003 (rustc) R 1 3003 3003 0 -1 4194304 0 0 0 0 100 10 0 0 20 0 1 0 900\n"
+                }
+            }
+            if path == "$root/proc/3003/status" {
+                return if is_end { "voluntary_ctxt_switches:\t140\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+        } else if scenario == 6u64 {
+            // Codex Finding 1(b): Loaded process with ALL online CPUs clamped <=800 MHz during burst
+            // (cpu0=400 MHz, cpu4=700 MHz; offline cpu5 has stale 3200 MHz) -> MUST emit THERMAL_BDPROCHOT_OR_VR_CLAMP.
+            if path == "$root/sys/class/hwmon/hwmon1/temp1_input" {
+                return "60000\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq" {
+                return "400000\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq" {
+                return "700000\n"
+            }
+            if path == "$root/sys/devices/system/cpu/cpu5/cpufreq/scaling_cur_freq" {
+                return "3200000\n"
+            }
+            if path == "$root/proc/3004/stat" {
+                return if is_end {
+                    "3004 (rustc) R 1 3004 3004 0 -1 4194304 0 0 0 0 140 15 0 0 20 0 1 0 950\n"
+                } else {
+                    "3004 (rustc) R 1 3004 3004 0 -1 4194304 0 0 0 0 100 10 0 0 20 0 1 0 950\n"
+                }
+            }
+            if path == "$root/proc/3004/status" {
+                return if is_end { "voluntary_ctxt_switches:\t140\n" } else { "voluntary_ctxt_switches:\t100\n" }
+            }
+        } else if scenario == 7u64 {
+            // Codex Finding 2: Sleeping thread-group leader (1 switch) with chattering worker thread (5000 switches)
+            // plus a recycled worker TID (different starttime, 25 switches) under shallow cpuidle.
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state0/time" {
+                return if is_end { "601000\n" } else { "1000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state0/usage" {
+                return if is_end { "5010\n" } else { "10\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state1/time" {
+                return if is_end { "355000\n" } else { "5000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state1/usage" {
+                return if is_end { "250\n" } else { "50\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state2/time" {
+                return if is_end { "52000\n" } else { "2000\n" }
+            }
+            if path == "$root/sys/devices/system/cpu/cpu0/cpuidle/state2/usage" {
+                return if is_end { "30\n" } else { "20\n" }
+            }
+            if path == "$root/proc/5000/stat" {
+                return if is_end {
+                    "5000 (electron-app) S 1 5000 5000 0 -1 4194304 0 0 0 0 102 10 0 0 20 0 3 0 1000\n"
+                } else {
+                    "5000 (electron-app) S 1 5000 5000 0 -1 4194304 0 0 0 0 100 10 0 0 20 0 3 0 1000\n"
+                }
+            }
+            if path == "$root/proc/5000/status" {
+                return if is_end { "voluntary_ctxt_switches:\t11\n" } else { "voluntary_ctxt_switches:\t10\n" }
+            }
+            if path == "$root/proc/5000/task/5000/status" {
+                return if is_end { "voluntary_ctxt_switches:\t11\n" } else { "voluntary_ctxt_switches:\t10\n" }
+            }
+            if path == "$root/proc/5000/task/5001/stat" {
+                return if is_end {
+                    "5001 (io-worker) S 1 5000 5000 0 -1 4194304 0 0 0 0 50 5 0 0 20 0 3 0 1005\n"
+                } else {
+                    "5001 (io-worker) S 1 5000 5000 0 -1 4194304 0 0 0 0 49 5 0 0 20 0 3 0 1005\n"
+                }
+            }
+            if path == "$root/proc/5000/task/5001/status" {
+                return if is_end { "voluntary_ctxt_switches:\t6000\n" } else { "voluntary_ctxt_switches:\t1000\n" }
+            }
+            if path == "$root/proc/5000/task/5002/stat" {
+                return if is_end {
+                    "5002 (fresh-worker) S 1 5000 5000 0 -1 4194304 0 0 0 0 1 0 0 0 20 0 3 0 2500\n"
+                } else {
+                    "5002 (old-worker) S 1 5000 5000 0 -1 4194304 0 0 0 0 5000 0 0 0 20 0 3 0 1006\n"
+                }
+            }
+            if path == "$root/proc/5000/task/5002/status" {
+                return if is_end { "voluntary_ctxt_switches:\t25\n" } else { "voluntary_ctxt_switches:\t800000\n" }
+            }
+        }
+        prana.sysfs.Read.read_text(path)?
+    }
+    ..
+}
+
+layer DenyAmdPmcDebugfs: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with("/amd_pmc/smu_fw_info") {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "probe_burst_ro excludes non-hardware LOC/RES/CAL/TLB/NMI/IPI interrupts from IRQ_STORM_WAKEUP and top_irq_deltas" {
+    provide { std.sys.MemFs } {
+        let root = "/burst_sw_irqs"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/proc/interrupts", "           CPU0       CPU1\n  9: 1000 500 IO-APIC 9-fasteoi acpi\n")?
+
+        let rep = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { ReviewRegressionRead(root.clone(), 1u64) } {
+                probe_burst_ro(ProbeBurstReq { root: root.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+
+        assert find_chain(rep.chains, "IRQ_STORM_WAKEUP") is .None
+        assert rep.top_irq_deltas.len() == 2u64
+        assert rep.top_irq_deltas[0u64].irq == "9"
+        assert rep.top_irq_deltas[0u64].irqs_per_sec == 25u64
+        assert rep.top_irq_deltas[0u64].description == "IO-APIC 9-fasteoi acpi"
+        assert rep.top_irq_deltas[1u64].irq == "42"
+        assert rep.top_irq_deltas[1u64].irqs_per_sec == 10u64
+    }
+}
+
+test "CPU_CSTATE_BLOCKED_BY_PROCESS suppresses false positive on healthy AMD Ryzen acpi_idle C3 and deep-state-less hosts" {
+    provide { std.sys.MemFs } {
+        assert is_deep_cstate_name("C3")
+        assert is_deep_cstate_name("C3_ACPI")
+        assert is_deep_cstate_name("C3-SNB")
+        assert is_deep_cstate_name("C6")
+        assert is_deep_cstate_name("C6N")
+        assert is_deep_cstate_name("C6S")
+        assert is_deep_cstate_name("C6P")
+        assert is_deep_cstate_name("C6_ACPI")
+        assert is_deep_cstate_name("S0i3")
+        assert !is_deep_cstate_name("POLL")
+        assert !is_deep_cstate_name("C1")
+        assert !is_deep_cstate_name("C2")
+
+        // End-to-end probe_burst_ro on AMD Ryzen acpi_idle (POLL 1%, C1 2%, C2 4%, C3 93%, 15% CPU process)
+        let root = "/burst_amd_c3"
+        write_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("$root/sys/class/dmi/id/product_name", "21K3\n")?
+        write_mem("$root/sys/class/dmi/id/chassis_type", "10\n")?
+        write_mem("$root/proc/cpuinfo", "vendor_id\t: AuthenticAMD\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "amd-pstate-epp\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state0/name", "POLL\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state0/time", "1000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state0/usage", "10\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state1/name", "C1\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state1/time", "5000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state1/usage", "50\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state2/name", "C2\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state2/time", "5000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state2/usage", "40\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state3/name", "C3\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state3/time", "10000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state3/usage", "50\n")?
+        std.sys.Fs.make_dir_all("$root/proc/3001")?
+
+        let rep = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { ReviewRegressionRead(root.clone(), 2u64) } {
+                probe_burst_ro(ProbeBurstReq { root: root.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        assert rep.cpuidle_deltas.len() == 4u64
+        assert rep.cpuidle_deltas[3u64].name == "C3"
+        assert rep.cpuidle_deltas[3u64].residency_pct_x10 == 930u64
+        assert rep.top_cpu_procs.len() == 1u64
+        assert rep.top_cpu_procs[0u64].cpu_pct_x10 == 150u64
+        assert find_chain(rep.chains, "CPU_CSTATE_BLOCKED_BY_PROCESS") is .None
+
+        // Host exposing only POLL/C1/C2 (no deep state at all, shallow 5%) does not false-trigger on deep_x10 == 0
+        let no_deep_deltas: Vec<CpuIdleStateDelta> = [
+            CpuIdleStateDelta { name: "POLL", delta_time_us: 20000u64, residency_pct_x10: 20u64, delta_usage: 5u64, wakeups_per_sec: 5u64 },
+            CpuIdleStateDelta { name: "C1", delta_time_us: 30000u64, residency_pct_x10: 30u64, delta_usage: 10u64, wakeups_per_sec: 10u64 },
+            CpuIdleStateDelta { name: "C2", delta_time_us: 950000u64, residency_pct_x10: 950u64, delta_usage: 20u64, wakeups_per_sec: 20u64 },
+        ]
+        let procs: Vec<BurstProcessDelta> = [
+            BurstProcessDelta {
+                pid: 4001u64,
+                comm: "browser",
+                cpu_ticks_delta: 15u64,
+                cpu_pct_x10: 150u64,
+                voluntary_ctxt_switches_delta: 40u64,
+                voluntary_ctxt_switches_per_sec: 40u64,
+            },
+        ]
+        assert build_burst_cstate_blocked_chain(no_deep_deltas, 1000000u64, [], procs, []) is .None
+    }
+}
+
+test "THERMAL_BDPROCHOT_OR_VR_CLAMP ignores idle powersave laptop with boot throttle count but fires on burst active-load clamp" {
+    provide { std.sys.MemFs } {
+        // 1. Idle Intel laptop (powersave, cur_freq=500000, package_throttle_count=12, pkg=50C) -> no false alarm
+        let idle = "/exp_idle_intel_bdp"
+        seed_basic_intel_laptop(idle)?
+        write_mem("$idle/sys/class/hwmon/hwmon1/temp1_input", "50000\n")?
+        write_mem("$idle/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+        write_mem("$idle/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "500000\n")?
+        write_mem("$idle/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "4800000\n")?
+        write_mem("$idle/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "12\n")?
+
+        let r_idle = explain_at_with_home(idle, Option.None)
+        assert find_chain(r_idle.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") is .None
+
+        // 2. Burst active-load frequency clamp (40% CPU process + 600 MHz at 60C) -> triggers THERMAL_BDPROCHOT_OR_VR_CLAMP
+        let burst_root = "/burst_active_clamp"
+        seed_basic_intel_laptop(burst_root)?
+        write_mem("$burst_root/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "600000\n")?
+        write_mem("$burst_root/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "4800000\n")?
+        std.sys.Fs.make_dir_all("$burst_root/proc/3002")?
+
+        let rep = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { ReviewRegressionRead(burst_root.clone(), 3u64) } {
+                probe_burst_ro(ProbeBurstReq { root: burst_root.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        let bdp = match find_chain(rep.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let bdp_ev = std.text.join(bdp.evidence, "\n")
+        assert bdp_ev.contains("600 MHz")
+        assert bdp_ev.contains("40.0%")
+    }
+}
+
+test "compute_proc_deltas tracks process comm rename via starttime field 22, handles PID reuse, and skips unknown-starttime rename" {
+    let start_line = "400 (worker-a) S 1 400 400 0 -1 4194304 0 0 0 0 400000 100000 0 0 20 0 1 0 1000\n"
+    let end_line = "400 (worker-b) S 1 400 400 0 -1 4194304 0 0 0 0 400003 100002 0 0 20 0 1 0 1000\n"
+    let p_start = match parse_proc_stat_line(start_line) {
+        .Some(p) => p,
+        .None => { assert false; return }
+    }
+    let p_end = match parse_proc_stat_line(end_line) {
+        .Some(p) => p,
+        .None => { assert false; return }
+    }
+    assert p_start.comm == "worker-a"
+    assert p_start.total_ticks == 500000u64
+    assert p_start.starttime == Option.Some(1000u64)
+    assert p_end.comm == "worker-b"
+    assert p_end.total_ticks == 500005u64
+    assert p_end.starttime == Option.Some(1000u64)
+
+    let start_snaps: Vec<ProcSnap> = [
+        ProcSnap {
+            pid: 400u64,
+            comm: p_start.comm,
+            total_ticks: p_start.total_ticks,
+            voluntary_ctxt_switches: 900000u64,
+            starttime: p_start.starttime,
+        },
+        // PID 401 will be reused with a different starttime
+        ProcSnap {
+            pid: 401u64,
+            comm: "old-proc",
+            total_ticks: 50000u64,
+            voluntary_ctxt_switches: 80000u64,
+            starttime: Option.Some(1000u64),
+        },
+        // PID 402 lacks starttime and renames comm -> must skip (delta 0), not dump lifetime counters
+        ProcSnap {
+            pid: 402u64,
+            comm: "legacy-a",
+            total_ticks: 500000u64,
+            voluntary_ctxt_switches: 900000u64,
+            starttime: Option.None,
+        },
+    ]
+    let end_snaps: Vec<ProcSnap> = [
+        ProcSnap {
+            pid: 400u64,
+            comm: p_end.comm,
+            total_ticks: p_end.total_ticks,
+            voluntary_ctxt_switches: 900010u64,
+            starttime: p_end.starttime,
+        },
+        ProcSnap {
+            pid: 401u64,
+            comm: "new-proc",
+            total_ticks: 12u64,
+            voluntary_ctxt_switches: 30u64,
+            starttime: Option.Some(2500u64),
+        },
+        ProcSnap {
+            pid: 402u64,
+            comm: "legacy-b",
+            total_ticks: 500005u64,
+            voluntary_ctxt_switches: 900010u64,
+            starttime: Option.None,
+        },
+    ]
+
+    let (top_cpu, top_vcs) = compute_proc_deltas(start_snaps, end_snaps, 1000u64)
+    assert top_cpu.len() == 2u64
+    assert top_cpu[0u64].pid == 401u64
+    assert top_cpu[0u64].cpu_ticks_delta == 12u64
+    assert top_cpu[1u64].pid == 400u64
+    assert top_cpu[1u64].comm == "worker-b"
+    assert top_cpu[1u64].cpu_ticks_delta == 5u64
+    assert top_cpu[1u64].voluntary_ctxt_switches_delta == 10u64
+
+    assert top_vcs.len() == 2u64
+    assert top_vcs[0u64].pid == 401u64 && top_vcs[0u64].voluntary_ctxt_switches_delta == 30u64
+    assert top_vcs[1u64].pid == 400u64 && top_vcs[1u64].voluntary_ctxt_switches_delta == 10u64
+}
+
+test "compute_cpuidle_deltas and compute_irq_deltas skip missing-in-start entries and dgpu_active_duty_pct is overflow-safe" {
+    let ci_start: Vec<CpuIdleStateSnap> = [
+        CpuIdleStateSnap { name: "POLL", time_us: 1000u64, usage: 10u64 },
+        CpuIdleStateSnap { name: "C1", time_us: 5000u64, usage: 50u64 },
+    ]
+    let ci_end: Vec<CpuIdleStateSnap> = [
+        CpuIdleStateSnap { name: "POLL", time_us: 2000u64, usage: 20u64 },
+        CpuIdleStateSnap { name: "C1", time_us: 14000u64, usage: 60u64 },
+        CpuIdleStateSnap { name: "C6", time_us: 999999999u64, usage: 500000u64 },
+    ]
+    let (ci_deltas, ci_total) = compute_cpuidle_deltas(ci_start, ci_end, 1000u64)
+    assert ci_deltas.len() == 2u64
+    assert ci_total == 10000u64
+    assert ci_deltas[0u64].name == "POLL" && ci_deltas[0u64].residency_pct_x10 == 100u64
+    assert ci_deltas[1u64].name == "C1" && ci_deltas[1u64].residency_pct_x10 == 900u64
+
+    let irq_start: Vec<IrqSnap> = [
+        IrqSnap { irq: "9", description: "acpi", count: 1000u64 },
+    ]
+    let irq_end: Vec<IrqSnap> = [
+        IrqSnap { irq: "9", description: "acpi", count: 1020u64 },
+        IrqSnap { irq: "42", description: "nvme", count: 5000000u64 },
+    ]
+    let irq_deltas = compute_irq_deltas(irq_start, irq_end, 1000u64)
+    assert irq_deltas.len() == 1u64
+    assert irq_deltas[0u64].irq == "9"
+    assert irq_deltas[0u64].delta_count == 20u64
+
+    provide { std.sys.MemFs } {
+        let root = "/burst_dgpu_overflow"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "$root/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "1000\n")?
+        write_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "2000\n")?
+
+        let rep = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { ReviewRegressionRead(root.clone(), 4u64) } {
+                probe_burst_ro(ProbeBurstReq { root: root.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        assert rep.dgpu_active_duty_pct == 60u64
+    }
+}
+
+test "explain suppresses SLEEP_S0IX_REGRESSION on AMD desktop with amd_pmc+s2idle and on awake-only ltr_show, and reports amd_pmc needs_root gap" {
+    provide { std.sys.MemFs } {
+        // 1. Desktop with amd_pmc + mem_sleep=[s2idle] + zero S0i3 residency -> NO SLEEP_S0IX_REGRESSION
+        let desk = "/exp_amd_desk_pmc"
+        write_mem("$desk/sys/class/dmi/id/sys_vendor", "ASUS\n")?
+        write_mem("$desk/sys/class/dmi/id/product_name", "ROG CROSSHAIR\n")?
+        write_mem("$desk/sys/class/dmi/id/chassis_type", "3\n")?
+        write_mem("$desk/proc/cpuinfo", "vendor_id\t: AuthenticAMD\n")?
+        write_mem("$desk/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "amd-pstate-epp\n")?
+        write_mem("$desk/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n")?
+        write_mem("$desk/sys/power/mem_sleep", "[s2idle]\n")?
+        write_mem("$desk/sys/power/suspend_stats/success", "2\n")?
+        write_mem("$desk/sys/power/suspend_stats/fail", "0\n")?
+        write_mem("$desk/sys/bus/platform/drivers/amd_pmc/AMDI0005:00/s0ix_stats", "Residency time: 0\n")?
+
+        let r_desk = explain_at_with_home(desk, Option.None)
+        assert find_chain(r_desk.chains, "SLEEP_S0IX_REGRESSION") is .None
+
+        // 2. amd_pmc.debugfs_status == "needs_root" surfaces in observability_gaps
+        let lap = "/exp_amd_pmc_gap"
+        write_mem("$lap/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+        write_mem("$lap/sys/class/dmi/id/product_name", "21K3\n")?
+        write_mem("$lap/sys/class/dmi/id/chassis_type", "10\n")?
+        write_mem("$lap/proc/cpuinfo", "vendor_id\t: AuthenticAMD\n")?
+        write_mem("$lap/sys/power/mem_sleep", "[s2idle]\n")?
+        write_mem("$lap/sys/bus/platform/drivers/amd_pmc/AMDI0005:00/s0ix_stats", "Residency time: 9000000\n")?
+        write_mem("$lap/sys/kernel/debug/amd_pmc/smu_fw_info", "SMU Firmware Version: 0.84.10\n")?
+
+        provide { DenyAmdPmcDebugfs } {
+            let r_gap = explain_at_with_home(lap, Option.None)
+            let gaps_txt = std.text.join(r_gap.observability_gaps, "\n")
+            assert gaps_txt.contains("/sys/kernel/debug/amd_pmc/smu_fw_info requires root for AMD SMU S0i3 breakdown")
+        }
+
+        // 3. Awake-only pmc_core ltr_show (no substate_live_status_registers blockers) does NOT trigger SLEEP_S0IX_REGRESSION
+        let awake_ltr = "/exp_awake_ltr_only"
+        seed_basic_intel_laptop(awake_ltr)?
+        write_mem("$awake_ltr/sys/power/suspend_stats/success", "2\n")?
+        write_mem("$awake_ltr/sys/power/suspend_stats/fail", "0\n")?
+        write_mem("$awake_ltr/sys/kernel/debug/pmc_core/slp_s0_residency_usec", "5000000\n")?
+        write_mem("$awake_ltr/sys/kernel/debug/pmc_core/ltr_show", "PCIE9 LTR: RAW: 0x883c Non-Snoop(ns): 61440 Snoop(ns): 61440\n")?
+
+        let r_ltr = explain_at_with_home(awake_ltr, Option.None)
+        assert find_chain(r_ltr.chains, "SLEEP_S0IX_REGRESSION") is .None
+    }
+}
+
+test "explain suppresses PWR_UNDERPOWERED_CHARGER for secondary Not charging 15W USB-PD hub on barrel-AC laptop and filters clean PCIe ASPM" {
+    provide { std.sys.MemFs } {
+        // 1. Barrel AC online + battery Charging + secondary 15W USB-PD hub with status="Not charging" -> NO underpowered alarm
+        let root = "/exp_barrel_hub"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/sys/class/power_supply/ADP0/online", "1\n")?
+        write_mem("$root/sys/class/power_supply/BAT0/status", "Charging\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/type", "USB_PD\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/online", "1\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/status", "Not charging\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/voltage_max", "5000000\n")?
+        write_mem("$root/sys/class/power_supply/ucsi-source-psy-USBC000:001/current_max", "3000000\n")?
+
+        let r_ok = explain_at_with_home(root, Option.None)
+        assert find_chain(r_ok.chains, "PWR_UNDERPOWERED_CHARGER") is .None
+
+        // 2. PCIe endpoint PM filtering under default ASPM (l1_aspm=1 suppresses l1_2_aspm/clkpm noise; nvme/iwlwifi power/control=on suppressed)
+        let pm_root = "/exp_pm_clean"
+        seed_basic_intel_laptop(pm_root)?
+        write_mem("$pm_root/sys/class/power_supply/BAT0/power_now", "25000000\n")?
+        write_mem("$pm_root/sys/module/pcie_aspm/parameters/policy", "[default] performance powersave\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:02:00.0/class", "0x028000\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/iwlwifi", "$pm_root/sys/bus/pci/devices/0000:02:00.0/driver")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:02:00.0/power/control", "on\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:02:00.0/link/l1_aspm", "1\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:02:00.0/link/l1_2_aspm", "0\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:02:00.0/link/clkpm", "0\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:03:00.0/class", "0xff0000\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/rtsx_pci", "$pm_root/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:03:00.0/power/control", "on\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:03:00.0/link/l1_aspm", "1\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:03:00.0/link/l1_2_aspm", "0\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:03:00.0/link/clkpm", "0\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:04:00.0/class", "0x010802\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvme", "$pm_root/sys/bus/pci/devices/0000:04:00.0/driver")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:04:00.0/power/control", "on\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:04:00.0/link/l1_aspm", "1\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:04:00.0/link/l1_2_aspm", "0\n")?
+        write_mem("$pm_root/sys/bus/pci/devices/0000:04:00.0/link/clkpm", "0\n")?
+
+        let r_pm = explain_at_with_home(pm_root, Option.None)
+        let hid = match find_chain(r_pm.chains, "HIGH_IDLE_DRAW") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ev = std.text.join(hid.evidence, "\n")
+        assert ev.contains("PCIe endpoint 0000:03:00.0 (rtsx_pci): power/control=on")
+        assert !ev.contains("l1_2_aspm=0")
+        assert !ev.contains("clkpm=0")
+        assert !ev.contains("0000:02:00.0")
+        assert !ev.contains("0000:04:00.0")
+    }
+}
+
+test "probe_burst_ro correlates BDPROCHOT frequency clamp across all online CPUs during the burst" {
+    provide { std.sys.MemFs } {
+        // (a) Loaded process with CPU0 idling at 400 MHz while online CPU4 hits 3200 MHz during the burst -> NO false positive
+        let r_ok = "/burst_multicore_no_clamp"
+        seed_basic_intel_laptop(r_ok)?
+        write_mem("$r_ok/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "400000\n")?
+        write_mem("$r_ok/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "4800000\n")?
+        write_mem("$r_ok/sys/devices/system/cpu/cpu4/online", "1\n")?
+        write_mem("$r_ok/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq", "600000\n")?
+        write_mem("$r_ok/sys/devices/system/cpu/cpu4/cpufreq/scaling_max_freq", "4800000\n")?
+        std.sys.Fs.make_dir_all("$r_ok/proc/3003")?
+
+        let rep_ok = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { ReviewRegressionRead(r_ok.clone(), 5u64) } {
+                probe_burst_ro(ProbeBurstReq { root: r_ok.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        assert !rep_ok.top_cpu_procs.is_empty() && rep_ok.top_cpu_procs[0u64].cpu_pct_x10 == 450u64
+        assert find_chain(rep_ok.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") is .None
+
+        // (b) Loaded process with ALL online CPUs clamped <=800 MHz during the burst (cpu0=400 MHz, cpu4=700 MHz;
+        // offline cpu5=3200 MHz ignored) -> MUST emit THERMAL_BDPROCHOT_OR_VR_CLAMP
+        let r_clamp = "/burst_multicore_clamped"
+        seed_basic_intel_laptop(r_clamp)?
+        write_mem("$r_clamp/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "400000\n")?
+        write_mem("$r_clamp/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "4800000\n")?
+        write_mem("$r_clamp/sys/devices/system/cpu/cpu4/online", "1\n")?
+        write_mem("$r_clamp/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq", "700000\n")?
+        write_mem("$r_clamp/sys/devices/system/cpu/cpu4/cpufreq/scaling_max_freq", "4800000\n")?
+        write_mem("$r_clamp/sys/devices/system/cpu/cpu5/online", "0\n")?
+        write_mem("$r_clamp/sys/devices/system/cpu/cpu5/cpufreq/scaling_cur_freq", "3200000\n")?
+        std.sys.Fs.make_dir_all("$r_clamp/proc/3004")?
+
+        let rep_clamp = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { ReviewRegressionRead(r_clamp.clone(), 6u64) } {
+                probe_burst_ro(ProbeBurstReq { root: r_clamp.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        let bdp = match find_chain(rep_clamp.chains, "THERMAL_BDPROCHOT_OR_VR_CLAMP") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let bdp_ev = std.text.join(bdp.evidence, "\n")
+        assert bdp_ev.contains("700 MHz")
+        assert bdp_ev.contains("45.0%")
+    }
+}
+
+test "probe_burst_ro aggregates worker thread voluntary_ctxt_switches with per-thread starttime guards into top_ctxt_switch_procs and CPU_CSTATE_BLOCKED_BY_PROCESS" {
+    provide { std.sys.MemFs } {
+        let root = "/burst_worker_threads"
+        seed_basic_intel_laptop(root)?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state0/name", "POLL\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state0/time", "1000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state0/usage", "10\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state1/name", "C1\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state1/time", "5000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state1/usage", "50\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state2/name", "C6\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state2/time", "2000\n")?
+        write_mem("$root/sys/devices/system/cpu/cpu0/cpuidle/state2/usage", "20\n")?
+        std.sys.Fs.make_dir_all("$root/proc/5000/task/5000")?
+        std.sys.Fs.make_dir_all("$root/proc/5000/task/5001")?
+        std.sys.Fs.make_dir_all("$root/proc/5000/task/5002")?
+
+        let rep = provide {
+            std.sys.Clock.Test,
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.AccessProbe.ReadOnly,
+        } {
+            provide { ReviewRegressionRead(root.clone(), 7u64) } {
+                probe_burst_ro(ProbeBurstReq { root: root.clone(), seconds: 1u64, home_dir: Option.None })
+            }
+        }
+        assert rep.top_ctxt_switch_procs.len() == 1u64
+        assert rep.top_ctxt_switch_procs[0u64].pid == 5000u64
+        assert rep.top_ctxt_switch_procs[0u64].comm == "electron-app"
+        // Leader +1 + steady worker +5000 + recycled TID (different starttime) +25 = 5026
+        assert rep.top_ctxt_switch_procs[0u64].voluntary_ctxt_switches_delta == 5026u64
+        assert rep.top_ctxt_switch_procs[0u64].voluntary_ctxt_switches_per_sec == 5026u64
+
+        let chain = match find_chain(rep.chains, "CPU_CSTATE_BLOCKED_BY_PROCESS") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let ev = std.text.join(chain.evidence, "\n")
+        assert ev.contains("PID 5000 (electron-app)")
+        assert ev.contains("voluntary_ctxt_switches=5026/s")
+    }
+}

@@ -1,9 +1,14 @@
 namespace prana.explain
 
+/// Default micro-experiment duration in seconds for `prana probe-burst`.
 pub const PROBE_BURST_DEFAULT_SECONDS: u64 = 3u64
+/// Minimum allowed micro-experiment duration in seconds for `prana probe-burst`.
 pub const PROBE_BURST_MIN_SECONDS: u64 = 1u64
+/// Maximum allowed micro-experiment duration in seconds for `prana probe-burst`.
 pub const PROBE_BURST_MAX_SECONDS: u64 = 10u64
+/// Sampling interval in milliseconds used by `prana probe-burst`.
 pub const PROBE_BURST_INTERVAL_MS: u64 = 500u64
+/// Minimum Omarchy sleep-history S0ix residency percentage considered healthy.
 pub const SLEEP_HISTORY_HEALTHY_S0IX_PCT: u64 = 70u64
 
 /// Typed remediation action attached to a `CausalChain`.
@@ -60,6 +65,63 @@ pub struct ProbeBurstClient {
     seen_samples: u64,
 }
 
+/// Aggregated CPU idle C-state residency and wakeup delta observed across a `probe-burst` window.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CpuIdleStateDelta {
+    name: str,
+    delta_time_us: u64,
+    residency_pct_x10: u64,
+    delta_usage: u64,
+    wakeups_per_sec: u64,
+}
+
+/// Delta for an Intel `pmc_core` package C-state residency counter (`PC2`..`PC10`) across a burst.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PmcCstateDelta {
+    state: str,
+    delta: u64,
+}
+
+/// Per-process CPU utilization and voluntary context-switch rate observed across a `probe-burst` window.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BurstProcessDelta {
+    pid: u64,
+    comm: str,
+    cpu_ticks_delta: u64,
+    cpu_pct_x10: u64,
+    voluntary_ctxt_switches_delta: u64,
+    voluntary_ctxt_switches_per_sec: u64,
+}
+
+/// Interrupt line delta from `/proc/interrupts` across a `probe-burst` window.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BurstIrqDelta {
+    irq: str,
+    description: str,
+    delta_count: u64,
+    irqs_per_sec: u64,
+}
+
+/// Linux `/sys/class/wakeup` source event delta across a `probe-burst` window.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BurstWakeupDelta {
+    id: str,
+    name: str,
+    delta_events: u64,
+    events_per_sec: u64,
+}
+
+/// Decomposed power, thermal throttle counter, dGPU duty, and panel backlight budget for a burst.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BurstPowerBudget {
+    battery_discharge_mean_uw: Option<u64> = Option.None,
+    rapl_pkg_mean_uw: Option<u64> = Option.None,
+    pkg_throttle_count_delta: Option<u64> = Option.None,
+    core_throttle_count_delta: Option<u64> = Option.None,
+    dgpu_active_duty_pct: u64 = 0u64,
+    backlight_pct: Option<u64> = Option.None,
+}
+
 /// Short active micro-experiment telemetry + causal correlation report from `prana probe-burst`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct ProbeBurstReport {
@@ -80,6 +142,14 @@ pub struct ProbeBurstReport {
     pkg_temp_delta_mc: Option<i64>,
     observability_gap: Option<str>,
     chains: Vec<CausalChain>,
+    cpuidle_deltas: Vec<CpuIdleStateDelta> = [],
+    pmc_cstate_deltas: Vec<PmcCstateDelta> = [],
+    top_cpu_procs: Vec<BurstProcessDelta> = [],
+    top_ctxt_switch_procs: Vec<BurstProcessDelta> = [],
+    top_irq_deltas: Vec<BurstIrqDelta> = [],
+    top_wakeup_deltas: Vec<BurstWakeupDelta> = [],
+    power_budget: BurstPowerBudget = BurstPowerBudget {},
+    proc_unreadable_pids: u64 = 0u64,
     redaction: prana.envelope.RedactionAttestation,
 }
 
@@ -169,6 +239,309 @@ fn is_desktop_doc(doc: prana.doctor.Report) -> bool {
 fn is_intel_laptop_doc(doc: prana.doctor.Report) -> bool {
     doc.dmi.is_target_model
         || (doc.capabilities.cpu_vendor == prana.hw.discovery.CpuVendor.Intel && !is_desktop_doc(doc))
+}
+
+fn format_tenths_pct(x10: u64) -> str {
+    let whole = x10 / 10u64
+    let frac = x10 % 10u64
+    "${whole}.${frac}%"
+}
+
+fn scale_div_u64(val: u64, num: u64, denom: u64) -> u64 {
+    if denom == 0u64 || val == 0u64 || num == 0u64 {
+        return 0u64
+    }
+    try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.mul_wide(val, num), denom)?
+        q
+    } catch {
+        std.DivByZero {} | std.Overflow {} => 0u64,
+    }
+}
+
+fn has_positive_u64(opt: Option<u64>) -> bool {
+    match opt {
+        .Some(v) => v > 0u64,
+        .None => false,
+    }
+}
+
+fn backlight_brightness_pct(bl: prana.hw.discovery.BacklightDevice) -> Option<u64> {
+    if bl.bl_power is .Some(p) && p != 0u64 {
+        return Option.Some(0u64)
+    }
+    let cur = match bl.actual_brightness {
+        .Some(v) => v,
+        .None => match bl.brightness {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+    }
+    let max_b = match bl.max_brightness {
+        .Some(m) if m > 0u64 => m,
+        _ => return Option.None,
+    }
+    let pct = scale_div_u64(cur, 100u64, max_b)
+    Option.Some(if pct > 100u64 { 100u64 } else { pct })
+}
+
+fn max_backlight_pct(backlights: Vec<prana.hw.discovery.BacklightDevice>) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for bl in backlights {
+        if backlight_brightness_pct(bl) is .Some(pct) {
+            best = match best {
+                .Some(prev) => Option.Some(if pct > prev { pct } else { prev }),
+                .None => Option.Some(pct),
+            }
+        }
+    }
+    best
+}
+
+fn i915_gt_has_prochot_or_vr(gt: prana.hw.thermal.I915GtInfo) -> bool {
+    gt.throttle.prochot == Option.Some(true)
+        || gt.throttle.vr_thermalert == Option.Some(true)
+        || gt.throttle.vr_tdc == Option.Some(true)
+}
+
+fn i915_gt_already_has_prochot_vr(
+    gts: Vec<prana.hw.thermal.I915GtInfo>,
+    g: prana.hw.thermal.GpuThermalInfo,
+) -> bool {
+    let gt_name = match g.gt {
+        .Some(n) => n,
+        .None => return false,
+    }
+    for entry in gts {
+        if i915_gt_has_prochot_or_vr(entry) && entry.card == g.card && entry.gt == gt_name {
+            return true
+        }
+    }
+    false
+}
+
+fn collect_prochot_vr_signals(doc: prana.doctor.Report) -> Vec<str> {
+    let out: Vec<str> = []
+    for gt in doc.thermal.i915_gts {
+        let flags: Vec<str> = []
+        if gt.throttle.prochot == Option.Some(true) { flags.push("prochot") }
+        if gt.throttle.vr_thermalert == Option.Some(true) { flags.push("vr_thermalert") }
+        if gt.throttle.vr_tdc == Option.Some(true) { flags.push("vr_tdc") }
+        if !flags.is_empty() {
+            out.push("i915 ${gt.card}/${gt.gt} (${std.text.join(flags, ",")})")
+        }
+    }
+    for g in doc.thermal.gpu_telemetry {
+        if g.driver == "i915" && i915_gt_already_has_prochot_vr(doc.thermal.i915_gts, g) {
+            continue
+        }
+        let flags: Vec<str> = []
+        for r in g.throttle_reasons {
+            if r == "prochot" || r == "vr_thermalert" || r == "vr_tdc" {
+                flags.push(r.clone())
+            }
+        }
+        if !flags.is_empty() {
+            let loc = match g.gt {
+                .Some(gt_name) => "${g.card}/$gt_name",
+                .None => g.card.clone(),
+            }
+            out.push("${g.driver} $loc (${std.text.join(flags, ",")})")
+        }
+    }
+    out
+}
+
+fn underpowered_charger_signals(doc: prana.doctor.Report) -> Vec<str> {
+    if doc.power.adp0.online != Option.Some(true) {
+        return []
+    }
+    let out: Vec<str> = []
+    let discharging = is_any_battery_discharging(doc.power)
+    for b in present_batteries(doc.power) {
+        if b.status == Option.Some("Discharging") {
+            let bname = if b.name.is_empty() { "BAT0" } else { b.name }
+            match b.power_now_uw {
+                .Some(pw) if pw > 0u64 => {
+                    out.push("$bname discharging (${prana.util.format_watts_uw(pw)}) while AC online")
+                }
+                _ => out.push("$bname discharging while AC online"),
+            }
+        }
+    }
+    let pkg_warm = match doc.thermal.coretemp.package_mc {
+        .Some(mc) => mc >= 65000i64,
+        .None => false,
+    }
+    let has_separate_mains = match doc.power.mains_supply {
+        .Some(m) => !prana.hw.power.is_usb_pd_supply(m, Option.None),
+        .None => false,
+    }
+    let best_pd_name: Option<str> = Option.None
+    let best_pd_contract_uw: Option<u64> = Option.None
+    for p in doc.power.usb_pd_ports {
+        if p.online != Option.Some(true)
+            || !prana.hw.power.is_host_usb_pd_supply(p.name, p.supply_type, p.scope)
+        {
+            continue
+        }
+        if has_separate_mains && !discharging && p.status == Option.Some("Not charging") {
+            continue
+        }
+        let contract_opt: Option<u64> = match p.negotiated_max_power_uw {
+            .Some(v) if v > 0u64 => Option.Some(v),
+            _ => p.power_now_uw,
+        }
+        if contract_opt is .Some(contract_uw) && contract_uw > 0u64 {
+            let is_better = match best_pd_contract_uw {
+                .Some(prev) => contract_uw > prev,
+                .None => true,
+            }
+            if is_better {
+                best_pd_contract_uw = Option.Some(contract_uw)
+                best_pd_name = Option.Some(p.name.clone())
+            }
+        }
+    }
+    let has_adequate_pd = match best_pd_contract_uw {
+        .Some(uw) => uw >= 45000000u64,
+        .None => false,
+    }
+    if best_pd_contract_uw is .Some(contract_uw) {
+        let below_45w = contract_uw < 45000000u64
+        let below_pl1 = match doc.thermal.rapl.effective_pl1_uw {
+            .Some(pl1) => contract_uw < pl1 && (pkg_warm || discharging),
+            .None => false,
+        }
+        let pname = prana.util.opt_str_or(best_pd_name, "usb-pd")
+        if below_45w {
+            out.push("USB-PD $pname negotiated ${prana.util.format_watts_uw(contract_uw)} (<45.00 W threshold)")
+        } else if below_pl1 {
+            let pl1_str = match doc.thermal.rapl.effective_pl1_uw {
+                .Some(pl1) => prana.util.format_watts_uw(pl1),
+                .None => "?",
+            }
+            out.push("USB-PD $pname negotiated ${prana.util.format_watts_uw(contract_uw)} below CPU effective PL1=$pl1_str under load")
+        }
+    }
+    if !has_adequate_pd {
+        for tc in doc.power.typec_ports {
+            if tc.power_role == Option.Some("sink")
+                && tc.partner_present
+                && tc.power_operation_mode == Option.Some("default")
+            {
+                out.push("Type-C ${tc.name} sink negotiated 'default' USB power mode (no USB-PD high-power contract)")
+            }
+        }
+    }
+    out
+}
+
+fn is_pcie_runtime_pm_blocker_driver(driver: Option<str>) -> bool {
+    match driver {
+        .Some(drv) => drv == "rtsx_pci"
+            || drv == "mt7921e"
+            || drv == "mt7925e"
+            || drv == "ath11k_pci"
+            || drv == "ath12k"
+            || drv == "rtw89_pci"
+            || drv == "rtw88_pci",
+        .None => false,
+    }
+}
+
+fn collect_laptop_pm_blocker_evidence(doc: prana.doctor.Report) -> Vec<str> {
+    let ev: Vec<str> = []
+    if !doc.omarchy.nvme_pm.devices.is_empty() {
+        for dev in doc.omarchy.nvme_pm.devices {
+            let ctrl_on = dev.control == Option.Some("on")
+            let apst_off = dev.pm_qos_latency_tolerance_us == Option.Some(0i64)
+            if ctrl_on || apst_off {
+                let issues: Vec<str> = []
+                if ctrl_on { issues.push("power/control=on") }
+                if apst_off { issues.push("APST disabled (pm_qos_latency_tolerance_us=0)") }
+                ev.push("NVMe ${dev.name}: ${std.text.join(issues, ", ")}")
+            }
+        }
+    } else {
+        let ctrl_on = doc.omarchy.nvme_pm.control == Option.Some("on")
+        let apst_off = doc.omarchy.nvme_pm.pm_qos_latency_tolerance_us == Option.Some(0i64)
+        if ctrl_on || apst_off {
+            let issues: Vec<str> = []
+            if ctrl_on { issues.push("power/control=on") }
+            if apst_off { issues.push("APST disabled (pm_qos_latency_tolerance_us=0)") }
+            ev.push("NVMe nvme0: ${std.text.join(issues, ", ")}")
+        }
+    }
+    let aspm_perf = doc.omarchy.pcie_aspm.active == Option.Some("performance")
+    for ep in doc.omarchy.pcie_endpoints {
+        let issues: Vec<str> = []
+        if is_pcie_runtime_pm_blocker_driver(ep.driver) && ep.power_control == Option.Some("on") {
+            issues.push("power/control=on")
+        }
+        let l1_off = ep.l1_aspm == Option.Some(false)
+        if l1_off {
+            issues.push("l1_aspm=0")
+        }
+        if l1_off || aspm_perf {
+            if ep.l1_2_aspm == Option.Some(false) {
+                issues.push("l1_2_aspm=0")
+            }
+            if ep.clkpm == Option.Some(false) {
+                issues.push("clkpm=0")
+            }
+        }
+        if !issues.is_empty() {
+            let drv = prana.util.opt_str_or(ep.driver, "unknown")
+            ev.push("PCIe endpoint ${ep.bdf} ($drv): ${std.text.join(issues, ", ")}")
+        }
+    }
+    if doc.omarchy.usb_autosuspend.autosuspend_s == Option.Some(-1i64) {
+        ev.push("usbcore.autosuspend=-1 (USB runtime autosuspend disabled)")
+    }
+    if doc.radio.wifi_power_save_disabled {
+        let details: Vec<str> = []
+        if doc.radio.wifi_driver_pm is .Some(wpm) {
+            if wpm.power_save == Option.Some(false) {
+                details.push("${wpm.driver}.power_save=N")
+            }
+            if wpm.iwlmvm_power_scheme == Option.Some(1u64) {
+                details.push("iwlmvm.power_scheme=1 (active)")
+            }
+        }
+        for r in doc.radio.pci_radios {
+            if r.driver != "iwlwifi" && r.power_control == Option.Some("on") {
+                details.push("${r.bdf} (${r.driver}) power/control=on")
+            }
+        }
+        if details.is_empty() {
+            ev.push("Wi-Fi power save disabled")
+        } else {
+            ev.push("Wi-Fi power save disabled (${std.text.join(details, ", ")})")
+        }
+    }
+    ev
+}
+
+fn active_dgpu_external_connectors(doc: prana.doctor.Report) -> Vec<prana.hw.edid.ConnectorTopology> {
+    let out: Vec<prana.hw.edid.ConnectorTopology> = []
+    for c in doc.display_connectors {
+        if !c.is_internal
+            && c.gpu_is_dgpu
+            && c.status == Option.Some("connected")
+            && c.enabled == Option.Some("enabled")
+        {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+fn is_gpu_display_wired_wake(doc: prana.doctor.Report) -> bool {
+    doc.gpu.dgpu.present
+        && !is_desktop_doc(doc)
+        && doc.gpu.dgpu.runtime_status == Option.Some("active")
+        && !active_dgpu_external_connectors(doc).is_empty()
 }
 
 fn i915_gt_already_throttled(gts: Vec<prana.hw.thermal.I915GtInfo>, card: str, gt: Option<str>) -> bool {
@@ -266,6 +639,22 @@ fn build_thermal_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
     if !throttled_gpus.is_empty() {
         evidence.push("GPU throttling: ${std.text.join(throttled_gpus, "; ")}")
     }
+    for s in doc.thermal.skin_temps {
+        if s.temp_mc >= 48000i64 {
+            evidence.push("elevated skin sensor ${s.label}=${s.temp_mc / 1000i64}C (explains DPTF PL1 clamp at moderate CPU package temp)")
+        }
+    }
+    if doc.power.cpu_epp.mixed_epp {
+        evidence.push("mixed CPU cluster EPP across ${doc.power.cpu_epp.cpu_count} CPUs: ${std.text.join(doc.power.cpu_epp.distinct_epps, ", ")}")
+    }
+    if doc.power.cpu_epp.scaling_max_freq_divergent {
+        match (doc.power.cpu_epp.min_scaling_max_freq_khz, doc.power.cpu_epp.max_scaling_max_freq_khz) {
+            (.Some(lo), .Some(hi)) => {
+                evidence.push("divergent CPU scaling_max_freq across cores (${lo / 1000u64}..${hi / 1000u64} MHz)")
+            }
+            _ => evidence.push("divergent CPU scaling_max_freq across cores"),
+        }
+    }
     if doc.power.fans.fan1_rpm is .Some(f1) {
         let fan_name = prana.util.opt_str_or(doc.power.fans.name, "fan")
         let fan_str = match doc.power.fans.fan2_rpm {
@@ -329,13 +718,276 @@ fn build_thermal_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
     })
 }
 
+fn build_bdprochot_or_vr_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    let pkg_mc = match doc.thermal.coretemp.package_mc {
+        .Some(mc) if mc < 75000i64 => mc,
+        _ => return Option.None,
+    }
+    let prochot_vr_sigs = collect_prochot_vr_signals(doc)
+    let hard_max_clamp_khz: Option<u64> = match doc.thermal.cpu_freq.scaling_max_freq_khz {
+        .Some(smax) if smax > 0u64 && smax <= 800000u64 => Option.Some(smax),
+        _ => Option.None,
+    }
+    let low_cur_freq_khz: Option<u64> = match doc.thermal.cpu_freq.scaling_cur_freq_khz {
+        .Some(cur) if cur > 0u64 && cur <= 800000u64 => Option.Some(cur),
+        _ => Option.None,
+    }
+    let tt = doc.thermal.cpu_thermal_throttle
+    let pkg_throttled = has_positive_u64(tt.package_throttle_count)
+    let core_throttled = has_positive_u64(tt.core_throttle_count_sum)
+    let perf_low_freq_clamped = low_cur_freq_khz.is_some()
+        && doc.power.cpu_epp.scaling_governor == Option.Some("performance")
+        && (pkg_throttled || core_throttled || doc.thermal.thermald_clamp.active_clamp)
+
+    if prochot_vr_sigs.is_empty() && hard_max_clamp_khz.is_none() && !perf_low_freq_clamped {
+        return Option.None
+    }
+
+    let sensor = prana.util.opt_str_or(doc.thermal.cpu_sensor_name, "coretemp")
+    let evidence: Vec<str> = [
+        "$sensor package=${pkg_mc / 1000i64}C (<75C while BDPROCHOT/VR or severe frequency clamp active)",
+    ]
+    for sig in prochot_vr_sigs {
+        evidence.push("hardware throttle flag: $sig")
+    }
+    if hard_max_clamp_khz is .Some(smax) {
+        evidence.push("CPU scaling_max_freq=${smax / 1000u64} MHz (<=800 MHz hard ceiling clamp)")
+    }
+    if low_cur_freq_khz is .Some(f) {
+        evidence.push("CPU scaling_cur_freq=${f / 1000u64} MHz (<=800 MHz BDPROCHOT floor)")
+    }
+    if pkg_throttled {
+        if tt.package_throttle_count is .Some(cnt) {
+            evidence.push("cpu thermal_throttle package_throttle_count=$cnt")
+        }
+    }
+    if core_throttled {
+        if tt.core_throttle_count_sum is .Some(cnt) {
+            evidence.push("cpu thermal_throttle core_throttle_count_sum=$cnt")
+        }
+    }
+    if doc.thermal.thermald_clamp.active_clamp && !doc.thermal.thermald_clamp.reasons.is_empty() {
+        evidence.push("thermald/cpufreq clamp reasons: ${std.text.join(doc.thermal.thermald_clamp.reasons, ", ")}")
+    }
+    let charger_sigs = underpowered_charger_signals(doc)
+    for cs in charger_sigs {
+        evidence.push("cross-correlated underpowered charger: $cs")
+    }
+
+    let confidence: u64 = if !prochot_vr_sigs.is_empty() || !charger_sigs.is_empty() {
+        93u64
+    } else {
+        85u64
+    }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_BURST_PROCHOT_CHECK",
+            tier: "observe",
+            title: "Run 5s differential burst to check whether throttle counters increment at moderate temperature",
+            argv: ["prana", "probe-burst", "--seconds", "5", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+        Remediation {
+            id: "REM_INSPECT_BDPROCHOT_POWER",
+            tier: "observe",
+            title: "Inspect AC adapter, USB-PD contract, and VRM/thermal diagnostics",
+            argv: ["prana", "doctor", "--only-issues", "--json"],
+            verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+
+    Option.Some(CausalChain {
+        id: "THERMAL_BDPROCHOT_OR_VR_CLAMP",
+        title: "BDPROCHOT, VR thermal alert, or severe frequency clamp at moderate CPU temperature",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "Hardware PROCHOT/VRM protection or EC BDPROCHOT is clamping clocks while CPU package temperature is below 75C (often triggered by an underpowered charger, VRM heat, or stuck EC flag).",
+        evidence,
+        remediations,
+    })
+}
+
+fn build_fan_stall_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    let pkg_mc = match doc.thermal.coretemp.package_mc {
+        .Some(mc) if mc >= 85000i64 => mc,
+        _ => return Option.None,
+    }
+    let fan_hwmons: Vec<prana.hw.power.FanInfo> = if !doc.power.all_fans.is_empty() {
+        doc.power.all_fans.clone()
+    } else if doc.power.fans.hwmon.is_some()
+        || !doc.power.fans.fans.is_empty()
+        || doc.power.fans.fan1_rpm.is_some()
+        || doc.power.fans.fan2_rpm.is_some()
+    {
+        [doc.power.fans.clone()]
+    } else {
+        []
+    }
+
+    let total_fans: u64 = 0u64
+    let any_spinning = false
+    let stalled_labels: Vec<str> = []
+    for fi in fan_hwmons {
+        let is_gpu = match fi.name {
+            .Some(n) => prana.hw.power.is_gpu_hwmon_name(n),
+            .None => false,
+        }
+        if is_gpu {
+            continue
+        }
+        let hw_name = prana.util.opt_str_or(fi.name, prana.util.opt_str_or(fi.hwmon, "fan"))
+        if !fi.fans.is_empty() {
+            for nf in fi.fans {
+                total_fans = total_fans + 1u64
+                if nf.rpm > 0u64 {
+                    any_spinning = true
+                } else {
+                    stalled_labels.push("$hw_name/${nf.label}=0 RPM")
+                }
+            }
+        } else {
+            if fi.fan1_rpm is .Some(rpm1) {
+                total_fans = total_fans + 1u64
+                if rpm1 > 0u64 {
+                    any_spinning = true
+                } else {
+                    stalled_labels.push("$hw_name/fan1=0 RPM")
+                }
+            }
+            if fi.fan2_rpm is .Some(rpm2) {
+                total_fans = total_fans + 1u64
+                if rpm2 > 0u64 {
+                    any_spinning = true
+                } else {
+                    stalled_labels.push("$hw_name/fan2=0 RPM")
+                }
+            }
+        }
+    }
+
+    if total_fans == 0u64 || any_spinning {
+        return Option.None
+    }
+
+    let sensor = prana.util.opt_str_or(doc.thermal.cpu_sensor_name, "coretemp")
+    let evidence: Vec<str> = [
+        "$sensor package=${pkg_mc / 1000i64}C (>=85C while all $total_fans system fan(s) report 0 RPM)",
+        "stalled system fans: ${std.text.join(stalled_labels, ", ")}",
+    ]
+    if doc.power.ideapad_acpi.fan_mode is .Some(fm) {
+        evidence.push("ideapad_acpi fan_mode=$fm")
+    }
+
+    Option.Some(CausalChain {
+        id: "THERMAL_FAN_STALL",
+        title: "System cooling fans report 0 RPM under high CPU temperature (>=85C)",
+        severity: "warn",
+        confidence_pct: 94u64,
+        summary: "All detected non-GPU system fans are stalled at 0 RPM while the CPU package is at or above 85C.",
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_WATCH_FAN_STALL",
+                tier: "observe",
+                title: "Monitor CPU temperature and fan RPM recovery over 5 samples",
+                argv: ["prana", "watch", "--count", "5", "--interval-ms", "1000", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+            Remediation {
+                id: "REM_INSPECT_FAN_HEALTH",
+                tier: "observe",
+                title: "Inspect EC, fan hwmon, and thermal throttle findings",
+                argv: ["prana", "doctor", "--only-issues", "--json"],
+                verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
+fn build_power_daemon_conflict_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    let pp = doc.omarchy.power_profiles
+    let active_names: Vec<str> = []
+    if pp.ppd_active { active_names.push("power-profiles-daemon") }
+    if pp.tuned_ppd_active { active_names.push("tuned-ppd") }
+    if pp.tlp_active { active_names.push("tlp") }
+    if active_names.len() < 2u64 {
+        return Option.None
+    }
+
+    let joined_names = std.text.join(active_names, ", ")
+    let evidence: Vec<str> = [
+        "competing active power daemons (${active_names.len()}): $joined_names",
+        "live_platform_profile=${prana.util.opt_str_or(pp.live_platform_profile, "none")}, live_epp=${prana.util.opt_str_or(pp.live_epp, "none")}",
+    ]
+    if pp.ppd_profile is .Some(prof) {
+        evidence.push("ppd_profile=$prof")
+    }
+    if pp.tuned_active_profile is .Some(tp) {
+        evidence.push("tuned_active_profile=$tp")
+    }
+
+    let disable_unit = if pp.tlp_active { "tlp.service" } else { "tuned-ppd.service" }
+    Option.Some(CausalChain {
+        id: "POWER_DAEMON_CONFLICT",
+        title: "Multiple power-management daemons active concurrently",
+        severity: "warn",
+        confidence_pct: 96u64,
+        summary: "Competing power managers ($joined_names) are active simultaneously and can overwrite each other's platform_profile, CPU EPP, and PCIe/USB PM settings.",
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_INSPECT_POWER_DAEMONS",
+                tier: "observe",
+                title: "Inspect competing power-management daemon state and drift findings",
+                argv: ["prana", "doctor", "--only-issues", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+            Remediation {
+                id: "REM_DISABLE_CONFLICTING_POWER_DAEMON",
+                tier: "human_gated",
+                title: "Disable competing power manager ($disable_unit) so a single daemon owns power policy",
+                argv: ["systemctl", "disable", "--now", disable_unit.clone()],
+                verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+                rollback_argv: ["systemctl", "enable", "--now", disable_unit],
+                requires_reboot: false,
+                polkit_reason: Option.Some("Stop and disable conflicting system power-management service via systemd"),
+            },
+        ],
+    })
+}
+
 fn build_ppd_conflict_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
     let pp = doc.omarchy.power_profiles
     if !pp.drift_detected {
         return Option.None
     }
-    let evidence: Vec<str> = []
+    let profile_reasons: Vec<str> = []
     for reason in pp.drift_reasons {
+        if reason != "conflicting_power_daemons" {
+            profile_reasons.push(reason.clone())
+        }
+    }
+    if profile_reasons.is_empty() {
+        return Option.None
+    }
+    let evidence: Vec<str> = []
+    for reason in profile_reasons {
         evidence.push("drift_reason=$reason")
     }
     evidence.push("ppd_profile=${prana.util.opt_str_or(pp.ppd_profile, "none")}")
@@ -345,7 +997,7 @@ fn build_ppd_conflict_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
     evidence.push("live_platform_profile=${prana.util.opt_str_or(pp.live_platform_profile, "none")}")
     evidence.push("live_epp=${prana.util.opt_str_or(pp.live_epp, "none")}")
 
-    let confidence: u64 = if pp.drift_reasons.len() >= 2u64 { 95u64 } else { 88u64 }
+    let confidence: u64 = if profile_reasons.len() >= 2u64 { 95u64 } else { 88u64 }
 
     let remediations: Vec<Remediation> = [
         Remediation {
@@ -391,6 +1043,130 @@ fn build_ppd_conflict_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
     })
 }
 
+fn build_underpowered_charger_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    let sigs = underpowered_charger_signals(doc)
+    if sigs.is_empty() {
+        return Option.None
+    }
+    let mains_name = prana.util.opt_str_or(doc.power.mains_supply, "ADP0")
+    let evidence: Vec<str> = [
+        "AC mains online ($mains_name)",
+    ]
+    for s in sigs {
+        evidence.push(s.clone())
+    }
+    if doc.thermal.thermald_clamp.active_clamp || doc.thermal.rapl.msr_clamped_below_mmio {
+        let pl1_txt = match doc.thermal.rapl.effective_pl1_uw {
+            .Some(w) => prana.util.format_watts_uw(w),
+            .None => "unknown",
+        }
+        evidence.push("cross-correlated with active PL1/thermal clamp (effective PL1=$pl1_txt)")
+    }
+    let prochot_sigs = collect_prochot_vr_signals(doc)
+    if !prochot_sigs.is_empty() {
+        evidence.push("cross-correlated with PROCHOT/VR throttle flags: ${std.text.join(prochot_sigs, "; ")}")
+    }
+
+    let confidence: u64 = if is_any_battery_discharging(doc.power) || !prochot_sigs.is_empty() {
+        94u64
+    } else {
+        88u64
+    }
+
+    Option.Some(CausalChain {
+        id: "PWR_UNDERPOWERED_CHARGER",
+        title: "Underpowered AC/USB-PD charger or Type-C default-mode fallback",
+        severity: "warn",
+        confidence_pct: confidence,
+        summary: "Connected AC/USB-C power source cannot sustain system load or failed to negotiate a high-wattage USB-PD contract, risking battery drain on AC and EC/BDPROCHOT power clamping.",
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_INSPECT_CHARGER_PD",
+                tier: "observe",
+                title: "Inspect AC adapter, USB-PD contract wattage, and Type-C port state",
+                argv: ["prana", "doctor", "--only-issues", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+            Remediation {
+                id: "REM_WATCH_CHARGER_DRAW",
+                tier: "observe",
+                title: "Monitor battery discharge and RAPL package draw across 5 samples",
+                argv: ["prana", "watch", "--count", "5", "--interval-ms", "1000", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
+fn build_cpu_cluster_divergence_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    let epp = doc.power.cpu_epp
+    if !epp.mixed_epp && !epp.scaling_max_freq_divergent {
+        return Option.None
+    }
+    let drv = prana.util.opt_str_or(epp.scaling_driver, "unknown")
+    let evidence: Vec<str> = [
+        "scanned ${epp.cpu_count} cpufreq CPUs (driver=$drv)",
+    ]
+    if epp.mixed_epp {
+        evidence.push("mixed energy_performance_preference across cores: ${std.text.join(epp.distinct_epps, ", ")}")
+    }
+    if epp.scaling_max_freq_divergent {
+        match (epp.min_scaling_max_freq_khz, epp.max_scaling_max_freq_khz) {
+            (.Some(lo), .Some(hi)) => {
+                evidence.push("divergent scaling_max_freq across cores: min=${lo / 1000u64} MHz, max=${hi / 1000u64} MHz")
+            }
+            _ => evidence.push("divergent scaling_max_freq across cores"),
+        }
+    }
+
+    let remediations: Vec<Remediation> = [
+        Remediation {
+            id: "REM_INSPECT_CPU_CLUSTER_EPP",
+            tier: "observe",
+            title: "Inspect live platform_profile, EPP, and per-CPU scaling state",
+            argv: ["prana", "status", "--json"],
+            verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        },
+    ]
+    if epp.mixed_epp {
+        let target_epp = match doc.power.platform_profile.current {
+            .Some("low-power") | .Some("quiet") => "power",
+            .Some("performance") => "performance",
+            _ => "balance_performance",
+        }
+        remediations.push(Remediation {
+            id: "REM_UNIFY_CPU_EPP",
+            tier: "autonomous_safe",
+            title: "Apply uniform '$target_epp' EPP across all online CPUs with 2s verification",
+            argv: ["prana", "ctl", "epp", target_epp, "--verify-seconds", "2", "--json"],
+            verify_argv: ["prana", "status", "--json"],
+            rollback_argv: [],
+            requires_reboot: false,
+            polkit_reason: Option.None,
+        })
+    }
+
+    Option.Some(CausalChain {
+        id: "PWR_CPU_CLUSTER_DIVERGENCE",
+        title: "Per-CPU cluster EPP or scaling_max_freq divergence",
+        severity: "warn",
+        confidence_pct: 89u64,
+        summary: "Online CPU cores have inconsistent energy_performance_preference or asymmetric scaling_max_freq caps, causing uneven boost or elevated idle draw.",
+        evidence,
+        remediations,
+    })
+}
+
 fn build_high_idle_draw_chain(
     doc: prana.doctor.Report,
     gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
@@ -416,7 +1192,22 @@ fn build_high_idle_draw_chain(
         evidence.push("${gpu_clients.unreadable_pids} PIDs unreadable without root")
     }
     if doc.omarchy.pcie_aspm.active is .Some(aspm) {
-        evidence.push("pcie_aspm=$aspm")
+        if aspm == "performance" {
+            evidence.push("pcie_aspm=performance (ASPM power saving disabled)")
+        } else {
+            evidence.push("pcie_aspm=$aspm")
+        }
+    }
+    for blocker in collect_laptop_pm_blocker_evidence(doc) {
+        evidence.push(blocker.clone())
+    }
+    for bl in doc.discovery.backlights {
+        if backlight_brightness_pct(bl) is .Some(pct) && pct >= 80u64 {
+            evidence.push("high panel backlight ${bl.name}=${pct}% on battery")
+        }
+    }
+    if doc.power.cpu_epp.mixed_epp {
+        evidence.push("mixed CPU cluster EPP: ${std.text.join(doc.power.cpu_epp.distinct_epps, ", ")}")
     }
 
     let dgpu_active = doc.gpu.dgpu.runtime_status == Option.Some("active")
@@ -465,6 +1256,61 @@ fn build_high_idle_draw_chain(
     })
 }
 
+fn build_gpu_display_wired_wake_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    if !is_gpu_display_wired_wake(doc) {
+        return Option.None
+    }
+    let active_dgpu_conns = active_dgpu_external_connectors(doc)
+    let evidence: Vec<str> = []
+    for c in active_dgpu_conns {
+        let mode = prana.util.opt_str_or(c.preferred_mode, "unknown")
+        let dpms = prana.util.opt_str_or(c.dpms, "unknown")
+        let slot = prana.util.opt_str_or(c.pci_slot, doc.gpu.dgpu.bdf)
+        let drv = prana.util.opt_str_or(c.gpu_driver, prana.util.opt_str_or(doc.gpu.dgpu.driver, "unknown"))
+        evidence.push("dGPU-wired external connector active: ${c.connector} (mode=$mode, dpms=$dpms, pci=$slot, driver=$drv)")
+    }
+    let igpu_ports: Vec<str> = []
+    for c in doc.display_connectors {
+        if !c.gpu_is_dgpu && !c.is_internal {
+            let st = prana.util.opt_str_or(c.status, "unknown")
+            igpu_ports.push("${c.connector} ($st)")
+        }
+    }
+    if !igpu_ports.is_empty() {
+        evidence.push("available iGPU-wired display ports: ${std.text.join(igpu_ports, ", ")}")
+    } else {
+        evidence.push("no iGPU-wired external display ports detected")
+    }
+    evidence.push("hardware display wiring keeps dGPU out of D3cold while enabled (distinct from software compositor wake-locks)")
+
+    let summary = if !igpu_ports.is_empty() {
+        "Discrete GPU is kept active by a physically dGPU-wired external display output rather than a software wake-lock; moving the display to an iGPU-wired port restores D3cold."
+    } else {
+        "Discrete GPU is kept active by a physically dGPU-wired external display output rather than a software wake-lock."
+    }
+
+    Option.Some(CausalChain {
+        id: "GPU_DISPLAY_WIRED_WAKE",
+        title: "Discrete GPU kept awake by physically wired external display",
+        severity: "warn",
+        confidence_pct: 97u64,
+        summary,
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_INSPECT_DISPLAY_TOPOLOGY",
+                tier: "observe",
+                title: "Inspect DRM connector-to-GPU wiring and display power state",
+                argv: ["prana", "doctor", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
 fn build_gpu_wake_lock_chain(
     doc: prana.doctor.Report,
     gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
@@ -476,9 +1322,18 @@ fn build_gpu_wake_lock_chain(
         .Some(c) => c != "auto",
         .None => false,
     }
+    let ctrl_auto = doc.gpu.dgpu.power_control == Option.Some("auto")
     let active = doc.gpu.dgpu.runtime_status == Option.Some("active")
     let discharging = is_any_battery_discharging(doc.power)
     let has_clients = !gpu_clients.clients.is_empty()
+    let wired_display = is_gpu_display_wired_wake(doc)
+
+    // When a physically wired external display explains dGPU activity and there are neither
+    // software GPU clients nor a non-auto power/control override, let GPU_DISPLAY_WIRED_WAKE
+    // report the root cause cleanly without a misleading software wake-lock chain.
+    if wired_display && !has_clients && ctrl_auto {
+        return Option.None
+    }
 
     if !ctrl_bad && !(active && (discharging || has_clients)) {
         return Option.None
@@ -490,6 +1345,9 @@ fn build_gpu_wake_lock_chain(
         "dGPU ${doc.gpu.dgpu.bdf} runtime_status=${prana.util.opt_str_or(doc.gpu.dgpu.runtime_status, "unknown")}, power/control=${prana.util.opt_str_or(doc.gpu.dgpu.power_control, "unknown")}",
         "runtime_suspended_ms=$susp_ms, runtime_active_ms=$act_ms",
     ]
+    if wired_display {
+        evidence.push("cross-reference: GPU_DISPLAY_WIRED_WAKE is also active (external monitor wired to dGPU) alongside software client/PM wake-lock")
+    }
     if susp_ms > 0u64 {
         evidence.push("historical D3cold confirmed (runtime_suspended_ms=$susp_ms > 0)")
     }
@@ -579,13 +1437,35 @@ fn build_sleep_s0ix_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
         },
         _ => false,
     }
-    let expects_s2idle = is_intel_laptop_doc(doc)
+    let expects_s2idle = if is_desktop_doc(doc) {
+        sleep.expects_s2idle == Option.Some(true)
+            && sleep.expects_s2idle_reason == Option.Some("acpi_fadt_low_power_s0_idle")
+    } else {
+        match sleep.expects_s2idle {
+            .Some(v) => v,
+            .None => match doc.tables.fadt {
+                .Some(f) => f.low_power_s0_idle_capable,
+                .None => is_intel_laptop_doc(doc),
+            },
+        }
+    }
     let wrong_mode = expects_s2idle && active_mode != "s2idle" && active_mode != "unknown"
     let has_failures = fail_count > 0u64
-    let zero_res_after_suspend = active_mode == "s2idle"
+    let s0ix_low_history = expects_s2idle && low_history
+    let zero_res_after_suspend = expects_s2idle
+        && active_mode == "s2idle"
         && success_count > 0u64
         && res_us == Option.Some(0u64)
-    let nv_s0ix_disabled = doc.gpu.nvidia.s0ix_platform_support == Option.Some("Supported")
+    let amd_s0ix_zero = expects_s2idle
+        && sleep.amd_pmc.present
+        && active_mode == "s2idle"
+        && success_count > 0u64
+        && sleep.amd_pmc.s0ix_residency_us == Option.Some(0u64)
+    let pmc_blocking = expects_s2idle
+        && !sleep.pmc_core.blocking_ips.is_empty()
+        && (low_history || zero_res_after_suspend || !history_healthy)
+    let nv_s0ix_disabled = expects_s2idle
+        && doc.gpu.nvidia.s0ix_platform_support == Option.Some("Supported")
         && doc.gpu.nvidia.s0ix_status == Option.Some("Disabled")
 
     // Suppress false-alarm S0ix warnings when Omarchy sleep-history.tsv proves >= 70% S0ix
@@ -593,7 +1473,14 @@ fn build_sleep_s0ix_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
     if history_healthy && !has_failures && !wrong_mode {
         return Option.None
     }
-    if !low_history && !has_failures && !wrong_mode && !zero_res_after_suspend && !nv_s0ix_disabled {
+    if !s0ix_low_history
+        && !has_failures
+        && !wrong_mode
+        && !zero_res_after_suspend
+        && !amd_s0ix_zero
+        && !pmc_blocking
+        && !nv_s0ix_disabled
+    {
         return Option.None
     }
 
@@ -607,14 +1494,68 @@ fn build_sleep_s0ix_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
     if res_us is .Some(us) {
         evidence.push("low_power_idle_system_residency_us=$us")
     }
+    if sleep.pmc_core.slp_s0_residency_usec is .Some(slp) {
+        evidence.push("pmc_core slp_s0_residency_usec=$slp")
+    }
+    if !sleep.pmc_core.blocking_ips.is_empty() {
+        evidence.push("pmc_core blocking IPs: ${std.text.join(sleep.pmc_core.blocking_ips, ", ")}")
+    }
+    if !sleep.pmc_core.ltr_blocking_ips.is_empty() {
+        evidence.push("pmc_core LTR blocking IPs: ${std.text.join(sleep.pmc_core.ltr_blocking_ips, ", ")}")
+    }
+    if sleep.amd_pmc.present {
+        let amd_parts: Vec<str> = []
+        if sleep.amd_pmc.s0ix_residency_us is .Some(us) {
+            amd_parts.push("s0ix_residency_us=$us")
+        }
+        if sleep.amd_pmc.last_sleep_time_us is .Some(lst) {
+            amd_parts.push("last_sleep_time_us=$lst")
+        }
+        if sleep.amd_pmc.s0i3_entry_count is .Some(cnt) {
+            amd_parts.push("s0i3_entry_count=$cnt")
+        }
+        if sleep.amd_pmc.smu_fw_version is .Some(fw) {
+            amd_parts.push("smu_fw=$fw")
+        }
+        if !amd_parts.is_empty() {
+            evidence.push("amd_pmc S0i3: ${std.text.join(amd_parts, ", ")}")
+        }
+    }
     if nv_s0ix_disabled {
         evidence.push("NVIDIA S0ix platform=Supported, status=Disabled")
+    }
+    if sleep.top_prevent_suspend_source is .Some(ws) {
+        evidence.push("top prevent_suspend wakeup source: ${ws.name} (${ws.id}, prevent_suspend_time_ms=${ws.prevent_suspend_time_ms}, events=${ws.event_count})")
+    }
+    let resolved_wakeups: Vec<str> = []
+    for rw in sleep.resolved_wakeup_devices {
+        if rw.pci_bdf is .Some(bdf) {
+            let drv = prana.util.opt_str_or(rw.pci_driver, "unknown")
+            let desc = match rw.wakeup_count {
+                .Some(wc) => "${rw.device} -> $bdf ($drv, wakeups=$wc)",
+                .None => "${rw.device} -> $bdf ($drv)",
+            }
+            resolved_wakeups.push(desc)
+        }
+    }
+    if !resolved_wakeups.is_empty() {
+        evidence.push("resolved PCI wakeup devices: ${std.text.join(resolved_wakeups, "; ")}")
     }
     if !sleep.enabled_wakeup_devices.is_empty() {
         evidence.push("enabled ACPI wakeups: ${std.text.join(sleep.enabled_wakeup_devices, " ")}")
     }
+    if doc.omarchy.pcie_aspm.active == Option.Some("performance") {
+        evidence.push("pcie_aspm=performance (ASPM power saving disabled)")
+    }
+    for blocker in collect_laptop_pm_blocker_evidence(doc) {
+        evidence.push(blocker.clone())
+    }
 
-    let confidence: u64 = if low_history || has_failures || wrong_mode { 92u64 } else { 78u64 }
+    let confidence: u64 = if s0ix_low_history || has_failures || wrong_mode || pmc_blocking || amd_s0ix_zero {
+        92u64
+    } else {
+        78u64
+    }
 
     let remediations: Vec<Remediation> = [
         Remediation {
@@ -826,6 +1767,44 @@ fn build_rapid_charge_chain(root: str, doc: prana.doctor.Report) -> Option<Causa
     })
 }
 
+fn build_radio_rfkill_hard_blocked_chain(doc: prana.doctor.Report) -> Option<CausalChain> {
+    if !doc.radio.any_hard_blocked {
+        return Option.None
+    }
+    let evidence: Vec<str> = []
+    for rf in doc.radio.rfkill {
+        if rf.hard_blocked == Option.Some(true) {
+            let rname = prana.util.opt_str_or(rf.name, rf.entry)
+            let rtype = prana.util.opt_str_or(rf.rfkill_type, "radio")
+            evidence.push("rfkill ${rf.entry} ($rname, type=$rtype): hard=1 (hardware kill switch / BIOS / EC)")
+        }
+    }
+    if evidence.is_empty() {
+        evidence.push("rfkill reports hardware hard-block active")
+    }
+
+    Option.Some(CausalChain {
+        id: "RADIO_RFKILL_HARD_BLOCKED",
+        title: "Wireless radio hardware-blocked (rfkill hard block)",
+        severity: "warn",
+        confidence_pct: 98u64,
+        summary: "One or more wireless radios are hardware-blocked via rfkill and cannot be re-enabled in software without toggling the physical kill switch, hotkey, or BIOS/EC wireless setting.",
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_INSPECT_RFKILL",
+                tier: "observe",
+                title: "Inspect rfkill switch and wireless radio power-management findings",
+                argv: ["prana", "doctor", "--only-issues", "--json"],
+                verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
 fn collect_observability_gaps(
     doc: prana.doctor.Report,
     gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
@@ -848,6 +1827,9 @@ fn collect_observability_gaps(
     }
     if is_intel_laptop_doc(doc) && doc.sleep.pmc_core_status == "needs_root" {
         gaps.push("/sys/kernel/debug/pmc_core requires root for S0ix substate breakdown")
+    }
+    if doc.sleep.amd_pmc.present && doc.sleep.amd_pmc.debugfs_status == "needs_root" {
+        gaps.push("/sys/kernel/debug/amd_pmc/smu_fw_info requires root for AMD SMU S0i3 breakdown")
     }
     if doc.efivars.status == "needs_root" {
         gaps.push("UEFI efivars require root")
@@ -893,12 +1875,19 @@ pub fn from_doctor_with_inv_and_clients_ro(
     let base = if root.is_empty() { "/" } else { root.clone() }
     let chains: Vec<CausalChain> = []
     if build_thermal_chain(doc) is .Some(c) { chains.push(c) }
+    if build_bdprochot_or_vr_chain(doc) is .Some(c) { chains.push(c) }
+    if build_fan_stall_chain(doc) is .Some(c) { chains.push(c) }
+    if build_power_daemon_conflict_chain(doc) is .Some(c) { chains.push(c) }
     if build_ppd_conflict_chain(doc) is .Some(c) { chains.push(c) }
+    if build_underpowered_charger_chain(doc) is .Some(c) { chains.push(c) }
+    if build_cpu_cluster_divergence_chain(doc) is .Some(c) { chains.push(c) }
     if build_high_idle_draw_chain(doc, gpu_clients) is .Some(c) { chains.push(c) }
+    if build_gpu_display_wired_wake_chain(doc) is .Some(c) { chains.push(c) }
     if build_gpu_wake_lock_chain(doc, gpu_clients) is .Some(c) { chains.push(c) }
     if build_sleep_s0ix_chain(doc) is .Some(c) { chains.push(c) }
     if build_audio_chain(doc) is .Some(c) { chains.push(c) }
     if build_rapid_charge_chain(base, doc) is .Some(c) { chains.push(c) }
+    if build_radio_rfkill_hard_blocked_chain(doc) is .Some(c) { chains.push(c) }
 
     Report {
         schema_version: prana.envelope.SCHEMA_VERSION,
@@ -1203,9 +2192,1100 @@ fn find_burst_rapl_pkg_paths_ro(root: str) -> (Option<str>, Option<u64>) needs {
     }
 }
 
+struct CpuIdleStateSnap {
+    name: str,
+    time_us: u64,
+    usage: u64,
+}
+
+struct IndexedIdleState {
+    index: u64,
+    entry: str,
+}
+
+struct ThreadSnap {
+    tid: u64,
+    comm: str,
+    voluntary_ctxt_switches: u64,
+    starttime: Option<u64> = Option.None,
+}
+
+struct ProcSnap {
+    pid: u64,
+    comm: str,
+    total_ticks: u64,
+    voluntary_ctxt_switches: u64,
+    starttime: Option<u64> = Option.None,
+    threads: Vec<ThreadSnap> = [],
+}
+
+struct ParsedProcStat {
+    comm: str,
+    total_ticks: u64,
+    starttime: Option<u64>,
+}
+
+struct ProcSnapBatch {
+    procs: Vec<ProcSnap>,
+    unreadable_pids: u64,
+}
+
+struct IrqSnap {
+    irq: str,
+    description: str,
+    count: u64,
+}
+
+struct WakeupSnap {
+    id: str,
+    name: str,
+    event_count: u64,
+}
+
+struct BurstDiffSnap {
+    cpuidle: Vec<CpuIdleStateSnap>,
+    pmc_cstates: Vec<prana.hw.sleep.PackageCstateResidency>,
+    procs: ProcSnapBatch,
+    irqs: Vec<IrqSnap>,
+    wakeups: Vec<WakeupSnap>,
+    thermal_throttle: prana.hw.thermal.CpuThermalThrottleInfo,
+}
+
+fn is_cpu_dir_name(name: str) -> bool {
+    name.starts_with("cpu")
+        && name.len() > 3u64
+        && prana.util.is_ascii_digits(name[3u64..name.len()])
+}
+
+fn parse_cpuidle_state_index(name: str) -> Option<u64> {
+    if !name.starts_with("state") || name.len() <= 5u64 {
+        return Option.None
+    }
+    let digits = name[5u64..name.len()]
+    if !prana.util.is_ascii_digits(digits) {
+        return Option.None
+    }
+    prana.util.parse_u64_opt(digits)
+}
+
+fn cmp_indexed_idle_state(a: IndexedIdleState, b: IndexedIdleState) -> std.Ordering {
+    prana.util.cmp_u64(a.index, b.index)
+}
+
+fn snapshot_cpuidle_ro(base: str) -> Vec<CpuIdleStateSnap> needs { prana.sysfs.Read } {
+    let cpu_root = prana.util.join_root(base, "sys/devices/system/cpu")
+    let cpu_names = prana.sysfs.list_sorted_names_ro(cpu_root)
+    let agg: Vec<CpuIdleStateSnap> = []
+    for cpu_name in cpu_names {
+        if !is_cpu_dir_name(cpu_name) {
+            continue
+        }
+        let idle_dir = std.path.join_in(
+            std.path.PathFlavor.Posix,
+            std.path.join_in(std.path.PathFlavor.Posix, cpu_root, cpu_name),
+            "cpuidle",
+        )
+        let state_names = prana.sysfs.list_sorted_names_ro(idle_dir)
+        let indexed: Vec<IndexedIdleState> = []
+        for sname in state_names {
+            if parse_cpuidle_state_index(sname) is .Some(sidx) {
+                indexed.push(IndexedIdleState { index: sidx, entry: sname.clone() })
+            }
+        }
+        indexed.sort_by(cmp_indexed_idle_state)
+        for st in indexed {
+            let sdir = std.path.join_in(std.path.PathFlavor.Posix, idle_dir, st.entry)
+            let name = match prana.sysfs.opt_nonempty_ro(std.path.join_in(std.path.PathFlavor.Posix, sdir, "name")) {
+                .Some(n) => n,
+                .None => continue,
+            }
+            let time_opt = prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, sdir, "time"))
+            let usage_opt = prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, sdir, "usage"))
+            if time_opt.is_none() && usage_opt.is_none() {
+                continue
+            }
+            let time_us = time_opt ?? 0u64
+            let usage = usage_opt ?? 0u64
+            let found = false
+            let ai: u64 = 0u64
+            while ai < agg.len() {
+                if agg[ai].name == name {
+                    let prev = agg[ai].clone()
+                    agg[ai] = CpuIdleStateSnap {
+                        name: prev.name,
+                        time_us: std.u64.saturating_add(prev.time_us, time_us),
+                        usage: std.u64.saturating_add(prev.usage, usage),
+                    }
+                    found = true
+                    break
+                }
+                ai = ai + 1u64
+            }
+            if !found {
+                agg.push(CpuIdleStateSnap { name, time_us, usage })
+            }
+        }
+    }
+    agg
+}
+
+fn snapshot_pmc_cstates_ro(base: str) -> Vec<prana.hw.sleep.PackageCstateResidency> needs { prana.sysfs.Read } {
+    let path = prana.util.join_root(base, "sys/kernel/debug/pmc_core/package_cstate_show")
+    match prana.sysfs.opt_text_ro(path) {
+        .Some(text) => prana.hw.sleep.parse_package_cstate_show(text),
+        .None => [],
+    }
+}
+
+fn parse_proc_stat_line(text: str) -> Option<ParsedProcStat> {
+    let n = text.len()
+    let first_lparen: Option<u64> = Option.None
+    let last_rparen: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '(' && first_lparen.is_none() {
+            first_lparen = Option.Some(i)
+        } else if b == ')' {
+            last_rparen = Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    let lp = match first_lparen {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let rp = match last_rparen {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if rp <= lp || rp + 1u64 >= n {
+        return Option.None
+    }
+    let comm = text[(lp + 1u64)..rp].clone()
+    let rest = text[(rp + 1u64)..n].trim()
+    let fields = std.text.split_whitespace(rest)
+    if fields.len() < 13u64 {
+        return Option.None
+    }
+    let utime = match prana.util.parse_u64_opt(fields[11u64]) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let stime = match prana.util.parse_u64_opt(fields[12u64]) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let starttime: Option<u64> = if fields.len() > 19u64 {
+        prana.util.parse_u64_opt(fields[19u64])
+    } else {
+        Option.None
+    }
+    Option.Some(ParsedProcStat {
+        comm,
+        total_ticks: std.u64.saturating_add(utime, stime),
+        starttime,
+    })
+}
+
+fn parse_proc_status_voluntary_ctxt(text: str) -> u64 {
+    for line in text.lines() {
+        if prana.util.split_key_value(line) is .Some((key, val)) {
+            if key == "voluntary_ctxt_switches" {
+                return prana.util.parse_u64_opt(val) ?? 0u64
+            }
+        }
+    }
+    0u64
+}
+
+fn find_burst_cpu_dirs_ro(base: str) -> Vec<str> needs { prana.sysfs.Read } {
+    let cpu_root = prana.util.join_root(base, "sys/devices/system/cpu")
+    let names = prana.sysfs.list_sorted_names_ro(cpu_root)
+    let dirs: Vec<str> = []
+    for name in names {
+        if is_cpu_dir_name(name) {
+            dirs.push(std.path.join_in(std.path.PathFlavor.Posix, cpu_root, name))
+        }
+    }
+    dirs
+}
+
+fn sample_max_online_cpu_freq_khz_ro(cpu_dirs: Vec<str>) -> Option<u64> needs { prana.sysfs.Read } {
+    let max_khz: Option<u64> = Option.None
+    for cdir in cpu_dirs {
+        let online_path = std.path.join_in(std.path.PathFlavor.Posix, cdir, "online")
+        if prana.sysfs.opt_u64_ro(online_path) == Option.Some(0u64) {
+            continue
+        }
+        let freq_path = std.path.join_in(
+            std.path.PathFlavor.Posix,
+            std.path.join_in(std.path.PathFlavor.Posix, cdir, "cpufreq"),
+            "scaling_cur_freq",
+        )
+        if prana.sysfs.opt_u64_ro(freq_path) is .Some(f) && f > 0u64 {
+            max_khz = match max_khz {
+                .Some(prev) => Option.Some(if f > prev { f } else { prev }),
+                .None => Option.Some(f),
+            }
+        }
+    }
+    max_khz
+}
+
+fn snapshot_proc_threads_ro(
+    pid_dir: str,
+    pid: u64,
+    leader: ParsedProcStat,
+) -> (Vec<ThreadSnap>, u64) needs { prana.sysfs.Read } {
+    let task_dir = std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "task")
+    let tid_names = prana.sysfs.list_sorted_names_ro(task_dir)
+    let threads: Vec<ThreadSnap> = []
+    let total_vcs: u64 = 0u64
+    for tid_name in tid_names {
+        if !prana.util.is_ascii_digits(tid_name) {
+            continue
+        }
+        let tid = match prana.util.parse_u64_opt(tid_name) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let tid_dir = std.path.join_in(std.path.PathFlavor.Posix, task_dir, tid_name)
+        let status_path = std.path.join_in(std.path.PathFlavor.Posix, tid_dir, "status")
+        let status_text = match prana.sysfs.opt_text_ro(status_path) {
+            .Some(st) => st,
+            .None => continue,
+        }
+        let t_vcs = parse_proc_status_voluntary_ctxt(status_text)
+        let (t_comm, t_starttime): (str, Option<u64>) = if tid == pid {
+            (leader.comm.clone(), leader.starttime)
+        } else {
+            let t_stat_path = std.path.join_in(std.path.PathFlavor.Posix, tid_dir, "stat")
+            match prana.sysfs.opt_text_ro(t_stat_path) {
+                .Some(st_text) => match parse_proc_stat_line(st_text) {
+                    .Some(tp) => (tp.comm, tp.starttime),
+                    .None => (leader.comm.clone(), Option.None),
+                },
+                .None => (leader.comm.clone(), Option.None),
+            }
+        }
+        total_vcs = std.u64.saturating_add(total_vcs, t_vcs)
+        threads.push(ThreadSnap {
+            tid,
+            comm: t_comm,
+            voluntary_ctxt_switches: t_vcs,
+            starttime: t_starttime,
+        })
+    }
+    (threads, total_vcs)
+}
+
+fn snapshot_procs_ro(base: str) -> ProcSnapBatch needs { prana.sysfs.Read } {
+    let proc_dir = prana.util.join_root(base, "proc")
+    let names = prana.sysfs.list_sorted_names_ro(proc_dir)
+    let procs: Vec<ProcSnap> = []
+    let unreadable_pids: u64 = 0u64
+    for name in names {
+        if !prana.util.is_ascii_digits(name) {
+            continue
+        }
+        let pid = match prana.util.parse_u64_opt(name) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let pid_dir = std.path.join_in(std.path.PathFlavor.Posix, proc_dir, name)
+        let stat_path = std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "stat")
+        let stat_opt: Option<str> = try {
+            Option.Some(prana.sysfs.Read.read_text(stat_path)?)
+        } catch {
+            prana.sysfs.Error.NeedsRoot { .. } => {
+                unreadable_pids = unreadable_pids + 1u64
+                Option.None
+            }
+            prana.sysfs.Error.Missing { .. }
+            | prana.sysfs.Error.Malformed { .. }
+            | prana.sysfs.Error.Io { .. } => Option.None,
+        }
+        let stat_text = match stat_opt {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let parsed = match parse_proc_stat_line(stat_text) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let (threads, task_vcs) = snapshot_proc_threads_ro(pid_dir, pid, parsed)
+        let vcs: u64 = if !threads.is_empty() {
+            task_vcs
+        } else {
+            let status_path = std.path.join_in(std.path.PathFlavor.Posix, pid_dir, "status")
+            match prana.sysfs.opt_text_ro(status_path) {
+                .Some(st_text) => parse_proc_status_voluntary_ctxt(st_text),
+                .None => 0u64,
+            }
+        }
+        procs.push(ProcSnap {
+            pid,
+            comm: parsed.comm,
+            total_ticks: parsed.total_ticks,
+            voluntary_ctxt_switches: vcs,
+            starttime: parsed.starttime,
+            threads,
+        })
+    }
+    ProcSnapBatch { procs, unreadable_pids }
+}
+
+fn parse_proc_interrupts(text: str) -> Vec<IrqSnap> {
+    let out: Vec<IrqSnap> = []
+    let seen_header = false
+    let cpu_cols: u64 = 0u64
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if !seen_header {
+            seen_header = true
+            if !std.text.contains(trimmed, ":") {
+                let htoks = std.text.split_whitespace(trimmed)
+                let cpus: u64 = 0u64
+                for tok in htoks {
+                    if std.text.ascii_lower_str(tok).starts_with("cpu") {
+                        cpus = cpus + 1u64
+                    }
+                }
+                cpu_cols = if cpus > 0u64 { cpus } else { htoks.len() }
+                continue
+            }
+        }
+        let colon_opt: Option<u64> = try {
+            Option.Some(std.text.find(trimmed, ":")?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        let colon = match colon_opt {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        let irq = trimmed[0u64..colon].trim()
+        if !prana.util.is_ascii_digits(irq) {
+            continue
+        }
+        let rest = if colon + 1u64 < trimmed.len() {
+            trimmed[(colon + 1u64)..trimmed.len()].trim()
+        } else {
+            ""
+        }
+        let toks = std.text.split_whitespace(rest)
+        let total: u64 = 0u64
+        let saw_num = false
+        let i: u64 = 0u64
+        while i < toks.len() && (cpu_cols == 0u64 || i < cpu_cols) {
+            match prana.util.parse_u64_opt(toks[i]) {
+                .Some(v) => {
+                    total = std.u64.saturating_add(total, v)
+                    saw_num = true
+                    i = i + 1u64
+                }
+                .None => break,
+            }
+        }
+        if !saw_num {
+            continue
+        }
+        let desc_parts: Vec<str> = []
+        let j = i
+        while j < toks.len() {
+            desc_parts.push(toks[j].clone())
+            j = j + 1u64
+        }
+        out.push(IrqSnap {
+            irq,
+            description: std.text.join(desc_parts, " "),
+            count: total,
+        })
+    }
+    out
+}
+
+fn snapshot_irqs_ro(base: str) -> Vec<IrqSnap> needs { prana.sysfs.Read } {
+    let path = prana.util.join_root(base, "proc/interrupts")
+    match prana.sysfs.opt_text_ro(path) {
+        .Some(text) => parse_proc_interrupts(text),
+        .None => [],
+    }
+}
+
+fn snapshot_wakeups_ro(base: str) -> Vec<WakeupSnap> needs { prana.sysfs.Read } {
+    let wdir = prana.util.join_root(base, "sys/class/wakeup")
+    let names = prana.sysfs.list_sorted_names_ro(wdir)
+    let out: Vec<WakeupSnap> = []
+    for id in names {
+        if !id.starts_with("wakeup") {
+            continue
+        }
+        let dir = std.path.join_in(std.path.PathFlavor.Posix, wdir, id)
+        let name = prana.sysfs.opt_nonempty_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "name")) ?? id.clone()
+        let event_count = prana.sysfs.opt_u64_ro(std.path.join_in(std.path.PathFlavor.Posix, dir, "event_count")) ?? 0u64
+        out.push(WakeupSnap {
+            id: id.clone(),
+            name,
+            event_count,
+        })
+    }
+    out
+}
+
+fn snapshot_burst_diff_ro(base: str) -> BurstDiffSnap needs { prana.sysfs.Read } {
+    BurstDiffSnap {
+        cpuidle: snapshot_cpuidle_ro(base),
+        pmc_cstates: snapshot_pmc_cstates_ro(base),
+        procs: snapshot_procs_ro(base),
+        irqs: snapshot_irqs_ro(base),
+        wakeups: snapshot_wakeups_ro(base),
+        thermal_throttle: prana.hw.thermal.probe_cpu_thermal_throttle_ro(base),
+    }
+}
+
+fn compute_cpuidle_deltas(
+    start: Vec<CpuIdleStateSnap>,
+    end: Vec<CpuIdleStateSnap>,
+    elapsed_ms: u64,
+) -> (Vec<CpuIdleStateDelta>, u64) {
+    let raw: Vec<CpuIdleStateSnap> = []
+    let total_delta_time_us: u64 = 0u64
+    for e in end {
+        let found = false
+        let s_time: u64 = 0u64
+        let s_usage: u64 = 0u64
+        for s in start {
+            if s.name == e.name {
+                found = true
+                s_time = s.time_us
+                s_usage = s.usage
+                break
+            }
+        }
+        if !start.is_empty() && !found {
+            continue
+        }
+        let dt = if e.time_us >= s_time { e.time_us - s_time } else { 0u64 }
+        let du = if e.usage >= s_usage { e.usage - s_usage } else { 0u64 }
+        total_delta_time_us = std.u64.saturating_add(total_delta_time_us, dt)
+        raw.push(CpuIdleStateSnap {
+            name: e.name.clone(),
+            time_us: dt,
+            usage: du,
+        })
+    }
+    let out: Vec<CpuIdleStateDelta> = []
+    for r in raw {
+        let res_x10 = if total_delta_time_us > 0u64 {
+            scale_div_u64(r.time_us, 1000u64, total_delta_time_us)
+        } else {
+            0u64
+        }
+        out.push(CpuIdleStateDelta {
+            name: r.name.clone(),
+            delta_time_us: r.time_us,
+            residency_pct_x10: res_x10,
+            delta_usage: r.usage,
+            wakeups_per_sec: scale_div_u64(r.usage, 1000u64, elapsed_ms),
+        })
+    }
+    (out, total_delta_time_us)
+}
+
+fn compute_pmc_cstate_deltas(
+    start: Vec<prana.hw.sleep.PackageCstateResidency>,
+    end: Vec<prana.hw.sleep.PackageCstateResidency>,
+) -> Vec<PmcCstateDelta> {
+    let out: Vec<PmcCstateDelta> = []
+    for e in end {
+        let s_val: u64 = 0u64
+        for s in start {
+            if s.state == e.state {
+                s_val = s.value
+                break
+            }
+        }
+        let delta = if e.value >= s_val { e.value - s_val } else { 0u64 }
+        if delta > 0u64 || e.state == "PC8" || e.state == "PC10" {
+            out.push(PmcCstateDelta {
+                state: e.state.clone(),
+                delta,
+            })
+        }
+    }
+    out
+}
+
+fn cmp_proc_cpu_desc(a: BurstProcessDelta, b: BurstProcessDelta) -> std.Ordering {
+    if a.cpu_pct_x10 > b.cpu_pct_x10 { return std.Ordering.Less }
+    if a.cpu_pct_x10 < b.cpu_pct_x10 { return std.Ordering.Greater }
+    if a.voluntary_ctxt_switches_per_sec > b.voluntary_ctxt_switches_per_sec { return std.Ordering.Less }
+    if a.voluntary_ctxt_switches_per_sec < b.voluntary_ctxt_switches_per_sec { return std.Ordering.Greater }
+    if a.cpu_ticks_delta > b.cpu_ticks_delta { return std.Ordering.Less }
+    if a.cpu_ticks_delta < b.cpu_ticks_delta { return std.Ordering.Greater }
+    if a.pid > b.pid { std.Ordering.Less } else if a.pid < b.pid { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn cmp_proc_vcs_desc(a: BurstProcessDelta, b: BurstProcessDelta) -> std.Ordering {
+    if a.voluntary_ctxt_switches_per_sec > b.voluntary_ctxt_switches_per_sec { return std.Ordering.Less }
+    if a.voluntary_ctxt_switches_per_sec < b.voluntary_ctxt_switches_per_sec { return std.Ordering.Greater }
+    if a.cpu_pct_x10 > b.cpu_pct_x10 { return std.Ordering.Less }
+    if a.cpu_pct_x10 < b.cpu_pct_x10 { return std.Ordering.Greater }
+    if a.voluntary_ctxt_switches_delta > b.voluntary_ctxt_switches_delta { return std.Ordering.Less }
+    if a.voluntary_ctxt_switches_delta < b.voluntary_ctxt_switches_delta { return std.Ordering.Greater }
+    if a.pid > b.pid { std.Ordering.Less } else if a.pid < b.pid { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn compute_single_thread_vcs_delta(s_threads: Vec<ThreadSnap>, et: ThreadSnap) -> u64 {
+    for st in s_threads {
+        if st.tid == et.tid {
+            return match (st.starttime, et.starttime) {
+                (.Some(ts0), .Some(ts1)) => {
+                    if ts0 == ts1 {
+                        if et.voluntary_ctxt_switches >= st.voluntary_ctxt_switches {
+                            et.voluntary_ctxt_switches - st.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                    } else {
+                        et.voluntary_ctxt_switches
+                    }
+                }
+                _ => {
+                    if st.comm == et.comm {
+                        if et.voluntary_ctxt_switches >= st.voluntary_ctxt_switches {
+                            et.voluntary_ctxt_switches - st.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                    } else {
+                        0u64
+                    }
+                }
+            }
+        }
+    }
+    et.voluntary_ctxt_switches
+}
+
+fn compute_thread_vcs_delta(s_threads: Vec<ThreadSnap>, e_threads: Vec<ThreadSnap>) -> u64 {
+    let total_delta: u64 = 0u64
+    for et in e_threads {
+        total_delta = std.u64.saturating_add(
+            total_delta,
+            compute_single_thread_vcs_delta(s_threads, et),
+        )
+    }
+    total_delta
+}
+
+fn compute_proc_deltas(
+    start: Vec<ProcSnap>,
+    end: Vec<ProcSnap>,
+    elapsed_ms: u64,
+) -> (Vec<BurstProcessDelta>, Vec<BurstProcessDelta>) {
+    let cpu_cands: Vec<BurstProcessDelta> = []
+    let vcs_cands: Vec<BurstProcessDelta> = []
+    for e in end {
+        let same_pid: Option<ProcSnap> = Option.None
+        for s in start {
+            if s.pid == e.pid {
+                same_pid = Option.Some(s.clone())
+                break
+            }
+        }
+        let (ticks_delta, vcs_delta): (u64, u64) = match same_pid {
+            .Some(s) => match (s.starttime, e.starttime) {
+                (.Some(st0), .Some(st1)) => {
+                    if st0 == st1 {
+                        let td = if e.total_ticks >= s.total_ticks {
+                            e.total_ticks - s.total_ticks
+                        } else {
+                            0u64
+                        }
+                        let vd = if !s.threads.is_empty() && !e.threads.is_empty() {
+                            compute_thread_vcs_delta(s.threads, e.threads)
+                        } else if e.voluntary_ctxt_switches >= s.voluntary_ctxt_switches {
+                            e.voluntary_ctxt_switches - s.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                        (td, vd)
+                    } else {
+                        (e.total_ticks, e.voluntary_ctxt_switches)
+                    }
+                }
+                _ => {
+                    if s.comm == e.comm {
+                        let td = if e.total_ticks >= s.total_ticks {
+                            e.total_ticks - s.total_ticks
+                        } else {
+                            0u64
+                        }
+                        let vd = if !s.threads.is_empty() && !e.threads.is_empty() {
+                            compute_thread_vcs_delta(s.threads, e.threads)
+                        } else if e.voluntary_ctxt_switches >= s.voluntary_ctxt_switches {
+                            e.voluntary_ctxt_switches - s.voluntary_ctxt_switches
+                        } else {
+                            0u64
+                        }
+                        (td, vd)
+                    } else {
+                        (0u64, 0u64)
+                    }
+                }
+            },
+            .None => (e.total_ticks, e.voluntary_ctxt_switches),
+        }
+        if ticks_delta == 0u64 && vcs_delta == 0u64 {
+            continue
+        }
+        let entry = BurstProcessDelta {
+            pid: e.pid,
+            comm: e.comm.clone(),
+            cpu_ticks_delta: ticks_delta,
+            cpu_pct_x10: scale_div_u64(ticks_delta, 10000u64, elapsed_ms),
+            voluntary_ctxt_switches_delta: vcs_delta,
+            voluntary_ctxt_switches_per_sec: scale_div_u64(vcs_delta, 1000u64, elapsed_ms),
+        }
+        if ticks_delta > 0u64 {
+            cpu_cands.push(entry.clone())
+        }
+        if vcs_delta > 0u64 {
+            vcs_cands.push(entry)
+        }
+    }
+    cpu_cands.sort_by(cmp_proc_cpu_desc)
+    vcs_cands.sort_by(cmp_proc_vcs_desc)
+    let top_cpu: Vec<BurstProcessDelta> = []
+    let i: u64 = 0u64
+    while i < cpu_cands.len() && i < 5u64 {
+        top_cpu.push(cpu_cands[i].clone())
+        i = i + 1u64
+    }
+    let top_vcs: Vec<BurstProcessDelta> = []
+    let j: u64 = 0u64
+    while j < vcs_cands.len() && j < 5u64 {
+        top_vcs.push(vcs_cands[j].clone())
+        j = j + 1u64
+    }
+    (top_cpu, top_vcs)
+}
+
+fn cmp_irq_desc(a: BurstIrqDelta, b: BurstIrqDelta) -> std.Ordering {
+    if a.irqs_per_sec > b.irqs_per_sec { return std.Ordering.Less }
+    if a.irqs_per_sec < b.irqs_per_sec { return std.Ordering.Greater }
+    if a.delta_count > b.delta_count { return std.Ordering.Less }
+    if a.delta_count < b.delta_count { return std.Ordering.Greater }
+    std.text.cmp(b.irq, a.irq)
+}
+
+fn compute_irq_deltas(
+    start: Vec<IrqSnap>,
+    end: Vec<IrqSnap>,
+    elapsed_ms: u64,
+) -> Vec<BurstIrqDelta> {
+    let cands: Vec<BurstIrqDelta> = []
+    for e in end {
+        if !prana.util.is_ascii_digits(e.irq) {
+            continue
+        }
+        let found = false
+        let s_count: u64 = 0u64
+        for s in start {
+            if s.irq == e.irq {
+                found = true
+                s_count = s.count
+                break
+            }
+        }
+        if !start.is_empty() && !found {
+            continue
+        }
+        let delta = if e.count >= s_count { e.count - s_count } else { 0u64 }
+        if delta == 0u64 {
+            continue
+        }
+        cands.push(BurstIrqDelta {
+            irq: e.irq.clone(),
+            description: e.description.clone(),
+            delta_count: delta,
+            irqs_per_sec: scale_div_u64(delta, 1000u64, elapsed_ms),
+        })
+    }
+    cands.sort_by(cmp_irq_desc)
+    let out: Vec<BurstIrqDelta> = []
+    let i: u64 = 0u64
+    while i < cands.len() && i < 5u64 {
+        out.push(cands[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn cmp_wakeup_desc(a: BurstWakeupDelta, b: BurstWakeupDelta) -> std.Ordering {
+    if a.events_per_sec > b.events_per_sec { return std.Ordering.Less }
+    if a.events_per_sec < b.events_per_sec { return std.Ordering.Greater }
+    if a.delta_events > b.delta_events { return std.Ordering.Less }
+    if a.delta_events < b.delta_events { return std.Ordering.Greater }
+    std.text.cmp(b.id, a.id)
+}
+
+fn compute_wakeup_deltas(
+    start: Vec<WakeupSnap>,
+    end: Vec<WakeupSnap>,
+    elapsed_ms: u64,
+) -> Vec<BurstWakeupDelta> {
+    let cands: Vec<BurstWakeupDelta> = []
+    for e in end {
+        let s_events: u64 = 0u64
+        for s in start {
+            if s.id == e.id {
+                s_events = s.event_count
+                break
+            }
+        }
+        let delta = if e.event_count >= s_events { e.event_count - s_events } else { 0u64 }
+        if delta == 0u64 {
+            continue
+        }
+        cands.push(BurstWakeupDelta {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            delta_events: delta,
+            events_per_sec: scale_div_u64(delta, 1000u64, elapsed_ms),
+        })
+    }
+    cands.sort_by(cmp_wakeup_desc)
+    let out: Vec<BurstWakeupDelta> = []
+    let i: u64 = 0u64
+    while i < cands.len() && i < 5u64 {
+        out.push(cands[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn is_shallow_cstate_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    low == "poll"
+        || low == "c1"
+        || low == "c1e"
+        || low.starts_with("c1_")
+        || low.starts_with("c1-")
+        || low.starts_with("c1e_")
+        || low.starts_with("c1e-")
+}
+
+fn is_deep_cstate_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    low == "c3"
+        || low.starts_with("c3_")
+        || low.starts_with("c3-")
+        || low.starts_with("c6")
+        || low.starts_with("c7")
+        || low.starts_with("c8")
+        || low.starts_with("c9")
+        || low.starts_with("c10")
+        || low.starts_with("s0i")
+}
+
+fn is_proc_cstate_offender(p: BurstProcessDelta) -> bool {
+    p.cpu_pct_x10 >= 100u64 || p.voluntary_ctxt_switches_per_sec >= 250u64
+}
+
+fn build_burst_cstate_blocked_chain(
+    cpuidle_deltas: Vec<CpuIdleStateDelta>,
+    total_cpuidle_delta_us: u64,
+    pmc_cstate_deltas: Vec<PmcCstateDelta>,
+    top_cpu_procs: Vec<BurstProcessDelta>,
+    top_ctxt_switch_procs: Vec<BurstProcessDelta>,
+) -> Option<CausalChain> {
+    if cpuidle_deltas.is_empty() || total_cpuidle_delta_us == 0u64 {
+        return Option.None
+    }
+    let shallow_x10: u64 = 0u64
+    let deep_x10: u64 = 0u64
+    let has_deep_state = false
+    let idle_parts: Vec<str> = []
+    for d in cpuidle_deltas {
+        if is_shallow_cstate_name(d.name) {
+            shallow_x10 = std.u64.saturating_add(shallow_x10, d.residency_pct_x10)
+        }
+        if is_deep_cstate_name(d.name) {
+            has_deep_state = true
+            deep_x10 = std.u64.saturating_add(deep_x10, d.residency_pct_x10)
+        }
+        idle_parts.push("${d.name}=${format_tenths_pct(d.residency_pct_x10)} (${d.wakeups_per_sec}/s)")
+    }
+    let blocked = shallow_x10 >= 500u64 || (has_deep_state && deep_x10 < 100u64)
+    if !blocked {
+        return Option.None
+    }
+
+    let cpu_off: Option<BurstProcessDelta> = if !top_cpu_procs.is_empty() && is_proc_cstate_offender(top_cpu_procs[0u64]) {
+        Option.Some(top_cpu_procs[0u64].clone())
+    } else {
+        Option.None
+    }
+    let vcs_off: Option<BurstProcessDelta> = if !top_ctxt_switch_procs.is_empty()
+        && is_proc_cstate_offender(top_ctxt_switch_procs[0u64])
+    {
+        Option.Some(top_ctxt_switch_procs[0u64].clone())
+    } else {
+        Option.None
+    }
+    if cpu_off.is_none() && vcs_off.is_none() {
+        return Option.None
+    }
+
+    let primary = match cpu_off {
+        .Some(p) => p.clone(),
+        .None => match vcs_off {
+            .Some(p) => p.clone(),
+            .None => return Option.None,
+        },
+    }
+    let evidence: Vec<str> = [
+        "primary offender PID ${primary.pid} (${primary.comm}): cpu=${format_tenths_pct(primary.cpu_pct_x10)}, voluntary_ctxt_switches=${primary.voluntary_ctxt_switches_per_sec}/s",
+    ]
+    if vcs_off is .Some(vp) && vp.pid != primary.pid {
+        evidence.push("top context-switch offender PID ${vp.pid} (${vp.comm}): voluntary_ctxt_switches=${vp.voluntary_ctxt_switches_per_sec}/s, cpu=${format_tenths_pct(vp.cpu_pct_x10)}")
+    }
+    evidence.push("cpuidle breakdown: ${std.text.join(idle_parts, ", ")} (shallow=${format_tenths_pct(shallow_x10)}, deep=${format_tenths_pct(deep_x10)})")
+    if !pmc_cstate_deltas.is_empty() {
+        let pmc_parts: Vec<str> = []
+        for pmc in pmc_cstate_deltas {
+            pmc_parts.push("${pmc.state}=+${pmc.delta}")
+        }
+        evidence.push("pmc_core package C-state deltas: ${std.text.join(pmc_parts, ", ")}")
+    }
+
+    Option.Some(CausalChain {
+        id: "CPU_CSTATE_BLOCKED_BY_PROCESS",
+        title: "Process activity preventing deep CPU C-state residency",
+        severity: "warn",
+        confidence_pct: 91u64,
+        summary: "PID ${primary.pid} (${primary.comm}) is keeping CPU cores in shallow idle states (shallow=${format_tenths_pct(shallow_x10)}, deep=${format_tenths_pct(deep_x10)}) during the probe burst.",
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_REPEAT_BURST_PROC_PROFILE",
+                tier: "observe",
+                title: "Repeat 5s differential burst to verify sustained process C-state blocking",
+                argv: ["prana", "probe-burst", "--seconds", "5", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
+fn build_burst_irq_storm_chain(
+    top_irq_deltas: Vec<BurstIrqDelta>,
+    top_wakeup_deltas: Vec<BurstWakeupDelta>,
+    elapsed_ms: u64,
+) -> Option<CausalChain> {
+    let irq_storm = !top_irq_deltas.is_empty() && top_irq_deltas[0u64].irqs_per_sec >= 500u64
+    let wakeup_storm = !top_wakeup_deltas.is_empty() && top_wakeup_deltas[0u64].events_per_sec >= 100u64
+    if !irq_storm && !wakeup_storm {
+        return Option.None
+    }
+    let evidence: Vec<str> = []
+    for q in top_irq_deltas {
+        if q.irqs_per_sec >= 500u64 || (wakeup_storm && evidence.is_empty()) {
+            let desc = if q.description.is_empty() { "unknown" } else { q.description }
+            evidence.push("IRQ ${q.irq} ($desc): ${q.irqs_per_sec}/s (+${q.delta_count} in ${elapsed_ms}ms)")
+        }
+    }
+    for w in top_wakeup_deltas {
+        if w.events_per_sec >= 100u64 || (irq_storm && top_wakeup_deltas[0u64].id == w.id) {
+            evidence.push("wakeup ${w.id} (${w.name}): ${w.events_per_sec} events/s (+${w.delta_events} in ${elapsed_ms}ms)")
+        }
+    }
+
+    Option.Some(CausalChain {
+        id: "IRQ_STORM_WAKEUP",
+        title: "High interrupt or kernel wakeup event rate during burst",
+        severity: "warn",
+        confidence_pct: 92u64,
+        summary: "Sustained hardware interrupt or wakeup-source storm is repeatedly waking the CPU and preventing deep idle states.",
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_RESAMPLE_IRQ_STORM",
+                tier: "observe",
+                title: "Re-sample interrupt and wakeup rates across a 5s burst to confirm persistence",
+                argv: ["prana", "probe-burst", "--seconds", "5", "--json"],
+                verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
+fn build_burst_thermal_climb_chain(
+    start_mc: Option<i64>,
+    end_mc: Option<i64>,
+    delta_mc: Option<i64>,
+    seconds: u64,
+    budget: BurstPowerBudget,
+    top_cpu_procs: Vec<BurstProcessDelta>,
+) -> Option<CausalChain> {
+    let d = match delta_mc {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let end_val = match end_mc {
+        .Some(e) => e,
+        .None => return Option.None,
+    }
+    let rapid = d >= 8000i64 || (d >= 5000i64 && end_val >= 80000i64)
+    if !rapid {
+        return Option.None
+    }
+    let start_val = start_mc ?? (end_val - d)
+    let evidence: Vec<str> = [
+        "CPU package temp climbed +${d / 1000i64}C (${start_val / 1000i64}C -> ${end_val / 1000i64}C) over ${seconds}s",
+    ]
+    if budget.rapl_pkg_mean_uw is .Some(rw) {
+        evidence.push("burst RAPL package mean=${prana.util.format_watts_uw(rw)}")
+    }
+    if budget.battery_discharge_mean_uw is .Some(bw) {
+        evidence.push("burst battery discharge mean=${prana.util.format_watts_uw(bw)}")
+    }
+    if !top_cpu_procs.is_empty() {
+        let p = top_cpu_procs[0u64]
+        evidence.push("top CPU process PID ${p.pid} (${p.comm}): ${format_tenths_pct(p.cpu_pct_x10)}")
+    }
+
+    Option.Some(CausalChain {
+        id: "THERMAL_RAPID_CLIMB",
+        title: "Rapid CPU package temperature climb during probe burst",
+        severity: "warn",
+        confidence_pct: 89u64,
+        summary: "CPU package temperature rose rapidly (+${d / 1000i64}C in ${seconds}s), indicating heavy transient load or delayed cooling response.",
+        evidence,
+        remediations: [
+            Remediation {
+                id: "REM_WATCH_THERMAL_CLIMB",
+                tier: "observe",
+                title: "Monitor temperature stabilization, fan response, and RAPL PL1 over 5 samples",
+                argv: ["prana", "watch", "--count", "5", "--interval-ms", "1000", "--json"],
+                verify_argv: ["prana", "status", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
+fn apply_burst_bdprochot_chain(
+    mut chains: Vec<CausalChain>,
+    pkg_temp_end_mc: Option<i64>,
+    budget: BurstPowerBudget,
+    top_cpu_procs: Vec<BurstProcessDelta>,
+    scaling_cur_freq_khz: Option<u64>,
+) {
+    let end_mc = match pkg_temp_end_mc {
+        .Some(v) if v < 75000i64 => v,
+        _ => return,
+    }
+    let has_throttle_delta = has_positive_u64(budget.pkg_throttle_count_delta)
+        || has_positive_u64(budget.core_throttle_count_delta)
+    let low_cur_freq_khz: Option<u64> = match scaling_cur_freq_khz {
+        .Some(f) if f > 0u64 && f <= 800000u64 => Option.Some(f),
+        _ => Option.None,
+    }
+    let active_load_proc: Option<BurstProcessDelta> = if !top_cpu_procs.is_empty()
+        && top_cpu_procs[0u64].cpu_pct_x10 >= 250u64
+    {
+        Option.Some(top_cpu_procs[0u64].clone())
+    } else {
+        Option.None
+    }
+    let active_load_freq_clamp = active_load_proc.is_some() && low_cur_freq_khz.is_some()
+    if !has_throttle_delta && !active_load_freq_clamp {
+        return
+    }
+    let extra_ev: Vec<str> = []
+    if has_throttle_delta {
+        let pkg_d = budget.pkg_throttle_count_delta ?? 0u64
+        let core_d = budget.core_throttle_count_delta ?? 0u64
+        extra_ev.push(
+            "burst CPU thermal_throttle counters incremented at ${end_mc / 1000i64}C (<75C): package_delta=+$pkg_d, core_delta=+$core_d",
+        )
+    }
+    match (active_load_proc, low_cur_freq_khz) {
+        (.Some(proc), .Some(f)) => {
+            extra_ev.push(
+                "burst active-load frequency clamp at ${end_mc / 1000i64}C (<75C): max online scaling_cur_freq=${f / 1000u64} MHz (<=800 MHz) while PID ${proc.pid} (${proc.comm}) consumed ${format_tenths_pct(proc.cpu_pct_x10)} CPU",
+            )
+        }
+        _ => {}
+    }
+
+    let i: u64 = 0u64
+    while i < chains.len() {
+        if chains[i].id == "THERMAL_BDPROCHOT_OR_VR_CLAMP" {
+            let updated = chains[i].clone()
+            for ev in extra_ev {
+                updated.evidence.push(ev.clone())
+            }
+            chains[i] = updated
+            return
+        }
+        i = i + 1u64
+    }
+
+    let title = if has_throttle_delta {
+        "Hardware CPU thermal throttle counter incremented at moderate temperature (<75C)"
+    } else {
+        "CPU frequency clamped <=800 MHz under active load at moderate temperature (<75C)"
+    }
+    let summary = if has_throttle_delta {
+        "CPU package/core hardware throttle counters increased during the burst while package temperature remained below 75C, pointing to BDPROCHOT, VRM thermal alert, or charger power-clamp."
+    } else {
+        "CPU frequency remained clamped at or below 800 MHz under active process load while package temperature stayed below 75C, pointing to BDPROCHOT, VRM thermal alert, or charger power-clamp."
+    }
+    let confidence: u64 = if has_throttle_delta { 92u64 } else { 88u64 }
+
+    chains.push(CausalChain {
+        id: "THERMAL_BDPROCHOT_OR_VR_CLAMP",
+        title,
+        severity: "warn",
+        confidence_pct: confidence,
+        summary,
+        evidence: extra_ev,
+        remediations: [
+            Remediation {
+                id: "REM_INSPECT_BDPROCHOT_POWER",
+                tier: "observe",
+                title: "Inspect AC adapter, USB-PD contract, and VRM/thermal diagnostics",
+                argv: ["prana", "doctor", "--only-issues", "--json"],
+                verify_argv: ["prana", "doctor", "--only-issues", "--json"],
+                rollback_argv: [],
+                requires_reboot: false,
+                polkit_reason: Option.None,
+            },
+        ],
+    })
+}
+
 /// Runs a short active micro-experiment across `req.seconds` (bounded `1..=10`) via strictly
 /// read-only `SysfsRead` + `AccessProbe`, sampling power draw, dGPU duty cycle, transient vs
-/// persistent GPU clients, and package temperature delta using injectable `std.sys.Clock`.
+/// persistent GPU clients, cpuidle/PMC C-states, per-process CPU/context-switch deltas, IRQ and
+/// wakeup deltas, and package temperature delta using injectable `std.sys.Clock`.
 pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Clock } {
     let base = if req.root.is_empty() { "/" } else { req.root.clone() }
     let clamped_secs = if req.seconds < PROBE_BURST_MIN_SECONDS {
@@ -1221,6 +3301,7 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
     let inv = prana.hw.discovery.probe_inventory_ro(base)
     let caps = prana.hw.discovery.capabilities_from_inventory(inv)
     let bat_dirs = find_burst_battery_dirs(base, inv)
+    let cpu_dirs = find_burst_cpu_dirs_ro(base)
     let pkg_temp_path = find_burst_pkg_temp_path_ro(base, inv)
     let dgpu_power_dir = find_burst_dgpu_power_dir(base, inv)
     let (rapl_energy_path, rapl_max_uj) = find_burst_rapl_pkg_paths_ro(base)
@@ -1239,8 +3320,13 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
     let prev_dgpu_status: Option<str> = Option.None
     let pkg_temp_start_mc: Option<i64> = Option.None
     let pkg_temp_end_mc: Option<i64> = Option.None
+    let burst_max_cur_freq_khz: Option<u64> = Option.None
     let observability_gap: Option<str> = Option.None
     let tracked: Vec<TrackedClient> = []
+    let burst_start_ns: u64 = std.sys.Clock.now()
+    let burst_end_ns: u64 = burst_start_ns
+    let diff_start: Option<BurstDiffSnap> = Option.None
+    let diff_end: Option<BurstDiffSnap> = Option.None
 
     let idx: u64 = 1u64
     while idx <= sample_count {
@@ -1287,6 +3373,14 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
                 pkg_temp_end_mc = Option.Some(tmc)
             }
         }
+        if !cpu_dirs.is_empty() {
+            if sample_max_online_cpu_freq_khz_ro(cpu_dirs) is .Some(f) {
+                burst_max_cur_freq_khz = match burst_max_cur_freq_khz {
+                    .Some(prev) => Option.Some(if f > prev { f } else { prev }),
+                    .None => Option.Some(f),
+                }
+            }
+        }
         if dgpu_power_dir is .Some(pdir) {
             let dgpu_status = prana.sysfs.opt_trimmed_ro(
                 std.path.join_in(std.path.PathFlavor.Posix, pdir, "runtime_status"),
@@ -1327,10 +3421,24 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
             }
             prev_dgpu_status = dgpu_status
         }
+        if idx == 1u64 {
+            diff_start = Option.Some(snapshot_burst_diff_ro(base))
+        }
+        if idx == sample_count {
+            burst_end_ns = std.sys.Clock.now()
+            diff_end = Option.Some(snapshot_burst_diff_ro(base))
+        }
         if idx < sample_count {
             std.sys.Clock.sleep(std.time.millis(interval_ms.to_i64()))
         }
         idx = idx + 1u64
+    }
+
+    let elapsed_ms: u64 = if burst_end_ns > burst_start_ns {
+        let ms = (burst_end_ns - burst_start_ns) / 1000000u64
+        if ms > 0u64 { ms } else { clamped_secs * 1000u64 }
+    } else {
+        clamped_secs * 1000u64
     }
 
     let mean_power_uw: Option<u64> = if !powers.is_empty() {
@@ -1353,13 +3461,15 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
         (.Some(s0), .Some(s1)) if s1 >= s0 => s1 - s0,
         _ => 0u64,
     }
-    let dgpu_active_duty_pct: u64 = if delta_act + delta_susp > 0u64 {
-        (delta_act * 100u64) / (delta_act + delta_susp)
+    let delta_total = std.u64.saturating_add(delta_act, delta_susp)
+    let raw_dgpu_duty: u64 = if delta_total > 0u64 {
+        scale_div_u64(delta_act, 100u64, delta_total)
     } else if sample_count > 0u64 {
-        (active_samples * 100u64) / sample_count
+        scale_div_u64(active_samples, 100u64, sample_count)
     } else {
         0u64
     }
+    let dgpu_active_duty_pct: u64 = if raw_dgpu_duty > 100u64 { 100u64 } else { raw_dgpu_duty }
 
     let new_gpu_clients: Vec<ProbeBurstClient> = []
     let persistent_gpu_clients: Vec<ProbeBurstClient> = []
@@ -1384,13 +3494,78 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
         _ => Option.None,
     }
 
+    let cpuidle_deltas: Vec<CpuIdleStateDelta> = []
+    let total_cpuidle_delta_us: u64 = 0u64
+    let pmc_cstate_deltas: Vec<PmcCstateDelta> = []
+    let top_cpu_procs: Vec<BurstProcessDelta> = []
+    let top_ctxt_switch_procs: Vec<BurstProcessDelta> = []
+    let top_irq_deltas: Vec<BurstIrqDelta> = []
+    let top_wakeup_deltas: Vec<BurstWakeupDelta> = []
+    let pkg_throttle_count_delta: Option<u64> = Option.None
+    let core_throttle_count_delta: Option<u64> = Option.None
+    let proc_unreadable_pids: u64 = 0u64
+
+    match (diff_start, diff_end) {
+        (.Some(ds), .Some(de)) => {
+            let (ci_deltas, ci_total_us) = compute_cpuidle_deltas(ds.cpuidle, de.cpuidle, elapsed_ms)
+            cpuidle_deltas = ci_deltas
+            total_cpuidle_delta_us = ci_total_us
+            pmc_cstate_deltas = compute_pmc_cstate_deltas(ds.pmc_cstates, de.pmc_cstates)
+            let (tcpu, tvcs) = compute_proc_deltas(ds.procs.procs, de.procs.procs, elapsed_ms)
+            top_cpu_procs = tcpu
+            top_ctxt_switch_procs = tvcs
+            proc_unreadable_pids = if de.procs.unreadable_pids > ds.procs.unreadable_pids {
+                de.procs.unreadable_pids
+            } else {
+                ds.procs.unreadable_pids
+            }
+            top_irq_deltas = compute_irq_deltas(ds.irqs, de.irqs, elapsed_ms)
+            top_wakeup_deltas = compute_wakeup_deltas(ds.wakeups, de.wakeups, elapsed_ms)
+            pkg_throttle_count_delta = match (
+                ds.thermal_throttle.package_throttle_count,
+                de.thermal_throttle.package_throttle_count,
+            ) {
+                (.Some(s), .Some(e)) if e >= s => Option.Some(e - s),
+                (.Some(_), .Some(_)) => Option.Some(0u64),
+                _ => Option.None,
+            }
+            core_throttle_count_delta = match (
+                ds.thermal_throttle.core_throttle_count_sum,
+                de.thermal_throttle.core_throttle_count_sum,
+            ) {
+                (.Some(s), .Some(e)) if e >= s => Option.Some(e - s),
+                (.Some(_), .Some(_)) => Option.Some(0u64),
+                _ => Option.None,
+            }
+        }
+        _ => {}
+    }
+
+    if proc_unreadable_pids > 0u64 {
+        let proc_gap = "$proc_unreadable_pids /proc/<pid>/stat entries unreadable without root"
+        observability_gap = match observability_gap {
+            .Some(existing) => Option.Some("$existing; $proc_gap"),
+            .None => Option.Some(proc_gap),
+        }
+    }
+
+    let power_budget = BurstPowerBudget {
+        battery_discharge_mean_uw: mean_power_uw,
+        rapl_pkg_mean_uw: rapl_mean_power_uw,
+        pkg_throttle_count_delta,
+        core_throttle_count_delta,
+        dgpu_active_duty_pct,
+        backlight_pct: max_backlight_pct(inv.backlights),
+    }
+
     let exp = explain_at_with_home_ro(base, req.home_dir)
     let chains = exp.chains
     let burst_observed_dgpu = dgpu_active_duty_pct > 0u64
         || !new_gpu_clients.is_empty()
         || !persistent_gpu_clients.is_empty()
-    // Enrich existing GPU_WAKE_LOCK or append a new one if burst observed active dGPU duty or clients.
+    // Enrich existing GPU_WAKE_LOCK / GPU_DISPLAY_WIRED_WAKE or append GPU_WAKE_LOCK when appropriate.
     let has_gpu_chain = false
+    let has_wired_gpu_chain = false
     let ci: u64 = 0u64
     while ci < chains.len() {
         if chains[ci].id == "GPU_WAKE_LOCK" {
@@ -1405,11 +3580,25 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
                 )
                 chains[ci] = updated
             }
+        } else if chains[ci].id == "GPU_DISPLAY_WIRED_WAKE" {
+            has_wired_gpu_chain = true
+            if burst_observed_dgpu {
+                let updated = chains[ci].clone()
+                updated.evidence.push(
+                    "burst dGPU active duty=${dgpu_active_duty_pct}% across $sample_count samples (${clamped_secs}s)",
+                )
+                chains[ci] = updated
+            }
         }
         ci = ci + 1u64
     }
     let is_desktop_burst = caps.is_desktop && bat_dirs.is_empty()
-    if !has_gpu_chain && !is_desktop_burst && burst_observed_dgpu {
+    let has_burst_sw_clients = !new_gpu_clients.is_empty() || !persistent_gpu_clients.is_empty()
+    if !has_gpu_chain
+        && !(has_wired_gpu_chain && !has_burst_sw_clients)
+        && !is_desktop_burst
+        && burst_observed_dgpu
+    {
         let ev: Vec<str> = [
             "burst dGPU active duty=${dgpu_active_duty_pct}% across $sample_count samples (${clamped_secs}s)",
             "burst clients: persistent=${persistent_gpu_clients.len()}, new=${new_gpu_clients.len()}",
@@ -1436,6 +3625,36 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
         })
     }
 
+    if build_burst_cstate_blocked_chain(
+        cpuidle_deltas,
+        total_cpuidle_delta_us,
+        pmc_cstate_deltas,
+        top_cpu_procs,
+        top_ctxt_switch_procs,
+    ) is .Some(c) {
+        chains.push(c)
+    }
+    if build_burst_irq_storm_chain(top_irq_deltas, top_wakeup_deltas, elapsed_ms) is .Some(c) {
+        chains.push(c)
+    }
+    if build_burst_thermal_climb_chain(
+        pkg_temp_start_mc,
+        pkg_temp_end_mc,
+        pkg_temp_delta_mc,
+        clamped_secs,
+        power_budget,
+        top_cpu_procs,
+    ) is .Some(c) {
+        chains.push(c)
+    }
+    apply_burst_bdprochot_chain(
+        mut chains,
+        pkg_temp_end_mc,
+        power_budget,
+        top_cpu_procs,
+        burst_max_cur_freq_khz,
+    )
+
     ProbeBurstReport {
         schema_version: prana.envelope.SCHEMA_VERSION,
         ok: exp.ok,
@@ -1454,6 +3673,14 @@ pub fn probe_burst_ro(req: ProbeBurstReq) -> ProbeBurstReport needs { prana.sysf
         pkg_temp_delta_mc,
         observability_gap,
         chains,
+        cpuidle_deltas,
+        pmc_cstate_deltas,
+        top_cpu_procs,
+        top_ctxt_switch_procs,
+        top_irq_deltas,
+        top_wakeup_deltas,
+        power_budget,
+        proc_unreadable_pids,
         redaction: prana.envelope.default_redaction(),
     }
 }
@@ -1511,6 +3738,56 @@ pub fn format_probe_burst_text(r: ProbeBurstReport) -> str {
     let t_end = match r.pkg_temp_end_mc { .Some(v) => "${v / 1000i64}C", .None => "n/a" }
     let t_delta = match r.pkg_temp_delta_mc { .Some(d) => "${d / 1000i64}C", .None => "n/a" }
     out.push_str("Temp  : start=$t_start, end=$t_end, delta=$t_delta\n")
+    if !r.cpuidle_deltas.is_empty() {
+        let idle_parts: Vec<str> = []
+        for d in r.cpuidle_deltas {
+            idle_parts.push("${d.name}=${format_tenths_pct(d.residency_pct_x10)}")
+        }
+        if !r.pmc_cstate_deltas.is_empty() {
+            let pmc_parts: Vec<str> = []
+            for p in r.pmc_cstate_deltas {
+                pmc_parts.push("${p.state}=+${p.delta}")
+            }
+            out.push_str("Idle  : ${std.text.join(idle_parts, ", ")} | PMC: ${std.text.join(pmc_parts, ", ")}\n")
+        } else {
+            out.push_str("Idle  : ${std.text.join(idle_parts, ", ")}\n")
+        }
+    }
+    if !r.top_cpu_procs.is_empty() || !r.top_ctxt_switch_procs.is_empty() {
+        let proc_parts: Vec<str> = []
+        if !r.top_cpu_procs.is_empty() {
+            let p = r.top_cpu_procs[0u64]
+            proc_parts.push("top_cpu=${p.comm}(${p.pid}) ${format_tenths_pct(p.cpu_pct_x10)} (${p.voluntary_ctxt_switches_per_sec}/s)")
+        }
+        if !r.top_ctxt_switch_procs.is_empty() {
+            let v = r.top_ctxt_switch_procs[0u64]
+            let same = !r.top_cpu_procs.is_empty() && r.top_cpu_procs[0u64].pid == v.pid
+            if !same {
+                proc_parts.push("top_vcs=${v.comm}(${v.pid}) ${v.voluntary_ctxt_switches_per_sec}/s (${format_tenths_pct(v.cpu_pct_x10)})")
+            }
+        }
+        out.push_str("Procs : ${std.text.join(proc_parts, "; ")}\n")
+    }
+    if !r.top_irq_deltas.is_empty() || !r.top_wakeup_deltas.is_empty() {
+        let wake_parts: Vec<str> = []
+        if !r.top_irq_deltas.is_empty() {
+            let q = r.top_irq_deltas[0u64]
+            let desc = if q.description.is_empty() { "irq" } else { q.description }
+            wake_parts.push("irq=${q.irq} ($desc) ${q.irqs_per_sec}/s")
+        }
+        if !r.top_wakeup_deltas.is_empty() {
+            let w = r.top_wakeup_deltas[0u64]
+            wake_parts.push("wakeup=${w.name} ${w.events_per_sec}/s")
+        }
+        out.push_str("Wake  : ${std.text.join(wake_parts, "; ")}\n")
+    }
+    if has_positive_u64(r.power_budget.pkg_throttle_count_delta)
+        || has_positive_u64(r.power_budget.core_throttle_count_delta)
+    {
+        let pd = r.power_budget.pkg_throttle_count_delta ?? 0u64
+        let cd = r.power_budget.core_throttle_count_delta ?? 0u64
+        out.push_str("Throt : pkg=+$pd, core=+$cd\n")
+    }
     if r.observability_gap is .Some(gap) {
         out.push_str("Gap   : $gap\n")
     }

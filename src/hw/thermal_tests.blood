@@ -589,3 +589,410 @@ test "probe_cpu_freq_and_clamp tolerates AMD CPPC 1 MHz rounding while still fla
         assert clamped.thermald_clamp.reasons.contains("max_perf_pct_capped")
     }
 }
+
+test "probe_cpu_thermal_throttle_ro aggregates package max without double-counting, sums core counts, and handles empty sysroot" {
+    provide { std.sys.MemFs } {
+        provide { prana.sysfs.Read.FromFs } {
+            let empty = probe_cpu_thermal_throttle_ro("/empty_tt")
+            assert !empty.present
+            assert empty.package_throttle_count == Option.None
+            assert empty.package_throttle_total_time_ms == Option.None
+            assert empty.package_throttle_max_time_ms == Option.None
+            assert empty.core_throttle_count_sum == Option.None
+            assert empty.core_throttle_total_time_ms_max == Option.None
+            assert empty.core_throttle_max_time_ms == Option.None
+            assert empty.throttled_cpu_count == 0u64
+        }
+
+        // Multi-CPU sysroot: package counters shared across CPUs (must take MAX), core counts summed.
+        std.sys.Fs.make_dir_all("/tt/sys/devices/system/cpu/cpu0/thermal_throttle")?
+        write_mem("/tt/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "4\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms", "120\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_max_time_ms", "30\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count", "3\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_total_time_ms", "80\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_max_time_ms", "25\n")?
+
+        std.sys.Fs.make_dir_all("/tt/sys/devices/system/cpu/cpu1/thermal_throttle")?
+        write_mem("/tt/sys/devices/system/cpu/cpu1/thermal_throttle/package_throttle_count", "4\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu1/thermal_throttle/package_throttle_total_time_ms", "125\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu1/thermal_throttle/package_throttle_max_time_ms", "30\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu1/thermal_throttle/core_throttle_count", "2\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu1/thermal_throttle/core_throttle_total_time_ms", "95\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu1/thermal_throttle/core_throttle_max_time_ms", "40\n")?
+
+        std.sys.Fs.make_dir_all("/tt/sys/devices/system/cpu/cpu2/thermal_throttle")?
+        write_mem("/tt/sys/devices/system/cpu/cpu2/thermal_throttle/package_throttle_count", "0\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu2/thermal_throttle/package_throttle_total_time_ms", "0\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu2/thermal_throttle/package_throttle_max_time_ms", "0\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu2/thermal_throttle/core_throttle_count", "0\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu2/thermal_throttle/core_throttle_total_time_ms", "0\n")?
+        write_mem("/tt/sys/devices/system/cpu/cpu2/thermal_throttle/core_throttle_max_time_ms", "0\n")?
+
+        // Non-cpu<digits> directory must be ignored
+        std.sys.Fs.make_dir_all("/tt/sys/devices/system/cpu/cpufreq/thermal_throttle")?
+        write_mem("/tt/sys/devices/system/cpu/cpufreq/thermal_throttle/core_throttle_count", "999\n")?
+
+        provide { prana.sysfs.Read.FromFs } {
+            let tt = probe_cpu_thermal_throttle_ro("/tt")
+            assert tt.present
+            assert tt.package_throttle_count == Option.Some(4u64)
+            assert tt.package_throttle_total_time_ms == Option.Some(125u64)
+            assert tt.package_throttle_max_time_ms == Option.Some(30u64)
+            assert tt.core_throttle_count_sum == Option.Some(5u64)
+            assert tt.core_throttle_total_time_ms_max == Option.Some(95u64)
+            assert tt.core_throttle_max_time_ms == Option.Some(40u64)
+            assert tt.throttled_cpu_count == 2u64
+        }
+
+        let rep = probe_at("/tt")
+        assert rep.cpu_thermal_throttle.present
+        assert rep.cpu_thermal_throttle.package_throttle_count == Option.Some(4u64)
+        assert rep.cpu_thermal_throttle.core_throttle_count_sum == Option.Some(5u64)
+        assert rep.cpu_thermal_throttle.throttled_cpu_count == 2u64
+
+        // Present zero-count counters stay present=true with throttled_cpu_count=0
+        std.sys.Fs.make_dir_all("/tt_zero/sys/devices/system/cpu/cpu0/thermal_throttle")?
+        write_mem("/tt_zero/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "0\n")?
+        write_mem("/tt_zero/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count", "0\n")?
+        provide { prana.sysfs.Read.FromFs } {
+            let z = probe_cpu_thermal_throttle_ro("/tt_zero")
+            assert z.present
+            assert z.package_throttle_count == Option.Some(0u64)
+            assert z.core_throttle_count_sum == Option.Some(0u64)
+            assert z.throttled_cpu_count == 0u64
+        }
+    }
+}
+
+test "dynamic proc_thermal_pci discovery finds non-0000:00:04.0 BDF and prefers readable tcc_offset_degree_celsius" {
+    provide { std.sys.MemFs } {
+        // 1. int3400_thermal at 0000:00:04.0 has no tcc_offset; proc_thermal_pci at 0000:00:0b.0 does.
+        std.sys.Fs.make_dir_all("/tcc_dyn/sys/bus/pci/devices/0000:00:04.0")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/int3400_thermal", "/tcc_dyn/sys/bus/pci/devices/0000:00:04.0/driver")?
+        std.sys.Fs.make_dir_all("/tcc_dyn/sys/bus/pci/devices/0000:00:0b.0")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/proc_thermal_pci", "/tcc_dyn/sys/bus/pci/devices/0000:00:0b.0/driver")?
+        write_mem("/tcc_dyn/sys/bus/pci/devices/0000:00:0b.0/tcc_offset_degree_celsius", "15\n")?
+
+        let r_dyn = probe_at("/tcc_dyn")
+        assert r_dyn.thermald_clamp.tcc_offset_c == Option.Some(15u64)
+        assert r_dyn.thermald_clamp.tcc_pci_bdf == Option.Some("0000:00:0b.0")
+
+        // 2. Minimal legacy fixture without driver symlink falls back to 0000:00:04.0
+        std.sys.Fs.make_dir_all("/tcc_fb/sys/bus/pci/devices/0000:00:04.0")?
+        write_mem("/tcc_fb/sys/bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius", "8\n")?
+        let r_fb = probe_at("/tcc_fb")
+        assert r_fb.thermald_clamp.tcc_offset_c == Option.Some(8u64)
+        assert r_fb.thermald_clamp.tcc_pci_bdf == Option.Some("0000:00:04.0")
+
+        // 3. proc_thermal_pci device without tcc_offset_degree_celsius leaves both fields None
+        std.sys.Fs.make_dir_all("/tcc_none/sys/bus/pci/devices/0000:00:0b.0")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/proc_thermal_pci", "/tcc_none/sys/bus/pci/devices/0000:00:0b.0/driver")?
+        let r_none = probe_at("/tcc_none")
+        assert r_none.thermald_clamp.tcc_offset_c == Option.None
+        assert r_none.thermald_clamp.tcc_pci_bdf == Option.None
+    }
+}
+
+test "amdgpu throttle inference detects thermal_crit, power_cap, freq_clamped, leaves nominal clean, and never wakes D3cold dGPUs" {
+    provide { std.sys.MemFs } {
+        // (a) Thermal crit: temp1_input (97 C) >= temp1_crit (100 C) - 3 C via card-local hwmon
+        std.sys.Fs.make_dir_all("/amd_tc/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon0")?
+        write_mem("/amd_tc/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")?
+        write_mem("/amd_tc/sys/bus/pci/devices/0000:03:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/amd_tc/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_mem("/amd_tc/sys/bus/pci/devices/0000:03:00.0/gpu_busy_percent", "70\n")?
+        write_mem("/amd_tc/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon0/temp1_input", "97000\n")?
+        write_mem("/amd_tc/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon0/temp1_crit", "100000\n")?
+        std.sys.Fs.make_dir_all("/amd_tc/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "/amd_tc/sys/class/drm/card0/device")?
+
+        let r_tc = probe_at("/amd_tc")
+        assert r_tc.gpu_telemetry.len() == 1u64
+        assert r_tc.gpu_telemetry[0u64].gpu_busy_percent == Option.Some(70u64)
+        assert r_tc.gpu_telemetry[0u64].throttle_active
+        assert r_tc.gpu_telemetry[0u64].throttle_reasons == ["thermal_crit"]
+
+        // (b) Power cap: power1_average >= 98% power1_cap (29.4W / 30W) + gpu_busy_percent >= 80 via global hwmon
+        std.sys.Fs.make_dir_all("/amd_pc/sys/bus/pci/devices/0000:c4:00.0")?
+        write_mem("/amd_pc/sys/bus/pci/devices/0000:c4:00.0/class", "0x030000\n")?
+        write_mem("/amd_pc/sys/bus/pci/devices/0000:c4:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/amd_pc/sys/bus/pci/devices/0000:c4:00.0/driver")?
+        write_mem("/amd_pc/sys/bus/pci/devices/0000:c4:00.0/gpu_busy_percent", "85\n")?
+        write_mem("/amd_pc/sys/bus/pci/devices/0000:c4:00.0/pp_dpm_sclk", "0: 600Mhz\n1: 2400Mhz *\n")?
+        std.sys.Fs.make_dir_all("/amd_pc/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:c4:00.0", "/amd_pc/sys/class/drm/card0/device")?
+        std.sys.Fs.make_dir_all("/amd_pc/sys/class/hwmon/hwmon0")?
+        write_mem("/amd_pc/sys/class/hwmon/hwmon0/name", "amdgpu\n")?
+        write_mem("/amd_pc/sys/class/hwmon/hwmon0/power1_average", "29400000\n")?
+        write_mem("/amd_pc/sys/class/hwmon/hwmon0/power1_cap", "30000000\n")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:c4:00.0", "/amd_pc/sys/class/hwmon/hwmon0/device")?
+
+        let r_pc = probe_at("/amd_pc")
+        assert r_pc.gpu_telemetry.len() == 1u64
+        assert r_pc.gpu_telemetry[0u64].gpu_busy_percent == Option.Some(85u64)
+        assert r_pc.gpu_telemetry[0u64].throttle_active
+        assert r_pc.gpu_telemetry[0u64].throttle_reasons == ["power_cap"]
+
+        // (c) Freq clamped: gpu_busy_percent >= 90 + cur_f (1200) <= 60% of max_f (2400)
+        std.sys.Fs.make_dir_all("/amd_fc/sys/bus/pci/devices/0000:c4:00.0")?
+        write_mem("/amd_fc/sys/bus/pci/devices/0000:c4:00.0/class", "0x030000\n")?
+        write_mem("/amd_fc/sys/bus/pci/devices/0000:c4:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/amd_fc/sys/bus/pci/devices/0000:c4:00.0/driver")?
+        write_mem("/amd_fc/sys/bus/pci/devices/0000:c4:00.0/gpu_busy_percent", "95\n")?
+        write_mem("/amd_fc/sys/bus/pci/devices/0000:c4:00.0/pp_dpm_sclk", "0: 600Mhz\n1: 1200Mhz *\n2: 2400Mhz\n")?
+        std.sys.Fs.make_dir_all("/amd_fc/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:c4:00.0", "/amd_fc/sys/class/drm/card0/device")?
+
+        let r_fc = probe_at("/amd_fc")
+        assert r_fc.gpu_telemetry.len() == 1u64
+        assert r_fc.gpu_telemetry[0u64].throttle_active
+        assert r_fc.gpu_telemetry[0u64].throttle_reasons == ["freq_clamped"]
+
+        // (d) Nominal non-throttling card stays throttle_active == false
+        std.sys.Fs.make_dir_all("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/class", "0x030000\n")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/amd_ok/sys/bus/pci/devices/0000:c4:00.0/driver")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/gpu_busy_percent", "92\n")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/pp_dpm_sclk", "0: 600Mhz\n1: 2200Mhz *\n2: 2400Mhz\n")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/temp1_input", "70000\n")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/temp1_crit", "100000\n")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/power1_average", "18000000\n")?
+        write_mem("/amd_ok/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/power1_cap", "30000000\n")?
+        std.sys.Fs.make_dir_all("/amd_ok/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:c4:00.0", "/amd_ok/sys/class/drm/card0/device")?
+
+        let r_ok = probe_at("/amd_ok")
+        assert r_ok.gpu_telemetry.len() == 1u64
+        assert r_ok.gpu_telemetry[0u64].gpu_busy_percent == Option.Some(92u64)
+        assert !r_ok.gpu_telemetry[0u64].throttle_active
+        assert r_ok.gpu_telemetry[0u64].throttle_reasons.is_empty()
+
+        // (e) D3cold-suspended amdgpu dGPU must NEVER have gpu_busy_percent, temp*_crit, or power read
+        std.sys.Fs.make_dir_all("/amd_d3/sys/bus/pci/devices/0000:03:00.0/power")?
+        std.sys.Fs.make_dir_all("/amd_d3/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon5")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/class", "0x038000\n")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/amd_d3/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "suspended\n")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/gpu_busy_percent", "99\n")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/pp_dpm_sclk", "0: 500Mhz *\n1: 2500Mhz\n")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon5/temp1_input", "99000\n")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon5/temp1_crit", "100000\n")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon5/power1_average", "30000000\n")?
+        write_mem("/amd_d3/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon5/power1_cap", "30000000\n")?
+        std.sys.Fs.make_dir_all("/amd_d3/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "/amd_d3/sys/class/drm/card0/device")?
+        std.sys.Fs.make_dir_all("/amd_d3/sys/class/hwmon/hwmon0")?
+        write_mem("/amd_d3/sys/class/hwmon/hwmon0/name", "amdgpu\n")?
+        write_mem("/amd_d3/sys/class/hwmon/hwmon0/temp1_input", "99000\n")?
+        write_mem("/amd_d3/sys/class/hwmon/hwmon0/temp1_crit", "100000\n")?
+        write_mem("/amd_d3/sys/class/hwmon/hwmon0/power1_average", "30000000\n")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "/amd_d3/sys/class/hwmon/hwmon0/device")?
+
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Audit } {
+            let r_d3 = probe_at_ro("/amd_d3")
+            assert r_d3.gpu_telemetry.is_empty()
+            assert r_d3.gpu_temps.is_empty()
+            for rec in prana.sysfs.Read.Audit.records() {
+                if rec.op == "read_text" {
+                    assert !rec.path.contains("gpu_busy_percent")
+                    assert !rec.path.contains("pp_dpm_sclk")
+                    assert !rec.path.contains("temp1_input")
+                    assert !rec.path.contains("temp1_crit")
+                    assert !rec.path.contains("power1_")
+                    assert !rec.path.contains("/hwmon5/")
+                }
+            }
+        }
+    }
+}
+
+test "Intel xe reads card-local and BDF-matched global hwmon power, exact throttle_reasons, and never wakes D3cold xe dGPUs" {
+    provide { std.sys.MemFs } {
+        // Active card0 (0000:00:02.0): card-local hwmon power1_average/power1_cap + exact throttle flags
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/power")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/hwmon/hwmon0")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/throttle")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "/xe_pwr/sys/bus/pci/devices/0000:00:02.0/driver")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/power/runtime_status", "active\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/hwmon/hwmon0/power1_average", "14500000\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/hwmon/hwmon0/power1_cap", "28000000\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/act_freq", "1600\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/min_freq", "300\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/max_freq", "2250\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/throttle/status", "1\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/throttle/reason_prochot", "1\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/throttle/reason_vr_tdc", "1\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:00:02.0/tile0/gt0/freq0/throttle/reason_vr_thermalert", "1\n")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:00:02.0", "/xe_pwr/sys/class/drm/card0/device")?
+
+        // Active card1 (0000:03:00.0): global hwmon matched by BDF (power1_input/power1_rated_max) + status-only fallback
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:03:00.0/power")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:03:00.0/tile0/gt0/freq0/throttle")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:03:00.0/class", "0x038000\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:03:00.0/vendor", "0x8086\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "/xe_pwr/sys/bus/pci/devices/0000:03:00.0/driver")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:03:00.0/power/runtime_status", "active\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:03:00.0/tile0/gt0/freq0/act_freq", "1900\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:03:00.0/tile0/gt0/freq0/throttle/status", "1\n")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/class/drm/card1")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "/xe_pwr/sys/class/drm/card1/device")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/class/hwmon/hwmon1")?
+        write_mem("/xe_pwr/sys/class/hwmon/hwmon1/name", "xe\n")?
+        write_mem("/xe_pwr/sys/class/hwmon/hwmon1/power1_input", "45000000\n")?
+        write_mem("/xe_pwr/sys/class/hwmon/hwmon1/power1_rated_max", "150000000\n")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:03:00.0", "/xe_pwr/sys/class/hwmon/hwmon1/device")?
+
+        // Suspended card2 (0000:04:00.0): D3cold xe dGPU must NEVER be woken; global hwmon0 sorts BEFORE hwmon1
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/power")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/hwmon/hwmon9")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/tile0/gt0/freq0/throttle")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/class", "0x038000\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/vendor", "0x8086\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/xe", "/xe_pwr/sys/bus/pci/devices/0000:04:00.0/driver")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/power/runtime_status", "suspended\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/hwmon/hwmon9/power1_average", "12000000\n")?
+        write_mem("/xe_pwr/sys/bus/pci/devices/0000:04:00.0/tile0/gt0/freq0/act_freq", "1400\n")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/class/drm/card2")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:04:00.0", "/xe_pwr/sys/class/drm/card2/device")?
+        std.sys.Fs.make_dir_all("/xe_pwr/sys/class/hwmon/hwmon0")?
+        write_mem("/xe_pwr/sys/class/hwmon/hwmon0/name", "xe\n")?
+        write_mem("/xe_pwr/sys/class/hwmon/hwmon0/power1_average", "12000000\n")?
+        write_mem("/xe_pwr/sys/class/hwmon/hwmon0/power1_cap", "75000000\n")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:04:00.0", "/xe_pwr/sys/class/hwmon/hwmon0/device")?
+
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.Read.Audit } {
+            let r = probe_at_ro("/xe_pwr")
+            assert r.gpu_telemetry.len() == 2u64
+
+            let c0 = r.gpu_telemetry[0u64].clone()
+            assert c0.card == "card0"
+            assert c0.driver == "xe"
+            assert c0.power_uw == Option.Some(14500000u64)
+            assert c0.power_cap_uw == Option.Some(28000000u64)
+            assert c0.throttle_active
+            assert c0.throttle_reasons == ["prochot", "vr_tdc", "vr_thermalert"]
+
+            let c1 = r.gpu_telemetry[1u64].clone()
+            assert c1.card == "card1"
+            assert c1.driver == "xe"
+            assert c1.power_uw == Option.Some(45000000u64)
+            assert c1.power_cap_uw == Option.Some(150000000u64)
+            assert c1.throttle_active
+            assert c1.throttle_reasons == ["status"]
+
+            for rec in prana.sysfs.Read.Audit.records() {
+                if rec.op == "read_text" {
+                    assert !rec.path.contains("/sys/class/hwmon/hwmon0/power1_")
+                    assert !rec.path.contains("/hwmon9/")
+                    assert !rec.path.contains("/0000:04:00.0/tile0")
+                    assert !rec.path.contains("/card2/device/tile0")
+                }
+            }
+        }
+    }
+}
+
+test "i915 populates throttle_reasons and expanded platform hwmons are captured" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/plat/sys/class/drm/card0/gt/gt0")?
+        write_mem("/plat/sys/class/drm/card0/gt/gt0/throttle_reason_pl1", "1\n")?
+        write_mem("/plat/sys/class/drm/card0/gt/gt0/throttle_reason_vr_thermalert", "1\n")?
+        write_mem("/plat/sys/class/drm/card0/gt/gt0/throttle_reason_status", "1\n")?
+
+        std.sys.Fs.make_dir_all("/plat/sys/class/drm/card0/gt/gt1")?
+        write_mem("/plat/sys/class/drm/card0/gt/gt1/throttle_reason_status", "1\n")?
+
+        std.sys.Fs.make_dir_all("/plat/sys/class/hwmon/hwmon0")?
+        write_mem("/plat/sys/class/hwmon/hwmon0/name", "framework_laptop\n")?
+        write_mem("/plat/sys/class/hwmon/hwmon0/temp1_input", "42000\n")?
+        std.sys.Fs.make_dir_all("/plat/sys/class/hwmon/hwmon1")?
+        write_mem("/plat/sys/class/hwmon/hwmon1/name", "nct6775\n")?
+        write_mem("/plat/sys/class/hwmon/hwmon1/temp1_input", "39000\n")?
+        std.sys.Fs.make_dir_all("/plat/sys/class/hwmon/hwmon2")?
+        write_mem("/plat/sys/class/hwmon/hwmon2/name", "hp_wmi\n")?
+        write_mem("/plat/sys/class/hwmon/hwmon2/temp1_input", "45000\n")?
+        std.sys.Fs.make_dir_all("/plat/sys/class/hwmon/hwmon3")?
+        write_mem("/plat/sys/class/hwmon/hwmon3/name", "steamdeck_hwmon\n")?
+        write_mem("/plat/sys/class/hwmon/hwmon3/temp1_input", "51000\n")?
+
+        let r = probe_at("/plat")
+        assert r.gpu_telemetry.len() == 2u64
+        assert r.gpu_telemetry[0u64].driver == "i915"
+        assert r.gpu_telemetry[0u64].throttle_active
+        assert r.gpu_telemetry[0u64].throttle_reasons == ["pl1", "vr_thermalert"]
+        assert r.gpu_telemetry[1u64].driver == "i915"
+        assert r.gpu_telemetry[1u64].throttle_active
+        assert r.gpu_telemetry[1u64].throttle_reasons == ["status"]
+        assert r.platform_temps.len() == 4u64
+    }
+}
+
+test "thermal Report, ThermaldClampInfo, GpuThermalInfo, and CpuThermalThrottleInfo support JSON round-trip and backward compatibility" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rt/sys/devices/system/cpu/cpu0/thermal_throttle")?
+        write_mem("/rt/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "2\n")?
+        write_mem("/rt/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count", "1\n")?
+        std.sys.Fs.make_dir_all("/rt/sys/bus/pci/devices/0000:00:0b.0")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/proc_thermal_pci", "/rt/sys/bus/pci/devices/0000:00:0b.0/driver")?
+        write_mem("/rt/sys/bus/pci/devices/0000:00:0b.0/tcc_offset_degree_celsius", "12\n")?
+
+        let r = probe_at("/rt")
+        let encoded = std.json.encode<Report>(r)
+        let decoded = std.json.decode<Report>(encoded)?
+        assert decoded == r
+    }
+
+    // Legacy ThermaldClampInfo JSON omitting tcc_pci_bdf
+    let legacy_clamp = "{\"max_perf_pct\":80,\"min_perf_pct\":8,\"no_turbo\":false,\"tcc_offset_c\":10,\"msr_pl1_below_mmio\":false,\"active_clamp\":true,\"reasons\":[\"max_perf_pct_capped\"]}"
+    let clamp = std.json.decode<ThermaldClampInfo>(legacy_clamp)?
+    assert clamp.tcc_offset_c == Option.Some(10u64)
+    assert clamp.tcc_pci_bdf == Option.None
+
+    // Legacy GpuThermalInfo JSON omitting gpu_busy_percent and throttle_reasons
+    let legacy_gpu = "{\"card\":\"card0\",\"driver\":\"amdgpu\",\"gt\":null,\"cur_freq_mhz\":1800,\"min_freq_mhz\":600,\"max_freq_mhz\":2400,\"power_uw\":15000000,\"power_cap_uw\":30000000,\"power_dpm_state\":\"auto\",\"throttle_active\":false}"
+    let gpu = std.json.decode<GpuThermalInfo>(legacy_gpu)?
+    assert gpu.gpu_busy_percent == Option.None
+    assert gpu.throttle_reasons.is_empty()
+
+    // Empty CpuThermalThrottleInfo JSON defaults cleanly
+    let tt_def = std.json.decode<CpuThermalThrottleInfo>("{}")?
+    assert tt_def == CpuThermalThrottleInfo {}
+
+    // Legacy Report JSON omitting cpu_thermal_throttle, tcc_pci_bdf, gpu_busy_percent, and throttle_reasons
+    let legacy_report = "{\"coretemp\":{\"hwmon\":null,\"package_mc\":null,\"max_core_mc\":null,\"cores\":[]},\"cpu_sensor_name\":null,\"skin_temps\":[],\"nvme_temps\":[],\"iwlwifi_temps\":[],\"wifi_temps\":[],\"gpu_temps\":[],\"platform_temps\":[],\"thermal_zones\":[],\"filtered_sentinels\":[],\"rapl\":{\"msr\":{\"id\":\"intel-rapl:0\",\"present\":false,\"name\":null,\"enabled\":null,\"pl1_uw\":null,\"pl1_max_uw\":null,\"pl1_time_window_us\":null,\"pl2_uw\":null,\"pl2_time_window_us\":null,\"peak_uw\":null,\"peak_time_window_us\":null,\"energy_uj\":null,\"max_energy_range_uj\":null,\"energy_status\":\"missing\"},\"mmio\":{\"id\":\"intel-rapl-mmio:0\",\"present\":false,\"name\":null,\"enabled\":null,\"pl1_uw\":null,\"pl1_max_uw\":null,\"pl1_time_window_us\":null,\"pl2_uw\":null,\"pl2_time_window_us\":null,\"peak_uw\":null,\"peak_time_window_us\":null,\"energy_uj\":null,\"max_energy_range_uj\":null,\"energy_status\":\"missing\"},\"effective_pl1_uw\":null,\"msr_clamped_below_mmio\":false},\"thermald_clamp\":{\"max_perf_pct\":100,\"min_perf_pct\":8,\"no_turbo\":false,\"tcc_offset_c\":null,\"msr_pl1_below_mmio\":false,\"active_clamp\":false,\"reasons\":[]},\"cpu_freq\":{\"scaling_driver\":null,\"amd_pstate_status\":null,\"boost_enabled\":null,\"scaling_cur_freq_khz\":null,\"scaling_max_freq_khz\":null,\"cpuinfo_max_freq_khz\":null},\"i915_gts\":[],\"gpu_telemetry\":[{\"card\":\"card0\",\"driver\":\"amdgpu\",\"gt\":null,\"cur_freq_mhz\":1200,\"min_freq_mhz\":600,\"max_freq_mhz\":2400,\"power_uw\":12000000,\"power_cap_uw\":30000000,\"power_dpm_state\":\"auto\",\"throttle_active\":false}],\"cpu_topology\":{\"present\":false,\"core_cpus_raw\":null,\"atom_cpus_raw\":null,\"core_cpus\":[],\"atom_cpus\":[]}}"
+    let rep = std.json.decode<Report>(legacy_report)?
+    assert rep.cpu_thermal_throttle == CpuThermalThrottleInfo {}
+    assert !rep.cpu_thermal_throttle.present
+    assert rep.cpu_thermal_throttle.throttled_cpu_count == 0u64
+    assert rep.thermald_clamp.tcc_pci_bdf == Option.None
+    assert rep.gpu_telemetry.len() == 1u64
+    assert rep.gpu_telemetry[0u64].gpu_busy_percent == Option.None
+    assert rep.gpu_telemetry[0u64].throttle_reasons.is_empty()
+}
+
+test "amdgpu scan_hwmon_thermal_crit_ro ignores uninitialized or zero temp_crit values" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0")?
+        write_mem("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/class", "0x030000\n")?
+        write_mem("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/vendor", "0x1002\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/amdgpu", "/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/driver")?
+        write_mem("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/gpu_busy_percent", "20\n")?
+        write_mem("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/temp2_input", "45000\n")?
+        write_mem("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/temp2_crit", "0\n")?
+        write_mem("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/temp3_input", "45000\n")?
+        write_mem("/amd_zero_crit/sys/bus/pci/devices/0000:c4:00.0/hwmon/hwmon0/temp3_crit", "-1000\n")?
+        std.sys.Fs.make_dir_all("/amd_zero_crit/sys/class/drm/card0")?
+        std.sys.Fs.symlink("../../../bus/pci/devices/0000:c4:00.0", "/amd_zero_crit/sys/class/drm/card0/device")?
+
+        let r = probe_at("/amd_zero_crit")
+        assert r.gpu_telemetry.len() == 1u64
+        assert !r.gpu_telemetry[0u64].throttle_active
+        assert r.gpu_telemetry[0u64].throttle_reasons.is_empty()
+    }
+}
