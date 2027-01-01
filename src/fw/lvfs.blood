@@ -953,6 +953,7 @@ pub struct Requirement {
     value: str,
     compare: Option<str>,
     version: Option<str>,
+    parse_error: Option<str> = Option.None,
 }
 
 /// One parsed LVFS `<release>` entry with validated LVFS HTTPS download URL and checksums.
@@ -1161,33 +1162,151 @@ fn is_tag_name_byte(b: u8) -> bool {
         || b == 46u8
 }
 
-fn extract_attr_with_quote(open_tag: str, attr_name: str, quote_str: str) -> Option<str> {
-    let needle = "$attr_name=$quote_str"
-    let search_at: u64 = 0u64
-    while search_at < open_tag.len() {
-        let pos = match find_from_opt(open_tag, needle, search_at) {
-            .Some(p) => p,
-            .None => return .None,
+struct XmlAttr {
+    name: str,
+    value: str,
+}
+
+struct ParsedOpenTagAttrs {
+    attrs: Vec<XmlAttr>,
+    malformed: bool,
+    detail: str,
+}
+
+/// Strictly parses attributes inside an XML open tag (`<tag ...>` or `<tag .../>`),
+/// supporting optional XML whitespace around `=` and both single- and double-quoted values.
+fn parse_open_tag_attrs(open_tag: str) -> ParsedOpenTagAttrs {
+    let n = open_tag.len()
+    if n < 2u64 || open_tag.byte(0u64) != 60u8 || open_tag.byte(n - 1u64) != 62u8 {
+        return ParsedOpenTagAttrs {
+            attrs: [],
+            malformed: true,
+            detail: "open tag missing '<' or '>' boundary",
         }
-        if pos > 0u64 && !is_xml_ws(open_tag.byte(pos - 1u64)) {
-            search_at = pos + needle.len()
-            continue
-        }
-        let val_start = pos + needle.len()
-        let val_end = match find_from_opt(open_tag, quote_str, val_start) {
-            .Some(p) => p,
-            .None => return .None,
-        }
-        return .Some(xml_unescape(open_tag[val_start..val_end].clone()))
     }
-    .None
+    let end = n - 1u64
+    if end > 1u64 && open_tag.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let pos: u64 = 1u64
+    while pos < end && is_tag_name_byte(open_tag.byte(pos)) {
+        pos += 1u64
+    }
+    if pos == 1u64 {
+        return ParsedOpenTagAttrs {
+            attrs: [],
+            malformed: true,
+            detail: "open tag missing element name",
+        }
+    }
+    let attrs: Vec<XmlAttr> = []
+    while pos < end {
+        let ws_start = pos
+        while pos < end && is_xml_ws(open_tag.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= end {
+            break
+        }
+        if pos == ws_start {
+            return ParsedOpenTagAttrs {
+                attrs,
+                malformed: true,
+                detail: "missing whitespace before XML attribute at byte $pos",
+            }
+        }
+        let name_start = pos
+        while pos < end && is_tag_name_byte(open_tag.byte(pos)) {
+            pos += 1u64
+        }
+        if pos == name_start {
+            return ParsedOpenTagAttrs {
+                attrs,
+                malformed: true,
+                detail: "unexpected character in XML open tag at byte $pos",
+            }
+        }
+        let attr_name = open_tag[name_start..pos].clone()
+        while pos < end && is_xml_ws(open_tag.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= end || open_tag.byte(pos) != 61u8 {
+            return ParsedOpenTagAttrs {
+                attrs,
+                malformed: true,
+                detail: "XML attribute '$attr_name' missing '='",
+            }
+        }
+        pos += 1u64
+        while pos < end && is_xml_ws(open_tag.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= end {
+            return ParsedOpenTagAttrs {
+                attrs,
+                malformed: true,
+                detail: "XML attribute '$attr_name' missing quoted value",
+            }
+        }
+        let quote = open_tag.byte(pos)
+        if quote != 34u8 && quote != 39u8 {
+            return ParsedOpenTagAttrs {
+                attrs,
+                malformed: true,
+                detail: "XML attribute '$attr_name' value must be quoted",
+            }
+        }
+        pos += 1u64
+        let val_start = pos
+        while pos < end && open_tag.byte(pos) != quote {
+            pos += 1u64
+        }
+        if pos >= end {
+            return ParsedOpenTagAttrs {
+                attrs,
+                malformed: true,
+                detail: "XML attribute '$attr_name' has unterminated quote",
+            }
+        }
+        let attr_val = xml_unescape(open_tag[val_start..pos].clone())
+        pos += 1u64
+        let dup = for existing in attrs {
+            if existing.name == attr_name {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            return ParsedOpenTagAttrs {
+                attrs,
+                malformed: true,
+                detail: "duplicate XML attribute '$attr_name'",
+            }
+        }
+        attrs.push(XmlAttr {
+            name: attr_name,
+            value: attr_val,
+        })
+    }
+    ParsedOpenTagAttrs {
+        attrs,
+        malformed: false,
+        detail: "",
+    }
 }
 
 fn extract_attr(open_tag: str, attr_name: str) -> Option<str> {
-    match extract_attr_with_quote(open_tag, attr_name, "\"") {
-        .Some(v) => .Some(v),
-        .None => extract_attr_with_quote(open_tag, attr_name, "'"),
+    let parsed = parse_open_tag_attrs(open_tag)
+    if parsed.malformed {
+        return .None
     }
+    for a in parsed.attrs {
+        if a.name == attr_name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
 }
 
 struct XmlChild {
@@ -1465,28 +1584,86 @@ fn resolve_lvfs_cab_url(raw_location: str) -> Option<str> {
     }
 }
 
+fn has_unparsed_requires_markup(inner: str, from: u64) -> bool {
+    let pos = from
+    let limit = inner.len()
+    while pos < limit {
+        while pos < limit && is_xml_ws(inner.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= limit {
+            return false
+        }
+        if pos + 4u64 <= limit && inner[pos..(pos + 4u64)] == "<!--" {
+            match find_from_opt(inner, "-->", pos + 4u64) {
+                .Some(e) => {
+                    pos = e + 3u64
+                    continue
+                }
+                .None => return true,
+            }
+        }
+        return true
+    }
+    false
+}
+
 fn parse_requires_block(inner: str) -> Vec<Requirement> {
     let out: Vec<Requirement> = []
     let pos: u64 = 0u64
     while pos < inner.len() {
         let ch = match next_child_element(inner, pos) {
             .Some(c) => c,
-            .None => break,
+            .None => {
+                if has_unparsed_requires_markup(inner, pos) {
+                    out.push(Requirement {
+                        kind: "malformed",
+                        value: "",
+                        compare: .None,
+                        version: .None,
+                        parse_error: .Some("malformed or unclosed XML inside <requires> block"),
+                    })
+                }
+                break
+            }
         }
         pos = ch.next_pos
-        let cmp: Option<str> = match extract_attr(ch.open_tag, "compare") {
-            .Some(v) if !v.trim().is_empty() => .Some(std.text.ascii_lower_str(v.trim())),
-            _ => .None,
+        let parsed_attrs = parse_open_tag_attrs(ch.open_tag)
+        let cmp: Option<str> = .None
+        let ver: Option<str> = .None
+        let parse_err: Option<str> = if parsed_attrs.malformed {
+            .Some("malformed <${ch.tag}> requirement attributes: ${parsed_attrs.detail}")
+        } else {
+            .None
         }
-        let ver: Option<str> = match extract_attr(ch.open_tag, "version") {
-            .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
-            _ => .None,
+        if parse_err.is_none() {
+            for attr in parsed_attrs.attrs {
+                if attr.name == "compare" {
+                    let v = attr.value.trim()
+                    if v.is_empty() {
+                        parse_err = .Some("malformed <${ch.tag}> requirement: empty 'compare' attribute")
+                        break
+                    }
+                    cmp = .Some(std.text.ascii_lower_str(v))
+                } else if attr.name == "version" {
+                    let v = attr.value.trim()
+                    if v.is_empty() {
+                        parse_err = .Some("malformed <${ch.tag}> requirement: empty 'version' attribute")
+                        break
+                    }
+                    ver = .Some(v)
+                } else {
+                    parse_err = .Some("unrecognized attribute '${attr.name}' on <${ch.tag}> requirement")
+                    break
+                }
+            }
         }
         out.push(Requirement {
             kind: std.text.ascii_lower_str(ch.tag),
             value: xml_unescape(ch.inner.trim()),
             compare: cmp,
             version: ver,
+            parse_error: parse_err,
         })
     }
     out
@@ -2292,6 +2469,9 @@ fn check_single_requirement(
     all_esrt: Vec<ReadableEsrt>,
     version_format: str,
 ) -> Option<str> {
+    if req.parse_error is .Some(err_msg) {
+        return .Some(err_msg.clone())
+    }
     let kind = std.text.ascii_lower_str(req.kind.trim())
     if kind == "hardware" {
         return .Some("unverifiable hardware CHID requirement '${req.value}'")

@@ -1864,23 +1864,46 @@ test "diff_sysroots rejects shell metacharacters and CLI flags in charge_type re
     }
 }
 
-priv fn make_snap_sig_list_efivar() -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(48u64)
+priv fn make_snap_sig_list_efivar_with_entries(entry_count: u32, secret_marker: str) -> Vec<u8> {
+    let sig_size: u32 = 48u32
+    let list_size: u32 = 28u32 + sig_size * entry_count
+    let out = Vec.with_capacity<u8>(4u64 + list_size.to_u64())
     out.push_u32_le(0x27u32)
     let g: u64 = 0u64
     while g < 16u64 {
         out.push((0xa0u64 + g).to_u8())
         g = g + 1u64
     }
-    out.push_u32_le(44u32)
+    out.push_u32_le(list_size)
     out.push_u32_le(0u32)
-    out.push_u32_le(16u32)
-    let s: u64 = 0u64
-    while s < 16u64 {
-        out.push(0x42u8)
-        s = s + 1u64
+    out.push_u32_le(sig_size)
+    let e: u32 = 0u32
+    while e < entry_count {
+        let j: u32 = 0u32
+        while j < sig_size {
+            let b = if j.to_u64() < secret_marker.len() {
+                secret_marker.byte(j.to_u64())
+            } else if j == 44u32 {
+                0xdeu8
+            } else if j == 45u32 {
+                0xadu8
+            } else if j == 46u32 {
+                0xbeu8
+            } else if j == 47u32 {
+                0xefu8
+            } else {
+                0x42u8
+            }
+            out.push(b)
+            j = j + 1u32
+        }
+        e = e + 1u32
     }
     out
+}
+
+priv fn make_snap_sig_list_efivar() -> Vec<u8> {
+    make_snap_sig_list_efivar_with_entries(1u32, "SNAP-SECRET-CERT-BLOB")
 }
 
 priv fn seed_full_security_sysroot(
@@ -1958,11 +1981,32 @@ test "create_snapshot captures safe non-secret security posture state and strict
         assert std.sys.Fs.exists("$out_ev/MemoryOverwriteRequestControl-e20939be-32d4-41be-a150-897f85d49829")?
         assert std.sys.Fs.exists("$out_ev/MemoryOverwriteRequestControlLock-bb983ccf-151d-40e1-a07b-4a17be168292")?
 
-        // Strictly omitted secret / sensitive files:
-        assert !std.sys.Fs.exists("$out_ev/PK-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
-        assert !std.sys.Fs.exists("$out_ev/KEK-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
-        assert !std.sys.Fs.exists("$out_ev/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f")?
-        assert !std.sys.Fs.exists("$out_ev/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f")?
+        // PK/KEK/db/dbx MUST be captured ONLY as synthetic zero-payload count-only EFI_SIGNATURE_LISTs
+        // (zero certificate/hash/SignatureType bytes), while unauthorized efivars, TPM PCRs, event logs,
+        // and Thunderbolt unique_id remain strictly omitted.
+        for sig_rel in [
+            "$out_ev/PK-${prana.hw.efivars.EFI_GLOBAL_GUID}",
+            "$out_ev/KEK-${prana.hw.efivars.EFI_GLOBAL_GUID}",
+            "$out_ev/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f",
+            "$out_ev/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f",
+        ] {
+            assert std.sys.Fs.exists(sig_rel)?
+            let raw = std.sys.Fs.read(sig_rel)?
+            assert prana.hw.security.parse_efi_signature_list_count(raw.view_of()) == Option.Some(1u64)
+            assert raw.len() == 33u64
+            let h_i: u64 = 4u64
+            while h_i < 20u64 {
+                assert raw[h_i] == 0u8
+                h_i = h_i + 1u64
+            }
+            let p_i: u64 = 32u64
+            while p_i < raw.len() {
+                assert raw[p_i] == 0u8
+                p_i = p_i + 1u64
+            }
+            let lossy = std.bytes.Bytes.from_vec(raw).into_str_lossy()
+            assert !lossy.contains("SNAP-SECRET-CERT-BLOB")
+        }
         assert !std.sys.Fs.exists("$out_ev/SecureBoot-00000000-0000-0000-0000-000000000000")?
         assert !std.sys.Fs.exists("/sec_snap/sys/class/tpm/tpm0/pcr-sha256/0")?
         assert !std.sys.Fs.exists("/sec_snap/sys/class/tpm/tpm0/pcr-sha256/7")?
@@ -1990,8 +2034,10 @@ test "create_snapshot captures safe non-secret security posture state and strict
         assert replayed.secure_boot.vendor_keys == Option.Some(true)
         assert replayed.secure_boot.mor_control == Option.Some(0u8)
         assert replayed.secure_boot.mor_lock == Option.Some(1u8)
-        assert replayed.secure_boot.pk_count.is_none()
-        assert replayed.secure_boot.dbx_count.is_none()
+        assert replayed.secure_boot.pk_count == Option.Some(1u64)
+        assert replayed.secure_boot.kek_count == Option.Some(1u64)
+        assert replayed.secure_boot.db_count == Option.Some(1u64)
+        assert replayed.secure_boot.dbx_count == Option.Some(1u64)
         assert replayed.tpm.present
         assert replayed.tpm.version_major == Option.Some(2u64)
         assert !replayed.tpm.sha256_pcr_bank_present
@@ -2060,5 +2106,89 @@ test "diff_sysroots catches post-reboot Secure Boot disabling while suppressing 
         assert diff_u2r.capsule_results_added.is_empty()
         assert compute_capsule_results_added(unpriv_doc.efivars, root_doc.efivars).is_empty()
         assert compute_capsule_results_added(root_doc.efivars, unpriv_doc.efivars).is_empty()
+    }
+}
+
+test "create_snapshot preserves zero-payload dbx count so reboot-verify diff detects cleared and shrunken dbx without leaking raw cert bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let dbx_name = "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+        let secret_marker = "REVOKED-CERT-SECRET-MARKER"
+
+        // 1. Live pre-reboot sysroot with 443 dbx entries carrying distinctive raw cert/hash bytes
+        // plus a malformed PK variable (which MUST NOT be copied raw into the snapshot).
+        seed_full_security_sysroot("/dbx_pre_live", true, false)?
+        write_mem_bytes_snap(
+            "/dbx_pre_live/sys/firmware/efi/efivars/$dbx_name",
+            make_snap_sig_list_efivar_with_entries(443u32, secret_marker),
+        )?
+        write_mem_bytes_snap(
+            "/dbx_pre_live/sys/firmware/efi/efivars/PK-${prana.hw.efivars.EFI_GLOBAL_GUID}",
+            std.bytes.of_str("MALFORMED-RAW-PK-SECRET-BYTES"),
+        )?
+
+        let meta = create_snapshot("/dbx_pre_live", "/dbx_pre_snap")?
+        assert meta.ok
+
+        // Malformed PK must be omitted completely (never copied raw).
+        assert !std.sys.Fs.exists("/dbx_pre_snap/sys/firmware/efi/efivars/PK-${prana.hw.efivars.EFI_GLOBAL_GUID}")?
+
+        // Captured dbx must be compact synthetic count-only bytes with ZERO cert/hash/SignatureType bytes.
+        let snap_dbx_path = "/dbx_pre_snap/sys/firmware/efi/efivars/$dbx_name"
+        assert std.sys.Fs.exists(snap_dbx_path)?
+        let snap_dbx = std.sys.Fs.read(snap_dbx_path)?
+        assert snap_dbx.len() == 4u64 + 28u64 + 443u64
+        assert prana.hw.security.parse_efi_signature_list_count(snap_dbx.view_of()) == Option.Some(443u64)
+        let h_i: u64 = 4u64
+        while h_i < 20u64 {
+            assert snap_dbx[h_i] == 0u8
+            h_i = h_i + 1u64
+        }
+        let p_i: u64 = 32u64
+        while p_i < snap_dbx.len() {
+            assert snap_dbx[p_i] == 0u8
+            p_i = p_i + 1u64
+        }
+        let snap_dbx_str = std.bytes.Bytes.from_vec(snap_dbx).into_str_lossy()
+        assert !snap_dbx_str.contains(secret_marker)
+        assert !snap_dbx_str.contains("MALFORMED-RAW-PK-SECRET")
+
+        // 2. Post-reboot sysroot with CLEARED dbx (443 -> 0): diff_sysroots MUST report dbx cleared!
+        seed_full_security_sysroot("/dbx_post_cleared", true, false)?
+        write_mem_bytes_snap(
+            "/dbx_post_cleared/sys/firmware/efi/efivars/$dbx_name",
+            [0x27u8, 0u8, 0u8, 0u8],
+        )?
+        let diff_cleared = diff_sysroots("/dbx_pre_snap", "/dbx_post_cleared", Option.None, Option.None)?
+        let cleared_txt = std.text.join(diff_cleared.security_regressions, "\n")
+        assert cleared_txt.contains("UEFI dbx revocation list cleared (443 -> 0 entries)")
+        assert diff_cleared.recovery_suggestions.contains("prana security --json")
+
+        // 3. Post-reboot sysroot with SHRUNKEN dbx (443 -> 10): diff_sysroots MUST report dbx shrunk!
+        seed_full_security_sysroot("/dbx_post_shrunk", true, false)?
+        write_mem_bytes_snap(
+            "/dbx_post_shrunk/sys/firmware/efi/efivars/$dbx_name",
+            make_snap_sig_list_efivar_with_entries(10u32, "OTHER-HASH"),
+        )?
+        let diff_shrunk = diff_sysroots("/dbx_pre_snap", "/dbx_post_shrunk", Option.None, Option.None)?
+        let shrunk_txt = std.text.join(diff_shrunk.security_regressions, "\n")
+        assert shrunk_txt.contains("UEFI dbx revocation list shrunk (443 -> 10 entries)")
+        assert diff_shrunk.recovery_suggestions.contains("prana security --json")
+
+        // 4. Post-reboot sysroot with UNCHANGED (443) or GROWN (450) dbx: zero dbx regressions!
+        seed_full_security_sysroot("/dbx_post_same", true, false)?
+        write_mem_bytes_snap(
+            "/dbx_post_same/sys/firmware/efi/efivars/$dbx_name",
+            make_snap_sig_list_efivar_with_entries(443u32, "POST-HASH"),
+        )?
+        let diff_same = diff_sysroots("/dbx_pre_snap", "/dbx_post_same", Option.None, Option.None)?
+        assert diff_same.security_regressions.is_empty()
+
+        seed_full_security_sysroot("/dbx_post_grown", true, false)?
+        write_mem_bytes_snap(
+            "/dbx_post_grown/sys/firmware/efi/efivars/$dbx_name",
+            make_snap_sig_list_efivar_with_entries(450u32, "POST-HASH-NEW"),
+        )?
+        let diff_grown = diff_sysroots("/dbx_pre_snap", "/dbx_post_grown", Option.None, Option.None)?
+        assert diff_grown.security_regressions.is_empty()
     }
 }
