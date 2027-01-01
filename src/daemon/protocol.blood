@@ -1,0 +1,389 @@
+namespace prana.daemon
+
+// -----------------------------------------------------------------------------
+// JSON line-protocol handler (`ping`, `status`, `ring`, `leases`, `lease_create`,
+// `lease_extend`, `lease_revert`, `shutdown`) parsed via zero-alloc `std.json.Cursor`
+// -----------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+struct PingResp {
+    ok: bool,
+    cmd: str,
+    pong: bool,
+    tick_count: u64,
+    now_ns: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct StatusResp {
+    ok: bool,
+    cmd: str,
+    tick_count: u64,
+    active_leases: u64,
+    expired_rollbacks: u64,
+    ring_len: u64,
+    wake_bursts_count: u64,
+    latest_sample: Option<prana.watch.Sample>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct RingResp {
+    ok: bool,
+    cmd: str,
+    samples: Vec<prana.watch.Sample>,
+    wake_bursts: Vec<WakeBurst>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeasesResp {
+    ok: bool,
+    cmd: str,
+    leases: Vec<LeaseRecord>,
+    expired_rollbacks: u64,
+    failed_rollbacks: u64,
+    rollback_history: Vec<LeaseRollbackEvent>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeaseCreateResp {
+    ok: bool,
+    cmd: str,
+    lease: LeaseRecord,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeaseExtendResp {
+    ok: bool,
+    cmd: str,
+    lease: LeaseRecord,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct LeaseRevertResp {
+    ok: bool,
+    cmd: str,
+    rollback: LeaseRollbackEvent,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct ShutdownResp {
+    ok: bool,
+    cmd: str,
+    shutting_down: bool,
+    reverted_leases: u64,
+    rollbacks: Vec<LeaseRollbackEvent>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+struct ErrResp {
+    ok: bool,
+    cmd: str,
+    error: str,
+}
+
+fn count_failed_rollbacks(history: std.VecDeque<LeaseRollbackEvent>) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < history.len() {
+        if history.get(i) is .Some(ev) && !ev.succeeded {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+fn encode_err(cmd: str, msg: str) -> str {
+    std.json.encode<ErrResp>(ErrResp {
+        ok: false,
+        cmd: cmd.clone(),
+        error: msg.clone(),
+    })
+}
+
+fn log_peer_audit(action: str, detail: str, peer: Option<std.os.UnixPeer>) needs { std.Log } {
+    match peer {
+        .Some(p) => {
+            let pid_val: i64 = match p.pid() {
+                .Some(pid) => pid.to_i64(),
+                .None => -1i64,
+            }
+            std.Log.info(action, [
+                std.log.Field.Str("detail", detail),
+                std.log.Field.Int("peer_pid", pid_val),
+                std.log.Field.Uint("peer_uid", p.uid().to_u64()),
+                std.log.Field.Uint("peer_gid", p.gid().to_u64()),
+            ])
+        }
+        .None => {
+            std.Log.info(action, [std.log.Field.Str("detail", detail)])
+        }
+    }
+}
+
+fn extract_line_up_to(buf: std.bytes.Bytes, raw_end: u64) -> str {
+    let v = buf.view_of()
+    let end = if raw_end > v.len() { v.len() } else { raw_end }
+    if end > 0u64 && v[end - 1u64] == 13u8 {
+        end = end - 1u64
+    }
+    let line_buf = std.bytes.Bytes.with_capacity(end)
+    let k: u64 = 0u64
+    while k < end {
+        line_buf.push_byte(v[k])
+        k = k + 1u64
+    }
+    line_buf.into_str_lossy()
+}
+
+/// Capability-parameterized handler for one newline-delimited JSON control request.
+/// Supported commands: `ping`, `status`, `ring`, `leases`, `lease_create`, `lease_extend`,
+/// `lease_revert`, `shutdown`.
+pub fn handle_request_line_cap(
+    mut core: Core,
+    line: str,
+    peer: Option<std.os.UnixPeer>,
+) -> str needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.Log,
+} {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return encode_err("", "empty request")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let kind = try {
+        let k = cur.kind()?
+        let end_check = cur
+        end_check.skip_value()?
+        if !end_check.at_end() {
+            return encode_err("", "invalid JSON request")
+        }
+        k
+    } catch {
+        std.json.Bad { .. } => return encode_err("", "invalid JSON request"),
+    }
+    if !(kind is .Object) {
+        return encode_err("", "request must be a JSON object")
+    }
+
+    let cmd_opt: Option<str> = try {
+        match cur.opt_str("cmd")? {
+            .Some(c) => Option.Some(c),
+            .None => cur.opt_str("op")?,
+        }
+    } catch {
+        std.json.Bad { .. } => return encode_err("", "field 'cmd' must be a string"),
+    }
+    let cmd = match cmd_opt {
+        .Some(c) => c.trim(),
+        .None => return encode_err("", "missing required string field 'cmd'"),
+    }
+
+    if core.shutdown_requested {
+        return encode_err(cmd, "daemon is shutting down")
+    }
+
+    // Expire any overdue leases before answering queries or accepting mutations.
+    let _ = expire_due_leases_cap(mut core)
+
+    match cmd {
+        "ping" => {
+            std.json.encode<PingResp>(PingResp {
+                ok: true,
+                cmd: "ping",
+                pong: true,
+                tick_count: core.tick_count,
+                now_ns: std.sys.Clock.now(),
+            })
+        }
+        "status" => {
+            std.json.encode<StatusResp>(StatusResp {
+                ok: true,
+                cmd: "status",
+                tick_count: core.tick_count,
+                active_leases: core.leases.len(),
+                expired_rollbacks: core.expired_rollbacks,
+                ring_len: Core.ring_len(core),
+                wake_bursts_count: core.wake_bursts.len(),
+                latest_sample: core.latest_sample.clone(),
+            })
+        }
+        "ring" => {
+            let lim: Option<u64> = try {
+                cur.opt_u64("limit")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("ring", "field 'limit' must be a non-negative integer"),
+            }
+            let samples = Core.recent_samples_tail(core, lim)
+            std.json.encode<RingResp>(RingResp {
+                ok: true,
+                cmd: "ring",
+                samples,
+                wake_bursts: deque_to_vec<WakeBurst>(core.wake_bursts),
+            })
+        }
+        "leases" => {
+            std.json.encode<LeasesResp>(LeasesResp {
+                ok: true,
+                cmd: "leases",
+                leases: core.leases.clone(),
+                expired_rollbacks: core.expired_rollbacks,
+                failed_rollbacks: count_failed_rollbacks(core.rollback_history),
+                rollback_history: deque_to_vec<LeaseRollbackEvent>(core.rollback_history),
+            })
+        }
+        "lease_create" => {
+            let knob_opt: Option<str> = try {
+                cur.opt_str("knob")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_create", "field 'knob' must be a string"),
+            }
+            let knob = match knob_opt {
+                .Some(k) => k,
+                .None => return encode_err("lease_create", "missing required string field 'knob'"),
+            }
+            let val_opt: Option<str> = try {
+                cur.opt_str("value")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_create", "field 'value' must be a string"),
+            }
+            let value = match val_opt {
+                .Some(v) => v,
+                .None => return encode_err("lease_create", "missing required string field 'value'"),
+            }
+            let ttl_opt: Option<u64> = try {
+                cur.opt_u64("ttl_ms")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_create", "field 'ttl_ms' must be a non-negative integer"),
+            }
+            let ttl_ms = match ttl_opt {
+                .Some(t) => t,
+                .None => return encode_err("lease_create", "missing required integer field 'ttl_ms'"),
+            }
+            let force_req: bool = try {
+                cur.bool_or("force", false)?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_create", "field 'force' must be a boolean"),
+            }
+            if force_req {
+                log_peer_audit("daemon refused force lease_create", knob, peer)
+                return encode_err("lease_create", "force DMI override is Tier-2 human-gated and refused by daemon")
+            }
+            let expect_previous: Option<str> = try {
+                cur.opt_str("expect_previous")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_create", "field 'expect_previous' must be a string"),
+            }
+            try {
+                let lease = create_lease_cap(mut core, LeaseCreateReq {
+                    knob: knob.clone(),
+                    value,
+                    ttl_ms,
+                    force: false,
+                    expect_previous,
+                })?
+                log_peer_audit("daemon lease_create audit", "id=${lease.id} knob=${lease.knob}", peer)
+                std.json.encode<LeaseCreateResp>(LeaseCreateResp {
+                    ok: true,
+                    cmd: "lease_create",
+                    lease,
+                })
+            } catch {
+                e => encode_err("lease_create", e.describe()),
+            }
+        }
+        "lease_extend" => {
+            let id_opt: Option<u64> = try {
+                cur.opt_u64("id")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_extend", "field 'id' must be a non-negative integer"),
+            }
+            let id = match id_opt {
+                .Some(v) => v,
+                .None => return encode_err("lease_extend", "missing required integer field 'id'"),
+            }
+            let ttl_opt: Option<u64> = try {
+                cur.opt_u64("ttl_ms")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_extend", "field 'ttl_ms' must be a non-negative integer"),
+            }
+            let ttl_ms = match ttl_opt {
+                .Some(v) => v,
+                .None => return encode_err("lease_extend", "missing required integer field 'ttl_ms'"),
+            }
+            try {
+                let lease = extend_lease_cap(mut core, id, ttl_ms)?
+                log_peer_audit("daemon lease_extend audit", "id=${lease.id} ttl_ms=$ttl_ms", peer)
+                std.json.encode<LeaseExtendResp>(LeaseExtendResp {
+                    ok: true,
+                    cmd: "lease_extend",
+                    lease,
+                })
+            } catch {
+                e => encode_err("lease_extend", e.describe()),
+            }
+        }
+        "lease_revert" => {
+            let id_opt: Option<u64> = try {
+                cur.opt_u64("id")?
+            } catch {
+                std.json.Bad { .. } => return encode_err("lease_revert", "field 'id' must be a non-negative integer"),
+            }
+            let id = match id_opt {
+                .Some(v) => v,
+                .None => return encode_err("lease_revert", "missing required integer field 'id'"),
+            }
+            try {
+                let rollback = revert_lease_cap(mut core, id)?
+                let ok = rollback.succeeded
+                log_peer_audit("daemon lease_revert audit", "id=$id knob=${rollback.knob} ok=$ok", peer)
+                std.json.encode<LeaseRevertResp>(LeaseRevertResp {
+                    ok,
+                    cmd: "lease_revert",
+                    rollback,
+                })
+            } catch {
+                e => encode_err("lease_revert", e.describe()),
+            }
+        }
+        "shutdown" => {
+            let rollbacks = revert_all_leases_cap(mut core)
+            core.shutdown_requested = true
+            let all_ok = for r in rollbacks {
+                if !r.succeeded {
+                    break false
+                }
+            } else {
+                true
+            }
+            log_peer_audit("daemon shutdown requested", "reverted=${rollbacks.len()} ok=$all_ok", peer)
+            std.json.encode<ShutdownResp>(ShutdownResp {
+                ok: all_ok,
+                cmd: "shutdown",
+                shutting_down: true,
+                reverted_leases: rollbacks.len(),
+                rollbacks,
+            })
+        }
+        other => encode_err(other, "unknown command '$other'"),
+    }
+}
+
+/// Handles one newline-delimited JSON control request against `core`.
+priv fn handle_request_line(
+    mut core: Core,
+    line: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+        std.Log.Null,
+    } {
+        handle_request_line_cap(mut core, line, Option.None)
+    }
+}

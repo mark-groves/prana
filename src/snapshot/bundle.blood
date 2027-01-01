@@ -1,0 +1,215 @@
+namespace prana.snapshot
+
+/// Structured remediation plan written to `<bundle>/remediation_plan.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemediationPlan {
+    schema_version: u64,
+    root: str,
+    observe: Vec<prana.explain.Remediation>,
+    autonomous_safe: Vec<prana.explain.Remediation>,
+    human_gated: Vec<prana.explain.Remediation>,
+}
+
+/// Redaction manifest written to `<bundle>/redaction.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BundleRedactionFile {
+    schema_version: u64,
+    bundle_dir: str,
+    artifacts: Vec<str>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+/// Request options for `prana bundle`.
+@derive(std.Eq, std.Show)
+pub struct BundleReq {
+    root: str,
+    out_dir: str,
+    home_dir: Option<str> = Option.None,
+    assets_dir: Option<str> = Option.None,
+    config_dir: Option<str> = Option.None,
+}
+
+/// Output summary emitted by `prana bundle`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BundleReport {
+    schema_version: u64,
+    ok: bool,
+    out_dir: str,
+    root: str,
+    files: Vec<str>,
+    issue_count: u64,
+    chain_count: u64,
+    remediation_count: u64,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+priv fn empty_gpu_clients_report() -> prana.hw.gpu_clients.GpuClientsReport {
+    prana.hw.gpu_clients.GpuClientsReport {
+        dgpu_runtime_status: Option.None,
+        dgpu_power_control: Option.None,
+        dgpu_card_path: "",
+        dgpu_render_path: "",
+        used_drm_fallback: false,
+        matched_device_paths: [],
+        clients: [],
+        scanned_pids: 0u64,
+        unreadable_pids: 0u64,
+        unreadable_ratio_pct: 0u64,
+        observability_gap: Option.None,
+    }
+}
+
+priv fn write_bundle_outputs_ro(
+    base: str,
+    out_dir: str,
+    req: BundleReq,
+    doc: prana.doctor.Report,
+    inv: prana.hw.discovery.SysfsInventory,
+    gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
+) -> BundleReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let issues_rep = prana.doctor.to_issues_report(doc)
+    let status_rep = prana.status.from_doctor_with_inv_and_clients_ro(
+        doc,
+        inv,
+        gpu_clients,
+        prana.status.ProbeOptions {
+            root: base.clone(),
+            home_dir: req.home_dir.clone(),
+            assets_dir: req.assets_dir.clone(),
+            config_dir: req.config_dir.clone(),
+        },
+    )
+    let explain_rep = if doc.gpu.dgpu.present || doc.capabilities.has_dgpu {
+        prana.explain.from_doctor_with_inv_and_clients_ro(base, doc, gpu_clients)
+    } else {
+        prana.explain.from_doctor_with_inv_and_clients_ro(base, doc, empty_gpu_clients_report())
+    }
+
+    let snap_dir = join_p(out_dir, "snapshot")
+    let _ = create_snapshot_internal_ro(base, snap_dir, inv, Option.Some(doc.dmi.clone()))?
+
+    let obs: Vec<prana.explain.Remediation> = []
+    let auto_safe: Vec<prana.explain.Remediation> = []
+    let human_gated: Vec<prana.explain.Remediation> = []
+    for chain in explain_rep.chains {
+        for rem in chain.remediations {
+            if rem.tier == "observe" {
+                obs.push(rem.clone())
+            } else if rem.tier == "autonomous_safe" {
+                auto_safe.push(rem.clone())
+            } else {
+                human_gated.push(rem.clone())
+            }
+        }
+    }
+    let rem_count = obs.len() + auto_safe.len() + human_gated.len()
+    let plan = RemediationPlan {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        root: base.clone(),
+        observe: obs,
+        autonomous_safe: auto_safe,
+        human_gated,
+    }
+
+    let artifacts: Vec<str> = [
+        "status.json",
+        "doctor_issues.json",
+        "explain.json",
+        "snapshot/meta.json",
+        "remediation_plan.json",
+        "redaction.json",
+    ]
+    let redaction = prana.envelope.default_redaction()
+    let redaction_file = BundleRedactionFile {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        bundle_dir: out_dir.clone(),
+        artifacts: artifacts.clone(),
+        redaction: redaction.clone(),
+    }
+
+    write_text_file(out_dir, "status.json", encode_pretty<prana.status.Report>(status_rep))?
+    write_text_file(out_dir, "doctor_issues.json", encode_pretty<prana.doctor.IssuesReport>(issues_rep))?
+    write_text_file(out_dir, "explain.json", encode_pretty<prana.explain.Report>(explain_rep))?
+    write_text_file(out_dir, "remediation_plan.json", encode_pretty<RemediationPlan>(plan))?
+    write_text_file(out_dir, "redaction.json", encode_pretty<BundleRedactionFile>(redaction_file))?
+
+    BundleReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: status_rep.ok,
+        out_dir: out_dir.clone(),
+        root: base.clone(),
+        files: artifacts,
+        issue_count: issues_rep.findings.len(),
+        chain_count: explain_rep.chains.len(),
+        remediation_count: rem_count,
+        redaction,
+    }
+}
+
+/// Writes a redacted incident bundle (`status.json`, `doctor_issues.json`, `explain.json`,
+/// `snapshot/`, `remediation_plan.json`, `redaction.json`) to `req.out_dir` via `prana.sysfs.Read`
+/// and `AccessProbe`, walking sysfs and `/proc` once and reusing `doc`, `inv`, and `gpu_clients`.
+priv fn create_bundle_ro(
+    req: BundleReq,
+) -> BundleReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
+    let out_dir = validate_dir_arg("--out", req.out_dir, true)?
+    create_root_dir_0700(out_dir)?
+
+    let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(base, req.home_dir)
+    let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
+        base,
+        inv,
+        false,
+        Option.None,
+        doc.gpu.dgpu.runtime_status,
+    )
+    write_bundle_outputs_ro(base, out_dir, req, doc, inv, gpu_clients)?
+}
+
+/// Writes a redacted incident bundle concurrently to `req.out_dir` via `prana.sysfs.Read`,
+/// `AccessProbe`, and `std.tasks.Tasks`, walking fast sysfs inventory once and overlapping
+/// parallel `doctor` probing with parallel `/proc` dGPU client scanning.
+pub fn create_bundle_parallel_ro(
+    req: BundleReq,
+) -> BundleReport needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
+    let out_dir = validate_dir_arg("--out", req.out_dir, true)?
+    create_root_dir_0700(out_dir)?
+
+    let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro(base)
+    let (doc, inv, gpu_clients) = scope {
+        let t_doc_inv = fork {
+            prana.doctor.probe_doctor_from_fast_inv_parallel_ro(
+                base.clone(),
+                req.home_dir.clone(),
+                inv_fast.clone(),
+            )
+        }
+        let t_clients = fork {
+            prana.hw.gpu_clients.probe_with_inventory_opts_parallel_ro(
+                base.clone(),
+                inv_fast.clone(),
+                false,
+                Option.None,
+                Option.None,
+            )
+        }
+        let (doc, inv) = std.tasks.Task.join_ok(move t_doc_inv)
+        (doc, inv, std.tasks.Task.join_ok(move t_clients))
+    }
+    write_bundle_outputs_ro(base, out_dir, req, doc, inv, gpu_clients)?
+}
+
+/// Writes a redacted incident bundle (`status.json`, `doctor_issues.json`, `explain.json`,
+/// `snapshot/`, `remediation_plan.json`, `redaction.json`) to `req.out_dir`.
+priv fn create_bundle(req: BundleReq) -> BundleReport needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+        create_bundle_ro(req)?
+    }
+}
+
+/// Formats `BundleReport` as human-readable terminal text.
+pub fn format_bundle_text(r: BundleReport) -> str {
+    "prana bundle\nOutput : ${r.out_dir}\nIssues : ${r.issue_count} findings, ${r.chain_count} causal chains, ${r.remediation_count} remediations\nFiles  : ${std.text.join(r.files, ", ")}\nRedact : ${r.redaction.policy}\n"
+}

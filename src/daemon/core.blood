@@ -1,0 +1,255 @@
+namespace prana.daemon
+
+pub const DAEMON_BACKLOG: i32 = 16i32
+pub const DAEMON_SOCKET_MODE: u32 = 0o600u32
+pub const MIN_DAEMON_INTERVAL_MS: u64 = 10u64
+pub const MAX_DAEMON_INTERVAL_MS: u64 = 60000u64
+pub const MIN_LEASE_TTL_MS: u64 = 1u64
+pub const MAX_LEASE_TTL_MS: u64 = 86400000u64 // 24 hours
+pub const MAX_DAEMON_REQ_BYTES: u64 = 65536u64
+pub const MAX_DAEMON_RESP_BYTES: u64 = 4194304u64 // 4 MiB
+pub const CLIENT_READ_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
+pub const CLIENT_WRITE_TIMEOUT_NS: u64 = 250000000u64 // 250 ms
+pub const CLIENT_RPC_TIMEOUT_NS: u64 = 2000000000u64 // 2 s
+pub const MAX_ACTIVE_CLIENTS: u64 = 32u64
+pub const MAX_ROLLBACK_HISTORY: u64 = 64u64
+
+const S_IFMT_MASK: u32 = 0o170000u32
+const S_IFSOCK_BITS: u32 = 0o140000u32
+
+const LISTENER_TOKEN_RAW: u64 = 1u64
+const SIGNAL_TOKEN_RAW: u64 = 2u64
+const CLIENT_TOKEN_BASE: u64 = 100u64
+const TICK_TIMER_SLOT: u64 = 0u64
+const LEASE_TIMER_SLOT: u64 = 1u64
+const CLIENT_DEADLINE_TIMER_SLOT: u64 = 2u64
+
+/// Configuration for the user hardware daemon (`prana daemon`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct Config {
+    socket_path: str,
+    sysroot: str,
+    interval_ms: u64 = 2000u64,
+    ring_size: u64 = 120u64,
+    max_ticks: u64 = 0u64,
+}
+
+/// Typed error for daemon configuration, lease management, and socket lifecycle.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidConfig { detail: str },
+    InvalidTtl { ttl_ms: u64, min_ms: u64, max_ms: u64 },
+    LeaseNotFound { id: u64 },
+    CtlFailed { detail: str },
+    Io { path: str, detail: str },
+}
+
+/// Formats a `DaemonError` into a human-readable diagnostic message.
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        .InvalidConfig { detail } => "invalid daemon config: $detail",
+        .InvalidTtl { ttl_ms, min_ms, max_ms } => "invalid lease ttl_ms=$ttl_ms (expected $min_ms..=$max_ms)",
+        .LeaseNotFound { id } => "lease id=$id not found",
+        .CtlFailed { detail } => "control mutation failed: $detail",
+        .Io { path, detail } => "daemon I/O error on $path: $detail",
+    }
+}
+
+/// Request payload for creating a time-bounded Tier-1 hardware control lease.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseCreateReq {
+    knob: str,
+    value: str,
+    ttl_ms: u64,
+    force: bool = false,
+    expect_previous: Option<str> = Option.None,
+}
+
+/// Active time-bounded Tier-1 hardware control lease tracked by `DaemonCore`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseRecord {
+    id: u64,
+    knob: str,
+    previous: str,
+    applied: str,
+    created_at_ns: u64,
+    expires_at_ns: u64,
+}
+
+/// Audit record emitted whenever a lease is reverted manually, on expiry, or on shutdown.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseRollbackEvent {
+    id: u64,
+    knob: str,
+    restored_to: str,
+    succeeded: bool,
+    error: Option<str>,
+    reason: str,
+}
+
+/// Recorded dGPU wake burst observed across telemetry ticks.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WakeBurst {
+    sample_index: u64,
+    monotonic_ns: u64,
+    delta_active_ms: u64,
+    clients: Vec<str>,
+}
+
+/// Pure-Blood in-memory state machine backing the user hardware daemon.
+/// Holds the rolling telemetry ring (`WatchState`), dGPU wake-burst ring, time-bounded Tier-1
+/// leases, and per-lease `SysfsWrite.Journal` snapshots for exact LIFO rollback.
+pub struct Core {
+    sysroot: str,
+    interval_ms: u64,
+    ring_size: u64,
+    tick_count: u64,
+    watch_state: prana.watch.State,
+    latest_sample: Option<prana.watch.Sample>,
+    prev_dgpu_active: bool,
+    wake_bursts: std.VecDeque<WakeBurst>,
+    leases: Vec<LeaseRecord>,
+    lease_journals: std.Map<u64, Vec<prana.sysfs.JournalEntry>>,
+    next_lease_id: u64,
+    expired_rollbacks: u64,
+    rollback_history: std.VecDeque<LeaseRollbackEvent>,
+    shutdown_requested: bool,
+}
+
+/// Constructs a fresh `Core` configured from `config`.
+pub fn Core.new(config: Config) -> Core {
+    let base = if config.sysroot.is_empty() { "/" } else { config.sysroot.clone() }
+    let burst_cap = if config.ring_size == 0u64 { 120u64 } else { config.ring_size }
+    Core {
+        sysroot: base,
+        interval_ms: config.interval_ms,
+        ring_size: config.ring_size,
+        tick_count: 0u64,
+        watch_state: prana.watch.State.with_ring(config.ring_size),
+        latest_sample: Option.None,
+        prev_dgpu_active: false,
+        wake_bursts: std.VecDeque.with_capacity<WakeBurst>(burst_cap),
+        leases: [],
+        lease_journals: std.Map.new(),
+        next_lease_id: 1u64,
+        expired_rollbacks: 0u64,
+        rollback_history: std.VecDeque.with_capacity<LeaseRollbackEvent>(MAX_ROLLBACK_HISTORY),
+        shutdown_requested: false,
+    }
+}
+
+/// Returns the number of samples currently buffered in the rolling telemetry ring without cloning.
+pub fn Core.ring_len(core: Core) -> u64 {
+    core.watch_state.ring.len()
+}
+
+/// Returns up to `limit` most recent telemetry samples in chronological order via a single tail clone.
+pub fn Core.recent_samples_tail(
+    core: Core,
+    limit: Option<u64>,
+) -> Vec<prana.watch.Sample> {
+    let len = core.watch_state.ring.len()
+    let start: u64 = match limit {
+        .Some(lim) if lim < len => len - lim,
+        _ => 0u64,
+    }
+    let out = std.Vec.with_capacity<prana.watch.Sample>(len - start)
+    let i = start
+    while i < len {
+        if core.watch_state.ring.get(i) is .Some(s) {
+            out.push(s.to_owned())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Returns the earliest expiry timestamp (ns) across active leases, if any.
+pub fn Core.next_lease_expiry_ns(core: Core) -> Option<u64> {
+    let earliest: Option<u64> = Option.None
+    for l in core.leases {
+        match earliest {
+            .None => { earliest = Option.Some(l.expires_at_ns) }
+            .Some(prev) => {
+                if l.expires_at_ns < prev {
+                    earliest = Option.Some(l.expires_at_ns)
+                }
+            }
+        }
+    }
+    earliest
+}
+
+fn push_bounded_wake_burst(mut core: Core, move burst: WakeBurst) {
+    let cap = if core.ring_size == 0u64 { 120u64 } else { core.ring_size }
+    while core.wake_bursts.len() >= cap {
+        let _ = core.wake_bursts.pop_front()
+    }
+    core.wake_bursts.push_back(move burst)
+}
+
+fn push_rollback_history(mut core: Core, move ev: LeaseRollbackEvent) {
+    while core.rollback_history.len() >= MAX_ROLLBACK_HISTORY {
+        let _ = core.rollback_history.pop_front()
+    }
+    core.rollback_history.push_back(move ev)
+}
+
+fn deque_to_vec<T: std.Clone>(d: std.VecDeque<T>) -> Vec<T> {
+    let copy = d.clone()
+    let out = std.Vec.with_capacity<T>(copy.len())
+    while copy.pop_front() is .Some(v) {
+        out.push(move v)
+    }
+    out
+}
+
+/// Capability-parameterized telemetry tick: expires due leases using the caller's sysfs and
+/// `std.Log` providers, samples hardware into the rolling `WatchState` ring buffer, and logs
+/// any dGPU wake burst.
+pub fn Core.tick_cap(
+    mut core: Core,
+) -> prana.watch.Sample needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.Log,
+} {
+    let _ = expire_due_leases_cap(mut core)
+    core.tick_count = core.tick_count + 1u64
+    let sample = prana.watch.sample_once_ro(core.sysroot, core.tick_count, mut core.watch_state)
+
+    let active_now = sample.dgpu_status == Option.Some("active")
+    let delta_ms = match sample.dgpu_delta_active_ms {
+        .Some(d) => d,
+        .None => 0u64,
+    }
+    if delta_ms > 0u64 || (active_now && !core.prev_dgpu_active) {
+        let client_names: Vec<str> = []
+        for c in sample.dgpu_clients {
+            client_names.push("${c.comm}(${c.pid})")
+        }
+        let burst = WakeBurst {
+            sample_index: sample.sample_index,
+            monotonic_ns: sample.monotonic_ns,
+            delta_active_ms: delta_ms,
+            clients: client_names,
+        }
+        push_bounded_wake_burst(mut core, move burst)
+    }
+    core.prev_dgpu_active = active_now
+    core.latest_sample = Option.Some(sample.clone())
+    sample
+}
+
+/// Validates daemon configuration bounds before opening sockets or timers.
+pub fn validate_daemon_config(config: Config) -> Option<str> {
+    if config.socket_path.trim().is_empty() {
+        return Option.Some("socket_path must not be empty")
+    }
+    if config.interval_ms < MIN_DAEMON_INTERVAL_MS || config.interval_ms > MAX_DAEMON_INTERVAL_MS {
+        return Option.Some("interval_ms=${config.interval_ms} out of bounds ($MIN_DAEMON_INTERVAL_MS..=$MAX_DAEMON_INTERVAL_MS)")
+    }
+    Option.None
+}

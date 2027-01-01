@@ -833,45 +833,70 @@ layer DynamicEnergyFs(
     ..
 }
 
-test "parallel doctor orders shared energy_uj reads deterministically across power and thermal for Record/Replay" {
+test "sequential doctor and deterministic parallel doctor order shared energy_uj reads for Record/Replay while PoolTasks reads both concurrently" {
     let seq_json = ""
-    let par_json = ""
-    let bundle = prana.flight.TraceBundle {
+    let seq_bundle = prana.flight.TraceBundle {
         version: prana.flight.TRACE_VERSION,
         model: "LENOVO 83DN",
         events: [],
     }
-    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let det_json = ""
+    let det_bundle = prana.flight.TraceBundle {
+        version: prana.flight.TRACE_VERSION,
+        model: "LENOVO 83DN",
+        events: [],
+    }
+    provide { std.sys.MemFs } {
         seed_common_yoga("/dyn_rapl", "LENOVO", "83DN", "Discharging", "9500000", "79140000", "suspended", "auto", "Enabled", true, true, "0", "4500000")?
 
         let c_seq: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         defer std.sync.Shared.release_mutex(move c_seq)
-        let seq = provide { DynamicEnergyFs(c_seq), prana.sysfs.Read.FromFs } {
-            probe_at_ro("/dyn_rapl")
+        let seq = provide { DynamicEnergyFs(c_seq), prana.sysfs.Read.FromFs, prana.sysfs.Read.Record } {
+            let rep = probe_at_ro("/dyn_rapl")
+            seq_bundle = prana.sysfs.Read.Record.bundle("LENOVO 83DN")
+            rep
         }
         assert seq.power.rapl_domains[0u64].energy_uj == Option.Some(100000000u64)
         assert seq.thermal.rapl.msr.energy_uj == Option.Some(200000000u64)
         seq_json = std.json.encode<Report>(seq)
 
-        let c_par: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
-        defer std.sync.Shared.release_mutex(move c_par)
-        let par = provide { DynamicEnergyFs(c_par), prana.sysfs.Read.FromFs, prana.sysfs.Read.Record } {
+        let c_det: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move c_det)
+        let det = provide { std.tasks.Tasks.Deterministic, DynamicEnergyFs(c_det), prana.sysfs.Read.FromFs, prana.sysfs.Read.Record } {
             let rep = probe_at_parallel_ro("/dyn_rapl")
-            bundle = prana.sysfs.Read.Record.bundle("LENOVO 83DN")
+            det_bundle = prana.sysfs.Read.Record.bundle("LENOVO 83DN")
             rep
         }
-        assert par.power.rapl_domains[0u64].energy_uj == Option.Some(100000000u64)
-        assert par.thermal.rapl.msr.energy_uj == Option.Some(200000000u64)
-        par_json = std.json.encode<Report>(par)
-        assert par_json == seq_json
+        assert det.power.rapl_domains[0u64].energy_uj == Option.Some(100000000u64)
+        assert det.thermal.rapl.msr.energy_uj == Option.Some(200000000u64)
+        det_json = std.json.encode<Report>(det)
+        assert det_json == seq_json
+
+        let c_pool: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move c_pool)
+        let pool = provide { std.tasks.PoolTasks, DynamicEnergyFs(c_pool), prana.sysfs.Read.FromFs } {
+            probe_at_parallel_ro("/dyn_rapl")
+        }
+        let p_uj = pool.power.rapl_domains[0u64].energy_uj
+        let t_uj = pool.thermal.rapl.msr.energy_uj
+        assert (p_uj == Option.Some(100000000u64) && t_uj == Option.Some(200000000u64))
+            || (p_uj == Option.Some(200000000u64) && t_uj == Option.Some(100000000u64))
     }
 
-    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
-        prana.sysfs.Read.Replay.load(bundle)
-        let replayed = probe_at_parallel_ro("/dyn_rapl")
-        assert replayed.power.rapl_domains[0u64].energy_uj == Option.Some(100000000u64)
-        assert replayed.thermal.rapl.msr.energy_uj == Option.Some(200000000u64)
-        assert std.json.encode<Report>(replayed) == par_json
+    provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+        prana.sysfs.Read.Replay.load(seq_bundle)
+        let replayed_seq = probe_at_ro("/dyn_rapl")
+        assert replayed_seq.power.rapl_domains[0u64].energy_uj == Option.Some(100000000u64)
+        assert replayed_seq.thermal.rapl.msr.energy_uj == Option.Some(200000000u64)
+        assert std.json.encode<Report>(replayed_seq) == seq_json
+    }
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
+        prana.sysfs.Read.Replay.load(det_bundle)
+        let replayed_det = probe_at_parallel_ro("/dyn_rapl")
+        assert replayed_det.power.rapl_domains[0u64].energy_uj == Option.Some(100000000u64)
+        assert replayed_det.thermal.rapl.msr.energy_uj == Option.Some(200000000u64)
+        assert std.json.encode<Report>(replayed_det) == det_json
     }
 }
 
@@ -1071,5 +1096,41 @@ test "doctor accepts intel_pstate performance governor and omits TAS2781 footer 
         assert txt.contains("Audio : cards=1, pci_driver=snd_hda_intel")
         assert !txt.contains("i2c_bound")
         assert !txt.contains("holders=")
+    }
+}
+
+test "probe_doctor_with_inv_parallel_ro and probe_doctor_from_fast_inv_parallel_ro match probe_doctor_with_inv_ro under Deterministic and PoolTasks" {
+    provide { std.sys.MemFs } {
+        seed_common_yoga("/par_inv_doc", "LENOVO", "83DN", "Discharging", "9500000", "79140000", "suspended", "auto", "Enabled", true, true, "0", "4500000")?
+        write_mem("/par_inv_doc/var/lib/power-profiles-daemon/state.ini", "[State]\nProfile=balanced\n")?
+        write_mem("/home/par_doc/.local/state/omarchy/powerprofiles/battery", "power-saver\n")?
+        write_mem("/par_inv_doc/var/lib/omarchy/sleep-history.tsv", "1740000000\ts2idle\t3600\t100\t98\t2\t1800\t0.5\t91\n")?
+
+        let home = Option.Some("/home/par_doc")
+        provide { prana.sysfs.Read.FromFs } {
+            let (seq_rep, seq_inv) = probe_doctor_with_inv_ro("/par_inv_doc", home)
+
+            provide { std.tasks.Tasks.Deterministic } {
+                let (par_rep, par_inv) = probe_doctor_with_inv_parallel_ro("/par_inv_doc", home)
+                assert par_rep == seq_rep
+                assert par_inv == seq_inv
+
+                let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro("/par_inv_doc")
+                let (fast_rep, fast_inv) = probe_doctor_from_fast_inv_parallel_ro("/par_inv_doc", home, inv_fast)
+                assert fast_rep == seq_rep
+                assert fast_inv == seq_inv
+            }
+
+            provide { std.tasks.PoolTasks } {
+                let (par_rep, par_inv) = probe_doctor_with_inv_parallel_ro("/par_inv_doc", home)
+                assert par_rep == seq_rep
+                assert par_inv == seq_inv
+
+                let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro("/par_inv_doc")
+                let (fast_rep, fast_inv) = probe_doctor_from_fast_inv_parallel_ro("/par_inv_doc", home, inv_fast)
+                assert fast_rep == seq_rep
+                assert fast_inv == seq_inv
+            }
+        }
     }
 }

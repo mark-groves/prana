@@ -1715,7 +1715,7 @@ test "send_client_request returns explicit error when response exceeds 4 MiB cap
 }
 
 test "StderrWarnLog emits Warn/Error to stderr, silences Info/Debug, and captures Core.tick_cap rollback warnings" {
-    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, std.sys.Stdio.Capture, StderrWarnLog } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs, std.sys.Stdio.Capture, prana.util.StderrWarnLog } {
         std.Log.debug("hidden debug", [std.log.Field.Str("k", "v")])
         std.Log.info("hidden info", [std.log.Field.Uint("n", 1u64)])
         assert std.sys.Stdio.Capture.stdout_text()? == ""
@@ -1810,7 +1810,7 @@ layer KernelThresholdBoundsWrite(bat_dir: str): prana.sysfs.Write needs { prana.
         let start_p = "$bat_dir/charge_control_start_threshold"
         let end_p = "$bat_dir/charge_control_end_threshold"
         if path == start_p {
-            let s = match parse_u64_strict_trimmed(value) {
+            let s = match prana.util.parse_u64_opt(value) {
                 .Some(n) => n,
                 .None => fail prana.sysfs.Error.Io { path: path.clone(), detail: "EINVAL" },
             }
@@ -1821,7 +1821,7 @@ layer KernelThresholdBoundsWrite(bat_dir: str): prana.sysfs.Write needs { prana.
                 }
             }
         } else if path == end_p {
-            let e = match parse_u64_strict_trimmed(value) {
+            let e = match prana.util.parse_u64_opt(value) {
                 .Some(n) => n,
                 .None => fail prana.sysfs.Error.Io { path: path.clone(), detail: "EINVAL" },
             }
@@ -2120,5 +2120,909 @@ test "run_daemon_checked_with creates 0700 socket parent dir and fails cleanly w
         })?
         assert rc2 == 0u8
         assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Stateful model-checking verification for `DaemonCore` (std.Tape + SimClock +
+// MemFs + Tasks.Deterministic + ToggleFailWrite)
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+struct WriteFaultState {
+    fail_writes: bool,
+    injected_count: u64,
+}
+
+fn empty_write_fault_state() -> WriteFaultState {
+    WriteFaultState { fail_writes: false, injected_count: 0u64 }
+}
+
+shareable service WriteFaultCtrl {
+    fn set_fail(enabled: bool)
+    fn is_failing() -> bool
+    fn record_injected()
+    fn injected_count() -> u64
+}
+
+layer WriteFaultCtrlMem: WriteFaultCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<WriteFaultState>> =
+        std.sync.Shared.new_mutex<WriteFaultState>(empty_write_fault_state())
+
+    fn set_fail(enabled: bool) {
+        std.sync.Shared.with_mutex<WriteFaultState, ()>(state, |mut st: WriteFaultState| {
+            st.fail_writes = enabled
+        })
+    }
+
+    fn is_failing() -> bool {
+        std.sync.Shared.with_mutex<WriteFaultState, bool>(state, |mut st: WriteFaultState| {
+            st.fail_writes
+        })
+    }
+
+    fn record_injected() {
+        std.sync.Shared.with_mutex<WriteFaultState, ()>(state, |mut st: WriteFaultState| {
+            st.injected_count = st.injected_count + 1u64
+        })
+    }
+
+    fn injected_count() -> u64 {
+        std.sync.Shared.with_mutex<WriteFaultState, u64>(state, |mut st: WriteFaultState| {
+            st.injected_count
+        })
+    }
+}
+
+layer ToggleFailWrite(): prana.sysfs.Write needs { prana.sysfs.Write, WriteFaultCtrl } {
+    fn write_sysfs(path: str, value: str) fails { prana.sysfs.Error } {
+        if WriteFaultCtrl.is_failing() {
+            WriteFaultCtrl.record_injected()
+            fail prana.sysfs.Error.Io {
+                path: path.clone(),
+                detail: "injected transient sysfs write failure",
+            }
+        }
+        prana.sysfs.Write.write_sysfs(path, value)?
+    }
+}
+
+fn populate_model_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/sys/class/dmi/id")?
+    write_text_mem("$root/sys/class/dmi/id/sys_vendor", "LENOVO\n")?
+    write_text_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+    write_text_mem("$root/sys/class/dmi/id/product_family", "Yoga Pro 9 16IMH9\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/class/power_supply/ADP0")?
+    write_text_mem("$root/sys/class/power_supply/ADP0/type", "Mains\n")?
+    write_text_mem("$root/sys/class/power_supply/ADP0/online", "0\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/class/power_supply/BAT0")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/type", "Battery\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/present", "1\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/status", "Discharging\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/capacity", "82\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/power_now", "11000000\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/charge_types", "Fast Standard [Long_Life]\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/charge_control_start_threshold", "40\n")?
+    write_text_mem("$root/sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "0\n")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power", "1\n")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock", "0\n")?
+    write_text_mem("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging", "0\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/firmware/acpi")?
+    write_text_mem("$root/sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_text_mem("$root/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/class/leds/platform::kbd_backlight")?
+    write_text_mem("$root/sys/class/leds/platform::kbd_backlight/brightness", "1\n")?
+    write_text_mem("$root/sys/class/leds/platform::kbd_backlight/max_brightness", "2\n")?
+
+    let epp_avail = "default performance balance_performance balance_power power\n"
+    std.sys.Fs.make_dir_all("$root/sys/devices/system/cpu/cpu0/cpufreq")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "power\n")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences", epp_avail)?
+    std.sys.Fs.make_dir_all("$root/sys/devices/system/cpu/cpu1/cpufreq")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference", "balance_performance\n")?
+    std.sys.Fs.make_dir_all("$root/sys/devices/system/cpu/cpu2/cpufreq")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference", "performance\n")?
+    std.sys.Fs.make_dir_all("$root/sys/devices/system/cpu/cpu3/cpufreq")?
+    write_text_mem("$root/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference", "balance_power\n")?
+
+    std.sys.Fs.make_dir_all("$root/sys/bus/pci/devices/0000:01:00.0/power")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/control", "auto\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "suspended\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_active_time", "1000\n")?
+    write_text_mem("$root/sys/bus/pci/devices/0000:01:00.0/power/runtime_suspended_time", "50000\n")?
+}
+
+fn pick_model_knob(mut t: std.Tape) -> prana.ctl.Knob {
+    match t.uint_span(0u64, 11u64) {
+        0u64 => prana.ctl.Knob.ConservationMode,
+        1u64 => prana.ctl.Knob.CameraPower,
+        2u64 => prana.ctl.Knob.FnLock,
+        3u64 => prana.ctl.Knob.UsbCharging,
+        4u64 => prana.ctl.Knob.PlatformProfile,
+        5u64 => prana.ctl.Knob.CpuEpp,
+        6u64 => prana.ctl.Knob.KbdBacklight,
+        7u64 => prana.ctl.Knob.ChargeType,
+        8u64 | 10u64 => prana.ctl.Knob.ChargeControlStartThreshold,
+        _ => prana.ctl.Knob.ChargeControlEndThreshold,
+    }
+}
+
+fn pick_model_knob_label(knob: prana.ctl.Knob, mut t: std.Tape) -> str {
+    if t.uint_span(0u64, 1u64) == 0u64 {
+        knob.canonical_name()
+    } else {
+        knob.cli_name()
+    }
+}
+
+fn pick_model_knob_value(knob: prana.ctl.Knob, mut t: std.Tape) -> str {
+    match knob {
+        .ConservationMode | .CameraPower | .FnLock | .UsbCharging => {
+            match t.uint_span(0u64, 6u64) {
+                0u64 => "0",
+                1u64 => "1",
+                2u64 => "on",
+                3u64 => "off",
+                4u64 => "true",
+                5u64 => "false",
+                _ => "bogus",
+            }
+        }
+        .PlatformProfile => {
+            match t.uint_span(0u64, 3u64) {
+                0u64 => "low-power",
+                1u64 => "balanced",
+                2u64 => "performance",
+                _ => "turbo",
+            }
+        }
+        .CpuEpp => {
+            match t.uint_span(0u64, 11u64) {
+                0u64 => "power",
+                1u64 => "balance_power",
+                2u64 => "balance_performance",
+                3u64 => "performance",
+                4u64 => "default",
+                5u64 => "0",
+                6u64 => "64",
+                7u64 => "128",
+                8u64 => "192",
+                9u64 => "255",
+                10u64 => "256",
+                _ => "invalid_epp",
+            }
+        }
+        .KbdBacklight => {
+            match t.uint_span(0u64, 4u64) {
+                0u64 => "0",
+                1u64 => "1",
+                2u64 => "2",
+                3u64 => "3",
+                _ => "abc",
+            }
+        }
+        .ChargeType => {
+            match t.uint_span(0u64, 3u64) {
+                0u64 => "Fast",
+                1u64 => "Standard",
+                2u64 => "Long_Life",
+                _ => "Turbo",
+            }
+        }
+        .ChargeControlStartThreshold => {
+            match t.uint_span(0u64, 9u64) {
+                0u64 => "0",
+                1u64 => "20",
+                2u64 => "40",
+                3u64 => "50",
+                4u64 => "75",
+                5u64 => "80",
+                6u64 => "85",
+                7u64 => "99",
+                8u64 => "100",
+                _ => "bad_pct",
+            }
+        }
+        .ChargeControlEndThreshold => {
+            match t.uint_span(0u64, 10u64) {
+                0u64 => "0",
+                1u64 => "1",
+                2u64 => "20",
+                3u64 => "40",
+                4u64 => "50",
+                5u64 => "75",
+                6u64 => "80",
+                7u64 => "85",
+                8u64 => "99",
+                9u64 => "100",
+                _ => "101",
+            }
+        }
+    }
+}
+
+fn pick_model_ttl_ms(mut t: std.Tape) -> u64 {
+    match t.uint_span(0u64, 8u64) {
+        0u64 => 500u64,
+        1u64 => 1500u64,
+        2u64 => 3000u64,
+        3u64 => 8000u64,
+        4u64 => 20000u64,
+        5u64 => 45000u64,
+        6u64 => 60000u64,
+        7u64 => 0u64,
+        _ => MAX_LEASE_TTL_MS + 1u64,
+    }
+}
+
+fn pick_model_expect_previous(knob: prana.ctl.Knob, mut t: std.Tape) -> Option<str> {
+    match t.uint_span(0u64, 7u64) {
+        0u64 => Option.Some("__wrong_cas__"),
+        1u64 => match knob {
+            .ConservationMode | .FnLock | .UsbCharging => Option.Some("0"),
+            .CameraPower => Option.Some("1"),
+            .PlatformProfile => Option.Some("balanced"),
+            .CpuEpp => Option.Some("mixed"),
+            .KbdBacklight => Option.Some("1"),
+            .ChargeType => Option.Some("Long_Life"),
+            .ChargeControlStartThreshold => Option.Some("40"),
+            .ChargeControlEndThreshold => Option.Some("80"),
+        },
+        _ => Option.None,
+    }
+}
+
+fn has_unexpired_lease_for_knob(core: Core, canonical_knob: str, now_ns: u64) -> bool {
+    for l in core.leases {
+        if l.knob == canonical_knob && l.expires_at_ns > now_ns {
+            return true
+        }
+    }
+    false
+}
+
+fn count_due_leases(core: Core, now_ns: u64) -> u64 {
+    let n: u64 = 0u64
+    for l in core.leases {
+        if l.expires_at_ns <= now_ns {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+fn companion_threshold_would_conflict_ro(
+    root: str,
+    core: Core,
+    knob: prana.ctl.Knob,
+    raw_value: str,
+    now_ns: u64,
+) -> bool needs { prana.sysfs.Read } {
+    let is_start = knob == prana.ctl.Knob.ChargeControlStartThreshold
+    let is_end = knob == prana.ctl.Knob.ChargeControlEndThreshold
+    if !is_start && !is_end {
+        return false
+    }
+    let companion_enum = if is_start {
+        prana.ctl.Knob.ChargeControlEndThreshold
+    } else {
+        prana.ctl.Knob.ChargeControlStartThreshold
+    }
+    let companion_name = companion_enum.canonical_name()
+    let comp_opt: Option<LeaseRecord> = Option.None
+    for l in core.leases {
+        if l.knob == companion_name && l.expires_at_ns > now_ns {
+            comp_opt = Option.Some(l.clone())
+            break
+        }
+    }
+    let comp = match comp_opt {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let new_val = match prana.util.parse_u64_opt(raw_value) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let comp_prev = match prana.util.parse_u64_opt(comp.previous) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let comp_applied = match prana.util.parse_u64_opt(comp.applied) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let cur_prev_opt = prana.ctl.read_charge_threshold_ro(root, knob.canonical_name())
+    if is_start {
+        if new_val >= comp_applied || new_val >= comp_prev {
+            return true
+        }
+        if cur_prev_opt is .Some(s_prev) && s_prev >= comp_applied {
+            return true
+        }
+        false
+    } else {
+        if comp_applied >= new_val || comp_prev >= new_val {
+            return true
+        }
+        if cur_prev_opt is .Some(e_prev) && comp_applied >= e_prev {
+            return true
+        }
+        false
+    }
+}
+
+fn assert_model_step_invariants_ro(
+    root: str,
+    core: Core,
+    fault_free: bool,
+) needs { prana.sysfs.Read, std.sys.Clock } fails { prana.sysfs.Error } {
+    let now_ns = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < core.leases.len() {
+        let li = core.leases[i].clone()
+        assert li.expires_at_ns > now_ns
+        match prana.ctl.Knob.parse(li.knob) {
+            .Some(k) => {
+                assert k.canonical_name() == li.knob
+            }
+            .None => assert false,
+        }
+        let j = i + 1u64
+        while j < core.leases.len() {
+            assert core.leases[i].knob != core.leases[j].knob
+            assert core.leases[i].id != core.leases[j].id
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    // Companion battery charge thresholds ALWAYS satisfy start < end on sysfs.
+    let start_val = prana.sysfs.read_u64_ro("$root/sys/class/power_supply/BAT0/charge_control_start_threshold")?
+    let end_val = prana.sysfs.read_u64_ro("$root/sys/class/power_supply/BAT0/charge_control_end_threshold")?
+    assert start_val < end_val
+
+    // Bounded rollback history and no leaked journal entries.
+    assert core.rollback_history.len() <= MAX_ROLLBACK_HISTORY
+    assert core.lease_journals.len() <= core.leases.len()
+
+    if fault_free {
+        let k: u64 = 0u64
+        while k < core.rollback_history.len() {
+            assert core.rollback_history.get(k) is .Some(ev) && ev.succeeded && ev.error.is_none()
+            k = k + 1u64
+        }
+    }
+}
+
+fn assert_model_baseline_restored_ro(root: str) needs { prana.sysfs.Read } fails { prana.sysfs.Error } {
+    assert prana.sysfs.read_trimmed_ro("$root/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")? == "power"
+    assert prana.sysfs.read_trimmed_ro("$root/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference")? == "balance_performance"
+    assert prana.sysfs.read_trimmed_ro("$root/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")? == "performance"
+    assert prana.sysfs.read_trimmed_ro("$root/sys/devices/system/cpu/cpu3/cpufreq/energy_performance_preference")? == "balance_power"
+    assert prana.sysfs.read_u64_ro("$root/sys/class/power_supply/BAT0/charge_control_start_threshold")? == 40u64
+    assert prana.sysfs.read_u64_ro("$root/sys/class/power_supply/BAT0/charge_control_end_threshold")? == 80u64
+    assert prana.sysfs.read_trimmed_ro("$root/sys/class/power_supply/BAT0/charge_types")? == "Fast Standard [Long_Life]"
+    assert prana.sysfs.read_trimmed_ro("$root/sys/firmware/acpi/platform_profile")? == "balanced"
+    assert prana.sysfs.read_u64_ro("$root/sys/class/leds/platform::kbd_backlight/brightness")? == 1u64
+    assert prana.sysfs.read_trimmed_ro("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+    assert prana.sysfs.read_trimmed_ro("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power")? == "1"
+    assert prana.sysfs.read_trimmed_ro("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")? == "0"
+    assert prana.sysfs.read_trimmed_ro("$root/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/usb_charging")? == "0"
+}
+
+fn run_stateful_model_check(
+    root: str,
+    mut t: std.Tape,
+    steps: u64,
+    inject_faults: bool,
+) needs {
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.Log,
+    WriteFaultCtrl,
+} fails { prana.sysfs.Error } {
+    let bat_dir = "$root/sys/class/power_supply/BAT0"
+    std.sim.ClockCtrl.advance(1000000000u64) // t = 1s
+    let core = Core.new(Config {
+        socket_path: "/tmp/unused-model.sock",
+        sysroot: root.clone(),
+        interval_ms: 1000u64,
+        ring_size: 8u64,
+    })
+
+    let expected_failed_rollbacks: u64 = 0u64
+    let step: u64 = 0u64
+    while step < steps {
+        let fault_on = inject_faults && t.uint_span(0u64, 3u64) == 0u64
+        WriteFaultCtrl.set_fail(fault_on)
+
+        let op = t.uint_span(0u64, 9u64)
+        if op <= 4u64 {
+            // Create lease on a tape-chosen Tier-1 knob (canonical or CLI alias).
+            let knob = pick_model_knob(mut t)
+            let knob_label = pick_model_knob_label(knob, mut t)
+            let value = pick_model_knob_value(knob, mut t)
+            let ttl_ms = pick_model_ttl_ms(mut t)
+            let force_req = t.uint_span(0u64, 15u64) == 0u64
+            let expect_prev = pick_model_expect_previous(knob, mut t)
+
+            let now_ns = std.sys.Clock.now()
+            let canonical = knob.canonical_name()
+            let had_same_knob = has_unexpired_lease_for_knob(core, canonical, now_ns)
+            let comp_conflict = companion_threshold_would_conflict_ro(root, core, knob, value, now_ns)
+            let bad_ttl = ttl_ms < MIN_LEASE_TTL_MS || ttl_ms > MAX_LEASE_TTL_MS
+
+            let res: Result<LeaseRecord, Error> = try {
+                create_lease_cap(mut core, LeaseCreateReq {
+                    knob: knob_label,
+                    value: value.clone(),
+                    ttl_ms,
+                    force: force_req,
+                    expect_previous: expect_prev,
+                })?
+            }
+            match res {
+                .Ok(rec) => {
+                    assert !had_same_knob
+                    assert !comp_conflict
+                    assert !bad_ttl
+                    assert !force_req
+                    assert !fault_on
+                    assert rec.knob == canonical
+                    assert rec.expires_at_ns == now_ns + ttl_ms * 1000000u64
+                }
+                .Err(err) => {
+                    if bad_ttl {
+                        assert err is .InvalidTtl { .. }
+                    } else if force_req {
+                        assert err is .CtlFailed { .. }
+                        assert err.describe().contains("force DMI override")
+                    } else if had_same_knob {
+                        assert err is .CtlFailed { .. }
+                        assert err.describe().contains("already holds knob")
+                    } else if comp_conflict {
+                        assert err is .CtlFailed { .. }
+                        assert err.describe().contains("overlapping threshold lease conflict")
+                    }
+                }
+            }
+        } else if op == 5u64 {
+            // Extend an active or non-existent lease ID.
+            let ttl_ms = pick_model_ttl_ms(mut t)
+            let bad_ttl = ttl_ms < MIN_LEASE_TTL_MS || ttl_ms > MAX_LEASE_TTL_MS
+            let pick_active = !core.leases.is_empty() && t.uint_span(0u64, 3u64) != 0u64
+            let target_id = if pick_active {
+                let idx = t.uint_span(0u64, core.leases.len() - 1u64)
+                core.leases[idx].id
+            } else {
+                core.next_lease_id + 99u64
+            }
+            let now_ns = std.sys.Clock.now()
+            let res: Result<LeaseRecord, Error> = try {
+                extend_lease_cap(mut core, target_id, ttl_ms)?
+            }
+            match res {
+                .Ok(updated) => {
+                    assert pick_active
+                    assert !bad_ttl
+                    assert updated.id == target_id
+                    assert updated.expires_at_ns == now_ns + ttl_ms * 1000000u64
+                }
+                .Err(err) => {
+                    if bad_ttl {
+                        assert err is .InvalidTtl { .. }
+                    } else {
+                        assert !pick_active
+                        assert err is .LeaseNotFound { .. }
+                    }
+                }
+            }
+        } else if op == 6u64 {
+            // Revert an active or non-existent lease ID.
+            let pick_active = !core.leases.is_empty() && t.uint_span(0u64, 3u64) != 0u64
+            let target_id = if pick_active {
+                let idx = t.uint_span(0u64, core.leases.len() - 1u64)
+                core.leases[idx].id
+            } else {
+                core.next_lease_id + 99u64
+            }
+            let hist_before = core.rollback_history.len()
+            let inj_before = WriteFaultCtrl.injected_count()
+            let res: Result<LeaseRollbackEvent, Error> = try {
+                revert_lease_cap(mut core, target_id)?
+            }
+            match res {
+                .Ok(ev) => {
+                    assert pick_active
+                    assert ev.id == target_id
+                    assert ev.reason == "manual_revert"
+                    assert core.rollback_history.len() == hist_before + 1u64
+                    if fault_on {
+                        assert WriteFaultCtrl.injected_count() > inj_before
+                        assert !ev.succeeded
+                        assert ev.error.is_some()
+                        assert core.rollback_history.get(hist_before) is .Some(rec) && !rec.succeeded && rec.error.is_some()
+                        expected_failed_rollbacks = expected_failed_rollbacks + 1u64
+                    } else {
+                        assert ev.succeeded
+                        assert ev.error.is_none()
+                    }
+                }
+                .Err(err) => {
+                    assert !pick_active
+                    assert err is .LeaseNotFound { .. }
+                }
+            }
+        } else {
+            // AdvanceAndTick: advance SimClock by 100ms..60000ms and run Core.tick_cap.
+            let delta_ms = t.uint_span(100u64, 60000u64)
+            std.sim.ClockCtrl.advance(delta_ms * 1000000u64)
+            let now_ns = std.sys.Clock.now()
+            let due_count = count_due_leases(core, now_ns)
+            let hist_before = core.rollback_history.len()
+            let inj_before = WriteFaultCtrl.injected_count()
+
+            let sample = Core.tick_cap(mut core)
+            assert sample.sample_index == core.tick_count
+            assert core.rollback_history.len() == hist_before + due_count
+
+            // No expired leases may survive Core.tick_cap.
+            for l in core.leases {
+                assert l.expires_at_ns > now_ns
+            }
+            if due_count > 0u64 {
+                if fault_on {
+                    assert WriteFaultCtrl.injected_count() > inj_before
+                    let k = hist_before
+                    while k < core.rollback_history.len() {
+                        assert core.rollback_history.get(k) is .Some(rec) && !rec.succeeded && rec.error.is_some()
+                        k = k + 1u64
+                    }
+                    expected_failed_rollbacks = expected_failed_rollbacks + due_count
+                } else {
+                    let k = hist_before
+                    while k < core.rollback_history.len() {
+                        assert core.rollback_history.get(k) is .Some(rec) && rec.succeeded && rec.error.is_none()
+                        k = k + 1u64
+                    }
+                }
+            }
+        }
+
+        WriteFaultCtrl.set_fail(false)
+        assert_model_step_invariants_ro(root, core, !inject_faults)?
+        step = step + 1u64
+    }
+
+    // Shutdown: revert all remaining active leases (optionally with fault injection).
+    let shut_fault = inject_faults && t.uint_span(0u64, 1u64) == 0u64
+    WriteFaultCtrl.set_fail(shut_fault)
+    let remaining_before = core.leases.len()
+    let hist_before_shut = core.rollback_history.len()
+    let inj_before_shut = WriteFaultCtrl.injected_count()
+    let shut_events = revert_all_leases_cap(mut core)
+    WriteFaultCtrl.set_fail(false)
+
+    assert shut_events.len() == remaining_before
+    assert core.leases.is_empty()
+    assert core.lease_journals.len() == 0u64
+    assert core.rollback_history.len() <= MAX_ROLLBACK_HISTORY
+    assert core.rollback_history.len() == hist_before_shut + remaining_before
+
+    if remaining_before > 0u64 {
+        if shut_fault {
+            assert WriteFaultCtrl.injected_count() > inj_before_shut
+            for ev in shut_events {
+                assert !ev.succeeded
+                assert ev.error.is_some()
+                assert ev.reason == "shutdown"
+            }
+            let k = hist_before_shut
+            while k < core.rollback_history.len() {
+                assert core.rollback_history.get(k) is .Some(rec) && !rec.succeeded && rec.error.is_some()
+                k = k + 1u64
+            }
+            expected_failed_rollbacks = expected_failed_rollbacks + remaining_before
+        } else {
+            for ev in shut_events {
+                assert ev.succeeded
+                assert ev.error.is_none()
+                assert ev.reason == "shutdown"
+            }
+        }
+    }
+
+    let final_start = prana.sysfs.read_u64_ro("$bat_dir/charge_control_start_threshold")?
+    let final_end = prana.sysfs.read_u64_ro("$bat_dir/charge_control_end_threshold")?
+    assert final_start < final_end
+
+    assert count_failed_rollbacks(core.rollback_history) == expected_failed_rollbacks
+
+    if !inject_faults {
+        assert expected_failed_rollbacks == 0u64
+        assert_model_baseline_restored_ro(root)?
+    }
+}
+
+test "stateful model-check: DaemonCore preserves lease, threshold, and exact heterogeneous baseline invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let root = "/d_model_clean"
+    let bat_dir = "$root/sys/class/power_supply/BAT0"
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.sys.MemFs,
+        WriteFaultCtrlMem,
+    } {
+        populate_model_sysfs(root)?
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            provide { KernelChargeTypesWrite(), KernelThresholdBoundsWrite(bat_dir), ToggleFailWrite() } {
+                run_stateful_model_check(root, mut t, 28u64, false)?
+            }
+        }
+    }
+}
+
+test "stateful model-check: DaemonCore accounts for transient SysfsWrite faults and preserves invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let root = "/d_model_fault"
+    let bat_dir = "$root/sys/class/power_supply/BAT0"
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.sys.MemFs,
+        WriteFaultCtrlMem,
+    } {
+        populate_model_sysfs(root)?
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            std.Log.Null,
+        } {
+            provide { KernelChargeTypesWrite(), KernelThresholdBoundsWrite(bat_dir), ToggleFailWrite() } {
+                run_stateful_model_check(root, mut t, 28u64, true)?
+            }
+        }
+    }
+}
+
+test "DaemonCore Knob unification enforces force/unknown rejection, restores all 10 aliases, and accounts for all fault phases" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.tasks.Tasks.Deterministic,
+        std.sys.MemFs,
+        WriteFaultCtrlMem,
+    } {
+        let root = "/d_model_det"
+        let bat_dir = "$root/sys/class/power_supply/BAT0"
+        populate_model_sysfs(root)?
+        provide { SysfsWriteSemantics() } {
+            provide {
+                prana.sysfs.Read.FromFs,
+                prana.sysfs.Write.FromFs,
+                prana.sysfs.AccessProbe.FromFs,
+                std.Log.Null,
+            } {
+                provide { KernelChargeTypesWrite() } {
+                    provide { KernelThresholdBoundsWrite(bat_dir) } {
+                        provide { ToggleFailWrite() } {
+                            std.sim.ClockCtrl.advance(1000000000u64)
+
+                            // Part A: Direct create_lease_cap rejects force=true and unsupported knobs,
+                            // accepts all 10 CLI aliases concurrently, and restores exact baseline.
+                            let core = Core.new(Config {
+                                socket_path: "/tmp/unused-det.sock",
+                                sysroot: root.clone(),
+                                interval_ms: 1000u64,
+                                ring_size: 4u64,
+                            })
+
+                            let force_err = try {
+                                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                                    knob: "platform_profile",
+                                    value: "performance",
+                                    ttl_ms: 5000u64,
+                                    force: true,
+                                })?
+                                Error.LeaseNotFound { id: 0u64 }
+                            } catch {
+                                e => e,
+                            }
+                            assert force_err is .CtlFailed { .. }
+                            assert force_err.describe().contains("force DMI override")
+
+                            let bad_knob_err = try {
+                                let _ = create_lease_cap(mut core, LeaseCreateReq {
+                                    knob: "nonexistent_knob",
+                                    value: "1",
+                                    ttl_ms: 5000u64,
+                                })?
+                                Error.LeaseNotFound { id: 0u64 }
+                            } catch {
+                                e => e,
+                            }
+                            assert bad_knob_err is .CtlFailed { .. }
+                            assert bad_knob_err.describe().contains("unsupported Tier-1 lease knob 'nonexistent_knob'")
+
+                            let l1 = create_lease_cap(mut core, LeaseCreateReq { knob: "conservation", value: "on", ttl_ms: 20000u64 })?
+                            let l2 = create_lease_cap(mut core, LeaseCreateReq { knob: "camera", value: "off", ttl_ms: 20000u64 })?
+                            let l3 = create_lease_cap(mut core, LeaseCreateReq { knob: "fn-lock", value: "true", ttl_ms: 20000u64 })?
+                            let l4 = create_lease_cap(mut core, LeaseCreateReq { knob: "usb-charging", value: "1", ttl_ms: 20000u64 })?
+                            let l5 = create_lease_cap(mut core, LeaseCreateReq { knob: "profile", value: "performance", ttl_ms: 20000u64 })?
+                            let l6 = create_lease_cap(mut core, LeaseCreateReq { knob: "epp", value: "128", ttl_ms: 20000u64 })?
+                            let l7 = create_lease_cap(mut core, LeaseCreateReq { knob: "kbd", value: "2", ttl_ms: 20000u64 })?
+                            let l8 = create_lease_cap(mut core, LeaseCreateReq { knob: "charge-type", value: "Fast", ttl_ms: 20000u64 })?
+                            let l9 = create_lease_cap(mut core, LeaseCreateReq { knob: "charge-start-threshold", value: "25", ttl_ms: 20000u64 })?
+                            let l10 = create_lease_cap(mut core, LeaseCreateReq { knob: "charge-end-threshold", value: "90", ttl_ms: 20000u64 })?
+
+                            assert l1.knob == "conservation_mode"
+                            assert l2.knob == "camera_power"
+                            assert l3.knob == "fn_lock"
+                            assert l4.knob == "usb_charging"
+                            assert l5.knob == "platform_profile"
+                            assert l6.knob == "cpu_epp" && l6.previous == "mixed"
+                            assert l7.knob == "kbd_backlight"
+                            assert l8.knob == "charge_type" && l8.previous == "Long_Life"
+                            assert l9.knob == "charge_control_start_threshold"
+                            assert l10.knob == "charge_control_end_threshold"
+                            assert core.leases.len() == 10u64
+                            // Only the 9 raw-journal knobs retain journal snapshots (ChargeType uses parsed token rollback).
+                            assert core.lease_journals.len() == 9u64
+
+                            // Even if DMI changes before rollback, charge_type rollback succeeds via internal allow_dmi_override.
+                            write_text_mem("$root/sys/class/dmi/id/product_name", "OtherLaptop\n")?
+                            let all_rb = revert_all_leases_cap(mut core)
+                            write_text_mem("$root/sys/class/dmi/id/product_name", "83DN\n")?
+                            assert all_rb.len() == 10u64
+                            for ev in all_rb {
+                                assert ev.succeeded
+                                assert ev.error.is_none()
+                            }
+                            assert core.leases.is_empty()
+                            assert core.lease_journals.len() == 0u64
+                            assert_model_baseline_restored_ro(root)?
+
+                            // Part B: Rollback history remains strictly bounded at MAX_ROLLBACK_HISTORY.
+                            let core_cap = Core.new(Config {
+                                socket_path: "/tmp/unused-cap.sock",
+                                sysroot: root.clone(),
+                                interval_ms: 1000u64,
+                                ring_size: 4u64,
+                            })
+                            let cycle: u64 = 0u64
+                            while cycle < MAX_ROLLBACK_HISTORY + 4u64 {
+                                let lc = create_lease_cap(mut core_cap, LeaseCreateReq {
+                                    knob: "conservation",
+                                    value: "on",
+                                    ttl_ms: 5000u64,
+                                })?
+                                let rbc = revert_lease_cap(mut core_cap, lc.id)?
+                                assert rbc.succeeded
+                                assert core_cap.rollback_history.len() <= MAX_ROLLBACK_HISTORY
+                                cycle = cycle + 1u64
+                            }
+                            assert core_cap.rollback_history.len() == MAX_ROLLBACK_HISTORY
+                            assert core_cap.leases.is_empty()
+                            assert core_cap.lease_journals.len() == 0u64
+                            assert_model_baseline_restored_ro(root)?
+
+                            // Part C: Transient write faults across create, tick_cap expiry, manual revert, and shutdown.
+                            let core_f = Core.new(Config {
+                                socket_path: "/tmp/unused-fault.sock",
+                                sysroot: root.clone(),
+                                interval_ms: 1000u64,
+                                ring_size: 4u64,
+                            })
+
+                            // 1. Fault during create_lease_cap leaves leases empty and sysfs intact.
+                            WriteFaultCtrl.set_fail(true)
+                            let create_fault_epp = try {
+                                let _ = create_lease_cap(mut core_f, LeaseCreateReq {
+                                    knob: "epp",
+                                    value: "power",
+                                    ttl_ms: 5000u64,
+                                })?
+                                Error.LeaseNotFound { id: 0u64 }
+                            } catch {
+                                e => e,
+                            }
+                            assert create_fault_epp is .CtlFailed { .. }
+                            let create_fault_thr = try {
+                                let _ = create_lease_cap(mut core_f, LeaseCreateReq {
+                                    knob: "charge-start-threshold",
+                                    value: "20",
+                                    ttl_ms: 5000u64,
+                                })?
+                                Error.LeaseNotFound { id: 0u64 }
+                            } catch {
+                                e => e,
+                            }
+                            assert create_fault_thr is .CtlFailed { .. }
+                            WriteFaultCtrl.set_fail(false)
+                            assert core_f.leases.is_empty()
+                            assert core_f.lease_journals.len() == 0u64
+                            assert_model_baseline_restored_ro(root)?
+
+                            // Seed 4 active leases: 2 short-lived (for tick_cap expiry), 1 for revert, 1 for shutdown.
+                            let _ = create_lease_cap(mut core_f, LeaseCreateReq {
+                                knob: "charge-type",
+                                value: "Standard",
+                                ttl_ms: 2000u64,
+                            })?
+                            let _ = create_lease_cap(mut core_f, LeaseCreateReq {
+                                knob: "charge-start-threshold",
+                                value: "20",
+                                ttl_ms: 2000u64,
+                            })?
+                            let lf_prof = create_lease_cap(mut core_f, LeaseCreateReq {
+                                knob: "profile",
+                                value: "low-power",
+                                ttl_ms: 10000u64,
+                            })?
+                            let _ = create_lease_cap(mut core_f, LeaseCreateReq {
+                                knob: "epp",
+                                value: "power",
+                                ttl_ms: 10000u64,
+                            })?
+                            assert core_f.leases.len() == 4u64
+
+                            // 2. Fault during Core.tick_cap expiry rollback.
+                            std.sim.ClockCtrl.advance(3000000000u64)
+                            WriteFaultCtrl.set_fail(true)
+                            let _ = Core.tick_cap(mut core_f)
+                            WriteFaultCtrl.set_fail(false)
+                            assert core_f.leases.len() == 2u64
+                            assert core_f.expired_rollbacks == 0u64
+                            assert core_f.rollback_history.len() == 2u64
+                            assert core_f.rollback_history.get(0u64) is .Some(e0) && !e0.succeeded && e0.error.is_some() && e0.reason == "expired"
+                            assert core_f.rollback_history.get(1u64) is .Some(e1) && !e1.succeeded && e1.error.is_some() && e1.reason == "expired"
+
+                            // 3. Fault during manual revert_lease_cap.
+                            WriteFaultCtrl.set_fail(true)
+                            let rev_ev = revert_lease_cap(mut core_f, lf_prof.id)?
+                            WriteFaultCtrl.set_fail(false)
+                            assert !rev_ev.succeeded && rev_ev.error.is_some() && rev_ev.reason == "manual_revert"
+                            assert core_f.leases.len() == 1u64
+                            assert core_f.rollback_history.len() == 3u64
+
+                            // 4. Fault during revert_all_leases_cap shutdown.
+                            WriteFaultCtrl.set_fail(true)
+                            let shut_evs = revert_all_leases_cap(mut core_f)
+                            WriteFaultCtrl.set_fail(false)
+                            assert shut_evs.len() == 1u64
+                            assert !shut_evs[0].succeeded && shut_evs[0].error.is_some() && shut_evs[0].reason == "shutdown"
+                            assert core_f.leases.is_empty()
+                            assert core_f.lease_journals.len() == 0u64
+                            assert core_f.rollback_history.len() == 4u64
+                            assert count_failed_rollbacks(core_f.rollback_history) == 4u64
+
+                            let final_s = prana.sysfs.read_u64_ro("$bat_dir/charge_control_start_threshold")?
+                            let final_e = prana.sysfs.read_u64_ro("$bat_dir/charge_control_end_threshold")?
+                            assert final_s < final_e
+                        }
+                    }
+                }
+            }
+        }
     }
 }

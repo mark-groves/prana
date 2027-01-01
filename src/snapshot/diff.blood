@@ -1,0 +1,249 @@
+namespace prana.snapshot
+
+/// Before/after comparison for a single tracked subsystem attribute in `prana diff`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ValueChange {
+    changed: bool,
+    before: Option<str>,
+    after: Option<str>,
+}
+
+/// Structured diff report comparing two sysroots or snapshots (`prana diff <BASE> <CUR>`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiffReport {
+    schema_version: u64,
+    ok: bool,
+    base_root: str,
+    cur_root: str,
+    added_issues: Vec<prana.doctor.Finding>,
+    resolved_issues: Vec<prana.doctor.Finding>,
+    bios_changed: ValueChange,
+    ec_firmware_changed: ValueChange,
+    esrt_changed: ValueChange,
+    charge_type_changed: ValueChange,
+    profile_changed: ValueChange,
+    thermal_clamp_changed: ValueChange,
+    dgpu_changed: ValueChange,
+    audio_changed: ValueChange,
+    sleep_s0ix_pct_delta: Option<i64>,
+    sleep_residency_us_delta: Option<i64>,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+priv fn make_change(before: Option<str>, after: Option<str>) -> ValueChange {
+    ValueChange {
+        changed: before != after,
+        before: before.clone(),
+        after: after.clone(),
+    }
+}
+
+fn esrt_signature(r: prana.hw.esrt.Report) -> Option<str> {
+    if r.status == "missing" || r.status == "needs_root" {
+        return Option.None
+    }
+    if r.entries.is_empty() {
+        return Option.Some("status=${r.status},count=${r.entry_count}")
+    }
+    let all_needs_root = true
+    let parts: Vec<str> = []
+    for e in r.entries {
+        if e.status != "needs_root" {
+            all_needs_root = false
+        }
+        if e.status == "ok" {
+            let ver = match e.fw_version { .Some(v) => "$v", .None => "?" }
+            let las = match e.last_attempt_status { .Some(v) => "$v", .None => "?" }
+            parts.push("${e.name}:v$ver:s$las")
+        } else {
+            parts.push("${e.name}:${e.status}")
+        }
+    }
+    if all_needs_root {
+        return Option.None
+    }
+    Option.Some(std.text.join(parts, ","))
+}
+
+fn profile_signature(r: prana.doctor.Report) -> Option<str> {
+    let p = prana.util.opt_str_or(r.power.platform_profile.current, "none")
+    let e = prana.util.opt_str_or(r.power.cpu_epp.epp_raw, "none")
+    if p == "none" && e == "none" {
+        Option.None
+    } else {
+        Option.Some("profile=$p,epp=$e")
+    }
+}
+
+fn thermal_clamp_signature(r: prana.doctor.Report) -> Option<str> {
+    let pl1 = match r.thermal.rapl.effective_pl1_uw { .Some(uw) => "$uw", .None => "none" }
+    Option.Some("clamp=${r.thermal.thermald_clamp.active_clamp},pl1_uw=$pl1")
+}
+
+fn dgpu_signature(r: prana.doctor.Report) -> Option<str> {
+    if !r.gpu.dgpu.present {
+        return Option.None
+    }
+    let st = prana.util.opt_str_or(r.gpu.dgpu.runtime_status, "unknown")
+    let ctrl = prana.util.opt_str_or(r.gpu.dgpu.power_control, "unknown")
+    Option.Some("status=$st,control=$ctrl")
+}
+
+fn audio_signature(r: prana.doctor.Report) -> Option<str> {
+    let i2c = prana.util.opt_str_or(r.omarchy.tas2781_i2c_pm.control, "none")
+    Option.Some("sof=${r.audio.sof_hda_dsp_present},quad=${r.audio.bypass_script_quad_amp},i2c_pm=$i2c")
+}
+
+fn has_issue_id(issues: Vec<prana.doctor.Finding>, id: str) -> bool {
+    for f in issues {
+        if f.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn is_priv_observability_diff(f: prana.doctor.Finding, other_issues: Vec<prana.doctor.Finding>) -> bool {
+    if f.severity == "needs_root" {
+        return true
+    }
+    if f.id == "ESRT_MISSING" && has_issue_id(other_issues, "ESRT_NEEDS_ROOT") {
+        return true
+    }
+    if f.id == "EFIVARS_MISSING" && has_issue_id(other_issues, "EFIVARS_NEEDS_ROOT") {
+        return true
+    }
+    if f.id == "SLEEP_PMC_CORE_MISSING" && has_issue_id(other_issues, "SLEEP_PMC_CORE_NEEDS_ROOT") {
+        return true
+    }
+    false
+}
+
+/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`) via strictly read-only `SysfsRead`.
+pub fn diff_sysroots_ro(
+    base_dir: str,
+    cur_dir: str,
+    base_home: Option<str>,
+    cur_home: Option<str>,
+) -> DiffReport needs { prana.sysfs.Read } fails { Error } {
+    let base_clean = validate_dir_arg("BASE_DIR", base_dir, false)?
+    let cur_clean = validate_dir_arg("CUR_DIR", cur_dir, false)?
+
+    if !prana.sysfs.exists_quiet_ro(base_clean) {
+        fail Error.Missing { path: base_clean }
+    }
+    if !prana.sysfs.exists_quiet_ro(cur_clean) {
+        fail Error.Missing { path: cur_clean }
+    }
+
+    let b_doc = prana.doctor.probe_at_with_home_ro(base_clean, base_home)
+    let c_doc = prana.doctor.probe_at_with_home_ro(cur_clean, cur_home)
+
+    let b_issues = prana.doctor.extract_issues(b_doc)
+    let c_issues = prana.doctor.extract_issues(c_doc)
+
+    let added_issues: Vec<prana.doctor.Finding> = []
+    for f in c_issues {
+        if !has_issue_id(b_issues, f.id) && !is_priv_observability_diff(f, b_issues) {
+            added_issues.push(f.clone())
+        }
+    }
+    let resolved_issues: Vec<prana.doctor.Finding> = []
+    for f in b_issues {
+        if !has_issue_id(c_issues, f.id) && !is_priv_observability_diff(f, c_issues) {
+            resolved_issues.push(f.clone())
+        }
+    }
+
+    let bios_before: Option<str> = if b_doc.dmi.bios_version.is_empty() { Option.None } else { Option.Some(b_doc.dmi.bios_version.clone()) }
+    let bios_after: Option<str> = if c_doc.dmi.bios_version.is_empty() { Option.None } else { Option.Some(c_doc.dmi.bios_version.clone()) }
+    let ec_before: Option<str> = if b_doc.dmi.ec_firmware_release.is_empty() { Option.None } else { Option.Some(b_doc.dmi.ec_firmware_release.clone()) }
+    let ec_after: Option<str> = if c_doc.dmi.ec_firmware_release.is_empty() { Option.None } else { Option.Some(c_doc.dmi.ec_firmware_release.clone()) }
+    let ct_before: Option<str> = match b_doc.power.bat0.charge_types {
+        .Some(raw) => prana.hw.power.parse_charge_types(raw).active,
+        .None => Option.None,
+    }
+    let ct_after: Option<str> = match c_doc.power.bat0.charge_types {
+        .Some(raw) => prana.hw.power.parse_charge_types(raw).active,
+        .None => Option.None,
+    }
+
+    let sleep_s0ix_pct_delta: Option<i64> = match (b_doc.sleep.sleep_history, c_doc.sleep.sleep_history) {
+        (.Some(bh), .Some(ch)) if bh.latest_s0ix_pct.is_some() && ch.latest_s0ix_pct.is_some() => {
+            let bp = bh.latest_s0ix_pct ?? 0u64
+            let cp = ch.latest_s0ix_pct ?? 0u64
+            Option.Some(cp.to_i64() - bp.to_i64())
+        }
+        _ => Option.None,
+    }
+    let sleep_residency_us_delta: Option<i64> = match (b_doc.sleep.low_power_idle_system_residency_us, c_doc.sleep.low_power_idle_system_residency_us) {
+        (.Some(bu), .Some(cu)) => Option.Some(cu.to_i64() - bu.to_i64()),
+        _ => Option.None,
+    }
+
+    DiffReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        base_root: base_clean,
+        cur_root: cur_clean,
+        added_issues,
+        resolved_issues,
+        bios_changed: make_change(bios_before, bios_after),
+        ec_firmware_changed: make_change(ec_before, ec_after),
+        esrt_changed: make_change(esrt_signature(b_doc.esrt), esrt_signature(c_doc.esrt)),
+        charge_type_changed: make_change(ct_before, ct_after),
+        profile_changed: make_change(profile_signature(b_doc), profile_signature(c_doc)),
+        thermal_clamp_changed: make_change(thermal_clamp_signature(b_doc), thermal_clamp_signature(c_doc)),
+        dgpu_changed: make_change(dgpu_signature(b_doc), dgpu_signature(c_doc)),
+        audio_changed: make_change(audio_signature(b_doc), audio_signature(c_doc)),
+        sleep_s0ix_pct_delta,
+        sleep_residency_us_delta,
+        redaction: prana.envelope.default_redaction(),
+    }
+}
+
+/// Compares two sysroots or captured snapshots (`base_dir` vs `cur_dir`).
+pub fn diff_sysroots(
+    base_dir: str,
+    cur_dir: str,
+    base_home: Option<str>,
+    cur_home: Option<str>,
+) -> DiffReport needs { std.sys.Fs } fails { Error } {
+    provide { prana.sysfs.Read.FromFs } {
+        diff_sysroots_ro(base_dir, cur_dir, base_home, cur_home)?
+    }
+}
+
+fn format_change_line(label: str, vc: ValueChange) -> str {
+    let tag = if vc.changed { "CHANGED" } else { "same   " }
+    let b = prana.util.opt_str_or(vc.before, "none")
+    let a = prana.util.opt_str_or(vc.after, "none")
+    "  $label : [$tag] $b -> $a\n"
+}
+
+/// Formats `DiffReport` as human-readable terminal text.
+pub fn format_diff_text(r: DiffReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("prana diff\n")
+    out.push_str("Base : ${r.base_root}\n")
+    out.push_str("Cur  : ${r.cur_root}\n\n")
+    out.push_str(format_change_line("BIOS  ", r.bios_changed))
+    out.push_str(format_change_line("EC FW ", r.ec_firmware_changed))
+    out.push_str(format_change_line("ESRT  ", r.esrt_changed))
+    out.push_str(format_change_line("Charge", r.charge_type_changed))
+    out.push_str(format_change_line("Prof  ", r.profile_changed))
+    out.push_str(format_change_line("Clamp ", r.thermal_clamp_changed))
+    out.push_str(format_change_line("dGPU  ", r.dgpu_changed))
+    out.push_str(format_change_line("Audio ", r.audio_changed))
+    let pct_txt = match r.sleep_s0ix_pct_delta { .Some(d) => "${d}%", .None => "n/a" }
+    let res_txt = match r.sleep_residency_us_delta { .Some(d) => "${d}us", .None => "n/a" }
+    out.push_str("  S0ix  : pct_delta=$pct_txt, residency_us_delta=$res_txt\n")
+    out.push_str("\nIssues: +${r.added_issues.len()} added, -${r.resolved_issues.len()} resolved\n")
+    for f in r.added_issues {
+        out.push_str("  [+] [${f.id}] ${f.title}\n")
+    }
+    for f in r.resolved_issues {
+        out.push_str("  [-] [${f.id}] ${f.title}\n")
+    }
+    out.finish()
+}

@@ -289,67 +289,69 @@ fn battery_is_present(b: prana.hw.power.BatteryInfo) -> bool {
     }
 }
 
-fn opt_str_or(o: Option<str>, fallback: str) -> str {
-    match o {
-        .Some(s) => s.clone(),
-        .None => fallback.clone(),
-    }
-}
-
-/// Builds an atomic `StatusReport` from an already-probed `DoctorReport` via `SysfsRead` and
-/// `AccessProbe`, using `SysfsInventory` / `DeviceCapabilities` for multi-device control paths.
-pub fn from_doctor_ro(doc: prana.doctor.Report, options: ProbeOptions) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
-    let norm = canonicalize_status_options(options)
+fn assemble_status_ro(
+    doc: prana.doctor.Report,
+    inv: prana.hw.discovery.SysfsInventory,
+    gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
+    pre_epp: Option<(Option<str>, bool)>,
+    pre_audio: Option<prana.audio.StatusReport>,
+    norm: ProbeOptions,
+) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
     let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
-    let inv = prana.hw.discovery.probe_inventory_ro(base)
     let caps = prana.hw.discovery.capabilities_from_inventory(inv)
-    let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
-        base,
-        inv,
-        false,
-        Option.None,
-        doc.gpu.dgpu.runtime_status,
-    )
 
     let (audio_mode, audio_available_modes, audio_quad_amp_ready, audio_restart_free, audio_ready, audio_backend):
-        (Option<str>, Vec<str>, bool, bool, bool, str) = match (norm.assets_dir, norm.config_dir) {
-        (.Some(assets), .Some(cfg)) => {
-            let aud = prana.audio.probe_status_ro(prana.audio.StatusReq {
-                assets_dir: assets.clone(),
-                config_dir: cfg.clone(),
-                sysroot: base.clone(),
-            })
-            (
-                aud.active_mode,
-                aud.available_modes,
-                aud.quad_amp_ready,
-                aud.restart_free,
-                aud.ready,
-                aud.backend_label,
-            )
-        }
-        _ => {
-            let has_tas2781 = doc.capabilities.has_tas2781
-                || doc.audio.acpi_tas2781.present
-                || doc.audio.i2c_tas2781.present
-                || doc.discovery.has_tas2781
-            let backend = if has_tas2781 || doc.audio.bypass_script_present {
-                "lenovo_yoga_dolby"
-            } else {
-                "generic_pipewire"
+        (Option<str>, Vec<str>, bool, bool, bool, str) = match pre_audio {
+        .Some(aud) => (
+            aud.active_mode.clone(),
+            aud.available_modes.clone(),
+            aud.quad_amp_ready,
+            aud.restart_free,
+            aud.ready,
+            aud.backend_label.clone(),
+        ),
+        .None => match (norm.assets_dir, norm.config_dir) {
+            (.Some(assets), .Some(cfg)) => {
+                let aud = prana.audio.probe_status_ro(prana.audio.StatusReq {
+                    assets_dir: assets.clone(),
+                    config_dir: cfg.clone(),
+                    sysroot: base.clone(),
+                })
+                (
+                    aud.active_mode,
+                    aud.available_modes,
+                    aud.quad_amp_ready,
+                    aud.restart_free,
+                    aud.ready,
+                    aud.backend_label,
+                )
             }
-            (
-                Option.None,
-                [],
-                doc.audio.bypass_script_present && doc.audio.bypass_script_quad_amp,
-                false,
-                false,
-                backend,
-            )
-        }
+            _ => {
+                let has_tas2781 = doc.capabilities.has_tas2781
+                    || doc.audio.acpi_tas2781.present
+                    || doc.audio.i2c_tas2781.present
+                    || doc.discovery.has_tas2781
+                let backend = if has_tas2781 || doc.audio.bypass_script_present {
+                    "lenovo_yoga_dolby"
+                } else {
+                    "generic_pipewire"
+                }
+                (
+                    Option.None,
+                    [],
+                    doc.audio.bypass_script_present && doc.audio.bypass_script_quad_amp,
+                    false,
+                    false,
+                    backend,
+                )
+            }
+        },
     }
 
-    let (scanned_epp, epp_writable) = scan_cpu_epp_once(base, doc.power.cpu_epp.epp_raw)
+    let (scanned_epp, epp_writable) = match pre_epp {
+        .Some(pair) => (pair.0.clone(), pair.1),
+        .None => scan_cpu_epp_once(base, doc.power.cpu_epp.epp_raw),
+    }
     let cpu_epp: Option<str> = match scanned_epp {
         .Some(v) => Option.Some(v),
         .None => doc.power.cpu_epp.epp_raw.clone(),
@@ -567,16 +569,111 @@ priv fn canonicalize_status_options(options: ProbeOptions) -> ProbeOptions {
     }
 }
 
-/// Probes complete atomic hardware status under `options.root` via `prana.sysfs.Read` and `AccessProbe`.
-pub fn probe_with_options_ro(options: ProbeOptions) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
+/// Builds an atomic `StatusReport` from pre-probed `doc`, `inv`, and `gpu_clients` via
+/// `prana.sysfs.Read` and `AccessProbe`, performing zero redundant sysfs inventory walks or `/proc` scans.
+pub fn from_doctor_with_inv_and_clients_ro(
+    doc: prana.doctor.Report,
+    inv: prana.hw.discovery.SysfsInventory,
+    gpu_clients: prana.hw.gpu_clients.GpuClientsReport,
+    options: ProbeOptions,
+) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
+    let norm = canonicalize_status_options(options)
+    assemble_status_ro(doc, inv, gpu_clients, Option.None, Option.None, norm)
+}
+
+/// Builds an atomic `StatusReport` from pre-probed `doc` and `inv` via `prana.sysfs.Read`
+/// and `AccessProbe`, probing `gpu_clients` once against `inv` without re-walking sysfs.
+priv fn from_doctor_with_inv_ro(
+    doc: prana.doctor.Report,
+    inv: prana.hw.discovery.SysfsInventory,
+    options: ProbeOptions,
+) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
     let norm = canonicalize_status_options(options)
     let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
-    let doc = prana.doctor.probe_at_with_home_ro(base, norm.home_dir)
-    from_doctor_ro(doc, norm)
+    let gpu_clients = prana.hw.gpu_clients.probe_with_inventory_opts_ro(
+        base,
+        inv,
+        false,
+        Option.None,
+        doc.gpu.dgpu.runtime_status,
+    )
+    from_doctor_with_inv_and_clients_ro(doc, inv, gpu_clients, norm)
+}
+
+/// Builds an atomic `StatusReport` from an already-probed `DoctorReport` via `prana.sysfs.Read` and
+/// `AccessProbe`, using `SysfsInventory` / `DeviceCapabilities` for multi-device control paths.
+priv fn from_doctor_ro(doc: prana.doctor.Report, options: ProbeOptions) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
+    let norm = canonicalize_status_options(options)
+    let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
+    let inv = prana.hw.discovery.probe_inventory_ro(base)
+    from_doctor_with_inv_ro(doc, inv, norm)
+}
+
+/// Probes complete atomic hardware status under `options.root` via `prana.sysfs.Read` and `AccessProbe`,
+/// reusing the single `SysfsInventory` walked by `prana.doctor.probe_doctor_with_inv_ro`.
+priv fn probe_with_options_ro(options: ProbeOptions) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe } {
+    let norm = canonicalize_status_options(options)
+    let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
+    let (doc, inv) = prana.doctor.probe_doctor_with_inv_ro(base, norm.home_dir)
+    from_doctor_with_inv_ro(doc, inv, norm)
+}
+
+/// Probes complete atomic hardware status concurrently under `options.root` via `prana.sysfs.Read`,
+/// `AccessProbe`, and `std.tasks.Tasks`, walking fast sysfs inventory once and overlapping `doctor`,
+/// parallel `/proc` GPU client scanning, per-CPU EPP probing, and audio status inspection.
+pub fn probe_with_options_parallel_ro(
+    options: ProbeOptions,
+) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.tasks.Tasks } {
+    let norm = canonicalize_status_options(options)
+    let base = if norm.root.is_empty() { "/" } else { norm.root.clone() }
+    let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro(base)
+
+    let (doc, inv, gpu_clients, epp_pair, audio_opt) = scope {
+        let t_doc_inv = fork {
+            prana.doctor.probe_doctor_from_fast_inv_parallel_ro(
+                base.clone(),
+                norm.home_dir.clone(),
+                inv_fast.clone(),
+            )
+        }
+        let t_clients = fork {
+            prana.hw.gpu_clients.probe_with_inventory_opts_parallel_ro(
+                base.clone(),
+                inv_fast.clone(),
+                false,
+                Option.None,
+                Option.None,
+            )
+        }
+        let t_epp = fork {
+            scan_cpu_epp_once(base.clone(), Option.None)
+        }
+        let t_audio = fork {
+            let res: Option<prana.audio.StatusReport> = match (norm.assets_dir.clone(), norm.config_dir.clone()) {
+                (.Some(assets), .Some(cfg)) => Option.Some(prana.audio.probe_status_ro(prana.audio.StatusReq {
+                    assets_dir: assets,
+                    config_dir: cfg,
+                    sysroot: base.clone(),
+                })),
+                _ => Option.None,
+            }
+            res
+        }
+        let (doc, inv) = std.tasks.Task.join_ok(move t_doc_inv)
+        (
+            doc,
+            inv,
+            std.tasks.Task.join_ok(move t_clients),
+            std.tasks.Task.join_ok(move t_epp),
+            std.tasks.Task.join_ok(move t_audio),
+        )
+    }
+
+    assemble_status_ro(doc, inv, gpu_clients, Option.Some(epp_pair), audio_opt, norm)
 }
 
 /// Probes complete atomic hardware status under `options.root`.
-pub fn probe_with_options(options: ProbeOptions) -> Report needs { std.sys.Fs } {
+priv fn probe_with_options(options: ProbeOptions) -> Report needs { std.sys.Fs } {
     provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
         probe_with_options_ro(options)
     }
@@ -600,9 +697,9 @@ pub fn format_status_text(r: Report) -> str {
         }
     } else {
         let ac_txt = match r.ac_online { .Some(true) => "AC", .Some(false) => "BAT", .None => "?" }
-        let bat_label = opt_str_or(r.battery_name, "BAT0")
+        let bat_label = prana.util.opt_str_or(r.battery_name, "BAT0")
         let pct_txt = match r.battery_pct { .Some(v) => "$v%", .None => "?" }
-        let st_txt = opt_str_or(r.battery_status, "?")
+        let st_txt = prana.util.opt_str_or(r.battery_status, "?")
         let pw_txt = match r.battery_power_uw { .Some(uw) => prana.util.format_watts_uw(uw), .None => "n/a" }
         let hlth_txt = match r.battery_health_pct_x10 { .Some(h) => format_tenths_pct(h), .None => "?" }
         if r.battery_count > 1u64 {
@@ -638,21 +735,21 @@ pub fn format_status_text(r: Report) -> str {
     }
     out.push_str("Thermal: pkg=$temp_txt | eff_pl1=$pl1_txt ($clamp_txt) | fans=$fans_txt\n")
 
-    let prof_txt = opt_str_or(r.platform_profile, "?")
-    let epp_txt = opt_str_or(r.cpu_epp, "?")
-    let preset_txt = opt_str_or(r.active_preset, "custom")
-    let ppd_txt = opt_str_or(r.ppd_profile, "n/a")
+    let prof_txt = prana.util.opt_str_or(r.platform_profile, "?")
+    let epp_txt = prana.util.opt_str_or(r.cpu_epp, "?")
+    let preset_txt = prana.util.opt_str_or(r.active_preset, "custom")
+    let ppd_txt = prana.util.opt_str_or(r.ppd_profile, "n/a")
     let drift_txt = if r.ppd_drift { " (DRIFT)" } else { "" }
     out.push_str("Profile: preset=$preset_txt (profile=$prof_txt, epp=$epp_txt) | ppd=$ppd_txt$drift_txt\n")
 
     if r.dgpu_present || r.dgpu_status.is_some() || r.dgpu_power_control.is_some() {
-        let dgpu_txt = opt_str_or(r.dgpu_status, "?")
-        let ctrl_txt = opt_str_or(r.dgpu_power_control, "?")
+        let dgpu_txt = prana.util.opt_str_or(r.dgpu_status, "?")
+        let ctrl_txt = prana.util.opt_str_or(r.dgpu_power_control, "?")
         out.push_str("dGPU   : $dgpu_txt (control=$ctrl_txt) | clients=${r.dgpu_client_count} (unreadable=${r.dgpu_unreadable_pids})\n")
     }
 
     if r.audio_backend == "lenovo_yoga_dolby" || r.audio_mode.is_some() || r.audio_quad_amp_ready {
-        let aud_mode = opt_str_or(r.audio_mode, "none")
+        let aud_mode = prana.util.opt_str_or(r.audio_mode, "none")
         let rf_txt = if r.audio_restart_free { "restart-free" } else { "full-restart" }
         let qa_txt = if r.audio_quad_amp_ready { "4-amp" } else { "2-amp/unverified" }
         out.push_str("Audio  : mode=$aud_mode | $qa_txt | $rf_txt | ready=${r.audio_ready}\n")

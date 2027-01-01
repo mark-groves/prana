@@ -1,0 +1,552 @@
+namespace prana.snapshot
+
+pub const NOTIFY_PROGRAM: str = "omarchy-notification-send"
+pub const NOTIFY_FALLBACK_PROGRAM: str = "notify-send"
+pub const OMARCHY_PROGRAM: str = "omarchy"
+pub const CMD_TIMEOUT_NS: u64 = 15000000000u64
+pub const MAX_NOTIFY_ACTIONS: u64 = 3u64
+
+/// Outcome of executing a desktop notification command via `NotifyHost`.
+@derive(std.Eq, std.Show)
+pub enum NotifyExecResult {
+    Sent,
+    ProgramNotFound,
+    Failed { detail: str },
+}
+
+/// Testable capability service for desktop notification delivery, defaulting to
+/// `omarchy-notification-send` when available and falling back to standard Linux `notify-send`.
+pub service NotifyHost {
+    fn has_program(program: str) -> bool;
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult;
+}
+
+fn exec_notify_process(program: str, argv: Vec<str>) -> NotifyExecResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = argv.clone()
+    cmd.timeout_ns = CMD_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => return NotifyExecResult.ProgramNotFound,
+            _ => return NotifyExecResult.Failed { detail: path.clone() },
+        },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 && !out.timed_out => NotifyExecResult.Sent,
+        _ => NotifyExecResult.Failed { detail: prana.util.format_exit_failure(out) },
+    }
+}
+
+fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.File && (st.mode.to_u32() & 0x49u32) != 0u32
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn program_in_std_dirs(program: str) -> bool needs { std.sys.Fs } {
+    for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+        let p = std.path.join_in(std.path.PathFlavor.Posix, dir, program)
+        if is_executable_file(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Live `NotifyHost` layer using standard binary directories and `std.sys.Process`.
+pub layer LiveNotifyHost: NotifyHost needs { std.sys.Fs, std.sys.Process } {
+    fn has_program(program: str) -> bool {
+        program_in_std_dirs(program)
+    }
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult {
+        exec_notify_process(program, argv)
+    }
+}
+
+/// Live `NotifyHost` layer that resolves `program` across `$PATH` via `std.sys.Env`
+/// (so user-installed Omarchy bins such as `~/omarchy/bin/omarchy-notification-send` are detected).
+pub layer PathNotifyHost: NotifyHost needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    fn has_program(program: str) -> bool {
+        if std.sys.Env.var("PATH") is .Some(path_env) {
+            for raw_dir in path_env.split(":") {
+                let dir = raw_dir.trim()
+                if dir.is_empty() {
+                    continue
+                }
+                let p = std.path.join_in(std.path.PathFlavor.Posix, dir, program)
+                if is_executable_file(p) {
+                    return true
+                }
+            }
+        }
+        program_in_std_dirs(program)
+    }
+    fn exec(program: str, argv: Vec<str>) -> NotifyExecResult {
+        exec_notify_process(program, argv)
+    }
+}
+
+/// Request options for `prana notify`.
+@derive(std.Eq, std.Show)
+pub struct NotifyReq {
+    bundle_dir: str,
+    dry_run: bool = false,
+}
+
+/// Output summary emitted by `prana notify`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct NotifyReport {
+    schema_version: u64,
+    ok: bool,
+    bundle_dir: str,
+    dry_run: bool,
+    invoked: bool,
+    program: str,
+    argv: Vec<str>,
+    title: str,
+    body: str,
+    urgency: str,
+    action_count: u64,
+}
+
+/// Request options for `prana reboot-verify`.
+@derive(std.Eq, std.Show)
+pub struct RebootVerifyReq {
+    root: str,
+    bundle_dir: str,
+    register: bool = false,
+    dry_run: bool = false,
+}
+
+/// Output summary emitted by `prana reboot-verify`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RebootVerifyReport {
+    schema_version: u64,
+    ok: bool,
+    bundle_dir: str,
+    snapshot_dir: str,
+    prompt_file: str,
+    register_requested: bool,
+    registered: bool,
+    dry_run: bool,
+    register_program: str,
+    register_argv: Vec<str>,
+    read_only_commands: Vec<str>,
+    human_gated_notice: str,
+    redaction: prana.envelope.RedactionAttestation,
+}
+
+fn action_label_for_remediation(rem: prana.explain.Remediation) -> Option<str> {
+    match rem.id {
+        "REM_OBSERVE_THERMAL_BURST" => Option.Some("Watch Thermal"),
+        "REM_LOWER_PRESET_FROM_PERF" => Option.Some("Lower Preset"),
+        "REM_INSPECT_PROFILE_STATE" => Option.Some("Check Profile"),
+        "REM_ALIGN_PRESET_TO_OMARCHY" => Option.Some("Align Profile"),
+        "REM_BURST_POWER_CHECK" => Option.Some("Probe Power"),
+        "REM_PRESET_QUIET_ON_BATTERY" => Option.Some("Quiet Preset"),
+        "REM_LIST_GPU_CLIENTS" => Option.Some("GPU Clients"),
+        "REM_PROBE_BURST_DGPU" => Option.Some("Probe dGPU"),
+        "REM_INSPECT_SLEEP_ISSUES" => Option.Some("Sleep Issues"),
+        "REM_INSPECT_AUDIO_STATUS" => Option.Some("Audio Status"),
+        "REM_SET_CHARGE_TYPE_LONG_LIFE" => Option.Some("Long-Life Charge"),
+        other => {
+            let trimmed = other.trim()
+            if trimmed.is_empty() || trimmed.starts_with("-") || has_control_chars(trimmed) {
+                Option.None
+            } else {
+                Option.Some(trimmed)
+            }
+        }
+    }
+}
+
+fn is_safe_notify_action_argv(argv: Vec<str>) -> bool {
+    if argv.len() < 2u64 || argv[0] != "prana" {
+        return false
+    }
+    for tok in argv {
+        if tok.is_empty() || has_control_chars(tok) {
+            return false
+        }
+        if std.text.contains(tok, " ") || std.text.contains(tok, "\t") {
+            return false
+        }
+        if tok.starts_with("--action")
+            || tok.starts_with("--with")
+            || tok.starts_with("--exec")
+            || tok.starts_with("--apply")
+            || tok.starts_with("--force")
+            || tok.starts_with("--sysroot")
+            || tok.starts_with("--assets-dir")
+            || tok.starts_with("--config-dir")
+            || tok.starts_with("--out")
+            || tok.starts_with("--bundle")
+            || tok.starts_with("--register")
+            || tok.starts_with("--allow-write")
+        {
+            return false
+        }
+    }
+    match argv[1] {
+        "status" | "doctor" | "explain" | "probe-burst" | "watch" | "esrt" | "tables" => true,
+        "gpu" => argv.len() >= 3u64 && argv[2] == "clients",
+        "audio" => argv.len() >= 3u64 && argv[2] == "status",
+        "ctl" => argv.len() >= 3u64 && (argv[2] == "status" || argv[2] == "preset" || argv[2] == "charge-type"),
+        _ => false,
+    }
+}
+
+fn sanitize_single_line(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy().trim()
+}
+
+fn shell_quote_if_needed(raw: str) -> str {
+    let needs_quote = raw.is_empty()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let safe = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 47u8 // '/'
+            || b == 46u8 // '.'
+            || b == 95u8 // '_'
+            || b == 45u8 // '-'
+        if !safe {
+            needs_quote = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !needs_quote {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    out.push_byte(39u8) // '\''
+    let j: u64 = 0u64
+    while j < raw.len() {
+        let b = raw.byte(j)
+        if b == 39u8 {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(b)
+        }
+        j = j + 1u64
+    }
+    out.push_byte(39u8)
+    out.into_str_lossy()
+}
+
+fn format_exit_failure(program: str, out: std.sys.Output) -> Error {
+    Error.CommandFailed {
+        program: program.clone(),
+        detail: prana.util.format_exit_failure(out),
+    }
+}
+
+/// Builds a strict-argv desktop notification command from an incident bundle directory using
+/// `NotifyHost`, preferring `omarchy-notification-send` (with up to 3 safe `--action` buttons)
+/// and falling back cleanly to standard Linux `notify-send` on non-Omarchy hosts.
+pub fn run_notify_with_host(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, NotifyHost } fails { Error } {
+    let bdir = validate_dir_arg("--bundle", req.bundle_dir, false)?
+    let status_path = join_p(bdir, "status.json")
+    let status_raw = try {
+        std.sys.Fs.read_text(status_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => fail Error.Missing { path: ep },
+            _ => fail Error.Io { path: ep, detail: "failed to read status.json" },
+        },
+        std.Malformed { .. } => fail Error.Parse { path: status_path, detail: "invalid UTF-8" },
+    }
+    let status_rep = try {
+        std.json.decode<prana.status.Report>(status_raw)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Parse { path: status_path, detail: "invalid StatusReport JSON" },
+    }
+
+    let explain_path = join_p(bdir, "explain.json")
+    let explain_opt: Option<prana.explain.Report> = try {
+        let raw = std.sys.Fs.read_text(explain_path)?
+        Option.Some(std.json.decode<prana.explain.Report>(raw)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None,
+    }
+
+    let urgency = if status_rep.summary.fail > 0u64 {
+        "critical"
+    } else if status_rep.summary.warn > 0u64 {
+        "normal"
+    } else {
+        "low"
+    }
+    let title = if status_rep.summary.fail > 0u64 {
+        "Prana: ${status_rep.summary.fail} hardware failure(s)"
+    } else if status_rep.summary.warn > 0u64 {
+        "Prana: ${status_rep.summary.warn} hardware warning(s)"
+    } else {
+        "Prana: hardware healthy"
+    }
+
+    let body_parts: Vec<str> = []
+    if status_rep.battery_pct is .Some(pct) {
+        body_parts.push("BAT ${pct}%")
+    }
+    if status_rep.pkg_temp_mc is .Some(mc) {
+        body_parts.push("CPU ${mc / 1000i64}C")
+    }
+    if status_rep.thermald_clamp {
+        body_parts.push("PL1 clamp")
+    }
+    if status_rep.ppd_drift {
+        body_parts.push("PPD drift")
+    }
+    if status_rep.dgpu_status is .Some(ds) {
+        let clean_ds = sanitize_single_line(ds)
+        if !clean_ds.is_empty() {
+            body_parts.push("dGPU $clean_ds")
+        }
+    }
+    let body = if body_parts.is_empty() {
+        "Bundle ready in $bdir"
+    } else {
+        std.text.join(body_parts, " | ")
+    }
+
+    // Build strict-argv command matching real `omarchy-notification-send`:
+    //   --app-name prana -u <urgency> --body-text <body> <headline> [--action <label> <prog> [words...]]...
+    let omarchy_argv: Vec<str> = [
+        "--app-name",
+        "prana",
+        "-u",
+        urgency.clone(),
+        "--body-text",
+        body.clone(),
+        title.clone(),
+    ]
+
+    let omarchy_action_count: u64 = 0u64
+    let seen_labels: Vec<str> = []
+    if explain_opt is .Some(exp) {
+        for chain in exp.chains {
+            for rem in chain.remediations {
+                if omarchy_action_count >= MAX_NOTIFY_ACTIONS {
+                    break
+                }
+                if (rem.tier == "observe" || rem.tier == "autonomous_safe") && is_safe_notify_action_argv(rem.argv) {
+                    if action_label_for_remediation(rem) is .Some(label) {
+                        if !seen_labels.contains(label) && !has_control_chars(label) {
+                            seen_labels.push(label.clone())
+                            omarchy_argv.push("--action")
+                            omarchy_argv.push(label)
+                            for tok in rem.argv {
+                                omarchy_argv.push(tok.clone())
+                            }
+                            omarchy_action_count = omarchy_action_count + 1u64
+                        }
+                    }
+                }
+            }
+            if omarchy_action_count >= MAX_NOTIFY_ACTIONS {
+                break
+            }
+        }
+    }
+    if omarchy_action_count == 0u64 {
+        omarchy_argv.push("--action")
+        omarchy_argv.push("Inspect Status")
+        omarchy_argv.push("prana")
+        omarchy_argv.push("status")
+        omarchy_argv.push("--json")
+        omarchy_action_count = 1u64
+    }
+
+    // Standard libnotify `notify-send` argv for non-Omarchy Linux hosts (zero shell interpolation;
+    // `--` prevents option injection if title or body begins with `-`).
+    let fallback_argv: Vec<str> = [
+        "--app-name=prana",
+        "-u",
+        urgency.clone(),
+        "--",
+        title.clone(),
+        body.clone(),
+    ]
+
+    let has_omarchy = NotifyHost.has_program(NOTIFY_PROGRAM)
+    let has_fallback = NotifyHost.has_program(NOTIFY_FALLBACK_PROGRAM)
+    let use_omarchy = has_omarchy || !has_fallback
+
+    let program = if use_omarchy { NOTIFY_PROGRAM } else { NOTIFY_FALLBACK_PROGRAM }
+    let argv = if use_omarchy { omarchy_argv } else { fallback_argv.clone() }
+    let action_count = if use_omarchy { omarchy_action_count } else { 0u64 }
+
+    let invoked = false
+    if !req.dry_run {
+        match NotifyHost.exec(program, argv) {
+            .Sent => {
+                invoked = true
+            }
+            .ProgramNotFound => {
+                if use_omarchy {
+                    match NotifyHost.exec(NOTIFY_FALLBACK_PROGRAM, fallback_argv) {
+                        .Sent => {
+                            program = NOTIFY_FALLBACK_PROGRAM
+                            argv = fallback_argv
+                            action_count = 0u64
+                            invoked = true
+                        }
+                        .ProgramNotFound => fail Error.CommandFailed {
+                            program: NOTIFY_FALLBACK_PROGRAM,
+                            detail: "neither $NOTIFY_PROGRAM nor $NOTIFY_FALLBACK_PROGRAM found",
+                        },
+                        .Failed { detail } => fail Error.CommandFailed {
+                            program: NOTIFY_FALLBACK_PROGRAM,
+                            detail,
+                        },
+                    }
+                } else {
+                    fail Error.CommandFailed {
+                        program: program.clone(),
+                        detail: "notification backend not found",
+                    }
+                }
+            }
+            .Failed { detail } => fail Error.CommandFailed {
+                program: program.clone(),
+                detail,
+            },
+        }
+    }
+
+    NotifyReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        bundle_dir: bdir,
+        dry_run: req.dry_run,
+        invoked,
+        program,
+        argv,
+        title,
+        body,
+        urgency,
+        action_count,
+    }
+}
+
+/// Builds a strict-argv desktop notification command from an incident bundle directory,
+/// preferring `omarchy-notification-send` and falling back cleanly to `notify-send`.
+priv fn run_notify(req: NotifyReq) -> NotifyReport needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    provide { LiveNotifyHost } {
+        run_notify_with_host(req)?
+    }
+}
+
+/// Captures a pre-reboot sanitized snapshot and generates `<bundle>/post-reboot.md` instructing
+/// `omarchy agent resume` to run strictly read-only post-reboot verification commands.
+/// Explicitly states that `prana fw unstage --apply` is Tier-2 human-gated and MUST NEVER be auto-run.
+/// When `req.register && !req.dry_run`, registers via `omarchy agent resume set --prompt-file <file>`.
+pub fn run_reboot_verify(req: RebootVerifyReq) -> RebootVerifyReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let base = if req.root.trim().is_empty() { "/" } else { req.root.trim() }
+    let bdir = validate_dir_arg("--bundle", req.bundle_dir, true)?
+    create_root_dir_0700(bdir)?
+
+    let snap_dir = join_p(bdir, "pre-reboot-snapshot")
+    let meta = create_snapshot(base, snap_dir)?
+    let prompt_file = join_p(bdir, "post-reboot.md")
+
+    let quoted_snap = shell_quote_if_needed(snap_dir)
+    let diff_cmd = "prana diff $quoted_snap / --json"
+    let esrt_cmd = "prana esrt --json"
+    let unstage_dry_cmd = "prana fw unstage --json"
+    let read_only_commands: Vec<str> = [
+        diff_cmd.clone(),
+        esrt_cmd.clone(),
+        unstage_dry_cmd.clone(),
+    ]
+    let human_gated_notice = "Tier-2 human-gated: NEVER auto-run 'prana fw unstage --apply' or 'prana fw stage --apply'; require explicit human confirmation."
+
+    let md = std.text.Builder.new()
+    md.push_str("# Prana Post-Reboot Verification (Strictly Read-Only)\n\n")
+    md.push_str("Pre-reboot baseline: `${meta.model}` (BIOS `${meta.bios_version}`) captured at `$snap_dir`.\n\n")
+    md.push_str("## Mandatory Read-Only Checks\n\n")
+    md.push_str("Run ONLY these read-only verification commands and summarize the results for the user:\n\n")
+    md.push_str("1. `$diff_cmd`\n")
+    md.push_str("2. `$esrt_cmd`\n")
+    md.push_str("3. `$unstage_dry_cmd` *(dry-run only — inspects remaining staged files and OsIndications without modifying ESP or efivars)*\n\n")
+    md.push_str("## Hard Safety Boundary (Tier-2 Human-Gated)\n\n")
+    md.push_str("- **NEVER** run `prana fw unstage --apply` automatically.\n")
+    md.push_str("- **NEVER** run `prana fw stage --apply` automatically.\n")
+    md.push_str("- **NEVER** modify `/boot/EFI/UpdateCapsule`, UEFI `OsIndications`, or `/usr/share/omarchy/`.\n")
+    md.push_str("- If `prana fw unstage --json` shows leftover staged capsules or an armed `OsIndications` bit, report the exact findings and ask the human user to explicitly run `sudo prana fw unstage --apply`.\n")
+    let prompt_text = md.finish()
+    write_text_file(bdir, "post-reboot.md", prompt_text)?
+
+    let register_argv: Vec<str> = [
+        "agent",
+        "resume",
+        "set",
+        "--prompt-file",
+        prompt_file.clone(),
+    ]
+    let registered = false
+    if req.register && !req.dry_run {
+        let cmd = std.sys.command(OMARCHY_PROGRAM)
+        cmd.args = register_argv.clone()
+        cmd.timeout_ns = CMD_TIMEOUT_NS
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail Error.CommandFailed { program: OMARCHY_PROGRAM, detail: e.path.clone() },
+        }
+        match out.status {
+            .Code { code } if code == 0u8 && !out.timed_out => {
+                registered = true
+            }
+            _ => fail format_exit_failure(OMARCHY_PROGRAM, out),
+        }
+    }
+
+    RebootVerifyReport {
+        schema_version: prana.envelope.SCHEMA_VERSION,
+        ok: true,
+        bundle_dir: bdir,
+        snapshot_dir: snap_dir,
+        prompt_file,
+        register_requested: req.register,
+        registered,
+        dry_run: req.dry_run,
+        register_program: OMARCHY_PROGRAM,
+        register_argv,
+        read_only_commands,
+        human_gated_notice,
+        redaction: prana.envelope.default_redaction(),
+    }
+}
+
+/// Formats `NotifyReport` as human-readable terminal text.
+pub fn format_notify_text(r: NotifyReport) -> str {
+    let mode = if r.dry_run { "dry-run" } else if r.invoked { "sent" } else { "skipped" }
+    "prana notify ($mode)\nTitle   : ${r.title}\nBody    : ${r.body}\nUrgency : ${r.urgency}\nActions : ${r.action_count}\nCommand : ${r.program} ${std.text.join(r.argv, " ")}\n"
+}
+
+/// Formats `RebootVerifyReport` as human-readable terminal text.
+pub fn format_reboot_verify_text(r: RebootVerifyReport) -> str {
+    let reg = if r.registered { "registered" } else if r.register_requested && r.dry_run { "dry-run (not registered)" } else { "not registered" }
+    "prana reboot-verify ($reg)\nBundle   : ${r.bundle_dir}\nSnapshot : ${r.snapshot_dir}\nPrompt   : ${r.prompt_file}\nNotice   : ${r.human_gated_notice}\n"
+}

@@ -1,0 +1,1229 @@
+namespace prana.daemon
+
+// -----------------------------------------------------------------------------
+// Non-blocking multiplexed Unix domain socket (`0600`) + Signals + Poll.wait_timers
+// -----------------------------------------------------------------------------
+
+fn close_signal_watcher_quiet(move watcher_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.Log } {
+    match move watcher_opt {
+        .Some(w) => {
+            try {
+                std.sys.Signals.close(move w)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.Log.warn("daemon signal watcher close failed", [
+                        std.log.Field.Str("path", path),
+                        std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                    ])
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll, std.Log } {
+    try {
+        std.sys.Poll.close(mut p)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.warn("daemon poller close failed", [
+                std.log.Field.Str("path", path),
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+        }
+    }
+}
+
+fn is_unix_socket_stat(st: std.sys.Stat) -> bool {
+    st.kind == std.sys.FileKind.Other && (st.mode.to_u32() & S_IFMT_MASK) == S_IFSOCK_BITS
+}
+
+fn is_conn_refused(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+fn probe_socket_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match st_opt {
+        .Some(st) if is_unix_socket_stat(st) => st.file_id(),
+        _ => Option.None,
+    }
+}
+
+fn remove_socket_quiet(path: str) needs { std.sys.Fs, std.Log } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => {}
+            other => {
+                std.Log.warn("daemon socket unlink failed", [
+                    std.log.Field.Str("path", ep),
+                    std.log.Field.Str("error", std.sys.IoKind.message(other)),
+                ])
+            }
+        },
+    }
+}
+
+fn remove_socket_if_same_inode_quiet(
+    path: str,
+    expected_id: Option<std.sys.FileId>,
+) needs { std.sys.Fs, std.Log } {
+    let want = match expected_id {
+        .Some(id) => id,
+        .None => return,
+    }
+    let cur_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if !(kind is .NotFound) {
+                std.Log.warn("daemon socket lstat before unlink failed", [
+                    std.log.Field.Str("path", ep),
+                    std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                ])
+            }
+            return
+        }
+    }
+    let cur = match cur_opt {
+        .Some(s) => s,
+        .None => return,
+    }
+    if !is_unix_socket_stat(cur) {
+        std.Log.warn("daemon socket path replaced by non-socket; skipping unlink", [
+            std.log.Field.Str("path", path),
+        ])
+        return
+    }
+    match cur.file_id() {
+        .Some(cur_id) if cur_id == want => remove_socket_quiet(path),
+        _ => {
+            std.Log.warn("daemon socket inode changed; skipping unlink", [
+                std.log.Field.Str("path", path),
+            ])
+        }
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+enum ClientPhase {
+    Reading,
+    Writing,
+}
+
+linear struct ClientConn {
+    fd: std.os.Fd,
+    token: u64,
+    peer: Option<std.os.UnixPeer>,
+    phase: ClientPhase,
+    read_buf: std.bytes.Bytes,
+    write_buf: std.bytes.Bytes,
+    write_sent: u64,
+    deadline_ns: u64,
+    timed_out_sent: bool,
+}
+
+fn close_client_conn(
+    mut poller: std.sys.Poller,
+    move conn: ClientConn,
+) needs { std.sys.Poll, std.sys.Net, std.Log } {
+    let ClientConn { fd, .. } = move conn
+    try {
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.warn("daemon client deregister failed", [
+                std.log.Field.Str("path", path),
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn close_all_clients(
+    mut poller: std.sys.Poller,
+    move clients: Vec<ClientConn>,
+) needs { std.sys.Poll, std.sys.Net, std.Log } {
+    for conn in move clients {
+        close_client_conn(mut poller, move conn)
+    }
+}
+
+fn drop_reading_clients(
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ClientConn>,
+) needs { std.sys.Poll, std.sys.Net, std.Log } {
+    let i: u64 = 0u64
+    while i < clients.len() {
+        if clients[i].phase == ClientPhase.Reading {
+            let removed: Option<ClientConn> = try {
+                Option.Some(clients.swap_remove(i)?)
+            } catch {
+                std.NotFound {} => Option.None,
+            }
+            if move removed is .Some(conn) {
+                close_client_conn(mut poller, move conn)
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+fn probe_self_uid() -> Option<u32> needs { std.sys.Unix, std.sys.Net } {
+    let pair_res: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try {
+        std.sys.Unix.pair()?
+    }
+    match move pair_res {
+        .Ok((a, b)) => {
+            defer std.sys.Net.close_quiet(move b)
+            defer std.sys.Net.close_quiet(move a)
+            let p_res: Result<std.os.UnixPeer, std.sys.IoError> = try {
+                std.sys.Unix.peer(a)?
+            }
+            match p_res {
+                .Ok(p) => Option.Some(p.uid()),
+                .Err(_) => Option.None,
+            }
+        }
+        .Err(_) => Option.None,
+    }
+}
+
+fn peer_uid_allowed(peer_opt: Option<std.os.UnixPeer>, expected_uid: Option<u32>) -> bool {
+    match (peer_opt, expected_uid) {
+        (.Some(p), .Some(my_uid)) => p.uid() == my_uid || p.uid() == 0u32,
+        _ => false,
+    }
+}
+
+fn drain_socket_quiet(fd: std.os.Fd, max_bytes: u64) needs { std.sys.Net } {
+    let discard = std.bytes.Bytes.new()
+    let drained: u64 = 0u64
+    while drained < max_bytes {
+        discard.clear()
+        let got_extra: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut discard, 8192u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match got_extra {
+            .Some(0u64) | .None => break,
+            .Some(n) => drained = drained + n,
+        }
+    }
+}
+
+/// Attempts non-blocking writes for `conn`. Returns `true` when the client should be closed
+/// (either all bytes flushed or fatal I/O error), or `false` when `WouldBlock` leaves pending bytes.
+fn try_flush_client(mut conn: ClientConn) -> bool needs { std.sys.Net, std.Log } {
+    let total = conn.write_buf.len()
+    while conn.write_sent < total {
+        let sent_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(conn.fd, conn.write_buf, conn.write_sent)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => return false,
+                other => {
+                    std.Log.warn("daemon client write failed", [
+                        std.log.Field.Str("path", path),
+                        std.log.Field.Str("error", std.sys.IoKind.message(other)),
+                    ])
+                    return true
+                }
+            },
+        }
+        match sent_opt {
+            .Some(0u64) => return true,
+            .Some(n) => {
+                conn.write_sent = conn.write_sent + n
+            }
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn transition_client_to_write(
+    mut poller: std.sys.Poller,
+    mut conn: ClientConn,
+    resp: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let out = "$resp\n"
+    conn.write_buf = std.text.into_bytes(move out)
+    conn.write_sent = 0u64
+    conn.phase = ClientPhase.Writing
+    conn.deadline_ns = std.sys.Clock.now() + CLIENT_WRITE_TIMEOUT_NS
+    if try_flush_client(mut conn) {
+        return true
+    }
+    let mod_ok = try {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            conn.fd.borrow(),
+            std.sys.Token { raw: conn.token },
+            std.sys.Interest.of(std.sys.InterestFlag.Writable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.warn("daemon client modify_fd(Writable) failed", [
+                std.log.Field.Str("path", path),
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+            false
+        }
+    }
+    !mod_ok
+}
+
+/// Drives one non-blocking I/O step for `conn`. Returns `true` when `conn` is finished and
+/// must be deregistered and closed.
+fn drive_client_io(
+    mut poller: std.sys.Poller,
+    mut conn: ClientConn,
+    mut core: Core,
+) -> bool needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.Log,
+} {
+    match conn.phase {
+        .Writing => try_flush_client(mut conn),
+        .Reading => {
+            while conn.read_buf.len() < MAX_DAEMON_REQ_BYTES {
+                let remaining_cap = MAX_DAEMON_REQ_BYTES - conn.read_buf.len()
+                let chunk = if remaining_cap < 4096u64 { remaining_cap } else { 4096u64 }
+                let got: Option<u64> = try {
+                    Option.Some(std.sys.Net.recv_upto(conn.fd, mut conn.read_buf, chunk)?)
+                } catch {
+                    std.sys.IoError { kind, path } => match kind {
+                        .WouldBlock => return false,
+                        other => {
+                            std.Log.warn("daemon client read failed", [
+                                std.log.Field.Str("path", path),
+                                std.log.Field.Str("error", std.sys.IoKind.message(other)),
+                            ])
+                            return true
+                        }
+                    },
+                }
+                match got {
+                    .Some(0u64) => {
+                        if conn.read_buf.is_empty() {
+                            return true
+                        }
+                        let line = extract_line_up_to(conn.read_buf, conn.read_buf.len())
+                        let resp = handle_request_line_cap(mut core, line, conn.peer)
+                        return transition_client_to_write(mut poller, mut conn, resp)
+                    }
+                    .Some(_) => {
+                        if std.bytes.find_byte_opt(conn.read_buf.view_of(), 10u8) is .Some(nl_idx) {
+                            let line = extract_line_up_to(conn.read_buf, nl_idx)
+                            let resp = handle_request_line_cap(mut core, line, conn.peer)
+                            return transition_client_to_write(mut poller, mut conn, resp)
+                        }
+                    }
+                    .None => return false,
+                }
+            }
+            // Buffer reached MAX_DAEMON_REQ_BYTES without a newline -> Oversized.
+            // Drain a bounded amount of already-queued peer bytes so closing sends FIN instead of RST.
+            drain_socket_quiet(conn.fd, 262144u64)
+            let resp = encode_err("request", "request exceeds 64 KiB limit")
+            transition_client_to_write(mut poller, mut conn, resp)
+        }
+    }
+}
+
+fn drive_client_at(
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ClientConn>,
+    idx: u64,
+    mut core: Core,
+) needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.Log,
+} {
+    if idx >= clients.len() {
+        return
+    }
+    let done = drive_client_io(mut poller, mut clients[idx], mut core)
+    if done {
+        let removed: Option<ClientConn> = try {
+            Option.Some(clients.swap_remove(idx)?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if move removed is .Some(conn) {
+            close_client_conn(mut poller, move conn)
+        }
+    }
+}
+
+fn find_client_by_token(clients: Vec<ClientConn>, token_raw: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < clients.len() {
+        if clients[i].token == token_raw {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn accept_pending_clients(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ClientConn>,
+    mut next_token: u64,
+    expected_uid: Option<u32>,
+    mut core: Core,
+) needs {
+    prana.sysfs.Read,
+    prana.sysfs.Write,
+    prana.sysfs.AccessProbe,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.Log,
+} {
+    let accepted: u64 = 0u64
+    while accepted < MAX_ACTIVE_CLIENTS && !core.shutdown_requested {
+        let client_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Unix.accept(listener)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => Option.None,
+                other => {
+                    std.Log.warn("daemon accept failed", [
+                        std.log.Field.Str("path", path),
+                        std.log.Field.Str("error", std.sys.IoKind.message(other)),
+                    ])
+                    Option.None
+                }
+            },
+        }
+        match move client_opt {
+            .None => break,
+            .Some(fd) => {
+                accepted = accepted + 1u64
+                let nb_ok = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        std.Log.warn("daemon client set_nonblocking failed", [
+                            std.log.Field.Str("path", path),
+                            std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                        ])
+                        false
+                    }
+                }
+                if !nb_ok {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+
+                let peer_opt: Option<std.os.UnixPeer> = try {
+                    Option.Some(std.sys.Unix.peer(fd)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.Log.warn("daemon peer credentials unavailable", [
+                            std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                        ])
+                        Option.None
+                    }
+                }
+
+                if clients.len() >= MAX_ACTIVE_CLIENTS {
+                    std.Log.warn("daemon max active clients reached; rejecting connection", [
+                        std.log.Field.Uint("max_clients", MAX_ACTIVE_CLIENTS),
+                    ])
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+
+                let tok = next_token
+                next_token = next_token + 1u64
+
+                if !peer_uid_allowed(peer_opt, expected_uid) {
+                    let actual_uid: i64 = match peer_opt { .Some(p) => p.uid().to_i64(), .None => -1i64 }
+                    let exp_uid: i64 = match expected_uid { .Some(u) => u.to_i64(), .None => -1i64 }
+                    std.Log.warn("daemon rejected unauthorized client", [
+                        std.log.Field.Int("peer_uid", actual_uid),
+                        std.log.Field.Int("expected_uid", exp_uid),
+                    ])
+                    let reject_reason = if peer_opt.is_none() {
+                        "peer credentials unavailable"
+                    } else {
+                        "peer uid mismatch"
+                    }
+                    let reject_msg = "${encode_err("auth", reject_reason)}\n"
+                    let reject_conn = ClientConn {
+                        fd: move fd,
+                        token: tok,
+                        peer: peer_opt,
+                        phase: ClientPhase.Writing,
+                        read_buf: std.bytes.Bytes.new(),
+                        write_buf: std.text.into_bytes(move reject_msg),
+                        write_sent: 0u64,
+                        deadline_ns: std.sys.Clock.now() + CLIENT_WRITE_TIMEOUT_NS,
+                        timed_out_sent: true,
+                    }
+                    if try_flush_client(mut reject_conn) {
+                        let ClientConn { fd: rfd, .. } = move reject_conn
+                        drain_socket_quiet(rfd, 8192u64)
+                        std.sys.Net.close_quiet(move rfd)
+                        continue
+                    }
+                    let reg_ok = try {
+                        std.sys.Poll.register_fd(
+                            mut poller,
+                            reject_conn.fd.borrow(),
+                            std.sys.Token { raw: tok },
+                            std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                        )?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if reg_ok {
+                        clients.push(move reject_conn)
+                    } else {
+                        let ClientConn { fd: rfd, .. } = move reject_conn
+                        std.sys.Net.close_quiet(move rfd)
+                    }
+                    continue
+                }
+
+                let reg_ok = try {
+                    std.sys.Poll.register_fd(
+                        mut poller,
+                        fd.borrow(),
+                        std.sys.Token { raw: tok },
+                        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        std.Log.warn("daemon client poll register failed", [
+                            std.log.Field.Str("path", path),
+                            std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                        ])
+                        false
+                    }
+                }
+                if !reg_ok {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+
+                let conn = ClientConn {
+                    fd: move fd,
+                    token: tok,
+                    peer: peer_opt,
+                    phase: ClientPhase.Reading,
+                    read_buf: std.bytes.Bytes.new(),
+                    write_buf: std.bytes.Bytes.new(),
+                    write_sent: 0u64,
+                    deadline_ns: std.sys.Clock.now() + CLIENT_READ_TIMEOUT_NS,
+                    timed_out_sent: false,
+                }
+                clients.push(move conn)
+                let new_idx = clients.len() - 1u64
+                drive_client_at(mut poller, mut clients, new_idx, mut core)
+            }
+        }
+    }
+}
+
+fn sweep_client_deadlines(
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ClientConn>,
+    now_ns: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.Log } {
+    let i: u64 = 0u64
+    while i < clients.len() {
+        if now_ns >= clients[i].deadline_ns {
+            if clients[i].phase == ClientPhase.Reading && !clients[i].timed_out_sent {
+                clients[i].timed_out_sent = true
+                std.Log.warn("daemon client read timeout", [
+                    std.log.Field.Uint("token", clients[i].token),
+                    std.log.Field.Uint("buffered_bytes", clients[i].read_buf.len()),
+                ])
+                let err_json = encode_err("request", "client read timed out after 250ms")
+                let done = transition_client_to_write(mut poller, mut clients[i], err_json)
+                if done {
+                    let removed: Option<ClientConn> = try {
+                        Option.Some(clients.swap_remove(i)?)
+                    } catch {
+                        std.NotFound {} => Option.None,
+                    }
+                    if move removed is .Some(conn) {
+                        close_client_conn(mut poller, move conn)
+                    }
+                    continue
+                }
+            } else {
+                std.Log.warn("daemon client write timeout", [
+                    std.log.Field.Uint("token", clients[i].token),
+                    std.log.Field.Uint("sent_bytes", clients[i].write_sent),
+                ])
+                let removed: Option<ClientConn> = try {
+                    Option.Some(clients.swap_remove(i)?)
+                } catch {
+                    std.NotFound {} => Option.None,
+                }
+                if move removed is .Some(conn) {
+                    close_client_conn(mut poller, move conn)
+                }
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn rearm_lease_timer(mut timers: std.sys.TimerHeap, core: Core) {
+    timers.set(LEASE_TIMER_SLOT, Core.next_lease_expiry_ns(core))
+}
+
+fn rearm_client_timer(mut timers: std.sys.TimerHeap, clients: Vec<ClientConn>) {
+    let earliest: Option<u64> = Option.None
+    for c in clients {
+        match earliest {
+            .None => earliest = Option.Some(c.deadline_ns),
+            .Some(prev) if c.deadline_ns < prev => earliest = Option.Some(c.deadline_ns),
+            _ => {}
+        }
+    }
+    timers.set(CLIENT_DEADLINE_TIMER_SLOT, earliest)
+}
+
+fn deregister_listener_if_needed(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut listener_registered: bool,
+) needs { std.sys.Poll, std.Log } {
+    if !listener_registered {
+        return
+    }
+    listener_registered = false
+    try {
+        std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.Log.warn("daemon listener deregister failed", [
+                std.log.Field.Str("path", path),
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+        }
+    }
+}
+
+/// Runs the bounded `Poll.wait_timers` event loop over an already-bound Unix listener socket,
+/// failing with `DaemonError` on startup errors (missing self UID, poll/socket setup failure).
+pub fn serve_daemon_listener_checked(
+    move listener: std.os.Fd,
+    config: Config,
+    mut core: Core,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Net,
+    std.Log,
+} fails { Error } {
+    let bound_sock_id = probe_socket_file_id(config.socket_path)
+    // LIFO defer order: unlink socket (only if inode/dev still matches) BEFORE closing listener.
+    defer std.sys.Net.close_quiet(move listener)
+    defer remove_socket_if_same_inode_quiet(config.socket_path, bound_sock_id)
+
+    let self_uid = match probe_self_uid() {
+        .Some(uid) => uid,
+        .None => fail Error.Io {
+            path: config.socket_path.clone(),
+            detail: "failed to determine daemon UID via Unix.peer; refusing to start",
+        },
+    }
+    let expected_uid = Option.Some(self_uid)
+
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
+            detail: "failed to set nonblocking on listener: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
+            detail: "poll open failed: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+    defer close_poller_quiet(mut poller)
+
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: LISTENER_TOKEN_RAW },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
+            detail: "poll register listener failed: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+    let listener_registered = true
+
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.warn("daemon signal watcher open failed", [
+                std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+            ])
+            Option.None
+        }
+    }
+    defer close_signal_watcher_quiet(move watcher_opt)
+
+    if watcher_opt is .Some(w) {
+        if std.sys.Signals.poll_fd(w) is .Some(sig_fd) {
+            try {
+                std.sys.Poll.register_fd(
+                    mut poller,
+                    sig_fd,
+                    std.sys.Token { raw: SIGNAL_TOKEN_RAW },
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                )?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.Log.warn("daemon signal fd poll register failed", [
+                        std.log.Field.Str("path", path),
+                        std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                    ])
+                }
+            }
+        }
+    }
+
+    let clients: Vec<ClientConn> = []
+    defer close_all_clients(mut poller, move clients)
+
+    let next_token: u64 = CLIENT_TOKEN_BASE
+    let interval_ns = config.interval_ms * 1000000u64
+    let timers = std.sys.TimerHeap.new()
+    let next_tick_ns = std.sys.Clock.now() + interval_ns
+    timers.set(TICK_TIMER_SLOT, Option.Some(next_tick_ns))
+
+    provide {
+        prana.sysfs.Read.FromFs,
+        prana.sysfs.Write.FromFs,
+        prana.sysfs.AccessProbe.FromFs,
+    } {
+        rearm_lease_timer(mut timers, core)
+
+        let events: Vec<std.sys.PollEvent> = []
+        while true {
+            if watcher_opt is .Some(w) {
+                let sig: Option<std.sys.Signal> = try {
+                    std.sys.Signals.try_recv(w)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.Log.warn("daemon signal try_recv failed", [
+                            std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                        ])
+                        Option.None
+                    }
+                }
+                if sig.is_some() {
+                    deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                    let _ = revert_all_leases_cap(mut core)
+                    return 0u8
+                }
+            }
+
+            if !core.shutdown_requested {
+                accept_pending_clients(
+                    listener,
+                    mut poller,
+                    mut clients,
+                    mut next_token,
+                    expected_uid,
+                    mut core,
+                )
+            }
+            if core.shutdown_requested {
+                deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                timers.set(TICK_TIMER_SLOT, Option.None)
+                timers.set(LEASE_TIMER_SLOT, Option.None)
+                drop_reading_clients(mut poller, mut clients)
+                if clients.is_empty() {
+                    let _ = revert_all_leases_cap(mut core)
+                    return 0u8
+                }
+            }
+
+            if !core.shutdown_requested {
+                rearm_lease_timer(mut timers, core)
+            }
+            rearm_client_timer(mut timers, clients)
+
+            events.clear()
+            let _ = try {
+                std.sys.Poll.wait_timers(mut poller, mut timers, mut events, Option.Some(interval_ns))?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.Log.warn("daemon Poll.wait_timers failed", [
+                        std.log.Field.Str("path", path),
+                        std.log.Field.Str("error", std.sys.IoKind.message(kind)),
+                    ])
+                    0u64
+                }
+            }
+
+            let stop_signal = for ev in events {
+                if ev.token.raw == SIGNAL_TOKEN_RAW {
+                    break true
+                }
+            } else {
+                false
+            }
+            if stop_signal {
+                deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                let _ = revert_all_leases_cap(mut core)
+                return 0u8
+            }
+
+            for ev in events {
+                if ev.token.raw == LISTENER_TOKEN_RAW {
+                    if !core.shutdown_requested && !stop_signal {
+                        accept_pending_clients(
+                            listener,
+                            mut poller,
+                            mut clients,
+                            mut next_token,
+                            expected_uid,
+                            mut core,
+                        )
+                        if core.shutdown_requested {
+                            deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                            timers.set(TICK_TIMER_SLOT, Option.None)
+                            timers.set(LEASE_TIMER_SLOT, Option.None)
+                            drop_reading_clients(mut poller, mut clients)
+                        }
+                    }
+                } else if find_client_by_token(clients, ev.token.raw) is .Some(cidx) {
+                    if core.shutdown_requested || stop_signal {
+                        if clients[cidx].phase == ClientPhase.Writing {
+                            drive_client_at(mut poller, mut clients, cidx, mut core)
+                        }
+                    } else {
+                        drive_client_at(mut poller, mut clients, cidx, mut core)
+                        if core.shutdown_requested {
+                            deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                            timers.set(TICK_TIMER_SLOT, Option.None)
+                            timers.set(LEASE_TIMER_SLOT, Option.None)
+                            drop_reading_clients(mut poller, mut clients)
+                        }
+                    }
+                }
+            }
+
+            let now_loop = std.sys.Clock.now()
+            let _ = timers.take_fired(CLIENT_DEADLINE_TIMER_SLOT)
+            sweep_client_deadlines(mut poller, mut clients, now_loop)
+
+            if core.shutdown_requested {
+                deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                timers.set(TICK_TIMER_SLOT, Option.None)
+                timers.set(LEASE_TIMER_SLOT, Option.None)
+                drop_reading_clients(mut poller, mut clients)
+                if clients.is_empty() {
+                    let _ = revert_all_leases_cap(mut core)
+                    return 0u8
+                }
+                continue
+            }
+
+            if timers.take_fired(LEASE_TIMER_SLOT) {
+                let _ = expire_due_leases_cap(mut core)
+                rearm_lease_timer(mut timers, core)
+            }
+
+            if timers.take_fired(TICK_TIMER_SLOT) {
+                let _ = Core.tick_cap(mut core)
+                rearm_lease_timer(mut timers, core)
+                if config.max_ticks > 0u64 && core.tick_count >= config.max_ticks {
+                    // Accept and flush any already-queued clients, then revert all active leases.
+                    if !core.shutdown_requested {
+                        accept_pending_clients(
+                            listener,
+                            mut poller,
+                            mut clients,
+                            mut next_token,
+                            expected_uid,
+                            mut core,
+                        )
+                    }
+                    deregister_listener_if_needed(mut poller, listener, mut listener_registered)
+                    let _ = revert_all_leases_cap(mut core)
+                    return 0u8
+                }
+                let now_after = std.sys.Clock.now()
+                let candidate = next_tick_ns + interval_ns
+                next_tick_ns = if candidate > now_after { candidate } else { now_after + interval_ns }
+                timers.set(TICK_TIMER_SLOT, Option.Some(next_tick_ns))
+            }
+        }
+    }
+    0u8
+}
+
+/// Runs the bounded `Poll.wait_timers` event loop over an already-bound Unix listener socket,
+/// multiplexing accepted non-blocking client sockets on the main poller alongside periodic
+/// telemetry ticks, lease expiry rollbacks, `shutdown` requests, and clean `SIGINT`/`SIGTERM`
+/// shutdown with socket file removal.
+priv fn serve_daemon_listener(
+    move listener: std.os.Fd,
+    config: Config,
+    mut core: Core,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Net,
+    std.Log,
+} {
+    try {
+        serve_daemon_listener_checked(move listener, config, mut core)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("prana daemon: ${e.describe()}")
+            1u8
+        }
+    }
+}
+
+fn cleanup_stale_socket_if_dead(
+    sock_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(sock_path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => Option.None,
+            _ => return false,
+        },
+    }
+    let st = match st_opt {
+        .Some(s) => s,
+        .None => return true,
+    }
+    // Only unlink Unix domain sockets (S_IFSOCK), never regular files, dirs, symlinks,
+    // FIFOs, or char/block devices.
+    if !is_unix_socket_stat(st) {
+        return false
+    }
+    // Probe whether a live daemon is already listening on this socket.
+    // Unlink ONLY on ECONNREFUSED; never unlink on WouldBlock/EAGAIN, Denied/EACCES, etc.
+    let stale = try {
+        let conn = std.sys.Unix.connect(sock_path)?
+        std.sys.Net.close_quiet(move conn)
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => is_conn_refused(kind),
+    }
+    if !stale {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(sock_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    path[0u64..end].clone()
+}
+
+priv fn ensure_ancestors_no_symlinks(clean: str) needs { std.sys.Fs } fails { Error } {
+    let segs: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    if segs.len() <= 1u64 {
+        return
+    }
+    let cur = if clean.starts_with("/") { "/" } else { "" }
+    let i: u64 = 0u64
+    let last_anc = segs.len() - 1u64
+    while i < last_anc {
+        cur = if cur.is_empty() {
+            segs[i].clone()
+        } else {
+            std.path.join_in(std.path.PathFlavor.Posix, cur, segs[i])
+        }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .NotFound => Option.None,
+                other => fail Error.Io {
+                    path: if path.is_empty() { cur.clone() } else { path },
+                    detail: "failed to inspect socket ancestor directory: ${std.sys.IoKind.message(other)}",
+                },
+            },
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "refusing to follow symlink in socket parent path",
+                    }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.Io {
+                        path: cur,
+                        detail: "socket ancestor path exists and is not a directory",
+                    }
+                }
+            }
+            .None => {
+                try {
+                    std.sys.Fs.create_dir(cur)?
+                } catch {
+                    std.sys.IoError { kind, path } => match kind {
+                        .Exists => {
+                            let st2 = try {
+                                std.sys.Fs.lstat(cur)?
+                            } catch {
+                                std.sys.IoError { kind: k2, path: p2 } => fail Error.Io {
+                                    path: if p2.is_empty() { cur.clone() } else { p2 },
+                                    detail: "failed to verify socket ancestor directory: ${std.sys.IoKind.message(k2)}",
+                                },
+                            }
+                            if st2.kind != std.sys.FileKind.Dir {
+                                fail Error.Io {
+                                    path: cur,
+                                    detail: "socket ancestor path exists and is not a directory",
+                                }
+                            }
+                        }
+                        other => fail Error.Io {
+                            path: if path.is_empty() { cur } else { path },
+                            detail: "failed to create ancestor directory: ${std.sys.IoKind.message(other)}",
+                        },
+                    },
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn ensure_dir_mode_0700(dir: str) needs { std.sys.Fs } fails { Error } {
+    let clean = trim_trailing_slashes(dir)
+    if clean.is_empty() || clean == "." || clean == "/" {
+        return
+    }
+    ensure_ancestors_no_symlinks(clean)?
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(clean)?)
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => Option.None,
+            other => fail Error.Io {
+                path: if path.is_empty() { clean.clone() } else { path },
+                detail: "failed to inspect socket parent directory: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            return
+        }
+        fail Error.Io {
+            path: clean,
+            detail: "socket parent path exists and is not a directory",
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(clean, 448u32)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .Exists => {
+                let st = try {
+                    std.sys.Fs.lstat(clean)?
+                } catch {
+                    std.sys.IoError { kind: k2, path: p2 } => fail Error.Io {
+                        path: if p2.is_empty() { clean.clone() } else { p2 },
+                        detail: "failed to verify socket parent directory: ${std.sys.IoKind.message(k2)}",
+                    },
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    fail Error.Io {
+                        path: clean,
+                        detail: "socket parent path exists and is not a directory",
+                    }
+                }
+            }
+            other => fail Error.Io {
+                path: if path.is_empty() { clean } else { path },
+                detail: "failed to create 0700 socket parent directory: ${std.sys.IoKind.message(other)}",
+            },
+        },
+    }
+}
+
+/// Injectable daemon entrypoint that returns typed `Error` on startup/config failures
+/// so callers (such as `prana daemon --json`) can render structured error envelopes.
+pub fn run_daemon_checked_with(
+    config: Config,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Net,
+    std.Log,
+} fails { Error } {
+    if validate_daemon_config(config) is .Some(msg) {
+        fail Error.InvalidConfig { detail: msg }
+    }
+
+    if probe_self_uid().is_none() {
+        fail Error.Io {
+            path: config.socket_path.clone(),
+            detail: "failed to determine daemon UID via Unix.peer; refusing to start",
+        }
+    }
+
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent_in(std.path.PathFlavor.Posix, config.socket_path)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    if parent_opt is .Some(parent) {
+        ensure_dir_mode_0700(parent)?
+    }
+
+    let lock_opt = try {
+        std.sys.Fs.try_lock_path(config.socket_path, std.sys.Fs.Lock.Kind.Exclusive)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
+            detail: "failed to acquire daemon lock: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+    let lock = match move lock_opt {
+        .Some(l) => l,
+        .None => fail Error.Io {
+            path: config.socket_path.clone(),
+            detail: "another prana daemon is already running (lock held for ${config.socket_path})",
+        },
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    if !cleanup_stale_socket_if_dead(config.socket_path) {
+        fail Error.Io {
+            path: config.socket_path.clone(),
+            detail: "socket path already active or unsafe",
+        }
+    }
+
+    let listener = try {
+        std.sys.Unix.listen_with_mode(config.socket_path, DAEMON_BACKLOG, DAEMON_SOCKET_MODE)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Io {
+            path: if path.is_empty() { config.socket_path.clone() } else { path },
+            detail: "failed to bind 0600 Unix socket: ${std.sys.IoKind.message(kind)}",
+        },
+    }
+
+    let core = Core.new(config)
+    serve_daemon_listener_checked(move listener, config, mut core)?
+}
+
+/// Injectable daemon entrypoint allowing tests to supply `Signals.Test` or custom layers.
+priv fn run_daemon_with(
+    config: Config,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Net,
+    std.Log,
+} {
+    try {
+        run_daemon_checked_with(config)?
+    } catch {
+        Error.InvalidConfig { detail } => {
+            std.sys.Stdio.eprintln("prana daemon: $detail")
+            2u8
+        }
+        e => {
+            std.sys.Stdio.eprintln("prana daemon: ${e.describe()}")
+            1u8
+        }
+    }
+}
+
+/// Runs the user hardware daemon listening on a `0600` Unix domain socket until `SIGINT`/`SIGTERM`,
+/// `shutdown`, or `config.max_ticks` completes, cleaning up the socket file on exit.
+/// Returns typed `Error` on startup/config failures so callers can honor `--json`.
+pub fn run_daemon(
+    config: Config,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Poll, std.sys.Net } fails { Error } {
+    provide { std.sys.Signals.Live, prana.util.StderrWarnLog } {
+        run_daemon_checked_with(config)?
+    }
+}
