@@ -2867,3 +2867,173 @@ test "create_snapshot drops sub-128-byte EDID and truncates unredacted trailing 
         assert parsed.monitor_name == Option.Some("Yoga OLED")
     }
 }
+
+test "diff_sysroots and diff_sysroots_ro infer non-root sysroot prefix for PRNT v1 traces" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_time_machine_sysroot(
+            "/m_v1_base",
+            "6.12.10-arch1-1",
+            "95000000",
+            "60",
+            "80",
+            "balanced",
+            "balanced",
+            "suspended",
+            "suspended",
+            "suspended",
+            "active",
+        )?
+        seed_time_machine_sysroot(
+            "/m_v1_cur",
+            "6.13.2-arch1-1",
+            "90000000",
+            "0",
+            "100",
+            "power-saver",
+            "performance",
+            "active",
+            "active",
+            "suspended",
+            "suspended",
+        )?
+        write_mem("/m_v1_base/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")?
+        write_mem("/m_v1_base/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "/m_v1_base/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_mem("/m_v1_cur/sys/class/dmi/id/bios_version", "NKCN35WW\n")?
+        write_mem("/m_v1_cur/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")?
+        write_mem("/m_v1_cur/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?
+        std.sys.Fs.symlink("../../../../bus/pci/drivers/nvidia", "/m_v1_cur/sys/bus/pci/devices/0000:01:00.0/driver")?
+        write_mem("/m_v1_cur/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n")?
+
+        let v1_base_events: Vec<prana.flight.TraceEvent> = []
+        let v1_cur_events: Vec<prana.flight.TraceEvent> = []
+        provide { prana.sysfs.Read.FromFs, prana.sysfs.AccessProbe.FromFs } {
+            let rec_base = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+                root: "/m_v1_base",
+                mode: "doctor",
+            })?
+            for ev in rec_base.bundle.events {
+                if ev.op != "can_write_sysfs" && ev.op != "clock_now" && ev.op != "clock_wall" {
+                    v1_base_events.push(ev.clone())
+                }
+            }
+            let rec_cur = prana.flight.record_trace_ro(prana.flight.TraceRecordOptions {
+                root: "/m_v1_cur",
+                mode: "doctor",
+            })?
+            for ev in rec_cur.bundle.events {
+                if ev.op != "can_write_sysfs" && ev.op != "clock_now" && ev.op != "clock_wall" {
+                    v1_cur_events.push(ev.clone())
+                }
+            }
+        }
+
+        // Encode authentic PRNT v1 wire archives (no sysroot header -> decodes with bundle.sysroot == "/").
+        let enc_v1_base = prana.flight.encode_trace_zstd(prana.flight.TraceBundle {
+            version: prana.flight.TRACE_VERSION_V1,
+            model: "83DN",
+            events: v1_base_events,
+        })?
+        let enc_v1_cur = prana.flight.encode_trace_zstd(prana.flight.TraceBundle {
+            version: prana.flight.TRACE_VERSION_V1,
+            model: "83DN",
+            events: v1_cur_events,
+        })?
+        assert enc_v1_base[4u64] == 1u8
+        assert enc_v1_cur[4u64] == 1u8
+
+        let dec_v1_base = prana.flight.decode_trace_zstd(enc_v1_base.view_of())?
+        let dec_v1_cur = prana.flight.decode_trace_zstd(enc_v1_cur.view_of())?
+        assert dec_v1_base.version == prana.flight.TRACE_VERSION_V1
+        assert dec_v1_base.sysroot == "/"
+        assert prana.flight.infer_replay_sysroot(dec_v1_base) == "/m_v1_base"
+        assert prana.flight.infer_replay_sysroot(dec_v1_cur) == "/m_v1_cur"
+
+        // Root-recorded PRNT v1 trace still infers "/".
+        let root_v1 = prana.flight.TraceBundle {
+            version: prana.flight.TRACE_VERSION_V1,
+            model: "83DN",
+            events: [
+                prana.flight.TraceEvent {
+                    op: "read_text",
+                    path: "/sys/class/dmi/id/bios_version",
+                    outcome: prana.flight.TraceOutcome.Text { value: "NKCN34WW\n" },
+                },
+            ],
+        }
+        assert prana.flight.infer_replay_sysroot(root_v1) == "/"
+
+        write_mem_bytes_snap("/v1_base.prana-trace", enc_v1_base)?
+        write_mem_bytes_snap("/v1_cur.prana-trace", enc_v1_cur)?
+
+        // 1. Direct PRNT v1 vs PRNT v1 diff via diff_sysroots and diff_sysroots_ro.
+        let d_fs = diff_sysroots("/v1_base.prana-trace", "/v1_cur.prana-trace", Option.None, Option.None)?
+        assert d_fs.schema_version == 2u64
+        assert d_fs.ok
+        assert d_fs.kernel_changed
+        assert d_fs.base_kernel == Option.Some("6.12.10-arch1-1")
+        assert d_fs.cur_kernel == Option.Some("6.13.2-arch1-1")
+        assert d_fs.battery_health_delta_x10 == Option.Some(-50i64)
+        assert d_fs.charge_thresholds_changed
+        assert d_fs.ppd_drift_changed
+        assert d_fs.bios_changed == ValueChange {
+            changed: true,
+            before: Option.Some("NKCN34WW"),
+            after: Option.Some("NKCN35WW"),
+        }
+        assert d_fs.profile_changed.changed
+        assert d_fs.dgpu_changed.changed
+        assert d_fs.pcie_pm_regressions == [
+            PciePmRegression {
+                bdf: "0000:00:14.0",
+                driver: Option.Some("xhci_hcd"),
+                before_status: "suspended",
+                after_status: "active",
+            },
+            PciePmRegression {
+                bdf: "0000:01:00.0",
+                driver: Option.Some("nvidia"),
+                before_status: "suspended",
+                after_status: "active",
+            },
+            PciePmRegression {
+                bdf: "0000:02:00.0",
+                driver: Option.Some("iwlwifi"),
+                before_status: "suspended",
+                after_status: "active",
+            },
+        ]
+
+        provide { prana.sysfs.Read.FromFs } {
+            let d_ro = diff_sysroots_ro("/v1_base.prana-trace", "/v1_cur.prana-trace", Option.None, Option.None)?
+            assert d_ro == d_fs
+
+            // 2. Non-root PRNT v1 trace diffed against its own source sysroot yields zero spurious changes.
+            let d_same = diff_sysroots_ro("/v1_base.prana-trace", "/m_v1_base", Option.None, Option.None)?
+            assert d_same.ok
+            assert !d_same.bios_changed.changed
+            assert d_same.bios_changed.before == Option.Some("NKCN34WW")
+            assert d_same.bios_changed.after == Option.Some("NKCN34WW")
+            assert !d_same.profile_changed.changed
+            assert !d_same.dgpu_changed.changed
+            assert !d_same.kernel_changed
+            assert d_same.base_kernel == Option.Some("6.12.10-arch1-1")
+            assert d_same.cur_kernel == Option.Some("6.12.10-arch1-1")
+            assert d_same.battery_health_delta_x10 == Option.Some(0i64)
+            assert !d_same.charge_thresholds_changed
+            assert !d_same.ppd_drift_changed
+            assert d_same.pcie_pm_regressions.is_empty()
+            assert d_same.added_issues.is_empty()
+            assert d_same.resolved_issues.is_empty()
+        }
+
+        // 3. Direct in-memory diff_trace_bundles on decoded PRNT v1 bundles matches too.
+        let d_mem = diff_trace_bundles(
+            "/v1_base.prana-trace",
+            "/v1_cur.prana-trace",
+            dec_v1_base,
+            dec_v1_cur,
+        )
+        assert d_mem == d_fs
+    }
+}

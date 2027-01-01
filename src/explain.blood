@@ -2121,11 +2121,45 @@ priv fn from_doctor(root: str, doc: prana.doctor.Report) -> Report needs { std.s
     }
 }
 
+fn live_version_matches_regression(
+    reg: prana.history.VersionRegression,
+    live_kernel: str,
+    live_bios: str,
+) -> bool {
+    let lk = live_kernel.trim()
+    let lb = live_bios.trim()
+    if lk.is_empty() && lb.is_empty() {
+        return false
+    }
+    let ak = reg.after_kernel.trim()
+    let bk = reg.before_kernel.trim()
+    if !ak.is_empty() {
+        if lk != ak {
+            return false
+        }
+    } else if !bk.is_empty() && !lk.is_empty() {
+        return false
+    }
+    let ab = reg.after_bios.trim()
+    let bb = reg.before_bios.trim()
+    if !ab.is_empty() {
+        if lb != ab {
+            return false
+        }
+    } else if !bb.is_empty() && !lb.is_empty() {
+        return false
+    }
+    true
+}
+
 /// Builds a `KERNEL_OR_BIOS_REGRESSION` causal chain from longitudinal ledger records when
 /// `prana.history.detect_regressions` finds an active regression on the latest chronological
-/// `(kernel_release, bios_version)` era present in `records`.
+/// `(kernel_release, bios_version)` era present in `records` AND the currently probed
+/// `(live_kernel, live_bios)` still matches that regressed `after` era.
 pub fn build_kernel_or_bios_regression_chain(
     records: Vec<prana.history.LedgerRecord>,
+    live_kernel: str,
+    live_bios: str,
 ) -> Option<CausalChain> {
     let latest_era = match prana.history.latest_era_key(records) {
         .Some(era) => era,
@@ -2139,6 +2173,7 @@ pub fn build_kernel_or_bios_regression_chain(
     if reg.after_kernel != latest_era.kernel_release
         || reg.after_bios != latest_era.bios_version
         || reg.after_timestamp_s != latest_era.first_timestamp_s
+        || !live_version_matches_regression(reg, live_kernel, live_bios)
     {
         return Option.None
     }
@@ -2211,18 +2246,21 @@ pub fn build_kernel_or_bios_regression_chain(
     })
 }
 
-/// Enriches an `explain.Report` with a `KERNEL_OR_BIOS_REGRESSION` causal chain from `records`,
+/// Enriches an `explain.Report` with a `KERNEL_OR_BIOS_REGRESSION` causal chain from `records`
+/// only when the currently probed `(live_kernel, live_bios)` matches the latest regressed era,
 /// deduplicating if `"KERNEL_OR_BIOS_REGRESSION"` is already present.
 pub fn with_ledger_regressions(
     report: Report,
     records: Vec<prana.history.LedgerRecord>,
+    live_kernel: str,
+    live_bios: str,
 ) -> Report {
     for c in report.chains {
         if c.id == "KERNEL_OR_BIOS_REGRESSION" {
             return report.clone()
         }
     }
-    match build_kernel_or_bios_regression_chain(records) {
+    match build_kernel_or_bios_regression_chain(records, live_kernel, live_bios) {
         .Some(chain) => {
             let out = report.clone()
             out.chains.push(chain)
@@ -2241,12 +2279,12 @@ pub fn explain_at_with_home_ro(root: str, home_dir: Option<str>) -> Report needs
 }
 
 /// Runs hypothesis-driven causal correlation concurrently under `root` via `prana.sysfs.Read`,
-/// `AccessProbe`, and `std.tasks.Tasks`, walking fast sysfs inventory once and overlapping
-/// parallel `doctor` probing with parallel `/proc` dGPU client scanning when a dGPU may be present.
-pub fn explain_at_with_home_parallel_ro(
+/// `AccessProbe`, and `std.tasks.Tasks`, returning `(Report, live_kernel_release, live_bios_version)`
+/// from the single probe pass so callers can gate longitudinal ledger enrichment on live versions.
+pub fn explain_with_live_version_parallel_ro(
     root: str,
     home_dir: Option<str>,
-) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.tasks.Tasks } {
+) -> (Report, str, str) needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.tasks.Tasks } {
     let base = if root.is_empty() { "/" } else { root.clone() }
     let inv_fast = prana.hw.discovery.probe_inventory_without_present_parallel_ro(base)
     let need_clients = inv_may_have_dgpu(inv_fast)
@@ -2276,12 +2314,29 @@ pub fn explain_at_with_home_parallel_ro(
         (doc, std.tasks.Task.join_ok(move t_clients))
     }
 
+    let live_kernel = prana.sysfs.opt_trimmed_ro(
+        prana.util.join_root(base, "proc/sys/kernel/osrelease"),
+    ) ?? ""
+    let live_bios = doc.dmi.bios_version.trim()
+
     let final_clients = if doc.gpu.dgpu.present || doc.capabilities.has_dgpu {
         clients
     } else {
         empty_gpu_clients_report()
     }
-    from_doctor_with_inv_and_clients_ro(base, doc, final_clients)
+    let rep = from_doctor_with_inv_and_clients_ro(base, doc, final_clients)
+    (rep, live_kernel, live_bios)
+}
+
+/// Runs hypothesis-driven causal correlation concurrently under `root` via `prana.sysfs.Read`,
+/// `AccessProbe`, and `std.tasks.Tasks`, walking fast sysfs inventory once and overlapping
+/// parallel `doctor` probing with parallel `/proc` dGPU client scanning when a dGPU may be present.
+pub fn explain_at_with_home_parallel_ro(
+    root: str,
+    home_dir: Option<str>,
+) -> Report needs { prana.sysfs.Read, prana.sysfs.AccessProbe, std.tasks.Tasks } {
+    let (rep, _, _) = explain_with_live_version_parallel_ro(root, home_dir)
+    rep
 }
 
 /// Runs hypothesis-driven causal correlation under `root`, optionally using `home_dir` for Omarchy PPD state.

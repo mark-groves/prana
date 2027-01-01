@@ -183,6 +183,104 @@ fn bundle_from_v1(v1: TraceBundleV1) -> TraceBundle {
     }
 }
 
+fn extract_sysroot_prefix_from_path(path: str, markers: Vec<str>) -> Option<str> {
+    let best: Option<u64> = Option.None
+    for m in markers {
+        let idx_opt: Option<u64> = try {
+            Option.Some(std.text.find(path, m)?)
+        } catch {
+            std.NotFound {} => Option.None,
+        }
+        if idx_opt is .Some(idx) && idx > 0u64 {
+            match best {
+                .None => { best = Option.Some(idx) }
+                .Some(prev) => if idx < prev { best = Option.Some(idx) }
+            }
+        }
+    }
+    match best {
+        .Some(idx) => Option.Some(path[0u64..idx].clone()),
+        .None => Option.None,
+    }
+}
+
+/// Infers the sysroot prefix to replay `bundle` against.
+///
+/// For `PRNT v2+` bundles carrying an explicit non-root `sysroot` header, returns that header.
+/// For `PRNT v1` bundles (which have no `sysroot` header field, so `bundle.sysroot` defaults to
+/// `"/"`) or bundles with an empty/`"/"` header, inspects recorded sysfs/access-probe event paths:
+/// if any path starts directly with `"/sys/"` or `"/proc/"`, returns `"/"`; otherwise, if recorded
+/// paths share a consistent non-root prefix before a Linux `/sys/` or `/proc/` path, returns that
+/// inferred prefix.
+pub fn infer_replay_sysroot(bundle: TraceBundle) -> str {
+    let explicit = bundle.sysroot.trim()
+    if bundle.version != TRACE_VERSION_V1 && !explicit.is_empty() && explicit != "/" {
+        return explicit
+    }
+    let specific_markers: Vec<str> = [
+        "/sys/class/",
+        "/sys/bus/",
+        "/sys/firmware/",
+        "/sys/devices/",
+        "/sys/power/",
+        "/sys/kernel/",
+        "/sys/module/",
+        "/sys/fs/",
+        "/proc/sys/",
+        "/proc/cmdline",
+        "/proc/cpuinfo",
+        "/proc/acpi/",
+        "/proc/driver/",
+        "/proc/modules",
+        "/proc/asound/",
+        "/proc/uptime",
+        "/proc/stat",
+        "/proc/interrupts",
+    ]
+    let generic_markers: Vec<str> = ["/sys/", "/proc/"]
+    let inferred: Option<str> = Option.None
+    let saw_conflict = false
+    for ev in bundle.events {
+        if !is_sysfs_replay_op(ev.op) && ev.op != "can_write_sysfs" {
+            continue
+        }
+        let p = ev.path
+        if p == "/sys"
+            || p.starts_with("/sys/")
+            || p == "/proc"
+            || p.starts_with("/proc/")
+        {
+            return "/"
+        }
+        let cand: Option<str> = match extract_sysroot_prefix_from_path(p, specific_markers) {
+            .Some(c) => Option.Some(c),
+            .None => if p.starts_with(TRACE_HOME_PLACEHOLDER) {
+                Option.None
+            } else {
+                extract_sysroot_prefix_from_path(p, generic_markers)
+            },
+        }
+        if cand is .Some(prefix) {
+            match inferred {
+                .None => {
+                    inferred = Option.Some(prefix)
+                }
+                .Some(prev) => {
+                    if prev != prefix {
+                        saw_conflict = true
+                    }
+                }
+            }
+        }
+    }
+    if !saw_conflict {
+        if inferred is .Some(prefix) {
+            return prefix
+        }
+    }
+    if !explicit.is_empty() { explicit } else { "/" }
+}
+
 fn file_kind_to_u8(kind: std.sys.FileKind) -> u8 {
     match kind {
         .File => 0u8,
@@ -4194,7 +4292,7 @@ pub fn profile_draft_from_bundle(
 ) -> ProfileDraftReport {
     let sysroot = match sysroot_override {
         .Some(s) if !s.trim().is_empty() => s.trim(),
-        _ => if bundle.sysroot.trim().is_empty() { "/" } else { bundle.sysroot.trim() },
+        _ => infer_replay_sysroot(bundle),
     }
     let redaction = bundle_redaction(bundle)
     provide { std.sys.Fs.Empty, prana.sysfs.Read.Replay } {
