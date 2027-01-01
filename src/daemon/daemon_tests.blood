@@ -5130,3 +5130,174 @@ test "review regression: policy bundle action emits event and writes confined re
         }
     }
 }
+
+test "review regression: WAL startup reconciliation retains failed same-boot and post-reboot rollbacks until a retry succeeds" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.MemFs } {
+        std.sim.ClockCtrl.advance(10000000000u64)
+        populate_model_sysfs("/d_wal_retry")?
+        std.sys.Fs.make_dir_all("/d_wal_retry/proc/sys/kernel/random")?
+        write_text_mem("/d_wal_retry/proc/sys/kernel/random/boot_id", "boot-same-fail\n")?
+        std.sys.Fs.make_dir_all("/run")?
+
+        provide {
+            SysfsWriteSemantics(),
+            prana.sysfs.Read.FromFs,
+            prana.sysfs.Write.FromFs,
+            prana.sysfs.AccessProbe.FromFs,
+            FsWalStore,
+            std.Log.Null,
+        } {
+            // Part A: Same-boot expired rollback failure retains WAL entry alongside active leases
+            // (and even after active leases revert), then restores sysfs and deletes WAL on retry.
+            let sock_a = "/run/wal-retry-same.sock"
+            let wal_a = wal_path_for_socket(sock_a)
+            let core_a1 = Core.new(Config {
+                socket_path: sock_a.clone(),
+                sysroot: "/d_wal_retry",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let short_l = create_lease_cap(mut core_a1, LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 2000u64,
+            })?
+            let long_l = create_lease_cap(mut core_a1, LeaseCreateReq {
+                knob: "fn_lock",
+                value: "on",
+                ttl_ms: 60000u64,
+            })?
+            assert std.sys.Fs.exists(wal_a)?
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")? == "1"
+
+            // Advance 5s so short_l expired while long_l remains unexpired; inject write failure on conservation_mode.
+            std.sim.ClockCtrl.advance(5000000000u64)
+            let core_a2 = Core.new(Config {
+                socket_path: sock_a.clone(),
+                sysroot: "/d_wal_retry",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let rec_a2 = provide { FailOnSubstringWrite("conservation_mode", true) } {
+                reconcile_wal_on_startup_cap(mut core_a2)
+            }
+            assert rec_a2.len() == 1u64
+            assert rec_a2[0].id == short_l.id
+            assert rec_a2[0].reason == "crash_recovery"
+            assert !rec_a2[0].succeeded
+            assert core_a2.leases.len() == 1u64 && core_a2.leases[0].id == long_l.id
+            assert core_a2.pending_recovery_wal_entries.len() == 1u64
+            assert core_a2.pending_recovery_wal_entries[0].lease.id == short_l.id
+            assert std.sys.Fs.exists(wal_a)?
+            let wal_after_fail = WalStore.load(wal_a)?
+            assert wal_after_fail is .Some(w) && w.entries.len() == 2u64
+
+            // Reverting the only active lease (long_l) MUST NOT delete the WAL while pending recovery remains!
+            let rev_long = revert_lease_cap(mut core_a2, long_l.id)?
+            assert rev_long.succeeded
+            assert core_a2.leases.is_empty()
+            assert std.sys.Fs.exists(wal_a)?
+            let wal_still_has_failed = WalStore.load(wal_a)?
+            assert wal_still_has_failed is .Some(w)
+                && w.entries.len() == 1u64
+                && w.entries[0].lease.id == short_l.id
+                && w.entries[0].expires_at_wall_ns == std.i64.MIN
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+
+            // Subsequent restart once fault clears restores conservation_mode and removes the WAL cleanly.
+            let core_a3 = Core.new(Config {
+                socket_path: sock_a,
+                sysroot: "/d_wal_retry",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let rec_a3 = reconcile_wal_on_startup_cap(mut core_a3)
+            assert rec_a3.len() == 1u64
+            assert rec_a3[0].id == short_l.id
+            assert rec_a3[0].succeeded
+            assert core_a3.pending_recovery_wal_entries.is_empty()
+            assert core_a3.leases.is_empty()
+            assert !std.sys.Fs.exists(wal_a)?
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock")? == "0"
+
+            // Part B: Post-reboot EC-persistent rollback failure retains the failed EC entry with
+            // i64::MIN expiry (dropping volatile entries) so a retry on the SAME new boot rolls it
+            // back immediately rather than re-hydrating it as unexpired!
+            let sock_b = "/run/wal-retry-reboot.sock"
+            let wal_b = wal_path_for_socket(sock_b)
+            write_text_mem("/d_wal_retry/proc/sys/kernel/random/boot_id", "boot-old-1\n")?
+            let core_b1 = Core.new(Config {
+                socket_path: sock_b.clone(),
+                sysroot: "/d_wal_retry",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let ec_l = create_lease_cap(mut core_b1, LeaseCreateReq {
+                knob: "conservation_mode",
+                value: "on",
+                ttl_ms: 60000u64,
+            })?
+            let _ = create_lease_cap(mut core_b1, LeaseCreateReq {
+                knob: "platform_profile",
+                value: "performance",
+                ttl_ms: 60000u64,
+            })?
+            assert std.sys.Fs.exists(wal_b)?
+
+            // Simulate reboot to boot-new-2 BEFORE the 60s wall-clock TTL elapsed.
+            write_text_mem("/d_wal_retry/proc/sys/kernel/random/boot_id", "boot-new-2\n")?
+            write_text_mem("/d_wal_retry/sys/firmware/acpi/platform_profile", "low-power\n")?
+            let core_b2 = Core.new(Config {
+                socket_path: sock_b.clone(),
+                sysroot: "/d_wal_retry",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let rec_b2 = provide { FailOnSubstringWrite("conservation_mode", true) } {
+                reconcile_wal_on_startup_cap(mut core_b2)
+            }
+            assert rec_b2.len() == 2u64
+            let saw_ec_fail = false
+            let saw_vol_drop = false
+            for ev in rec_b2 {
+                if ev.knob == "conservation_mode" && ev.reason == "crash_recovery_post_reboot" && !ev.succeeded {
+                    saw_ec_fail = true
+                }
+                if ev.knob == "platform_profile" && ev.reason == "crash_recovery_dropped_volatile" && ev.succeeded {
+                    saw_vol_drop = true
+                }
+            }
+            assert saw_ec_fail && saw_vol_drop
+            assert core_b2.leases.is_empty()
+            assert core_b2.pending_recovery_wal_entries.len() == 1u64
+            assert std.sys.Fs.exists(wal_b)?
+            let wal_b_retained = WalStore.load(wal_b)?
+            assert wal_b_retained is .Some(wb)
+                && wb.entries.len() == 1u64
+                && wb.entries[0].lease.id == ec_l.id
+                && wb.entries[0].expires_at_wall_ns == std.i64.MIN
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "1"
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/firmware/acpi/platform_profile")? == "low-power"
+
+            // Retry on the SAME new boot (boot-new-2) still BEFORE the original 60s expiry:
+            // must roll back conservation_mode (NOT re-hydrate!) and delete the WAL.
+            let core_b3 = Core.new(Config {
+                socket_path: sock_b,
+                sysroot: "/d_wal_retry",
+                interval_ms: 1000u64,
+                ring_size: 4u64,
+            })
+            let rec_b3 = reconcile_wal_on_startup_cap(mut core_b3)
+            assert rec_b3.len() == 1u64
+            assert rec_b3[0].id == ec_l.id
+            assert rec_b3[0].succeeded
+            assert core_b3.leases.is_empty()
+            assert core_b3.pending_recovery_wal_entries.is_empty()
+            assert !std.sys.Fs.exists(wal_b)?
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode")? == "0"
+            assert prana.sysfs.read_trimmed_ro("/d_wal_retry/sys/firmware/acpi/platform_profile")? == "low-power"
+        }
+    }
+}

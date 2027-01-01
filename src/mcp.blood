@@ -16,6 +16,9 @@ pub const RESOURCE_URI_DAEMON_LEASES: str = "prana://daemon/leases"
 
 const DEFAULT_VERIFY_MAX_POWER_INC_UW: u64 = 5000000u64
 const SUB_RELAY_POLL_TIMEOUT_NS: u64 = 25000000u64 // 25 ms
+const SUB_RECONNECT_POLL_TIMEOUT_NS: u64 = 1000000000u64 // 1000 ms
+const STDIN_READ_CHUNK_BYTES: u64 = 8192u64
+const STDIN_POLL_TOKEN_RAW: u64 = 0u64
 
 /// Configuration for the stdio MCP JSON-RPC 2.0 server.
 @derive(std.Eq, std.Show, std.Json)
@@ -3834,8 +3837,325 @@ fn send_sub_cmd(sink: std.sync.Sink<SubRelayCmd>, move cmd: SubRelayCmd) -> bool
     }
 }
 
+enum StdinLineEvent {
+    Line { text: str },
+    PollTimeout,
+    TooLong { max: u64 },
+    Malformed { at: u64 },
+    IoErr { path: str },
+    Eof,
+}
+
+struct PolledStdinState {
+    buf: std.bytes.Bytes,
+    start: u64,
+    scan: u64,
+    eof: bool,
+    failed: bool,
+    poller_opt: Option<std.sys.Poller>,
+}
+
+fn open_stdin_poller() -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let poller = match (try { std.sys.Poll.open()? }) {
+        .Ok(p) => p,
+        .Err(_) => return Option.None,
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(
+            mut poller,
+            0i32,
+            std.sys.Token { raw: STDIN_POLL_TOKEN_RAW },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if reg_ok {
+        Option.Some(move poller)
+    } else {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        Option.None
+    }
+}
+
+fn close_stdin_poller(mut poller_opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
+    match std.mem.take(mut poller_opt) {
+        .Some(poller) => {
+            let p = move poller
+            let _ = try { std.sys.Poll.deregister(mut p, 0i32)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        .None => {}
+    }
+}
+
+fn compact_stdin_buf(mut state: PolledStdinState) {
+    if state.start == 0u64 {
+        return
+    }
+    let v = state.buf.view_of()
+    if state.start >= v.len() {
+        state.buf.clear()
+        state.start = 0u64
+        state.scan = 0u64
+        return
+    }
+    let rem_len = v.len() - state.start
+    let next = std.bytes.Bytes.with_capacity(rem_len)
+    let i = state.start
+    while i < v.len() {
+        next.push_byte(v[i])
+        i = i + 1u64
+    }
+    let scanned_unread = if state.scan > state.start { state.scan - state.start } else { 0u64 }
+    state.buf = move next
+    state.start = 0u64
+    state.scan = scanned_unread
+}
+
+fn pop_buffered_stdin_event(mut state: PolledStdinState) -> Option<StdinLineEvent> {
+    if state.failed {
+        return Option.Some(StdinLineEvent.Eof)
+    }
+    let v = state.buf.view_of()
+    let total = v.len()
+    let scan_from = if state.scan < state.start { state.start } else if state.scan > total { total } else { state.scan }
+    let nl_rel = std.bytes.find_byte_opt(v[scan_from..total], 10u8)
+    match nl_rel {
+        .Some(rel) => {
+            let nl = scan_from + rel
+            let content_end = if nl > state.start && v[nl - 1u64] == 13u8 {
+                nl - 1u64
+            } else {
+                nl
+            }
+            let content_len = content_end - state.start
+            if content_len > MAX_JSONRPC_LINE_BYTES {
+                state.buf.clear()
+                state.start = 0u64
+                state.scan = 0u64
+                state.failed = true
+                return Option.Some(StdinLineEvent.TooLong { max: MAX_JSONRPC_LINE_BYTES })
+            }
+            let line_bytes = std.bytes.Bytes.with_capacity(content_len)
+            let k = state.start
+            while k < content_end {
+                line_bytes.push_byte(v[k])
+                k = k + 1u64
+            }
+            state.start = nl + 1u64
+            state.scan = state.start
+            if state.start >= total {
+                state.buf.clear()
+                state.start = 0u64
+                state.scan = 0u64
+            } else if state.start >= STDIN_READ_CHUNK_BYTES {
+                compact_stdin_buf(mut state)
+            }
+            let dec: Result<str, std.Malformed> = try {
+                Result.Ok(std.bytes.Bytes.into_str(move line_bytes)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match dec {
+                .Ok(text) => Option.Some(StdinLineEvent.Line { text }),
+                .Err(std.Malformed { at }) => Option.Some(StdinLineEvent.Malformed { at }),
+            }
+        }
+        .None => {
+            state.scan = total
+            let unread = if total > state.start { total - state.start } else { 0u64 }
+            let over_limit = unread > MAX_JSONRPC_LINE_BYTES + 1u64
+                || (unread == MAX_JSONRPC_LINE_BYTES + 1u64 && v[total - 1u64] != 13u8)
+            if over_limit {
+                state.buf.clear()
+                state.start = 0u64
+                state.scan = 0u64
+                state.failed = true
+                return Option.Some(StdinLineEvent.TooLong { max: MAX_JSONRPC_LINE_BYTES })
+            }
+            if state.eof {
+                if unread == 0u64 {
+                    return Option.Some(StdinLineEvent.Eof)
+                }
+                if unread > MAX_JSONRPC_LINE_BYTES {
+                    state.buf.clear()
+                    state.start = 0u64
+                    state.scan = 0u64
+                    state.failed = true
+                    return Option.Some(StdinLineEvent.TooLong { max: MAX_JSONRPC_LINE_BYTES })
+                }
+                let line_bytes = std.bytes.Bytes.with_capacity(unread)
+                let k = state.start
+                while k < total {
+                    line_bytes.push_byte(v[k])
+                    k = k + 1u64
+                }
+                state.buf.clear()
+                state.start = 0u64
+                state.scan = 0u64
+                let dec: Result<str, std.Malformed> = try {
+                    Result.Ok(std.bytes.Bytes.into_str(move line_bytes)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                match dec {
+                    .Ok(text) => Option.Some(StdinLineEvent.Line { text }),
+                    .Err(std.Malformed { at }) => Option.Some(StdinLineEvent.Malformed { at }),
+                }
+            } else {
+                Option.None
+            }
+        }
+    }
+}
+
+fn read_stdin_chunk(mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        std.sys.Stdio.read_in_max(mut buf, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .Other { code } if code == std.os.ENOTSUP => std.sys.Stdio.read_in(mut buf)?,
+            other => fail std.sys.IoError { kind: other, path },
+        },
+    }
+}
+
+fn next_polled_stdin_event(
+    mut state: PolledStdinState,
+    poll_timeout_ns: Option<u64>,
+    mut poll_evs: Vec<std.sys.PollEvent>,
+) -> StdinLineEvent needs { std.sys.Stdio, std.sys.Poll } {
+    while true {
+        // 1. Drain any already-buffered complete line, TooLong, or EOF BEFORE polling or reading.
+        if pop_buffered_stdin_event(mut state) is .Some(ev) {
+            return ev
+        }
+
+        // 2. When subscribed, wait with a bounded Poll timeout on stdin fd 0 so daemon
+        //    subscription reconnects run independently of incoming MCP traffic.
+        if poll_timeout_ns is .Some(timeout_ns) {
+            let timed_out = match std.mem.take(mut state.poller_opt) {
+                .Some(poller) => {
+                    let p = move poller
+                    poll_evs.clear()
+                    let wait_res: Result<u64, std.sys.IoError> = try {
+                        Result.Ok(std.sys.Poll.wait(mut p, mut poll_evs, Option.Some(timeout_ns))?)
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match wait_res {
+                        .Ok(0u64) => {
+                            state.poller_opt = Option.Some(move p)
+                            true
+                        }
+                        .Ok(_) => {
+                            state.poller_opt = Option.Some(move p)
+                            false
+                        }
+                        .Err(_) => {
+                            // Unexpected poll failure on stdin fd 0: close poller and degrade to direct read.
+                            let _ = try { std.sys.Poll.deregister(mut p, 0i32)?; true } catch { std.sys.IoError { .. } => false }
+                            let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }
+                            false
+                        }
+                    }
+                }
+                .None => false,
+            }
+            if timed_out {
+                return StdinLineEvent.PollTimeout
+            }
+        }
+
+        // 3. Compact consumed prefix if needed and read a bounded chunk from stdin.
+        if state.start >= STDIN_READ_CHUNK_BYTES {
+            compact_stdin_buf(mut state)
+        }
+        let unread = if state.buf.len() > state.start { state.buf.len() - state.start } else { 0u64 }
+        let max_buf_target = MAX_JSONRPC_LINE_BYTES + 2u64
+        let room = if unread < max_buf_target { max_buf_target - unread } else { 1u64 }
+        let want = if room > STDIN_READ_CHUNK_BYTES { STDIN_READ_CHUNK_BYTES } else { room }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(read_stdin_chunk(mut state.buf, want)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match read_res {
+            .Ok(0u64) => state.eof = true,
+            .Ok(_) => {}
+            .Err(std.sys.IoError { kind, path }) => match kind {
+                .WouldBlock => {
+                    if poll_timeout_ns.is_some() {
+                        return StdinLineEvent.PollTimeout
+                    }
+                }
+                _ => {
+                    state.failed = true
+                    return StdinLineEvent.IoErr { path }
+                }
+            },
+        }
+    }
+    StdinLineEvent.Eof
+}
+
+fn sync_subscription_relay(
+    config: Config,
+    session: Session,
+    sub_sink: std.sync.Sink<SubRelayCmd>,
+    relay_attached: std.sync.Atomic<bool>,
+    mut prev_uris: Vec<str>,
+) needs {
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.Log,
+} {
+    let is_attached = relay_attached.load(std.sync.Ordering.Acquire)
+    if session.subscribed_uris.is_empty() {
+        if is_attached {
+            let _ = send_sub_cmd(sub_sink, SubRelayCmd.Disconnect)
+            relay_attached.store(false, std.sync.Ordering.Release)
+        }
+        prev_uris = []
+    } else if !is_attached {
+        if resolve_daemon_socket(config) is .Some(sock) {
+            match (try { prana.daemon.connect_subscribe_fd(sock, [])? }) {
+                .Ok(fd) => {
+                    relay_attached.store(true, std.sync.Ordering.Release)
+                    if send_sub_cmd(sub_sink, SubRelayCmd.Attach {
+                        fd: move fd,
+                        uris: session.subscribed_uris.clone(),
+                    }) {
+                        prev_uris = session.subscribed_uris.clone()
+                    } else {
+                        relay_attached.store(false, std.sync.Ordering.Release)
+                    }
+                }
+                .Err(e) => {
+                    std.Log.warn("prana mcp: daemon subscription connect failed", [
+                        std.log.Field.Str("socket", sock),
+                        std.log.Field.Str("error", e.describe()),
+                    ])
+                }
+            }
+        }
+    } else if session.subscribed_uris != prev_uris {
+        if send_sub_cmd(sub_sink, SubRelayCmd.SetUris { uris: session.subscribed_uris.clone() }) {
+            prev_uris = session.subscribed_uris.clone()
+        } else {
+            relay_attached.store(false, std.sync.Ordering.Release)
+        }
+    }
+}
+
 priv fn run_mcp_logged(
     config: Config,
+    reconnect_poll_ns: u64,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Stdio,
@@ -3864,84 +4184,62 @@ priv fn run_mcp_logged(
             run_subscription_relay_fiber(sub_ch, move out_sink_sub, relay_attached)
         }
 
-        let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_JSONRPC_LINE_BYTES))
+        let stdin_state = PolledStdinState {
+            buf: std.bytes.Bytes.new(),
+            start: 0u64,
+            scan: 0u64,
+            eof: false,
+            failed: false,
+            poller_opt: open_stdin_poller(),
+        }
+        defer close_stdin_poller(mut stdin_state.poller_opt)
+        let poll_evs: Vec<std.sys.PollEvent> = []
         let session = Session.new()
         let prev_uris: Vec<str> = []
         let main_rc: u8 = 0u8
 
         while true {
-            let next: Option<str> = try {
-                reader.next_line()?
-            } catch {
-                std.io.TooLong { max } => {
-                    // `StdinLineReader` fails closed on `TooLong` (dropping its read buffer),
-                    // so emit the structured JSON-RPC error response and terminate framing cleanly.
+            // Whenever subscriptions are active, bound stdin waiting with `std.sys.Poll`
+            // so initial daemon outages AND mid-session daemon restarts reconnect automatically
+            // without waiting for another incoming MCP request.
+            let poll_timeout: Option<u64> = if !session.subscribed_uris.is_empty() {
+                Option.Some(reconnect_poll_ns)
+            } else {
+                Option.None
+            }
+            match next_polled_stdin_event(mut stdin_state, poll_timeout, mut poll_evs) {
+                .PollTimeout => {
+                    sync_subscription_relay(config, session, sub_sink, relay_attached, mut prev_uris)
+                    continue
+                }
+                .TooLong { max } => {
                     std.Log.warn("prana mcp: request line exceeded limit", [std.log.Field.Uint("max_bytes", max)])
                     let err_resp = build_jsonrpc_err("null", ERR_INVALID_REQUEST, "request line exceeds 1 MiB limit")
                     let _ = out_sink_main.send(move err_resp)
                     break
                 }
-                std.Malformed { at } => {
+                .Malformed { at } => {
                     std.Log.warn("prana mcp: invalid UTF-8 in request line", [std.log.Field.Uint("at", at)])
                     let err_resp = build_jsonrpc_err("null", ERR_PARSE, "parse error: invalid UTF-8")
                     if out_sink_main.send(move err_resp).is_err() {
                         break
                     }
+                    sync_subscription_relay(config, session, sub_sink, relay_attached, mut prev_uris)
                     continue
                 }
-                std.sys.IoError { path, .. } => {
+                .IoErr { path } => {
                     std.Log.warn("prana mcp: stdin read failed", [std.log.Field.Str("path", path)])
                     main_rc = 1u8
                     break
                 }
-            }
-            let line = match next {
-                .Some(l) => l,
-                .None => break,
-            }
-            if handle_jsonrpc_line_session(line, config, mut session) is .Some(resp) {
-                if out_sink_main.send(move resp).is_err() {
-                    break
-                }
-            }
-
-            // Sync daemon pub-sub relay state on the main fiber (which holds `std.sys.Unix` + `std.sys.Env`).
-            // Consult the live `relay_attached` atomic so disconnect/restart or initial daemon
-            // outage automatically retries attaching whenever subscriptions are active.
-            let is_attached = relay_attached.load(std.sync.Ordering.Acquire)
-            if session.subscribed_uris.is_empty() {
-                if is_attached {
-                    let _ = send_sub_cmd(sub_sink, SubRelayCmd.Disconnect)
-                    relay_attached.store(false, std.sync.Ordering.Release)
-                }
-                prev_uris = []
-            } else if !is_attached {
-                if resolve_daemon_socket(config) is .Some(sock) {
-                    match (try { prana.daemon.connect_subscribe_fd(sock, [])? }) {
-                        .Ok(fd) => {
-                            relay_attached.store(true, std.sync.Ordering.Release)
-                            if send_sub_cmd(sub_sink, SubRelayCmd.Attach {
-                                fd: move fd,
-                                uris: session.subscribed_uris.clone(),
-                            }) {
-                                prev_uris = session.subscribed_uris.clone()
-                            } else {
-                                relay_attached.store(false, std.sync.Ordering.Release)
-                            }
-                        }
-                        .Err(e) => {
-                            std.Log.warn("prana mcp: daemon subscription connect failed", [
-                                std.log.Field.Str("socket", sock),
-                                std.log.Field.Str("error", e.describe()),
-                            ])
+                .Eof => break,
+                .Line { text } => {
+                    if handle_jsonrpc_line_session(text, config, mut session) is .Some(resp) {
+                        if out_sink_main.send(move resp).is_err() {
+                            break
                         }
                     }
-                }
-            } else if session.subscribed_uris != prev_uris {
-                if send_sub_cmd(sub_sink, SubRelayCmd.SetUris { uris: session.subscribed_uris.clone() }) {
-                    prev_uris = session.subscribed_uris.clone()
-                } else {
-                    relay_attached.store(false, std.sync.Ordering.Release)
+                    sync_subscription_relay(config, session, sub_sink, relay_attached, mut prev_uris)
                 }
             }
         }
@@ -3983,6 +4281,6 @@ pub fn run_mcp(
     std.tasks.Tasks,
 } {
     provide { prana.util.StderrWarnLog } {
-        run_mcp_logged(config)
+        run_mcp_logged(config, SUB_RECONNECT_POLL_TIMEOUT_NS)
     }
 }

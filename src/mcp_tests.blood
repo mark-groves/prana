@@ -3182,8 +3182,26 @@ test "MCP prompts/list and prompts/get embed live status/explain summary and har
     }
 }
 
+/// In tests backed by in-memory `Stdio.Capture`, fd `0` is the test runner's process stdin rather
+/// than the captured buffer, so registering fd `0` returns `NotPermitted` (matching regular-file
+/// redirection) while real Unix socketpair fds poll normally via `Poll.Live`.
+layer CaptureStdinPoll: std.sys.Poll needs { std.sys.Poll } {
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        if fd == 0i32 {
+            fail std.sys.io(std.sys.IoKind.NotPermitted, "<stdin>")
+        }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    ..
+}
+
 test "run_mcp relays subscribed daemon pub-sub events as notifications/resources/updated over PoolTasks and tears down cleanly" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, CaptureStdinPoll, std.tasks.PoolTasks } {
         populate_mcp_sysfs("/m")?
         let ev1 = std.json.encode<prana.daemon.Event>(prana.daemon.Event {
             seq: 1u64,
@@ -3244,7 +3262,7 @@ test "run_mcp relays subscribed daemon pub-sub events as notifications/resources
     }
 
     // Verify run_mcp negotiates 2024-11-05 (omitting structuredContent) and handles subscribe -> unsubscribe cleanly
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, CaptureStdinPoll, std.tasks.PoolTasks } {
         populate_mcp_sysfs("/m")?
         let sub_wire = "{\"ok\":true,\"cmd\":\"subscribe\",\"subscribed\":true,\"filters\":[]}\n"
         let stdio_2024 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"prana_ctl_status\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"prana://status\"}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/unsubscribe\",\"params\":{\"uri\":\"prana://status\"}}\n"
@@ -3297,7 +3315,7 @@ layer McpMockFailThenWireUnix(wire: str): std.sys.Unix needs { std.sys.Unix, std
 }
 
 test "run_mcp SubscriptionRelay automatically retries after initial daemon outage and delivers notifications" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, CaptureStdinPoll, std.tasks.PoolTasks } {
         populate_mcp_sysfs("/m")?
         let ev1 = std.json.encode<prana.daemon.Event>(prana.daemon.Event {
             seq: 10u64,
@@ -3322,5 +3340,370 @@ test "run_mcp SubscriptionRelay automatically retries after initial daemon outag
         assert out.contains("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}")
         assert out.contains("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}")
         assert out.contains("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"prana://status\"}}")
+    }
+}
+
+/// Maps stdin fd `0` registrations onto a test-controlled socketpair fd so `std.sys.Poll.Live`
+/// exercises genuine OS readiness polling + timeouts without touching process fd `0`.
+layer PairBackedPoll(stdin_raw_fd: i32): std.sys.Poll needs { std.sys.Poll } {
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        let target = if fd == 0i32 { stdin_raw_fd } else { fd }
+        std.sys.Poll.register(mut p, target, token, interest)?
+    }
+
+    fn modify(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        let target = if fd == 0i32 { stdin_raw_fd } else { fd }
+        std.sys.Poll.modify(mut p, target, token, interest)?
+    }
+
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        let target = if fd == 0i32 { stdin_raw_fd } else { fd }
+        std.sys.Poll.deregister(mut p, target)?
+    }
+    ..
+}
+
+shareable service ReconnectProbeCtrl {
+    fn bump_notif()
+    fn notif_count() -> u64
+    fn next_attempt() -> u64
+    fn attempts() -> u64
+}
+
+layer ReconnectProbeCtrlMem: ReconnectProbeCtrl {
+    let notifs: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let tries: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn bump_notif() {
+        std.sync.Shared.with_mutex<u64, ()>(notifs, |mut n: u64| {
+            n = n + 1u64
+        })
+    }
+
+    fn notif_count() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(notifs, |mut n: u64| { n })
+    }
+
+    fn next_attempt() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(tries, |mut c: u64| {
+            let cur = c
+            c = c + 1u64
+            cur
+        })
+    }
+
+    fn attempts() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(tries, |mut c: u64| { c })
+    }
+}
+
+fn send_signal_byte(raw_fd: i32, tag: u8) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(tag)
+    let _ = try {
+        std.sys.Net.send(fd, b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn wait_for_signal_bytes(
+    sig_r: std.os.Fd,
+    target_tag: u8,
+    needed: u64,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let poller = match (try { std.sys.Poll.open()? }) {
+        .Ok(p) => p,
+        .Err(_) => return 0u64,
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            sig_r.borrow(),
+            std.sys.Token { raw: 7u64 },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        return 0u64
+    }
+    defer {
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, sig_r.borrow())?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let got_count: u64 = 0u64
+    let buf = std.bytes.Bytes.new()
+    let evs: Vec<std.sys.PollEvent> = []
+    let rounds: u64 = 0u64
+    while got_count < needed && rounds < 32u64 {
+        evs.clear()
+        let ready = try {
+            std.sys.Poll.wait(mut poller, mut evs, Option.Some(timeout_ns))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if ready == 0u64 {
+            break
+        }
+        buf.clear()
+        let n = try {
+            std.sys.Net.recv_upto(sig_r, mut buf, 64u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let v = buf.view_of()
+        let i: u64 = 0u64
+        while i < v.len() {
+            if v[i] == target_tag {
+                got_count = got_count + 1u64
+            }
+            i = i + 1u64
+        }
+        rounds = rounds + 1u64
+    }
+    got_count
+}
+
+fn note_mcp_stdout_chunk(chunk: str, sig_w_raw: i32) needs { std.sys.Net, ReconnectProbeCtrl } {
+    if chunk.contains("\"id\":1,") {
+        send_signal_byte(sig_w_raw, 82u8) // 'R': initialize response flushed
+    }
+    if chunk.contains("notifications/resources/updated") {
+        ReconnectProbeCtrl.bump_notif()
+        send_signal_byte(sig_w_raw, 78u8) // 'N': resource notification flushed
+    }
+}
+
+/// Reads stdin chunks from `stdin_raw_fd` and signals emitted responses/notifications
+/// over `sig_w_raw` while forwarding stdout/stderr to the outer `Stdio.Capture`.
+layer PairBackedStdio(
+    stdin_raw_fd: i32,
+    sig_w_raw: i32,
+): std.sys.Stdio needs { std.sys.Stdio, std.sys.Net, ReconnectProbeCtrl } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let fd = std.os.from_raw(stdin_raw_fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut into, 4096u64)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 0u64 {
+            return 0u64
+        }
+        let fd = std.os.from_raw(stdin_raw_fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        note_mcp_stdout_chunk(std.text.from_utf8_lossy(bytes), sig_w_raw)
+        std.sys.Stdio.write_out(bytes)?
+    }
+
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        note_mcp_stdout_chunk(std.text.from_utf8_lossy(bytes), sig_w_raw)
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+    }
+
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
+    }
+
+    fn eprintln(s: str) {
+        std.sys.Stdio.eprintln(s)
+    }
+
+    fn is_tty(fd: i32) -> bool {
+        std.sys.Stdio.is_tty(fd)
+    }
+}
+
+/// Scripted daemon connector for testing background poll-driven recovery across BOTH an initial
+/// daemon outage (attempts 0..1 fail, attempt 2 delivers wire1 and closes) AND a mid-session
+/// daemon restart (attempt 3 fails, attempt 4+ delivers wire2).
+layer McpMockIdleReconnectUnix(
+    wire1: str,
+    wire2: str,
+): std.sys.Unix needs { std.sys.Unix, std.sys.Net, ReconnectProbeCtrl } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        let n = ReconnectProbeCtrl.next_attempt()
+        if n == 0u64 || n == 1u64 || n == 3u64 {
+            fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: path.clone() }
+        }
+        let wire = if n == 2u64 { wire1.clone() } else { wire2.clone() }
+        let (c, s) = std.sys.Unix.pair()?
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(s, std.bytes.of_str(wire).view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        std.sys.Net.close_quiet(move s)
+        if send_err is .Some(e) {
+            std.sys.Net.close_quiet(move c)
+            fail e
+        }
+        move c
+    }
+    ..
+}
+
+test "review regression: run_mcp polls idle stdin fd to reconnect subscriptions across daemon outage and restart with zero incoming MCP traffic" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.Log.Null, ReconnectProbeCtrlMem } {
+        populate_mcp_sysfs("/m")?
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(2u64)
+        defer std.sync.Channel.close_drain(move fd_ch) { move f => std.sys.Net.close_quiet(move f) }
+        let fd_sink = fd_ch.sink()
+        defer std.sync.Sink.release(move fd_sink)
+
+        let (stdin_r, stdin_w) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move stdin_r)
+        let stdin_r_raw = stdin_r.borrow().raw_fd()
+        match fd_sink.send(move stdin_w) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let (sig_r, sig_w) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move sig_w)
+        let sig_w_raw = sig_w.borrow().raw_fd()
+        match fd_sink.send(move sig_r) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let ev1 = std.json.encode<prana.daemon.Event>(prana.daemon.Event {
+            seq: 101u64,
+            event_type: "ac_changed",
+            monotonic_ns: 10000u64,
+            summary: "AC recovered without stdin",
+        })
+        let ev2 = std.json.encode<prana.daemon.Event>(prana.daemon.Event {
+            seq: 102u64,
+            event_type: "lease_committed",
+            monotonic_ns: 20000u64,
+            summary: "daemon restarted without stdin",
+        })
+        let wire1 = "{\"ok\":true,\"cmd\":\"subscribe\",\"subscribed\":true,\"filters\":[]}\n$ev1\n"
+        let wire2 = "{\"ok\":true,\"cmd\":\"subscribe\",\"subscribed\":true,\"filters\":[]}\n$ev2\n"
+
+        let rc = scope {
+            let t_driver = fork {
+                let w_opt: Option<std.os.Fd> = (try { fd_ch.recv()? }).ok()
+                let s_opt: Option<std.os.Fd> = (try { fd_ch.recv()? }).ok()
+                match (move w_opt, move s_opt) {
+                    (.Some(w_fd), .Some(s_fd)) => {
+                        defer std.sys.Net.close_quiet(move w_fd)
+                        defer std.sys.Net.close_quiet(move s_fd)
+                        // Send initialize + split resources/subscribe across two partial writes to also
+                        // verify partial-line buffering under polled stdin, then stay COMPLETELY SILENT.
+                        let chunk1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/"
+                        let chunk2 = "subscribe\",\"params\":{\"uri\":\"prana://status\"}}\n"
+                        let _ = try { std.sys.Net.send(w_fd, std.bytes.of_str(chunk1).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                        // Event-driven wait for initialize response before sending chunk 2 (zero sleeps!).
+                        let _ = wait_for_signal_bytes(s_fd, 82u8, 1u64, 5000000000u64)
+                        let _ = try { std.sys.Net.send(w_fd, std.bytes.of_str(chunk2).view_of())?; true } catch { std.sys.IoError { .. } => false }
+
+                        // Wait (event-driven Poll, 5s bound) for BOTH notifications with ZERO further stdin traffic:
+                        // #1 after initial daemon outage clears, #2 after daemon disconnects and restarts.
+                        let _ = wait_for_signal_bytes(s_fd, 78u8, 2u64, 5000000000u64)
+                    }
+                    (.Some(w_fd), .None) => std.sys.Net.close_quiet(move w_fd),
+                    (.None, .Some(s_fd)) => std.sys.Net.close_quiet(move s_fd),
+                    (.None, .None) => {}
+                }
+            }
+
+            let mcp_rc = provide {
+                PairBackedPoll(stdin_r_raw),
+                PairBackedStdio(stdin_r_raw, sig_w_raw),
+            } {
+                provide {
+                    McpMockIdleReconnectUnix(wire1, wire2),
+                    McpMockSinkSendNet,
+                } {
+                    run_mcp_logged(
+                        Config {
+                            sysroot: "/m",
+                            allow_write: false,
+                            socket_path: "/m/daemon.sock",
+                        },
+                        15000000u64, // 15 ms poll timeout for fast deterministic test execution
+                    )
+                }
+            }
+            std.tasks.Task.join_ok(move t_driver)
+            mcp_rc
+        }
+
+        assert rc == 0u8
+        assert ReconnectProbeCtrl.notif_count() >= 2u64
+        assert ReconnectProbeCtrl.attempts() >= 5u64
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let seen_init = false
+        let seen_sub = false
+        let notif_lines: u64 = 0u64
+        for raw_line in out.lines() {
+            let t = raw_line.trim()
+            if t.is_empty() {
+                continue
+            }
+            let c = std.json.Cursor.new(t)
+            assert c.field("jsonrpc")?.as_str()? == "2.0"
+            if c.opt_str("method")? == Option.Some("notifications/resources/updated") {
+                assert c.field("params")?.field("uri")?.as_str()? == "prana://status"
+                notif_lines = notif_lines + 1u64
+            } else if c.get_field("id")? is .Some(idv) {
+                let raw_id = std.text.from_utf8_lossy(idv.raw()?)
+                if raw_id == "1" { seen_init = true }
+                if raw_id == "2" { seen_sub = true }
+            }
+        }
+        assert seen_init && seen_sub
+        assert notif_lines >= 2u64
     }
 }
