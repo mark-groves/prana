@@ -22,7 +22,7 @@
 
         src = pkgs.fetchurl {
           url = "https://github.com/mark-groves/prana/releases/download/v${version}/prana-linux-x86_64.tar.gz";
-          hash = pkgs.lib.fakeHash;
+          hash = "sha256-fxxoaaJVFvkH74GKQ+DnZKD4AbDgYbDyetUSSQqqCNs=";
         };
 
         sourceRoot = ".";

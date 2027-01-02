@@ -4,7 +4,7 @@ All notable changes to **prana** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] — Unreleased
+## [0.3.0] — 2027-01-02
 
 Major multi-vendor Linux portability, interactive cockpit, LVFS firmware engine, security auditor, Time Machine traces, and MCP/daemon control-plane release (Blood `v0.0.30`, `5.1 MiB` binary, zero `unsafe`, zero FFI, `libc.so.6`-only).
 
