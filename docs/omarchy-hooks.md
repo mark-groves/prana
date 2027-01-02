@@ -40,6 +40,14 @@ prana setup --apply --components omarchy-hooks
 install -m 0755 hooks/battery-low-prana.sh ~/.config/omarchy/hooks/battery-low.d/prana.sh
 ```
 
+Shim environment overrides (forwarded to `prana hook battery-low`):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PRANA_BIN` | `prana` | Path/name of the `prana` binary |
+| `PRANA_DISPLAY_OUTPUT` | `auto` | Target output (`auto` selects primary internal `eDP-*`/`LVDS-*` panel) |
+| `PRANA_BUNDLE_ROOT` | `$XDG_STATE_HOME/prana/bundles` | Override output directory for the redacted low-battery incident bundle |
+
 Revert:
 
 ```sh

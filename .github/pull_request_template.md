@@ -30,6 +30,6 @@ use this description for intent, concrete wins, tradeoffs, and proof.
 - [ ] `blood check`, `blood lint`, and `blood lint --dead` pass
 - [ ] `blood test` passes
 - [ ] `blood test --fuzz 100` passes
-- [ ] `BLOOD_CPU=generic blood build --opt z -o prana` succeeds
+- [ ] `BLOOD_CPU=generic blood build --opt z --lto thin -o prana` succeeds
 - [ ] Zero Arch package installs / zero `unsafe` Blood / no unaudited Blood TLS or crypto used for firmware paths
 - [ ] Hardware, filesystem, and network paths covered by deterministic `MemFs` or mock service tests

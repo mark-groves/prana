@@ -7,80 +7,118 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_LINUX_X64_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
 
 jobs:
-  release:
-    name: Build & Publish Linux x86_64 Release
+  core:
+    name: Check, Lint, VM Tests & Version Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      BLOOD_VERSION: "0.0.28"
-      BLOOD_LINUX_X64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install host prerequisites
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y clang lld jq
-          clang --version | head -n 1
-          ld.lld --version | head -n 1
-
-      - name: Cache Blood toolchain
-        id: blood-cache
-        uses: actions/cache@v6
+      - name: Setup Blood toolchain
+        uses: ./.github/actions/setup-blood
         with:
-          path: ~/.local/blood-v${{ env.BLOOD_VERSION }}
-          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+          blood-version: ${{ env.BLOOD_VERSION }}
+          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
+          need-lld: "true"
+          need-jq: "true"
 
-      - name: Install Blood toolchain
-        if: steps.blood-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          dest="$HOME/.local/blood-v${BLOOD_VERSION}"
-          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-
-          curl -fsSL "$base/$archive" -o "$tmp/$archive"
-          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
-
-          (
-            cd "$tmp"
-            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
-            sha256sum -c archive.sha256
-            printf "%s  %s\n" "$BLOOD_LINUX_X64_SHA256" "$archive" | sha256sum -c -
-          )
-
-          mkdir -p "$HOME/.local" "$tmp/install"
-          tar -xzf "$tmp/$archive" -C "$tmp/install"
-          test -x "$tmp/install/blood"
-          test -s "$tmp/install/std-store/sysroot.k2"
-          rm -rf "$dest"
-          mv "$tmp/install" "$dest"
-
-      - name: Add Blood to PATH
-        run: echo "$HOME/.local/blood-v${BLOOD_VERSION}" >> "$GITHUB_PATH"
-
-      - name: Run full verification suite
+      - name: Verify checks, lint, and VM tests
         run: |
           set -euo pipefail
           blood --version
           blood check
-          blood lint
-          blood lint --dead
+          blood lint --offline
+          blood lint --dead --offline
           BLOOD_TEST_VM=1 blood test
+
+  release-tests:
+    name: Release Tests & Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Blood toolchain
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
+
+      - name: Release tests and microbenchmarks
+        run: |
+          set -euo pipefail
           blood test --release
-          blood test --guard
-          blood test --asan
-          blood test --tsan
+          blood bench --samples 3 --warmup-ms 20 --min-ms 20
+
+  sanitizers:
+    name: Sanitizers (Guard, ASan, TSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Blood toolchain
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
+
+      - name: Guard, ASan, and TSan suites
+        run: |
+          set -euo pipefail
+          blood test --guard --timeout 180
+          blood test --asan --timeout 180
+          blood test --tsan --timeout 180
+
+  fuzz:
+    name: Property Fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Blood toolchain
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
+
+      - name: Fuzz property tests
+        run: |
+          set -euo pipefail
           blood test --fuzz 100
+
+  package-and-publish:
+    name: Build, Package & Publish Linux x86_64 Release
+    needs: [core, release-tests, sanitizers, fuzz]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Blood toolchain
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
+          need-lld: "true"
+          need-jq: "true"
 
       - name: Build portable release binary
         run: |
@@ -88,18 +126,47 @@ jobs:
           BLOOD_CPU=generic blood build --opt z --lto thin -o ./prana
           ls -lh ./prana
 
+      - name: Verify version consistency across metadata, binary, and tag
+        run: |
+          set -euo pipefail
+          pkg_ver="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          bin_ver="$(./prana --version | awk '{print $NF}')"
+          aur_ver="$(sed -n 's/^pkgver=\(.*\)$/\1/p' packaging/aur/PKGBUILD | head -n 1)"
+          nix_ver="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' flake.nix | head -n 1)"
+          man_ver="$(head -n 1 docs/prana.1 | sed -n 's/.*"prana \([^"]*\)".*/\1/p')"
+
+          echo "package.blood=${pkg_ver} binary=${bin_ver} PKGBUILD=${aur_ver} flake.nix=${nix_ver} prana.1=${man_ver}"
+          test -n "$pkg_ver"
+          test "$bin_ver" = "$pkg_ver"
+          test "$aur_ver" = "$pkg_ver"
+          test "$nix_ver" = "$pkg_ver"
+          test "$man_ver" = "$pkg_ver"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            expected_tag="v${pkg_ver}"
+            test "${GITHUB_REF_NAME}" = "$expected_tag" || {
+              echo "Tag ${GITHUB_REF_NAME} does not match package.blood version ${expected_tag}" >&2
+              exit 1
+            }
+          fi
+
       - name: Smoke-test binary and stage release archive
         run: |
           set -euo pipefail
           ./prana --version
           ./prana --help >/dev/null
+          ./prana fw --help >/dev/null
 
           rm -rf dist
-          mkdir -p dist/docs dist/completions
+          mkdir -p dist/docs dist/completions dist/skill dist/hooks
           install -m 0755 ./prana dist/prana
           install -m 0644 docs/prana.1 dist/docs/prana.1
           install -m 0644 LICENSE dist/LICENSE
           install -m 0644 README.md dist/README.md
+          install -m 0644 CHANGELOG.md dist/CHANGELOG.md
+          install -m 0644 skill/SKILL.md dist/skill/SKILL.md
+          install -m 0755 hooks/battery-low-prana.sh dist/hooks/battery-low-prana.sh
+          install -m 0755 hooks/prana-display-ac.sh dist/hooks/prana-display-ac.sh
 
           ./prana completions bash > dist/completions/prana.bash
           ./prana completions zsh > dist/completions/_prana
@@ -108,11 +175,18 @@ jobs:
           test -s dist/completions/_prana
           test -s dist/completions/prana.fish
 
+          # Verify packaged tarball binary discovers bundled skill/SKILL.md in dry-run setup.
+          tmp_root="$(mktemp -d)"
+          trap 'rm -rf "$tmp_root"' EXIT
+          HOME="$tmp_root/home" ./dist/prana setup --components skill --json --sysroot "$tmp_root" > "$tmp_root/setup.json"
+          jq -e '.components[0].id == "skill" and (.components[0].detail | contains("would symlink"))' "$tmp_root/setup.json" >/dev/null
+
           tar -czf prana-linux-x86_64.tar.gz -C dist .
           sha256sum prana-linux-x86_64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
