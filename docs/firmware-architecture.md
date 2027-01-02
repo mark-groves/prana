@@ -1,83 +1,95 @@
-# Zero-`fwupd` Firmware Architecture (LVFS & Lenovo UEFI Capsule-on-Disk)
+# Firmware Updates Without `fwupd`
 
-`prana` inspects, verifies, downloads, and stages UEFI firmware updates across both **direct LVFS** (`https://cdn.fwupd.org/`) and **Lenovo's official catalog** (`https://download.lenovo.com/`) without installing `fwupd`, `innoextract`, `cabextract`, `gcab`, or `7z`.
+`prana` can check for, inspect, download, verify, and stage UEFI/BIOS firmware updates directly from **LVFS** (`https://cdn.fwupd.org/`) and **Lenovo's official catalog** (`https://download.lenovo.com/`) without installing `fwupd`, `innoextract`, `cabextract`, `gcab`, or `7z`.
 
-> **Safety reminder:** Updating UEFI/BIOS firmware carries inherent bricking risk on power loss or defective OEM firmware. `prana fw stage` and `prana fw unstage` always default to **dry-run**; `--apply` is strictly **Tier-2 human-gated**. Verify AC power, battery charge, backups, and vendor release notes before passing `--apply`.
+> [!WARNING]
+> Updating BIOS/UEFI firmware always carries a risk of bricking your system if power is lost or the vendor firmware is defective. `prana fw stage` and `prana fw unstage` always default to dry-run. Before passing `--apply`, plug into AC power, verify adequate battery charge, back up important data, and read the vendor's release notes.
 
----
+## Typical Workflow
 
-## Host Tool Reuse & Trust Boundaries
+```sh
+# 1. Check for available updates against your system's UEFI firmware table
+prana fw check
 
-`prana` never uses unaudited Blood TLS or crypto primitives on firmware paths and never installs packages. All external boundaries sit behind mockable capability services:
+# 2. Download and verify the update package (SHA-256 and LVFS signature)
+prana fw download [--component GUID]
 
-| Responsibility | Host Tool / Boundary | Guardrails |
+# 3. Inspect the downloaded file (read-only)
+prana fw inspect <FILE>
+
+# 4. Preview staging (dry-run by default)
+prana fw stage <FILE>
+
+# 5. Optional: save a pre-reboot snapshot so you can diff after reboot
+prana reboot-verify --register
+
+# 6. Stage the firmware capsule for the next reboot (requires root and explicit --apply)
+sudo prana fw stage <FILE> --apply
+```
+
+If you change your mind before rebooting, unstage cleanly with:
+
+```sh
+sudo prana fw unstage --apply
+```
+
+## Two Supported Sources
+
+### 1. Direct LVFS (Any UEFI System with ESRT)
+
+Works on any Linux laptop or desktop whose UEFI firmware exposes entries under `/sys/firmware/efi/esrt/entries/*` that match LVFS:
+
+1. **Metadata and signature check (`prana fw check`):** Downloads `firmware.xml.zst` and its `.jcat` signature from `https://cdn.fwupd.org/downloads/` (cached in `$XDG_CACHE_HOME/prana/`), verifies the PKCS#7 signature against the pinned official LVFS CA root using `openssl`, checks SHA-256, decompresses the catalog, and matches entries against your machine's firmware GUIDs and version rules.
+2. **Download and inspect (`prana fw download`, `prana fw inspect`):** Downloads the `.cab` archive, verifies its checksum, extracts it safely with `bsdtar`, checks the cabinet's `firmware.jcat` and `firmware.metainfo.xml`, and validates the UEFI capsule header.
+3. **Stage (`prana fw stage`):** Runs all safety checks and writes the verified capsule into `<ESP>/EFI/UpdateCapsule/`.
+
+### 2. Lenovo Official Catalog and Insyde Updates
+
+Built for Lenovo laptops whose BIOS updates are hosted on Lenovo's download server (verified end-to-end on the Lenovo Yoga Pro 9 16IMH9, model `83DN`):
+
+1. **Catalog lookup (`prana fw check`):** Looks up `https://download.lenovo.com/catalog/<MTM4>_Win11.xml` using your laptop's 4-character Lenovo model prefix and compares available BIOS revisions and checksums.
+2. **Installer inspection (`prana fw inspect`):** Reads 7-Zip SFX `.exe` installers via read-only memory mapping, extracts the payload with `bsdtar`, scans Insyde `isFlashApp` `.fd` images for metadata (`$BVDT`, `$ESRT`, `platform.ini`), and cross-checks firmware GUID and version against your live UEFI ESRT table.
+3. **Capsule wrapping:** Prepends a standard 28-byte UEFI capsule header ahead of the unmodified Authenticode-signed `.fd` image before staging.
+
+## Safety Checks and Crash-Safe Staging
+
+Both LVFS and Lenovo updates go through the exact same fail-closed staging pipeline:
+
+1. **Pre-flight checks (all must pass before any write happens):**
+   - Matching hardware and UEFI firmware GUID, with strict version checks.
+   - Optional `--expected-sha256 HEX` verification on the input file.
+   - UEFI firmware reports capsule-on-disk delivery support (`OsIndicationsSupported` bits `0x04` and `0x08`).
+   - AC power connected and battery above the required minimum charge.
+   - Valid mounted GPT EFI System Partition (ESP) with at least `capsule_size + 64 MiB` of free space.
+2. **Compile-time staging guards:** In Blood, the staging permit and staged capsule are linear types, which means the compiler prevents any code path from staging without passing pre-flight checks or leaving a staged file orphaned on error.
+3. **Crash-safe write order:**
+   - Writes `<ESP>/EFI/UpdateCapsule/prana-<fw_class>.cap` via a temporary file, fsync, atomic rename, and directory sync, then reads the file back from FAT32 and verifies its SHA-256 checksum.
+   - Only arms the UEFI `OsIndications` delivery flag after the capsule is verified on disk, reads the variable back to confirm, and rolls back on any error.
+   - Tested against simulated power loss at every write, sync, and rename step (`SimDisk`/`SimFs` crash sweeps in the test suite).
+4. **Clean unstaging (`prana fw unstage --apply`):** Disarms `OsIndications` first (if no other capsules are staged), deletes `prana-*.cap` and any temporary files, and syncs the directory.
+
+## System Tools Used
+
+`prana` does not implement custom TLS or firmware cryptography. It delegates network, signature, archive, and mount checks to pre-installed host tools behind strict allowlists:
+
+| Task | Host Tool | Guardrails |
 | --- | --- | --- |
-| HTTPS metadata & package fetch | `curl --proto =https --tlsv1.2 --max-time 120 --max-filesize <cap> -fsSL` | Strict URL allowlist (`https://cdn.fwupd.org/`, `https://download.lenovo.com/`) via `PolicyCurlTransport` |
-| Integrity verification | `sha256sum` | Mandatory SHA-256 verification on catalog descriptors, LVFS metadata/cabinets, and post-rename FAT32 capsule read-back |
-| LVFS cryptographic signatures | `openssl cms -verify` | Verifies Jcat PKCS#7 (`JCAT_KIND_PKCS7`) signatures against the pinned official LVFS CA root (`LVFS_CA_PEM` in `src/fw/lvfs.blood`) |
-| Archive extraction (`.cab`, 7z-SFX `.exe`) | `bsdtar` (`libarchive`) | Rejects path traversal, symlinks, hardlinks, device nodes, and oversized members |
-| ESP inspection & efivar arming | `findmnt`, `lsblk`, `df`, `lsattr`, `chattr` (`EspHost`) | Verifies mounted GPT ESP, free-space margin (`capsule_size + 64 MiB`), and immutable efivar attribute handling |
+| HTTPS downloads | `curl` | TLS 1.2+, timeouts, size caps, and URL allowlist (`cdn.fwupd.org`, `download.lenovo.com`) |
+| Checksums | `sha256sum` | Verified on downloads and again after writing to the FAT32 ESP |
+| LVFS signatures | `openssl cms -verify` | Pinned to the official LVFS CA root certificate |
+| Archive extraction | `bsdtar` | Rejects path traversal, symlinks, hardlinks, device nodes, and oversized files |
+| ESP checks and efivars | `findmnt`, `lsblk`, `df`, `lsattr`, `chattr` | Verifies GPT ESP mount, free space, and immutable efivar flags |
 
----
+## Live Hardware Verification
 
-## Two Supported Firmware Pipelines
+End-to-end UEFI Capsule-on-Disk staging was verified on real hardware (Lenovo Yoga Pro 9 16IMH9 `83DN`):
 
-### 1. Generic Direct LVFS Pipeline (`src/fw/lvfs.blood`, `src/fw/capsule.blood`)
-
-Works on any Linux laptop or desktop exposing UEFI ESRT entries (`/sys/firmware/efi/esrt/entries/*`) whose firmware GUIDs appear in LVFS:
-
-1. **Metadata fetch & signature verification (`prana fw check`):**
-   - Fetches `firmware.xml.zst` and `firmware.xml.zst.jcat` from `https://cdn.fwupd.org/downloads/` (with local cache reuse under `$XDG_CACHE_HOME/prana/`).
-   - Verifies Jcat PKCS#7 signature via `openssl cms -verify` against pinned `LVFS_CA_PEM` and checks SHA-256 before decompressing with pure-`std` `std.compress.zstd`.
-   - Matches LVFS `<component type="firmware">` entries against live UEFI ESRT `fw_class` GUIDs, evaluating version requirements (`ge`/`lt`/`eq`) and update protocol (`org.uefi.capsule`).
-2. **Cabinet download & inspection (`prana fw download [--component GUID]`, `prana fw inspect <FILE>`):**
-   - Downloads the `.cab` archive over `PolicyCurlTransport`, verifies its SHA-256 checksum, extracts via `ArchiveExtractor` (`bsdtar`), parses `firmware.jcat` + `firmware.metainfo.xml`, and parses the payload with the pure-Blood `EFI_CAPSULE_HEADER` / FMP v1–v3 (`MSS1` + PKCS#7) parser (`src/fw/capsule.blood`).
-3. **Capsule-on-Disk staging (`prana fw stage <FILE> [--expected-sha256 HEX] [--esp DIR] [--apply]`):**
-   - Validates all preflight gates and stages the verified FMP capsule into `<esp>/EFI/UpdateCapsule/` through the linear staging pipeline below.
-
-### 2. Lenovo Official Catalog & Insyde `isFlashApp` Pipeline (`src/fw/catalog.blood`, `src/fw/insyde.blood`)
-
-Designed for Lenovo laptops whose BIOS updates ship on Lenovo's download CDN (end-to-end verified on **Lenovo Yoga Pro 9 16IMH9 (`83DN`)**):
-
-1. **Catalog lookup (`prana fw check`):**
-   - Queries `https://download.lenovo.com/catalog/<MTM4>_Win11.xml` (4-character Lenovo MTM prefix derived from DMI, e.g. `83DN_Win11.xml`) and parses the BIOS package descriptor XML (SHA-256 checksum, XMLDSIG metadata, `<_Bios>` eligibility patterns, and revision comparison).
-2. **Container & Insyde payload inspection (`prana fw inspect <FILE>`):**
-   - Detects 7-Zip SFX `.exe` installers via zero-copy `mmap_ro_os` and extracts the embedded 7z slice with host `bsdtar`.
-   - Scans Authenticode-signed Insyde `isFlashApp` PE32+ `.fd` payloads using SIMD `std.simd.u8x32` (`src/fw/insyde.blood`) to parse `$BVDT` metadata, `$ESRT` (`fw_class` GUID + `fw_version`), `$_IFLASH_*` chunks (`_BIOSIMG` / `_FVH`), and `platform.ini` (`BatteryBound`, `viaESP`).
-   - Cross-checks `$ESRT` `fw_class` and `fw_version` directly against live UEFI ESRT entries.
-3. **Capsule header wrapping (`prana.fw.capsule.wrap_capsule_header`):**
-   - Prepends a standard 28-byte `EFI_CAPSULE_HEADER` (`capsule_guid = fw_class`, `header_size = 28`, effective `flags = 0x00050000` `PERSIST_ACROSS_RESET | INITIATE_RESET` when ESRT `capsule_flags == 0`) directly ahead of the unmodified Authenticode-signed `.fd` image, with overflow-checked bounds (`payload.len() <= u32::MAX - 28`).
-
----
-
-## Linear Typestate & Crash-Safe Staging (`src/fw/stage.blood`)
-
-Both LVFS FMP capsules and Lenovo Insyde capsules flow through the exact same fail-closed staging engine:
-
-1. **Hard preflight gates (all required before a linear `Permit` is constructed):**
-   - Matching hardware/ESRT identity (`fw_class` match and strict version progression, plus `LENOVO / 83DN` DMI guard where applicable).
-   - Optional operator-pinned `--expected-sha256 HEX` verification on the input file.
-   - `OsIndicationsSupported` bits `0x04` (`EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED`) and `0x08` (`EFI_OS_INDICATIONS_FMP_CAPSULE_SUPPORTED`) present via `src/hw/efivars.blood`.
-   - AC mains online, battery charge above minimum threshold (`platform.ini` `BatteryBound` or conservative default), mounted GPT ESP verified via `findmnt`/`lsblk`, and free space `>= capsule_size + 64 MiB`.
-2. **Linear typestates (`Permit` → `StagedCapsule`):**
-   - Namespace-sealed `linear struct Permit` and `linear struct StagedCapsule` ensure at compile time that no code path can stage without passing preflight gates or drop a staged file without either committing or rolling back.
-3. **Durable staging & verification:**
-   - Writes `<esp>/EFI/UpdateCapsule/prana-<fw_class>.cap` via `std.sys.AtomicFile.commit_durable_staged` (durable temp write → fsync → atomic rename → parent directory sync) followed by post-rename FAT32 `sha256sum` read-back.
-   - Arms `OsIndications` bit `0x04` (`EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY`) only **after** durable capsule verification, reads back `OsIndications`, and rolls back on any error.
-   - Exhaustively crash-tested in `src/fw/stage_tests.blood` against `std.sim.SimDisk` + `std.sys.SimFs` + `std.sim.sim_fs_cut_sweep()` (power-cut simulation at every write, sync, and rename barrier with `eio_at` / `short_write_at` fault injection).
-4. **Clean unstaging (`prana fw unstage [--apply] [--esp DIR]`):**
-   - Validates the ESP mount, disarms `OsIndications` first when no unrelated capsules remain, removes `prana-*.cap` and leftover `.prana-*.tmp`, and syncs `EFI/UpdateCapsule`.
-
----
-
-## Verified Live Hardware Reference (`LENOVO / 83DN`)
-
-End-to-end Capsule-on-Disk staging was verified on real hardware (`Lenovo Yoga Pro 9 16IMH9`, `83DN`) using `prana reboot-verify --register` followed by `sudo prana fw stage <FILE> --apply`:
-- On reboot, UEFI flashed BIOS `NKCN32WW` (`0x72055032`) → `NKCN35WW` (`0x72055035`) and EC `1.29` → `1.30`, recorded `Capsule0000` `status_code=0` (`Success`), consumed the capsule cleanly, and disarmed `OsIndications` (`armed=false`).
-- Post-reboot `prana diff` verified the new BIOS/ESRT versions and flagged EC `BAT0/charge_types` resetting to `Fast`.
+- Before reboot, `prana reboot-verify --register` saved a baseline snapshot and `sudo prana fw stage <FILE> --apply` staged the update.
+- On reboot, UEFI flashed BIOS `NKCN32WW` to `NKCN35WW` and EC `1.29` to `1.30`, recorded `Capsule0000` status `0` (`Success`), removed the capsule file, and cleared `OsIndications`.
+- After reboot, `prana diff` confirmed the new BIOS/ESRT versions and noticed that the EC had reset `BAT0/charge_types` back to `Fast`.
 
 ## Related Docs
 
-- [CLI Reference](cli-reference.md) — full `prana fw`, `prana ctl` (including `brightness` and battery charge thresholds), and `prana reboot-verify` syntax.
-- [Minimal udev Rules](udev-rules.md) — minimal privilege boundary for opt-in `prana ctl` writes.
-- [Security Policy](../SECURITY.md) — full threat model and risk boundaries.
+- [CLI Reference](cli-reference.md) for all `prana fw` and `prana reboot-verify` flags
+- [udev Rules](udev-rules.md) for non-root `prana ctl` permissions
+- [Security Policy](../SECURITY.md) for the full threat model

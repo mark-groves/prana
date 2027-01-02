@@ -1,15 +1,21 @@
 # Contributing
 
+Thanks for helping improve `prana`. This guide covers local prerequisites, verification checks, and how pull requests work.
+
 ## Prerequisites
 
-- **[Blood](https://github.com/anomalyco/blood) `v0.0.30`** (pinned in `package.blood` at `version: "0.3.0"` / `toolchain: "0.0.30"` and matched in `.github/workflows/ci.yml` and `.github/workflows/release.yml`)
-- Host `clang`, `lld`, `curl`, `sha256sum`, `bsdtar`, `openssl`, and `jq`
+- [Blood](https://github.com/anomalyco/blood) `v0.0.30` (pinned in `package.blood` and matched in CI)
+- Standard host tools: `clang`, `lld`, `curl`, `sha256sum`, `bsdtar`, `openssl`, and `jq`
 
-Do not add Arch package installation steps or dependencies on `fwupd`, `innoextract`, or `cabextract`. Keep `package.blood` pinned to the compile-time zero-FFI capability sandbox (`caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]`).
+Please keep these project constraints in mind:
 
-## Local Verification
+- Do not add package-manager install steps (`pacman`, `yay`, `paru`) or dependencies on `fwupd`, `innoextract`, or `cabextract`.
+- Keep `package.blood` restricted to the compile-time zero-FFI capability set (`[.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]`).
+- Keep the codebase free of `unsafe` blocks and `@allow` lint suppressions.
 
-Run the same gate used in CI before opening a pull request:
+## Running Checks Locally
+
+Run the same verification suite that CI runs before opening a pull request:
 
 ```sh
 blood check \
@@ -25,16 +31,20 @@ blood check \
   && BLOOD_CPU=generic blood build --opt z --lto thin -o prana
 ```
 
-`blood-lint.json` enables strict lexicon checking (`{"lexicon": true}`) with **zero `@allow` suppressions** — both `blood lint --offline` (`0 warnings, 0 advice`) and `blood lint --dead --offline` (`0 dead`) are hard-gating in CI. The automated verification suite runs **762 tests** (744 unit + 18 `std.Tape` property/fuzz targets) across `BLOOD_TEST_VM=1`, `--release`, `--guard`, `--asan`, `--tsan`, and `--fuzz 100`, plus **12 `blood bench` microbenchmarks** in `src/bench.blood`.
+Both `blood lint --offline` and `blood lint --dead --offline` must pass with zero warnings, zero advice, and zero dead code.
 
 ## Testing Guidelines
 
-- Keep hardware, efivars, network, and archive tests deterministic using `std.sys.MemFs`, `std.sim.SimDisk`/`SimFs` (including cut sweeps verifying `std.sys.AtomicFile.commit_durable_staged`), `prana.sysfs.Read.Replay` (O(1) `Map`-indexed), test instrumentation layers (`AccessProbe.Record`/`Replay` and `Read.Audit` in `src/sysfs_tests.blood`), mock `Transport` layers, and mock `ArchiveExtractor` layers.
-- Never require live network access, `sudo`, or writes to `/sys`, `/boot`, or `/usr/share/omarchy/` in unit tests.
-- Add `std.Tape` property tests for parsers touching untrusted binary inputs, and keep the microbenchmark suite in `src/bench.blood` fast and deterministic.
+- Keep all tests deterministic and offline. Never require live internet access, `sudo`, or writes to `/sys`, `/boot`, or `/usr/share/omarchy/`.
+- Use the existing fake filesystem and mock service layers (`std.sys.MemFs`, `SimDisk`/`SimFs` for crash testing, `prana.sysfs.Read.Replay`, and mock `Transport` / `ArchiveExtractor` services).
+- Add property/fuzz tests (`std.Tape`) for any parser that reads untrusted binary input.
+- Keep benchmarks in `src/bench.blood` fast and deterministic.
+
+See [Architecture & Blood](docs/architecture-and-blood.md) for an overview of the internal architecture and test suites.
 
 ## Pull Request Workflow
 
 1. Branch from `main`.
-2. Make signed commits with clear conventional prefixes (`feat:`, `fix:`, `chore:`, `docs:`).
-3. Open a pull request against `main`, follow `.github/pull_request_template.md`, resolve review threads, and ensure **Blood CI** passes before merging.
+2. Use Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`) and sign your commits.
+3. Open a pull request against `main` using the repository template, focusing on why the change matters and how you verified it.
+4. Make sure CI passes and review threads are resolved before merging.
