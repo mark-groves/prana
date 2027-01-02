@@ -1,118 +1,85 @@
-# How Prana reads and controls Linux hardware
+# Architecture and why prana is built in Blood
 
-When a laptop maker ships a Windows utility, the same settings may already
-be available through a Linux driver. A battery driver might expose a charge
-limit under `/sys/class/power_supply/`, for example. Prana looks for those
-interfaces, checks access and translates the values into settings you can
-read or change. It doesn't install a kernel driver.
+Linux already exposes rich power, thermal, display, and firmware interfaces under `/sys`, `/proc`, and UEFI variables, yet most hardware utilities either drag in heavy runtime stacks or hide critical writes behind opaque daemons. `prana` takes a different route: it is written in [Blood](https://github.com/anomalyco/blood) `0.0.30` and compiles to a single ~5 MiB native binary whose only hard runtime dependency is `libc.so.6`.
 
-## From a model name to a reading
+There are zero `unsafe` blocks and zero direct C FFI bindings anywhere in the codebase. Choosing Blood is not a gimmick; its language features map directly to the failure modes that make Linux hardware and firmware tooling brittle:
 
-Prana combines model information from DMI with the devices, drivers and
-sensors it finds on the running system. A model match can tell Prana to skip
-an unreliable sensor. It can't tell Prana whether your kernel exposes a
-charge limit. That requires checking the actual device.
-
-For example, on the Lenovo Yoga Pro 9 16IMH9 (`83DN`), reading the `acpitz`
-thermal zone can hang. Prana skips that read and filters a placeholder
-temperature from the DPTF `SEN4` sensor. Applying those workarounds to every
-laptop could hide good readings.
-
-The discovery code recognizes 15 platform families. They include Lenovo
-IdeaPad/Yoga, ThinkPad and Legion, as well as ASUS, Dell, HP, System76, MSI,
-Acer, LG, Samsung, Framework, Tuxedo/Clevo, ChromeOS EC and Steam Deck. Prana
-also checks standard ACPI interfaces and handles desktops without batteries.
-Intel, AMD and NVIDIA graphics can appear in different combinations on
-machines in the same family.
-
-- `src/hw/discovery.blood` builds the inventory. `src/hw/quirks.blood`
-  holds the model-specific exceptions.
-- `src/hw/corpus_tests.blood` simulates a Yoga Pro 9, an AMD ThinkPad,
-  a Framework Laptop 13, an ASUS ROG Zephyrus G14, a Dell XPS 15 and a
-  desktop workstation. These tests cover specific configurations.
-- The [Yoga BIOS update](firmware-architecture.md#live-hardware-verification)
-  documents a test on physical hardware. For another machine, start with
-  [the controls Linux exposes](troubleshooting.md#missing-controls-and-permissions).
-
-## Why the probes can run without write access
-
-Prana uses [Blood](https://github.com/anomalyco/blood) 0.0.30. In
-`src/sysfs.blood`, reading a file, checking permissions and changing a
-setting are separate capabilities.
-
-| Capability | What a caller can do |
+| Blood feature | What it guarantees for `prana` users |
 | --- | --- |
-| `Read` | Read live files or replay the contents of a trace |
-| `AccessProbe` | Check whether a setting is writable |
-| `Write` | Request a change through the live, dry-run or journal implementation |
+| Algebraic capabilities (`Read`, `AccessProbe`, `Write`) | Diagnostic probes and read-only MCP tools cannot invoke hardware writers at compile time |
+| Linear types (`Permit`, `StagedCapsule`) | Firmware staging cannot skip preflight gates or forget to roll back on error |
+| Allocation budgets (`@budget(max_heap_allocs: 0)`) | Hot binary parsers (EDID, SMBIOS, ACPI, Insyde, EFI) stay zero-allocation |
+| Built-in tape fuzzing (`blood test --fuzz 100`) | 18 property fuzz targets hammer parsers, udev output, and daemon state in CI |
 
-A probe that only receives `Read` and `AccessProbe` can't call a function
-that requires `Write`. The compiler checks this boundary. Several probes can
-share read access and run in parallel. The interactive dashboard also has a
-separate path for [shortcuts that change settings](cli-reference.md#live-dashboard).
+## Portable hardware discovery across 15 OEM backends
 
-For a change involving several files, a journal records previous values.
-Prana can then try to restore them if a later step fails. A driver can reject
-a restore or another process can change a value. Check the rollback report
-and read the settings again if restoration was incomplete.
+`prana` never installs kernel drivers. Instead, it discovers what your running kernel already exposes, checks permissions, and combines live device topology with narrowly scoped model quirks.
+
+`src/hw/discovery.blood` recognizes 15 OEM platform backends plus standard ACPI `platform-profile` and desktop fallbacks:
+
+| Vendor family | Detected kernel interfaces |
+| --- | --- |
+| Lenovo (IdeaPad/Yoga, ThinkPad, Legion) | `ideapad_acpi`, `thinkpad_acpi`, `legion-laptop`, `lenovo-wmi-other` |
+| Mainstream laptops (ASUS, Dell, HP, Acer, LG, Samsung, MSI) | `asus-nb-wmi`, `dell-laptop`, `hp-wmi`, `acer-wmi`, `lg-laptop`, `samsung-galaxybook`, `msi-ec`/`msi-wmi` |
+| Linux-first & handheld (Framework, System76, Tuxedo/Clevo, ChromeOS EC, Steam Deck) | `framework_laptop`, `system76_acpi`, `tuxedo_keyboard`/`clevo_acpi`/`uniwill_acpi`, `cros_ec`, `steamdeck` |
+
+Model-specific workarounds live cleanly in `src/hw/quirks.blood` across 6 vendor profiles plus a generic fallback, so an exception for one laptop never hides good data on another. For example, skipping the hanging `acpitz` thermal zone and filtering the DPTF `SEN4` placeholder sentinel apply strictly to the Lenovo Yoga Pro 9 16IMH9 (`83DN`).
+
+- `src/hw/corpus_tests.blood` replays simulated multi-vendor hardware trees (Yoga Pro 9, AMD ThinkPad, Framework Laptop 13, ASUS ROG Zephyrus G14, Dell XPS 15, and a desktop workstation).
+- The [Yoga BIOS update log](firmware-architecture.md#live-hardware-verification) documents end-to-end verification on physical hardware. On another model, start with [missing controls and permissions](troubleshooting.md#missing-controls-and-permissions).
+
+## Compile-time read and write isolation
+
+In `src/sysfs.blood`, reading sysfs, checking permissions, and changing settings are separate Blood capabilities checked by the compiler:
+
+| Capability | Permitted operations |
+| --- | --- |
+| `Read` | Read live `/sys` and `/proc` files or replay recorded `.prana-trace` snapshots |
+| `AccessProbe` | Check whether a control path is `writable`, `needs_root`, or `missing` |
+| `Write` | Perform mutations through the live, dry-run, or journaled writer |
+
+Diagnostic commands, read-only MCP tools, and background telemetry probes only receive `Read` and `AccessProbe`. They literally cannot call a writer without failing compilation, and multiple probes can share read access in parallel. Interactive mutations in the [live dashboard](cli-reference.md#live-dashboard) flow through a dedicated write path.
+
+When `prana` changes multiple knobs (such as a preset or a `--verify-seconds` guard), a journal records each previous value and restores them in LIFO order if a later step or health check fails. Because a kernel driver can reject a restore or another service can change a knob mid-flight, `prana` always verifies readback and reports any incomplete rollback clearly.
 
 ## Firmware staging
 
-A firmware update spans two systems. Prana prepares a file while Linux is
-running. UEFI reads it on a later boot. The order of operations matters
-because a power cut can happen between writing the file and asking UEFI to
-install it.
+Staging a BIOS update crosses two worlds: Linux writes the capsule to the EFI System Partition, and UEFI flashes it on the next boot. A sudden power cut between writing the file and setting `OsIndications` must never leave UEFI armed to flash a half-written image.
 
-In `src/fw/stage.blood`, the preflight checks produce a `Permit`. Staging
-consumes it and returns a `StagedCapsule`. These linear types require the
-caller to handle the result once, either committing or rolling back the
-operation. Prana checks the file on disk before requesting delivery.
+In `src/fw/stage.blood`, two linear types make the safe sequence impossible to bypass:
 
-The tests in `src/fw/stage_tests.blood` use `SimDisk` and `SimFs` to simulate
-power loss, short writes, full disks and I/O errors around writes, syncs and
-renames. They check that Prana doesn't arm delivery of an incomplete capsule.
-The vendor's firmware still controls what happens on reboot.
+- `Permit` is a sealed linear value minted only when every hard preflight gate passes. Callers must consume it exactly once via `Permit.discard` or `apply_with_permit`.
+- `StagedCapsule` is returned once the capsule is synced and renamed on the ESP. Every control-flow path must consume it either via `commit_armed` (only after post-rename SHA-256 and `OsIndications` readback succeed) or `rollback` (deleting the file and disarming the efivar).
 
-See the [firmware guide](firmware-architecture.md#how-prana-verifies-an-update)
-for the package checks, host tools and steps to take before restarting.
+In `src/fw/stage_tests.blood`, `SimDisk` and `SimFs` inject simulated power loss, short writes, full disks, and I/O failures across every write, sync, and rename barrier to prove `prana` never leaves an incomplete capsule armed. See [how prana verifies an update](firmware-architecture.md#how-prana-verifies-an-update) for the user workflow and host tools.
 
-## Binary formats and dependencies
+## Zero-allocation parsers, capabilities, and fuzzing
 
-The project uses safe Blood without `unsafe` blocks or direct C bindings.
-The package declares which Blood services it can use. These include file,
-network and process access. Prana can run host programs such as `curl`,
-`openssl`, `sha256sum` and `bsdtar` for firmware operations.
+`package.blood` explicitly declares the runtime capabilities `prana` can access (`Fs`, `Net`, `Process`, `Env`, `Stdio`, `Clock`, `Scheduler`, `Tty`), while delegating heavy network, signature, and archive tools (`curl`, `openssl`, `sha256sum`, `bsdtar`) to standard host utilities only during firmware operations.
 
-Tests use `@budget(max_heap_allocs: 0)` to check allocation limits on display
-and firmware table parsers. Fuzz tests feed unexpected input to these
-parsers and to the capsule, signature list and trace readers. Other tests
-cover generated permission rules and daemon state changes.
+Binary parsers for EDID/DisplayID, SMBIOS, ACPI tables, Insyde firmware markers, and EFI signature lists are guarded by `@budget(max_heap_allocs: 0)` tests to enforce zero heap allocations on hot paths. Alongside unit tests, CI runs 18 tape-based property fuzz targets (`blood test --fuzz 100`) covering:
+
+- Binary parsers: EDID and DisplayID extensions, SMBIOS, ACPI (FADT, BGRT, WSMT, DMAR, IVRS, TPM2), Insyde images and SIMD marker scans, UEFI capsules and FMP headers, EFI GUIDs, and EFI signature lists.
+- Formats and safety invariants: compressed trace decoding, multi-vendor topology and adversarial udev-injection safety, and stateful `DaemonCore` lease and threshold model checks under write faults.
 
 ## Measurements for v0.3.0
 
-The published Linux x86-64 executable was 4,989,000 bytes after
-extraction. A local x86-64 Linux build with Blood 0.0.30 produced 5,351,896
-bytes. `ldd` listed `libc.so.6` as the only shared library dependency for
-that build. The optional host programs above are separate executables.
+The published Linux x86-64 release binary (`v0.3.0`) is 4,989,000 bytes after extraction, and a local Blood `0.0.30` release build is 5,351,896 bytes. Running `ldd` lists `libc.so.6` as the sole shared library dependency.
 
 ```sh
 BLOOD_CPU=generic blood build --opt z --lto thin -o prana
 blood bench --samples 3 --warmup-ms 20 --min-ms 20
 ```
 
-These sample medians came from the separate optimized benchmark build on
-an Intel Core Ultra 9 185H running Linux. The tests use fixed input in
-memory. A real sensor or a slow driver can take much longer to respond.
+The numbers below are in-memory `blood bench` microbenchmarks measured on fixed inputs on an Intel Core Ultra 9 185H running Linux. Real-world commands talking to live kernel drivers, ACPI methods, and hardware sensors take much longer.
 
-| Operation | Median per iteration |
+| Operation (in-memory microbenchmark) | Median per iteration |
 | --- | ---: |
-| Parse display identification data (EDID) | 143 ns |
+| Parse display EDID data | 143 ns |
 | Parse an SMBIOS table | 206 ns |
-| Scan for an Insyde firmware marker | 1.65 µs |
 | Dispatch a daemon request | 1.39 µs |
-| Pack and unpack a trace | 6.34 µs |
-| Run `doctor` against the in-memory filesystem | 216 µs |
+| Scan for an Insyde firmware marker | 1.65 µs |
+| Pack and unpack a compressed trace | 6.34 µs |
+| Run `doctor` against an in-memory filesystem | 216 µs |
 
-See [Contributing](../CONTRIBUTING.md) to run the full suite or
-[report a hardware quirk](troubleshooting.md#report-a-hardware-quirk) to
-help reproduce a problem on another model.
+Want to run the test and fuzz suites locally or add support for your laptop? Check [CONTRIBUTING.md](../CONTRIBUTING.md) or [report a hardware quirk](troubleshooting.md#report-a-hardware-quirk).

@@ -1,88 +1,64 @@
 # Security policy
 
+`prana` separates read-only hardware diagnostics, user-level settings, and privileged system operations so you always know what a command can touch before you run it.
+
 ## Report a vulnerability
 
-[Report a suspected vulnerability privately on GitHub](https://github.com/mark-groves/prana/security/advisories/new).
-Use this route for problems with firmware parsing, package verification,
-permissions or disclosure of private data. Keep sensitive details out of
-public issues.
+Please [report suspected vulnerabilities privately on GitHub](https://github.com/mark-groves/prana/security/advisories/new). Use private advisories for issues involving firmware parsing, capsule or archive verification, privilege boundaries, or disclosure of private data, and keep sensitive details out of public issues and pull requests.
 
-Include the Prana version, how you installed it, the affected command and
-the smallest example that reproduces the problem. Maintainers aim to
-acknowledge reports within 72 hours and coordinate a fix before disclosure.
+Include your `prana` version, how you installed it, the affected command, and the smallest reproducer you have. Maintainers aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
 
-## Which commands can change my machine?
+## Which commands can change your machine
 
-`prana status`, `doctor`, `explain` and `security` inspect the system without
-changing hardware settings. For continuous monitoring, use `prana watch --plain`.
-The interactive [dashboard](docs/cli-reference.md#live-dashboard) also has
-shortcuts that change power, conservation and audio settings.
+Read-only commands (`prana status`, `doctor`, `explain`, `probe-burst`, `security`, `esrt`, `tables`, `gpu clients`, `display status`, `audio health`, `audio sinks`, `audio bt`, `history`, `timeline list`, `diff`, and `trace replay`) inspect hardware without modifying system settings.
 
-| Command | What to expect |
+For continuous read-only monitoring, use `prana watch --plain`. The interactive [live dashboard](docs/cli-reference.md#live-dashboard) (`prana watch` in a TTY) binds hotkeys that act immediately:
+
+- `1`, `2`, and `3` switch power presets (`quiet`, `balanced`, `performance`).
+- `c` toggles battery conservation on supported machines.
+- `a` cycles speaker tuning (refuses unless a restart-free filter unit is installed).
+- `s` saves a redacted diagnostic bundle under `$XDG_STATE_HOME/prana/bundles/`.
+
+| Command | Behavior |
 | --- | --- |
-| `prana setup` | Preview optional files. `--apply` installs or refreshes user files, leaving administrator steps to you |
-| `prana fix` | Preview recommendations. `--apply-safe` can perform several eligible changes without another prompt |
-| `prana ctl` setters and `prana profile apply` | Change settings immediately unless you specify `--dry-run` |
-| `prana display ac-switch`, `prana hook battery-low` and `prana audio bt codec` | May change the live session. Add `--dry-run` to preview |
-| `prana audio set` | May restart audio services and interrupt a call. Preview first or use `--no-restart` to defer a restart |
-| `prana fw stage` and `prana fw unstage` | Preview by default. `--apply` changes the pending firmware update |
+| `prana setup` | Previews by default. `--apply` writes only user-owned files and never modifies `/etc/udev/rules.d`, `/usr/local/bin`, or `/usr/share/omarchy`. |
+| `prana fix` | Previews by default. `--apply-safe` runs eligible safe fixes immediately (limit with `--id`). |
+| `prana ctl` setters and `prana profile apply` | Apply hardware settings immediately unless `--dry-run` is passed. |
+| `prana display ac-switch`, `prana hook battery-low`, `prana audio bt codec`, `prana notify` | Act on the live session immediately unless `--dry-run` is passed. |
+| `prana audio set` | Applies tuning immediately unless `--dry-run` is passed. Restarts PipeWire services unless a restart-free filter unit is installed or `--no-restart` is set. |
+| `prana fw stage` and `prana fw unstage` | Preview by default. `--apply` updates `EFI/UpdateCapsule` and the `OsIndications` UEFI variable. |
+| `prana reboot-verify` | Always writes a snapshot and `post-reboot.md` into the bundle directory, even with `--dry-run`; `--dry-run` only skips Omarchy `--register`. |
 
-Check the result of each change. Some operations attempt to restore previous
-values when verification fails. If restoration fails, read the actual state
-with `prana ctl status` before retrying.
+Always check the exit code and post-change readings. Verified writes attempt automatic rollback if a guard trips; if rollback fails, inspect `prana ctl status` before retrying.
 
-### Administrator access
+## Administrator and udev access
 
-The optional [udev rules](docs/udev-rules.md) grant **every member of
-`wheel`** write access to selected hardware controls without `sudo`. Programs
-running under those accounts can also write the controls directly. Review
-the generated file before installing it.
+The optional [udev rules](docs/udev-rules.md) (`90-prana.rules`) grant every member of the `wheel` group passwordless write access to selected sysfs controls (`charge_type` is excluded by default). Any process running under a `wheel` account can write those controls directly, so review the generated rules before installing them.
 
-The rules for automatic power switching run a command as root. Keep the
-executable and its parent directories under administrator control. Never
-point a root service or rule at a binary in a user's home directory.
+The optional auto-power rule (`91-prana-auto-power.rules`) runs `/usr/local/bin/prana` as root when AC power changes. Keep that binary and its parent directories root-owned and never point a root udev rule or service at an executable inside a user home directory.
 
-Prana runs in user space. It doesn't install kernel modules or change module
-options. It checks the machine model before writing certain Lenovo settings.
-`--force` bypasses that check. It does not grant permissions or make a
-setting compatible with your hardware.
+`prana` runs entirely in user space and does not install kernel modules or edit `/etc/modprobe.d/`. Five Lenovo-specific controls (`conservation`, `camera`, `fn-lock`, `usb-charging`, and `charge-type`) enforce a `LENOVO / 83DN` model check; `--force` bypasses that check but never grants extra permissions or makes unsupported hardware safe.
 
-### Firmware
+## Firmware risks
 
-A failed update can leave a machine unable to boot. Review the vendor's
-instructions, back up your files and connect AC power before staging.
-[The firmware guide](docs/firmware-architecture.md) explains how to check
-a package, preview staging, cancel a pending update and verify the result.
+A failed UEFI firmware update can leave a machine unable to boot. Before running `prana fw stage --apply`, follow your vendor's instructions, back up important data, connect AC power, and review every dry-run preflight gate. See [the firmware architecture guide](docs/firmware-architecture.md) for capsule verification, linear staging permits, rollback, and unstaging.
 
-### Agents and background services
+## MCP server and user daemon trust boundaries
 
-The [MCP server](docs/agent-integration.md#allow-changes-from-a-trusted-client)
-starts read-only. Only enable `--allow-write` for a client you trust.
+The [MCP server](docs/agent-integration.md#allow-changes-from-a-trusted-client) starts read-only with 20 diagnostic tools and cannot stage firmware or pass `--force`. Enable `--allow-write` only for clients you trust:
 
-- `prana_ctl_set` and `prana_audio_set` preview changes by default.
-- Extending, reverting or committing a lease takes effect immediately.
-- Bundle and reboot verification tools write files. They can contain
-  information about this machine.
+- Only `prana_ctl_set` and `prana_audio_set` default to `dry_run: true`.
+- `prana_lease_extend`, `prana_lease_revert`, and `prana_lease_commit` act immediately.
+- `prana_bundle` and `prana_reboot_verify` write local files immediately under `$XDG_STATE_HOME/prana/bundles/<slug>` (`prana_reboot_verify` never registers with Omarchy).
 
-The daemon limits its socket to the owning user (mode `0600`) and checks the
-connecting user ID. **Any process running as that user** can request readings
-and temporary changes. Review automation rules before starting the daemon
-or reloading its policy file.
+The user daemon binds its Unix socket (`$XDG_RUNTIME_DIR/prana.sock` or `$XDG_STATE_HOME/prana/prana.sock` inside a mode `0700` directory) and lease write-ahead log (`<socket>.leases`) with mode `0600` and verifies peer credentials. Because any process running as your user can query the socket or request temporary leases, review `$XDG_CONFIG_HOME/prana/policies.json` carefully before starting the daemon or reloading policies.
 
 ## Sharing diagnostics
 
-Prana filters common identifiers such as hardware serial numbers when
-capturing diagnostics. A recording can still reveal the model, kernel and
-details of your setup. Regular terminal output may include paths, application
-names or command lines.
+`prana` omits common hardware identifiers by default (GPU UUID, battery serial, DMI serials and UUID, and EDID serial), and `prana passport` adds redaction for MAC addresses, usernames, home paths, EFI X.509 certificates, TPM PCR digests, and Thunderbolt unique IDs, failing closed if its self-check fails. Even so, diagnostic captures can still reveal your laptop model, kernel version, running processes, or file paths.
 
-1. Share only what is needed to reproduce the issue. A short excerpt from
-   `prana doctor --only-issues` may be enough.
-2. For a trace, run `prana trace audit my-laptop.prana-trace`. Stop if the
-   audit fails or reports any hits. The audit covers only the trace. Review the other
-   files in a diagnostic bundle separately.
-3. Review the text and files you plan to share. Remove personal information
-   and secrets. If uncertain, leave the attachment out of a public report.
+1. Share only what is needed to reproduce an issue (often `prana doctor --only-issues` is enough).
+2. Before sharing a `.prana-trace` file, run `prana trace audit FILE` and verify it exits `0` with zero hits across `serial`, `uuid`, `mac`, `username`, and `secret`.
+3. Manually review any terminal output, `passport --markdown` summary, or non-trace files in a diagnostic bundle before posting them publicly.
 
-See [how Prana separates reads and writes](docs/architecture-and-blood.md)
-for the implementation and tests.
+See [architecture and Blood](docs/architecture-and-blood.md) for how `prana` separates read and write effects, enforces linear firmware permits, and tests safety boundaries offline.

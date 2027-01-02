@@ -1,76 +1,61 @@
 # Changelog
 
-Prana follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+`prana` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.3.0] - 2027-01-02
 
-Prana now recognizes more laptop families and can use standard Linux
-controls on machines outside the original Lenovo model. Run `prana ctl status`
-to see [what your machine supports](docs/troubleshooting.md#missing-controls-and-permissions).
+`prana` now supports 15 OEM laptop platform drivers alongside generic ACPI fallbacks, bringing portable diagnostics, controls, and LVFS firmware checks to Linux laptops and desktops beyond the original Lenovo model. Run `prana ctl status` to see [what your hardware exposes](docs/troubleshooting.md#missing-controls-and-permissions).
 
 ### Added
 
-- `prana watch` opens a [live dashboard](docs/cli-reference.md#live-dashboard)
-  in a terminal. You can see trends, inspect a power spike and switch modes
-  from the keyboard. Use `--plain` to monitor without control shortcuts.
-- [Record a trace](docs/troubleshooting.md#report-a-hardware-quirk) so someone
-  else can reproduce a reading offline. Use `prana timeline` to narrow down
-  when a problem started or `prana history` to see longer trends.
-- `prana passport --markdown` prepares a hardware summary for sharing.
-  `prana security` checks boot protections, device isolation and privacy switches.
-- [Check for firmware updates](docs/firmware-architecture.md) through the
-  Linux Vendor Firmware Service (LVFS) as well as Lenovo's catalog.
-- Preview optional integrations with `prana setup` and suggested fixes with
-  `prana fix`. [Profiles](docs/cli-reference.md#profiles) group settings you
-  use together, such as brightness and power mode for travel.
-- Check display modes, change brightness and switch refresh rates on Hyprland.
-  The [Omarchy low-battery hook](docs/omarchy-hooks.md) can do this automatically.
-- [Audio checks](docs/cli-reference.md#audio) help diagnose missing outputs,
-  dropouts and headset mode. You can also select a Bluetooth codec or switch
-  off speaker tuning.
-- The [user daemon](docs/agent-integration.md#run-the-daemon) supports policies,
-  live events and recovery of temporary settings after a crash.
-- Releases include shell completions and a manual page. An AUR package recipe,
-  a Nix flake and release provenance attestations are available.
+- **Interactive live dashboard:** `prana watch` opens a full-screen terminal cockpit with live sparklines, `explain` and `probe-burst` overlays, Omarchy `colors.toml` theme support, and instant mode shortcuts, alongside `--plain` and `--json` for read-only streaming.
+- **Offline hardware traces:** Record, inspect, replay, audit, and generate quirk profile drafts from `.prana-trace` files with `prana trace`.
+- **Timelines and history:** Track local trace regressions with `prana timeline` and view multi-day daemon telemetry summaries with `prana history`.
+- **Security audits:** Run `prana security` to inspect Secure Boot, TPM, kernel hardening, DMA isolation, and hardware privacy switches.
+- **Hardware passports:** Generate a redacted, shareable system summary with `prana passport --markdown` or `--json`.
+- **LVFS firmware provider:** Check, verify, download, and stage UEFI firmware updates from LVFS in addition to Lenovo's catalog.
+- **Guided setup and safe fixes:** Preview optional user integrations with `prana setup` (apply with `--apply`) and review or apply reversible remediations with `prana fix` (`--apply-safe`).
+- **Multi-setting profiles:** Switch named scenes (`travel`, `docked`, `studio`, `gaming`, or custom `profiles.json`) with `prana profile`, with rollback on failure and optional daemon leases.
+- **Display inspection and switching:** Read EDID/DisplayID and live Wayland modes on Hyprland, KDE Plasma, and wlroots via `prana display status`, and switch refresh rate and VRR on Hyprland via `prana display ac-switch`.
+- **Omarchy low-battery hook:** Added `prana hook battery-low` and wrapper hooks for low-battery power saving and diagnostic capture.
+- **Audio diagnostics and Bluetooth codecs:** Added `prana audio health`, `prana audio sinks`, Bluetooth codec switching (`prana audio bt codec`), `off` speaker bypass, and custom user presets.
+- **Daemon policies, events, and WAL recovery:** Added rule-based `policies.json` automation, filtered `daemon events` streaming, and write-ahead log crash recovery for active leases.
+- **Packaging and provenance:** Added `prana completions` (bash, zsh, fish), the `docs/prana.1` man page, an Arch AUR `PKGBUILD` (`prana-bin`), a Nix flake, and release build provenance attestations.
 
 ### Changed
 
-- `prana probe-burst` now samples CPU idle states, interrupts, wakeups and
-  process activity to help explain power use.
-- Hardware controls share a verification and rollback mechanism. You can
-  request extra monitoring with `--verify-seconds`.
-- The MCP server now offers 20 tools by default, seven more with
-  `--allow-write`, five resources and five diagnostic prompts.
-- Setup looks for packaged agent instructions and suggests device-specific
-  udev commands. Hardware probes can run in parallel. Builds use Blood 0.0.30.
+- `prana probe-burst` now samples CPU idle states, interrupts, wakeups, and process activity alongside power draw and dGPU duty cycle.
+- Hardware controls share a unified verification and rollback engine with optional `--verify-seconds` post-write monitoring.
+- The local MCP server now exposes 20 read-only tools by default, 7 write/action tools under `--allow-write`, 5 subscribable resources, and 5 diagnostic prompts.
+- `prana setup` detects packaged agent skills and generates hardware-specific `udev` guidance.
+- Hardware probes execute in parallel, and release binaries build on Blood `v0.0.30`.
 
 ### Security
 
-- Generated udev rules validate device names. Setup checks for symlinks that
-  lead outside the intended installation directories.
-- The dashboard filters terminal control sequences in displayed data.
-- Profile files, daemon policies and MCP tool arguments reject unknown fields.
+- Generated `udev` rules validate sysfs device names strictly, preventing malformed or injected rule output.
+- `prana setup` and `profiles.json` reject symlink escapes outside their intended user directories.
+- The interactive `prana watch` dashboard strips terminal control sequences from displayed hardware strings.
+- Profile files, daemon policies, and MCP tool arguments reject unknown fields.
 
 ## [0.2.0] - 2026-12-29
 
-- Added `status`, `explain`, `probe-burst` and `watch` for power diagnostics,
-  along with versioned JSON reports and consistent exit codes.
-- Added snapshots, comparisons, bundles, notifications and post-reboot checks.
-- Introduced a local MCP server and a user daemon for recent readings and
-  temporary settings.
-- Added power presets, charger-based switching, checks for concurrent changes,
-  verification and rollback. Added a PipeWire service and optional Omarchy
-  hooks and agent instructions.
-- Separated hardware reads from writes, added simulated power failures to
-  firmware tests and improved the hardware table and firmware parsers.
+### Added
+
+- Power diagnostics (`status`, `explain`, `probe-burst`, and `watch`) with versioned JSON output and consistent exit codes.
+- State comparison and incident workflows: `snapshot`, `diff`, `bundle`, `notify`, and `reboot-verify`.
+- Local MCP server and optional user daemon with ring-buffer telemetry and auto-reverting timed leases.
+- Power presets, `auto-power` AC/battery switching, `--expect-previous` compare-and-swap guards, post-write verification and rollback, restart-free speaker filter unit generation, and optional Omarchy hooks and agent skill instructions.
+
+### Changed
+
+- Enforced compile-time separation between hardware reads and writes, added simulated power-loss crash tests for firmware staging, and hardened SMBIOS/ACPI and firmware parsers.
 
 ## [0.1.0] - 2026-12-28
 
-- First release. Check laptop hardware, inspect UEFI resources and find
-  processes using the dedicated GPU.
-- Added Lenovo `83DN` firmware downloads and capsule staging, hardware
-  controls and generated udev rules.
+### Added
+
+- Initial release with hardware diagnostics (`doctor`), UEFI ESRT inspection (`esrt`), and dedicated GPU client detection (`gpu clients`).
+- Lenovo `83DN` firmware catalog lookup, capsule inspection and staging (`fw`), hardware controls (`ctl`), and `udev` rule generation.
 
 [0.3.0]: https://github.com/mark-groves/prana/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mark-groves/prana/tree/v0.2.0

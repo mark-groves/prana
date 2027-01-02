@@ -1,63 +1,60 @@
 # Change hardware settings without sudo
 
-If you want to change a charge limit or power mode as a regular user, check
-whether Linux exposes that control and which groups you belong to.
+Typing `sudo` every time you toggle battery conservation mode, switch power profiles, or adjust screen brightness gets old fast. A small udev rule lets your regular user change supported Linux hardware controls directly, so `prana ctl`, `prana profile`, `prana watch` hotkeys, and desktop hooks all work smoothly without password prompts.
+
+## Check what your user can already change
+
+Start by checking which controls Linux exposes on your machine and which groups your account belongs to:
 
 ```sh
 prana ctl status
 id -nG
 ```
 
-Look for the setting under `Access`.
+Look at the `Access` column for each control:
 
-| Result | What to do |
+| Status | What to do |
 | --- | --- |
-| `writable` | Try a [preview](cli-reference.md#hardware-controls). You already have access. |
-| `needs_root` | The control exists. The rules below can grant access to some controls. |
-| `missing` or no entry | Check the [driver and model](troubleshooting.md#missing-controls-and-permissions). Permissions cannot add a missing control. |
+| `writable` | Ready to use; try a preview in the [hardware controls guide](cli-reference.md#hardware-controls) |
+| `needs_root` | Your kernel exposes the control, and the udev rule below can grant user access |
+| `missing` | Your kernel or driver does not expose this knob; see [missing controls](troubleshooting.md#missing-controls-and-permissions) |
 
-## Give the wheel group access
+Permissions cannot create a control that your kernel driver does not expose.
 
-The generated rules let **every member of `wheel`** write to the listed
-controls. On many systems this group also grants administrative privileges.
-If `wheel` is missing from the output of `id -nG`, check your distribution's
-group policy before proceeding. Avoid granting someone administrative
-access just to change the backlight.
+## Grant access to the wheel group
 
-Run these commands in an empty directory. Read the file before installing
-it. Each active rule should refer to a device you recognize on this machine.
+The generated udev rules set group `wheel` and mode `0664` on the supported sysfs knobs detected on your hardware.
+
+> [!CAUTION]
+> Every member of `wheel` gets write access to the listed hardware controls, and on many Linux distributions `wheel` also grants `sudo` administrative privileges. If `wheel` is not in your `id -nG` output, check your distribution's group policy first, and never add an unprivileged account to `wheel` just to change display brightness.
+
+Generate the rules into a clean working directory and inspect every line before installing them:
 
 ```sh
 prana ctl udev-rules > 90-prana.rules
 cat 90-prana.rules
 ```
 
-The rules set the group to `wheel` and permissions to `0664` on selected
-files under `/sys`. Which files appear depends on your hardware.
+The exact rules depend on your laptop or desktop drivers. Across supported systems, `prana` only targets these safe sysfs attributes:
 
-| Control | Files to look for |
+| Control | Sysfs files granted `wheel` (`0664`) |
 | --- | --- |
 | Power mode | `platform_profile` |
-| CPU energy preference | `energy_performance_preference` on each CPU |
-| Screen or keyboard backlight | `brightness` on the matching device |
-| Battery charge limits | `charge_control_start_threshold` and `charge_control_end_threshold` |
-| Lenovo IdeaPad and Yoga switches | `conservation_mode`, `camera_power`, `fn_lock` and `usb_charging` |
+| CPU energy preference | `energy_performance_preference` per online CPU |
+| Display and keyboard backlight | `brightness` on detected backlight and `*:kbd_backlight` devices |
+| Battery charge thresholds | `charge_control_start_threshold`, `charge_control_end_threshold` |
+| Lenovo IdeaPad and Yoga switches | `conservation_mode`, `camera_power`, `fn_lock`, `usb_charging` |
 
-The rules leave fan control, LED triggers, PCI power management, UEFI
-variables and boot files alone. A commented example for `charge_types`
-doesn't change its permissions.
+Everything high-risk stays untouched. `prana` explicitly excludes fan overrides, LED triggers, PCI power management, UEFI variables, and boot files. Battery `charge_types` (`Fast`/`Standard`/`Long_Life`) appears only as a commented-out example so you never open it up by accident.
 
-If the rules match what you want, install the file. This replaces any
-existing copy with the same name. `prana setup --apply` leaves this step to you.
+Once the generated rules look right, install them and reload udev. `prana setup --apply` never writes to `/etc/udev/rules.d/`, so this administrative step is always explicit:
 
 ```sh
 sudo install -m 0644 -o root -g root 90-prana.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 ```
 
-Reboot to apply the rules to existing devices. You can also test one subsystem
-without rebooting. For example, these commands trigger a change for the
-screen backlight and wait for udev to finish.
+Reboot to apply the permissions across all devices, or trigger a specific subsystem immediately (for example, display backlight) and verify as your regular user:
 
 ```sh
 sudo udevadm trigger --action=change --subsystem-match=backlight
@@ -65,48 +62,35 @@ sudo udevadm settle
 prana ctl status
 ```
 
-Check that the setting now says `writable` when you run `prana ctl status`
-as your regular user. If it still says `needs_root`, compare the device path
-with the installed rule and check your group membership again.
+The updated controls should now report `writable`. If a control still says `needs_root`, double-check your `wheel` membership and verify the sysfs device path matches the installed rule.
 
 ## Switch presets when you plug in
 
-This separate rule selects `balanced` on AC power and `quiet` on battery.
-You can use it independently of the access rules above. If another power
-manager already switches modes, choose one to handle charger events.
+If you want your laptop to switch automatically between `balanced` on AC power and `quiet` on battery, `prana` can generate a separate udev rule for charger events. You can use it with or without `90-prana.rules`. If another power manager already switches profiles on AC change, let only one tool own that job.
 
-**udev runs this command as root.** It needs a trusted, root-owned executable
-at `/usr/local/bin/prana`. Never point it at a user-writable file or a symlink
-into your home directory.
+> [!WARNING]
+> Because udev runs this rule as `root`, the rule invokes `/usr/local/bin/prana`. That path must be a verified, root-owned `0755` binary, never a user-writable file and never a symlink pointing into `$HOME`. See [SECURITY.md](../SECURITY.md) for the full privilege model.
 
-Generate the rule and check the executable path and presets.
+Generate and review the auto-power rule:
 
 ```sh
 prana ctl auto-power-rules --ac balanced --battery quiet > 91-prana-auto-power.rules
 cat 91-prana-auto-power.rules
 ```
 
-If you need to install the executable, run this from a verified, extracted
-release. It replaces the copy at `/usr/local/bin/prana`. Keep that copy up to
-date when you upgrade.
+Install a verified release binary to `/usr/local/bin/prana` (remember to update this copy whenever you upgrade `prana`), then install the rule and reload udev:
 
 ```sh
 sudo install -Dm755 -o root -g root ./prana /usr/local/bin/prana
-```
-
-Return to the directory containing the rule and install it.
-
-```sh
 sudo install -m 0644 -o root -g root 91-prana-auto-power.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 ```
 
-Unplug and reconnect the charger. Run `prana ctl status` after each change
-to check the current power settings.
+Unplug and reconnect AC power, running `prana ctl status` after each change to confirm the power preset updates automatically.
 
 ## Remove the rules
 
-Remove only the files you installed. The last name is from older Yoga setups.
+To revert everything cleanly, remove only the rule files you installed (the third filename covers legacy Yoga 83DN setups) and reload udev:
 
 ```sh
 sudo rm -f /etc/udev/rules.d/90-prana.rules \
@@ -115,6 +99,4 @@ sudo rm -f /etc/udev/rules.d/90-prana.rules \
 sudo udevadm control --reload-rules
 ```
 
-Reboot to restore the default permissions on live devices. Removing the
-automatic rule stops future switches. You may still need to select your
-preferred [power preset](cli-reference.md#hardware-controls).
+Reboot to restore default root-only ownership on live sysfs files. Removing `91-prana-auto-power.rules` stops automatic switching on future charger events; use `prana ctl preset` if you want to pick a [power preset](cli-reference.md#hardware-controls) right away.
