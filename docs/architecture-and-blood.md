@@ -1,77 +1,85 @@
-# Why Blood? Performance & Safety Architecture
+# Architecture and why prana is built in Blood
 
-`prana` (`v0.3.0`) is written from scratch in pure safe **[Blood](https://github.com/anomalyco/blood)** (`v0.0.30`) — **~142,600 lines of Blood with zero `unsafe` blocks and zero FFI** across the entire codebase, including raw binary firmware/SMBIOS/ACPI/EDID/DisplayID parsers, an interactive `std.sys.Tty` terminal cockpit, LVFS & capsule staging engines, multi-device sysfs discovery and controls, a PipeWire/Wayland display & audio layer, a stdio MCP 2025-06-18 server, and a multiplexed non-blocking Unix-socket daemon.
+Linux already exposes rich power, thermal, display, and firmware interfaces under `/sys`, `/proc`, and UEFI variables, yet most hardware utilities either drag in heavy runtime stacks or hide critical writes behind opaque daemons. `prana` takes a different route: it is written in [Blood](https://github.com/anomalyco/blood) `0.0.30` and compiles to a single ~5 MiB native binary whose only hard runtime dependency is `libc.so.6`.
 
----
+There are zero `unsafe` blocks and zero direct C FFI bindings anywhere in the codebase. Choosing Blood is not a gimmick; its language features map directly to the failure modes that make Linux hardware and firmware tooling brittle:
 
-## Measured Footprint & Performance
+| Blood feature | What it guarantees for `prana` users |
+| --- | --- |
+| Algebraic capabilities (`Read`, `AccessProbe`, `Write`) | Diagnostic probes and read-only MCP tools cannot invoke hardware writers at compile time |
+| Linear types (`Permit`, `StagedCapsule`) | Firmware staging cannot skip preflight gates or forget to roll back on error |
+| Allocation budgets (`@budget(max_heap_allocs: 0)`) | Hot binary parsers (EDID, SMBIOS, ACPI, Insyde, EFI) stay zero-allocation |
+| Built-in tape fuzzing (`blood test --fuzz 100`) | 18 property fuzz targets hammer parsers, udev output, and daemon state in CI |
 
-Measured on the portable release binary built with `BLOOD_CPU=generic blood build --opt z --lto thin -o prana` (Blood `v0.0.30`, Linux `x86_64`):
+## Portable hardware discovery across 15 OEM backends
 
-| Metric | Measured Value | Notes |
-| --- | --- | --- |
-| **Binary size** | **5.1 MiB** (`5,351,896` bytes) | Portable `BLOOD_CPU=generic` single native executable containing the full CLI, interactive cockpit, LVFS/capsule engine, Time Machine, MCP server, and Unix daemon |
-| **Shared library dependencies** | **`libc.so.6` only** | Verified with `ldd` — no Python, Node, JVM, `libssl`, `libzstd`, `libncurses`, or `libcurl` runtime dependencies |
-| **Compile-time sandbox** | **Zero FFI** | `package.blood` pins `version: "0.3.0"`, `toolchain: "0.0.30"`, and `caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]` |
-| **Peak RSS (`blood bench`)** | **3.0 – 4.1 MiB** | Across all 12 microbenchmarks (`3.0 MiB` binary table parsers, `4.1 MiB` full `doctor` & daemon RPC) |
-| **EDID / DisplayID 2.0 parse** | **~145 ns** (`~1.8 GB/s`) | Zero-allocation pure Blood (`@budget(max_heap_allocs: 0)`) |
-| **SMBIOS Type 0/1/4/17 parse** | **~210 ns** (`~1.4 GB/s`) | Zero-allocation pure Blood (`@budget(max_heap_allocs: 0)`) |
-| **Insyde `$` SIMD marker scan** | **~1.58 µs** (`~41.5 GB/s`) | `std.simd.u8x32` vectorized scan over firmware buffers |
-| **Daemon JSON-RPC dispatch** | **~1.37 µs** (`~51 MB/s`) | Zero-alloc `std.json.Cursor` request parsing |
-| **FlightRecorder PRNT roundtrip** | **~6.1 µs** (`~54 MB/s`) | `bind.Pack` + pure-`std` `std.compress.zstd` |
-| **`unsafe` code & lint** | **0 `unsafe` / 0 lint / 0 dead** | Strict `blood-lint.json` (`{"lexicon": true}`, zero `@allow` suppressions); `blood lint --offline` = `0 warnings, 0 advice`, `blood lint --dead --offline` = `0 dead` |
-| **Automated verification** | **762 tests (incl. 18 fuzz targets) + 12 benchmarks** | Verified across `BLOOD_TEST_VM=1`, `--release`, `--guard`, `--asan`, `--tsan`, `--fuzz 100`, `blood bench`, and portable release smoke suite |
+`prana` never installs kernel drivers. Instead, it discovers what your running kernel already exposes, checks permissions, and combines live device topology with narrowly scoped model quirks.
 
----
+`src/hw/discovery.blood` recognizes 15 OEM platform backends plus standard ACPI `platform-profile` and desktop fallbacks:
 
-## Six Things Blood v0.0.30 Lets `prana` Do That Are Hard Elsewhere
+| Vendor family | Detected kernel interfaces |
+| --- | --- |
+| Lenovo (IdeaPad/Yoga, ThinkPad, Legion) | `ideapad_acpi`, `thinkpad_acpi`, `legion-laptop`, `lenovo-wmi-other` |
+| Mainstream laptops (ASUS, Dell, HP, Acer, LG, Samsung, MSI) | `asus-nb-wmi`, `dell-laptop`, `hp-wmi`, `acer-wmi`, `lg-laptop`, `samsung-galaxybook`, `msi-ec`/`msi-wmi` |
+| Linux-first & handheld (Framework, System76, Tuxedo/Clevo, ChromeOS EC, Steam Deck) | `framework_laptop`, `system76_acpi`, `tuxedo_keyboard`/`clevo_acpi`/`uniwill_acpi`, `cros_ec`, `steamdeck` |
 
-### 1. Read-Only Mode & Zero-FFI Sandbox Enforced by the Compiler (`caps` & `needs { ... }`)
+Model-specific workarounds live cleanly in `src/hw/quirks.blood` across 6 vendor profiles plus a generic fallback, so an exception for one laptop never hides good data on another. For example, skipping the hanging `acpitz` thermal zone and filtering the DPTF `SEN4` placeholder sentinel apply strictly to the Lenovo Yoga Pro 9 16IMH9 (`83DN`).
 
-`package.blood` enforces a package-wide compile-time zero-FFI capability sandbox:
-```blood
-caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]
+- `src/hw/corpus_tests.blood` replays simulated multi-vendor hardware trees (Yoga Pro 9, AMD ThinkPad, Framework Laptop 13, ASUS ROG Zephyrus G14, Dell XPS 15, and a desktop workstation).
+- The [Yoga BIOS update log](firmware-architecture.md#live-hardware-verification) documents end-to-end verification on physical hardware. On another model, start with [missing controls and permissions](troubleshooting.md#missing-controls-and-permissions).
+
+## Compile-time read and write isolation
+
+In `src/sysfs.blood`, reading sysfs, checking permissions, and changing settings are separate Blood capabilities checked by the compiler:
+
+| Capability | Permitted operations |
+| --- | --- |
+| `Read` | Read live `/sys` and `/proc` files or replay recorded `.prana-trace` snapshots |
+| `AccessProbe` | Check whether a control path is `writable`, `needs_root`, or `missing` |
+| `Write` | Perform mutations through the live, dry-run, or journaled writer |
+
+Diagnostic commands, read-only MCP tools, and background telemetry probes only receive `Read` and `AccessProbe`. They literally cannot call a writer without failing compilation, and multiple probes can share read access in parallel. Interactive mutations in the [live dashboard](cli-reference.md#live-dashboard) flow through a dedicated write path.
+
+When `prana` changes multiple knobs (such as a preset or a `--verify-seconds` guard), a journal records each previous value and restores them in LIFO order if a later step or health check fails. Because a kernel driver can reject a restore or another service can change a knob mid-flight, `prana` always verifies readback and reports any incomplete rollback clearly.
+
+## Firmware staging
+
+Staging a BIOS update crosses two worlds: Linux writes the capsule to the EFI System Partition, and UEFI flashes it on the next boot. A sudden power cut between writing the file and setting `OsIndications` must never leave UEFI armed to flash a half-written image.
+
+In `src/fw/stage.blood`, two linear types make the safe sequence impossible to bypass:
+
+- `Permit` is a sealed linear value minted only when every hard preflight gate passes. Callers must consume it exactly once via `Permit.discard` or `apply_with_permit`.
+- `StagedCapsule` is returned once the capsule is synced and renamed on the ESP. Every control-flow path must consume it either via `commit_armed` (only after post-rename SHA-256 and `OsIndications` readback succeed) or `rollback` (deleting the file and disarming the efivar).
+
+In `src/fw/stage_tests.blood`, `SimDisk` and `SimFs` inject simulated power loss, short writes, full disks, and I/O failures across every write, sync, and rename barrier to prove `prana` never leaves an incomplete capsule armed. See [how prana verifies an update](firmware-architecture.md#how-prana-verifies-an-update) for the user workflow and host tools.
+
+## Zero-allocation parsers, capabilities, and fuzzing
+
+`package.blood` explicitly declares the runtime capabilities `prana` can access (`Fs`, `Net`, `Process`, `Env`, `Stdio`, `Clock`, `Scheduler`, `Tty`), while delegating heavy network, signature, and archive tools (`curl`, `openssl`, `sha256sum`, `bsdtar`) to standard host utilities only during firmware operations.
+
+Binary parsers for EDID/DisplayID, SMBIOS, ACPI tables, Insyde firmware markers, and EFI signature lists are guarded by `@budget(max_heap_allocs: 0)` tests to enforce zero heap allocations on hot paths. Alongside unit tests, CI runs 18 tape-based property fuzz targets (`blood test --fuzz 100`) covering:
+
+- Binary parsers: EDID and DisplayID extensions, SMBIOS, ACPI (FADT, BGRT, WSMT, DMAR, IVRS, TPM2), Insyde images and SIMD marker scans, UEFI capsules and FMP headers, EFI GUIDs, and EFI signature lists.
+- Formats and safety invariants: compressed trace decoding, multi-vendor topology and adversarial udev-injection safety, and stateful `DaemonCore` lease and threshold model checks under write faults.
+
+## Measurements for v0.3.0
+
+The published Linux x86-64 release binary (`v0.3.0`) is 4,989,000 bytes after extraction, and a local Blood `0.0.30` release build is 5,351,896 bytes. Running `ldd` lists `libc.so.6` as the sole shared library dependency.
+
+```sh
+BLOOD_CPU=generic blood build --opt z --lto thin -o prana
+blood bench --samples 3 --warmup-ms 20 --min-ms 20
 ```
-Even the interactive full-screen `prana watch` cockpit (`src/watch/cockpit.blood`) requires **zero FFI and zero `ncurses`**, using pure-`std` `std.sys.Tty`, `std.sys.Poll`, `std.sys.Signals`, and `std.sys.TimerHeap` with LIFO `defer` restoration and linear Zero-FFI `TtyFd` handles (`/proc/self/fd/{0,1}` → `/dev/tty` → `std.os.Fd.virtual`).
 
-Meanwhile, [src/sysfs.blood](../src/sysfs.blood) splits hardware filesystem access into distinct algebraic capability services:
-- `shareable service prana.sysfs.Read` — read-only inspection backed by `Read.FromFs` on live hosts, O(1) `Map`-indexed `Read.Replay` offline, or `Read.Record` for FlightRecorder capture. Because `Read` and `AccessProbe` are `shareable`, [src/doctor.blood](../src/doctor.blood), [src/status.blood](../src/status.blood), and [src/hw/gpu_clients.blood](../src/hw/gpu_clients.blood) fan out subsystem probes concurrently via `std.tasks.PoolTasks`.
-- `prana.sysfs.Write` — mutating writes backed by `Write.FromFs`, write-proof `Write.DryRun` (requires no `Write` capability at all), or `Write.Journal` (automatic LIFO rollback).
-- `shareable service prana.sysfs.AccessProbe` — read-only permission probing.
+The numbers below are in-memory `blood bench` microbenchmarks measured on fixed inputs on an Intel Core Ultra 9 185H running Linux. Real-world commands talking to live kernel drivers, ACPI methods, and hardware sensors take much longer.
 
-Every diagnostic probe (`src/hw/*`, `doctor`, `status`, `explain`, `security`, `passport`, `tables`, `ctl status`, `audio status`) and all **20 read-only MCP tools** execute strictly under read-only capabilities; accidental writes fail at compile time.
+| Operation (in-memory microbenchmark) | Median per iteration |
+| --- | ---: |
+| Parse display EDID data | 143 ns |
+| Parse an SMBIOS table | 206 ns |
+| Dispatch a daemon request | 1.39 µs |
+| Scan for an Insyde firmware marker | 1.65 µs |
+| Pack and unpack a compressed trace | 6.34 µs |
+| Run `doctor` against an in-memory filesystem | 216 µs |
 
-### 2. True Linear Types & Crash-Safe Atomic Staging for Firmware (`linear struct`)
-
-In [src/fw/stage.blood](../src/fw/stage.blood), firmware staging uses namespace-sealed `linear struct` types (`Permit`, `StagedCapsule`) so staging cannot skip safety gates or drop an uncommitted capsule on an error path, paired with `std.sys.AtomicFile.commit_durable_staged` and post-rename FAT32 `sha256sum` read-back. Both generic LVFS FMP capsules and Lenovo `<MTM4>_Win11.xml` / Insyde `isFlashApp` capsules share this exact linear staging pipeline.
-
-### 3. Exhaustive Power-Loss Crash Simulation Inside `blood test`
-
-In [src/fw/stage_tests.blood](../src/fw/stage_tests.blood), `prana` executes the real `stage_firmware` code against `std.sim.SimDisk` + `std.sys.SimFs` + `std.sim.sim_fs_cut_sweep()` with fault injection (`eio_at`, `short_write_at`, out-of-space), proving that a power cut at any write, sync, or rename barrier never leaves `OsIndications` armed without the exact verified capsule durably synced on the ESP.
-
-### 4. Compiler-Verified Zero-Allocation Parsers, Fuzzing & Microbenchmarks
-
-- **`@budget(max_heap_allocs: 0)`** verified wrappers in [src/hw/edid_tests.blood](../src/hw/edid_tests.blood) and [src/hw/tables_tests.blood](../src/hw/tables_tests.blood) cover EDID 1.4, CEA-861, DisplayID 1.3/2.0, SMBIOS Types 0/1/4/17, and ACPI `FACP`/`BGRT`/`WSMT`/`DMAR`/`IVRS`/`TPM2`.
-- **Zero-copy `mmap_ro_os`** in [src/fw/inspect.blood](../src/fw/inspect.blood) and **SIMD `std.simd.u8x32`** marker scanning in [src/fw/insyde.blood](../src/fw/insyde.blood).
-- **18 `std.Tape` fuzz/property targets** (`blood test --fuzz 100`) spanning UEFI capsules, Insyde headers, EDID/DisplayID 2.0, SMBIOS/ACPI tables, EFI signature lists, PRNT v1/v2 traces, multi-vendor udev injection matrices, and stateful `DaemonCore` model checks.
-- **12 `blood bench` microbenchmarks** in [src/bench.blood](../src/bench.blood) tracking parser throughput, discovery/doctor/GPU-client serial vs parallel latency, FlightRecorder round-trips, redaction speed, and daemon RPC latency.
-
-### 5. Composable Effect Middleware, Typed CLI, MCP 2025-06-18 & Multiplexed Daemon
-
-- **Atomic reversible scenes (`src/profile.blood`) & safe fixes (`src/setup.blood`):** Compose `prana.ctl.Knob` (11 canonical Tier-1 knobs including `BacklightBrightness`), `prana.sysfs.Write.Journal` LIFO rollback, multi-sample `VerifyGuard`, targeted `prana.display.apply_scene_display` + `restore_scene_display`, and composite auto-reverting daemon leases (`--ttl-ms`).
-- **PRNT v2 FlightRecorder & Time Machine (`src/flight.blood`, `src/history.blood`, `src/passport.blood`):** Zstd-compressed `PRNT v2` traces with privacy audit, offline quirk-profile drafting, direct trace diffing, longitudinal JSONL ledger, bounded timeline regression bisection, and self-verified Hardware Passports.
-- **Typed CLI (`src/cli.blood`):** `@derive(cli.Command)` with struct flattening, `conflicts:`, `allow_non_letter_hyphens`, shell completion generation (`bash`, `zsh`, `fish`), and `cli.ErrorStyle.Json`.
-- **MCP 2025-06-18 (`src/mcp.blood`):** 20 RO tools (`27` with `--allow-write`), 5 subscribable resources (`notifications/resources/updated`), 5 prompts, `@derive(std.JsonSchema)` input schemas (plus `outputSchema` on 7 core tools), and strict unknown-field rejection.
-- **Multiplexed Unix daemon (`src/daemon/*`):** Mode-`0600` socket, fail-closed `std.sys.Unix.peer` UID checks, WAL-backed crash-recoverable leases, declarative `policies.json` engine with hysteresis and human-priority yielding, NDJSON `subscribe` streams, and hardened `systemd --user` unit generation.
-
-### 6. Multi-Device Discovery & Declarative Quirk Isolation
-
-Single-pass `SysfsInventory` ([src/hw/discovery.blood](../src/hw/discovery.blood)) + declarative quirk table ([src/hw/quirks.blood](../src/hw/quirks.blood)) + hardware corpus tests ([src/hw/corpus_tests.blood](../src/hw/corpus_tests.blood)) cleanly support **15 OEM/EC platform backends** (IdeaPad/Yoga, ThinkPad, Legion, ASUS, Dell, HP, System76, MSI, Acer, LG, Samsung, Framework, Tuxedo/Clevo, ChromeOS EC, Steam Deck) plus `GenericAcpi` and battery-less desktops, alongside multi-vendor smart-amps (`TAS2781`, Cirrus `CS35L41`/`CS35L56`, SOF/Realtek).
-
----
-
-## Pragmatic Security Boundaries
-
-- **No unaudited Blood TLS or crypto on firmware paths:** HTTPS fetches, SHA-256 checksums, and LVFS Jcat PKCS#7 signature verification (`openssl cms -verify` against pinned `LVFS_CA_PEM`) delegate to pre-installed host `curl --proto =https --tlsv1.2`, `sha256sum`, `openssl`, and `bsdtar` behind mockable capability services.
-- **Zero extra package dependencies:** Never invokes `pacman`, `yay`, `paru`, `fwupd`, `innoextract`, `cabextract`, or `7z`.
-- **Never modifies `/usr/share/omarchy/`** and enforces canonical realpath + parent-symlink containment in `prana setup --apply`.
+Want to run the test and fuzz suites locally or add support for your laptop? Check [CONTRIBUTING.md](../CONTRIBUTING.md) or [report a hardware quirk](troubleshooting.md#report-a-hardware-quirk).

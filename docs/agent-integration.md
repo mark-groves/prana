@@ -1,97 +1,197 @@
-# Agent Integration & Blood Safety Architecture
+# Scripts, AI agents, and the user daemon
 
-This document describes `prana` v2's machine-readable contracts, autonomy tiers, Omarchy skill installation, MCP 2025-06-18 server, user daemon, and Blood-native safety architecture.
+`prana` gives shell scripts and AI assistants structured, read-only visibility into Linux hardware without needing root access or a background service. Shell scripts can parse `--json` directly from the CLI, and AI clients that speak the Model Context Protocol (MCP) can connect over standard input and output in seconds. When you want long-term telemetry history, live event streams, policy automation, or temporary settings that automatically roll back, add the lightweight user daemon.
 
-## Hard Invariants
+## JSON output
 
-1. **Pure safe Blood (`v0.0.30`, `prana v0.3.0`):** zero `unsafe` blocks across ~142,600 lines, compile-time zero-FFI capability sandbox in `package.blood` (`caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]`), and strict `blood-lint.json` (`{"lexicon": true}`, zero `@allow` suppressions, `blood lint --offline` = `0 warnings, 0 advice`, `blood lint --dead --offline` = `0 dead`).
-2. **Zero Arch package dependencies:** never installs or invokes `pacman`, `yay`, `paru`, `fwupd`, `innoextract`, `cabextract`, or `7z`. Firmware transport, signature verification, and extraction reuse only pre-installed `curl`, `sha256sum`, `openssl`, `bsdtar`, `findmnt`, `lsblk`, `df`, `lsattr`, and `chattr`.
-3. **Never modifies `/usr/share/omarchy/`** and never invokes `omarchy-update-firmware` (and falls back cleanly to standard Linux `notify-send --` with `--` option terminator on non-Omarchy desktop environments).
-4. **Fail-closed hardware safety across heterogeneous Linux hosts:** standard Linux knobs (`platform_profile`, `cpu_epp`, `backlight_brightness`, `charge_control_{start,end}_threshold` with `start < end` cross-threshold validation, `*:kbd_backlight`, `preset`, `auto-power`) work without `--force` on any Linux host, while IdeaPad-specific ACPI toggles (`conservation`, `camera`, `fn-lock`, `usb-charging`) and `charge-type` enforce the `LENOVO / 83DN` DMI guard unless `--force` is passed. `fw stage`/`unstage` default to dry-run (`--apply` is strictly Tier-2 human-gated).
-5. **Minimal privilege boundaries:** `needs_root` reporting without crashing, dynamic device-scoped `90-prana.rules` (strict `[A-Za-z0-9._:-]+` allowlist + `--`), `prana setup --apply` restricted strictly to user-owned Tier-1 files (with realpath/parent-symlink containment), `prana fix --apply-safe` restricted strictly to `autonomous_safe` Tier-1 remediations, and a mode-`0600` Unix daemon socket with fail-closed `std.sys.Unix.peer` UID verification.
+Start with `status`, `doctor`, and `explain` to inspect a machine cleanly from any script:
 
-## Versioned JSON Contract (`schema_version: 2`)
+```sh
+prana status --json
+prana doctor --only-issues --json
+prana explain --json
+```
 
-Every command supports `--json` (`-j`) and emits valid JSON on **stdout** — including on errors:
+In `status`, start with `summary` (`ok`, `warn`, `fail`, `needs_root`) and `issues`. In `explain`, read `chains` for causal hypotheses, supporting `evidence`, and typed `remediations`, and always check `observability_gaps` before drawing conclusions from missing sensors.
+
+For example, an illustrative excerpt from `prana explain --json` (simulated output):
 
 ```json
 {
   "schema_version": 2,
   "ok": false,
-  "command": "prana ctl preset",
-  "error": {
-    "code": "STATE_CONFLICT",
-    "message": "Previous value did not match expected state",
-    "detail": "expected=balanced actual=performance",
-    "privilege": null
+  "root": "/",
+  "chains": [
+    {
+      "id": "dgpu_wake_on_battery",
+      "title": "Dedicated GPU is staying awake on battery",
+      "severity": "warn",
+      "confidence_pct": 85,
+      "evidence": ["dGPU runtime_status=active while discharging"],
+      "remediations": []
+    }
+  ],
+  "observability_gaps": []
+}
+```
+
+With `jq`, you can pull out key fields from `status` or `explain` without running any suggested actions:
+
+```sh
+prana status --json | jq '{model, battery_pct, summary, issues}'
+prana explain --json | jq '.chains[] | {id, title, evidence}'
+```
+
+Always check the [exit codes](cli-reference.md#exit-codes) alongside the JSON body. A command that exits `0` can still report warnings or skipped checks, and a failing command can still write structured JSON to standard output.
+
+- All `--json` error responses return an `ErrorEnvelope` with `schema_version: 2` and `ok: false`.
+- Success reports that include `schema_version: 2`: `status`, `doctor`, `explain`, `probe-burst`, `snapshot`, `diff`, `bundle`, `notify`, `reboot-verify`, `display`, `hook battery-low`, `setup`, `fix`, `profile`, `ctl udev-rules`, `ctl auto-power-rules`, `ctl preset --verify-seconds N`, `ctl auto-power --verify-seconds N`, `security`, `trace` (except `trace replay --view tables|edid`), `history`, `timeline`, and `passport`.
+- Success reports that omit `schema_version`: `ctl status`, all single-knob `ctl` writes (with or without `--verify-seconds`), `ctl preset` and `ctl auto-power` without `--verify-seconds`, `gpu clients`, `esrt`, `tables`, `trace replay --view tables|edid`, all `fw` subcommands, all `audio` JSON subcommands, and all `daemon` client RPC subcommands. (MCP `prana_policy_explain` returns `schema_version: 1`.)
+- `watch --json` and `daemon events --json` stream newline-delimited JSON (one compact object per line, without `schema_version` on streamed items). Add `--count 3` to stop after three samples or events.
+- `audio unit`, `daemon unit`, `completions`, and `mcp` do not use `--json` output (check `--help` on any subcommand).
+
+## Connect an MCP client
+
+Run `prana setup --components mcp-config` to print a ready-to-merge client configuration. For clients that use `mcpServers`, merge this entry into your existing config:
+
+```json
+{
+  "mcpServers": {
+    "prana": {
+      "command": "prana",
+      "args": ["mcp"]
+    }
   }
 }
 ```
 
-### Normalized Exit Codes
+If a desktop client does not inherit your shell `PATH`, replace `"prana"` with the full path from `command -v prana`. Restart the client and ask it to call `prana_status` and explain any warnings. The client launches `prana mcp` over stdio using JSON-RPC 2.0 (1 MiB line limit), with no network listener opened.
 
-| Code | Meaning |
+### Read-only tools
+
+By default, `prana mcp` exposes 20 read-only tools:
+
+| Purpose | Tool names |
 | --- | --- |
-| `0` | Success, `warn`, `needs_root` on read-only probes, `dry_run_ready`, `nothing_staged` |
-| `1` | Diagnostic `fail`, unhealthy audio check, verification rollback, refused explicit fix, blocked gate, or I/O error |
-| `2` | Invalid CLI flag, value, component, preset, audio mode, unknown fix ID, or out-of-range level |
-| `3` | `needs_root` on mutating command |
-| `4` | Guard rejection (`NotTargetModel`) or CAS `StateConflict` (`--expect-previous`) |
+| Diagnostics | `prana_status`, `prana_doctor`, `prana_explain`, `prana_probe_burst` |
+| Devices and audio | `prana_thermal`, `prana_gpu_clients`, `prana_edid`, `prana_audio_status` |
+| Controls and desktop | `prana_ctl_status`, `prana_omarchy` |
+| Firmware and security | `prana_tables`, `prana_esrt`, `prana_security` |
+| History, diffs, and plans | `prana_history`, `prana_diff`, `prana_plan_tier2` |
+| Daemon and policies | `prana_daemon_status`, `prana_daemon_ring`, `prana_daemon_leases`, `prana_policy_explain` |
 
-## Key Agent-Ready Commands
+`prana_plan_tier2` returns a structured plan for a human to review. The MCP server can never install system rules, override model checks with `--force`, or stage firmware.
 
-| Command | Purpose |
+The server negotiates MCP protocol versions `2024-11-05`, `2025-03-26`, and `2025-06-18` (default, enabling `outputSchema` and `structuredContent`). It rejects unknown input fields and writes warnings to standard error.
+
+- Subscribable `application/json` resources (5): `prana://status`, `prana://explain`, `prana://daemon/ring`, `prana://daemon/leases`, and `prana://history/summary`.
+- Built-in prompts (5): `diagnose_battery_drain`, `triage_dgpu_wakelock`, `investigate_thermal_clamp`, `safe_bios_update_plan`, and `post_reboot_firmware_verify`.
+
+### Allow changes from a trusted client
+
+Passing `--allow-write` after `mcp` unlocks 7 additional tools. Only the first two default to preview mode:
+
+| Tool | Behavior when called |
 | --- | --- |
-| `prana status --json` | Single atomic hardware, power, thermal, dGPU, audio, control, daemon, and issue snapshot |
-| `prana doctor [--only-issues] [--fix] --json` | Full or issues-only diagnostic report (`--fix` emits dry-run grouped remediation plan) |
-| `prana explain --json` | Causal chains (thermal/BDPROCHOT, underpowered charger, PPD drift, CPU cluster divergence, dGPU wake-locks, S0ix/PCIe PM, TAS2781/Cirrus/SOF audio, rapid charge, longitudinal kernel/BIOS regressions) + tiered remediations |
-| `prana fix [--apply-safe] [--id REM_...] --json` | Grouped `[Tier 1 safe]` / `[Tier 2 human-gated]` / `[Observe]` plan; `--apply-safe` runs ONLY `autonomous_safe` items with CAS + `VerifyGuard` rollback |
-| `prana probe-burst [--seconds N] --json` | Active `1..=10s` micro-experiment with power budget, C-state/`pmc_core` deltas, top CPU/context-switch processes, IRQ/wakeup deltas, and dGPU duty |
-| `prana security --json` | Full hardware/platform security posture (Secure Boot, TPM 2.0, IOMMU/DMA, kernel mitigations, ACPI WSMT/DMAR/IVRS/TPM2, privacy) |
-| `prana passport [--markdown \| --json] [--trend]` | Shareable, self-verified, privacy-redacted hardware passport report card |
-| `prana display status \| ac-switch --json` | EDID/DisplayID 2.0, backlight, compositor modes (Hyprland/KDE/wlr-randr), and AC/battery Hz/VRR switching |
-| `prana audio list \| status \| set \| sinks \| health \| bt --json` | Generic & Dolby restart-free EQ presets (`off` bypass), PipeWire runtime health (Dummy Output/xruns), and Bluetooth codec inspection/switching |
-| `prana profile list \| show \| apply --json` | Reversible multi-knob Tier-1 scenes with atomic LIFO journal rollback or composite `--ttl-ms` daemon leases |
-| `prana setup [--apply] --json` | Dry-run-first host audit; `--apply` installs ONLY user-owned Tier-1 files and emits audited Tier-2 root commands |
-| `prana trace record \| replay \| inspect \| audit \| profile-draft --json` | Redacted zstd-compressed **PRNT v2** flight-recorder lifecycle (zero host access on replay) |
-| `prana diff <BASE> <CUR> --json` | Direct comparison of snapshots, sysroots, or `.prana-trace` archives |
-| `prana history \| timeline list\|record\|regress\|diff-last-good --json` | Longitudinal hardware ledger and regression bisection |
-| `prana bundle --out DIR --json` | Complete redacted incident package (includes `trace.prana-trace` and opportunistic `daemon_context.json`) |
+| `prana_ctl_set` | Defaults to `dry_run: true`. Covers the 11 sysfs controls and `preset`; never allows `--force`. |
+| `prana_audio_set` | Defaults to `dry_run: true`. Supports `music` and `dynamic` only; returns a Tier-2 `ApprovalPlan` if a full PipeWire restart would be needed and `no_restart` is not set. |
+| `prana_lease_extend` | Acts immediately (no `dry_run`). Resets remaining time on an active lease. |
+| `prana_lease_revert` | Acts immediately (no `dry_run`). Restores the previous value right away. |
+| `prana_lease_commit` | Acts immediately (no `dry_run`). Keeps the current value and cancels automatic restoration. |
+| `prana_bundle` | Writes redacted diagnostic files immediately (no `dry_run`) under `$XDG_STATE_HOME/prana/bundles/<slug>`. |
+| `prana_reboot_verify` | Defaults to `dry_run: false`. Always writes the pre-reboot snapshot and `post-reboot.md` under `$XDG_STATE_HOME/prana/bundles/<slug>`; rejects `register` and never registers with Omarchy. |
 
-## Autonomy Tiers & Polkit
+For example, preview quiet mode with `prana_ctl_set`:
 
-- **Tier 0 (`observe`):** read-only probes (`status`, `doctor`, `explain`, `probe-burst`, `security`, `passport`, `display status`, `audio list|status|sinks|health|bt`, `profile list|show`, `tables`, `esrt`, `gpu clients`, `history`, `timeline list|regress|diff-last-good`), dry-runs (`setup`, `fix`, `ctl ... --dry-run`, `profile apply --dry-run`, `fw stage` / `fw unstage` without `--apply`), `snapshot`, `diff`, `bundle`, `trace`, and `prana_plan_tier2`.
-- **Tier 1 (`autonomous_safe`):** reversible wheel-writable `ctl` knobs (`preset`, `profile`, `epp`, `kbd`, `brightness`, `charge-start-threshold`, `charge-end-threshold`, IdeaPad toggles on `83DN`), restart-free `audio set <mode|off>`, `audio bt codec`, `display ac-switch`, `profile apply`, `fix --apply-safe`, `setup --apply` (user-owned files only), and daemon leases (`--ttl-ms`). Always preview with `--dry-run`, guard with `--expect-previous`, and verify with `--verify-seconds`.
-- **Tier 2 (`human_gated`):** `fw stage --apply`, **`fw unstage --apply`**, `/etc/udev/rules.d/*`, root-owned `/usr/local/bin/prana`, modprobe/kernel changes, full PipeWire restarts, and `--force` DMI overrides. Never auto-executed by `prana mcp`, `prana daemon`, `prana setup --apply`, or `prana fix --apply-safe`.
-
-When a user approves a privileged headless action, announce it via `omarchy.polkit` before invoking `pkexec`:
-
-```sh
-omarchy-shell omarchy.polkit expect /usr/local/bin/prana "Inspect ESRT and GPU clients"
-pkexec /usr/local/bin/prana esrt --json
+```json
+{
+  "knob": "preset",
+  "preset": "quiet",
+  "dry_run": true
+}
 ```
 
-## Install the Omarchy Agent Skill (Opt-In)
+When applying a change (`"dry_run": false`), pass `expect_previous` with the value you just read so the write aborts if something else changed the control first. With `prana_ctl_set`, you can pass `verify_seconds` to monitor the change or `lease_ttl_ms` for a daemon-managed temporary setting (if the daemon is not running, a leased request fails rather than falling back to a permanent write). Review [SECURITY.md](../SECURITY.md) before enabling `--allow-write`.
 
-`prana setup --apply --components skill` (or `ln -sfn "$PWD/skill" ~/.agents/skills/prana`) installs a user-owned symlink that `omarchy-agent-skills-link` preserves across updates without modifying `/usr/share/omarchy/`.
+## Run the daemon
 
-## MCP 2025-06-18 Server (`prana mcp`)
+The user daemon runs unprivileged in your login session, collecting history (a fresh install shows zero records in `prana history` until the daemon runs), streaming live events, evaluating policies, and managing timed leases. Review `$XDG_CONFIG_HOME/prana/policies.json` before starting it if you already have rules configured.
 
-Pure-`std` stdio JSON-RPC 2.0 server (`src/mcp.blood`) negotiating protocol versions `2024-11-05`, `2025-03-26`, and `2025-06-18` (default `2025-06-18`), with `@derive(std.JsonSchema)` input schemas across all tools (and `outputSchema` on 7 core tools under `2025-06-18`), tool `annotations` (`openWorldHint: false`), strict unknown-field rejection, and `StderrWarnLog` to `stderr`:
+To try the daemon interactively, start `prana daemon` in one terminal and query it from another:
 
-- **20 read-only tools (default, statically isolated from hardware writes):**
-  `prana_status`, `prana_doctor`, `prana_explain`, `prana_esrt`, `prana_ctl_status`, `prana_audio_status`, `prana_gpu_clients`, `prana_thermal`, `prana_omarchy`, `prana_edid`, `prana_tables`, `prana_plan_tier2`, `prana_probe_burst`, `prana_daemon_status`, `prana_daemon_ring`, `prana_daemon_leases`, `prana_policy_explain`, `prana_diff`, `prana_security`, and `prana_history`.
-- **+7 opt-in Tier-1 write tools (`--allow-write`, 27 total; default `dry_run: true`, refuse Tier-2/`--force`):**
-  `prana_ctl_set` (covers all 11 canonical `prana.ctl.Knob` controls including `backlight_brightness` plus `preset`), `prana_audio_set` (accepts `"music"` or `"dynamic"` only; use CLI `prana audio set` for `"off"` or custom user presets), `prana_lease_extend`, `prana_lease_revert`, `prana_lease_commit`, `prana_bundle`, and `prana_reboot_verify`.
-- **5 subscribable resources (`resources/list`, `resources/read`, `resources/subscribe`, live `notifications/resources/updated` relayed from daemon):**
-  `prana://status`, `prana://explain`, `prana://daemon/ring`, `prana://daemon/leases`, and `prana://history/summary`.
-- **5 guided prompts (`prompts/list`, `prompts/get`):**
-  `diagnose_battery_drain`, `triage_dgpu_wakelock`, `investigate_thermal_clamp`, `safe_bios_update_plan`, and `post_reboot_firmware_verify`.
+```sh
+prana daemon ping
+prana daemon status
+prana daemon ring --limit 5
+prana daemon shutdown
+```
 
-## User Hardware Daemon (`prana daemon`)
+A clean shutdown (`prana daemon shutdown`, `SIGINT`, or `SIGTERM`) restores all active leases automatically. Stop any manual instance before starting the systemd service.
 
-Listens on a mode-`0600` Unix domain socket (`$XDG_RUNTIME_DIR/prana.sock`) with multiplexed `Poll` + `TimerHeap` client handling and fail-closed `std.sys.Unix.peer` UID verification:
-- Rolling telemetry & dGPU wake-burst ring buffer (directly consumed by `prana watch --daemon`, `prana bundle`, and `prana mcp`).
-- WAL-persisted time-bounded Tier-1 leases (`create`, `extend`, `revert`, `commit`) with crash recovery and automatic LIFO expiry rollback.
-- Declarative `$XDG_CONFIG_HOME/prana/policies.json` policy engine (`status`, `dry-run`, `history`, `reload`) with hysteresis, cooldowns, and human/manual-lease priority yielding.
-- Live NDJSON event streaming (`prana daemon events [--filter TYPES]`) and hardened user unit generation (`prana daemon unit`: `UMask=0077`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `KillSignal=SIGTERM`).
+### Start at login with systemd
+
+Preview the service file with `prana daemon unit`, then install it for your user account and reload systemd:
+
+```sh
+prana setup --components daemon-unit --apply
+systemctl --user daemon-reload
+```
+
+Check the executable path before starting the service. The v0.3.0 unit runs `ExecStart=/usr/bin/prana daemon`. If you installed `prana` to `~/.local/bin/prana`, run `systemctl --user edit prana-daemon.service` and add this override above the editor's comment line (the empty `ExecStart=` clears the default command):
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/prana daemon
+```
+
+Verify the merged unit with `systemctl --user cat prana-daemon.service`, then enable and start it:
+
+```sh
+systemctl --user enable --now prana-daemon.service
+prana daemon status
+```
+
+To stop the service and disable login startup, run `systemctl --user disable --now prana-daemon.service`.
+
+### Samples, socket, and live events
+
+By default, the daemon keeps a 120-sample ring sampled every 2 seconds. Tune it with `--ring N`, `--interval-ms MS`, `--max-ticks N`, or `--notify-alerts`.
+
+The socket path defaults to `$XDG_RUNTIME_DIR/prana.sock`, falling back to `$XDG_STATE_HOME/prana/prana.sock` (inside a mode `0700` directory) or `~/.local/state/prana/prana.sock`. Both the socket and its lease write-ahead log (`<socket>.leases`) use mode `0600`. Pass the same `--socket PATH` to the daemon and clients when using a custom location.
+
+Follow live events with `prana daemon events` or filter by a comma-separated list of up to 32 event types (for example `prana daemon events --filter ac_changed,dgpu_wake_burst,high_draw_alert`). Emitted event types are `sample`, `ac_changed`, `dgpu_wake_burst`, `thermal_clamp_changed`, `ppd_drift_changed`, `high_draw_alert`, `sleep_cycle_completed`, `lease_created`, `lease_extended`, `lease_expired`, `lease_reverted`, `lease_committed`, and `policy_bundle_triggered`.
+
+### Timed leases
+
+A lease records the previous setting and restores it automatically when the TTL expires or the daemon shuts down cleanly. Creation takes effect immediately, supports TTLs from `1` to `86400000` ms (default `30000`), accepts `--expect-previous`, and refuses `--force`. For example, preview `prana ctl preset quiet --dry-run`, then test it for 30 seconds with `prana daemon lease create preset quiet --ttl-ms 30000`.
+
+| Command | Effect |
+| --- | --- |
+| `prana daemon lease list` | List active leases and their IDs |
+| `prana daemon lease create KNOB VALUE --ttl-ms MS` | Apply a setting now and revert when the lease expires |
+| `prana daemon lease extend ID --ttl-ms MS` | Reset the remaining duration from now |
+| `prana daemon lease revert ID` | Restore the previous value immediately |
+| `prana daemon lease commit ID` | Keep the current value and cancel automatic restoration |
+
+### Policy automation
+
+The daemon reads `$XDG_CONFIG_HOME/prana/policies.json` by default (`--policy-file FILE` overrides the path). Policy files require `version: 1`, reject unknown fields, and cap at 64 rules and 256 KiB. Rules match conditions under `when` (`ac_online`, `battery_pct_lte`, `pkg_temp_c_gte`, `dgpu_active_on_battery_s_gte`, `thermald_clamp`, `ppd_drift`, `external_display_connected`) with optional `hold_s` (`0` to `86400`) and `cooldown_s` (`0` to `604800`), triggering an `action.kind` of `knob`, `preset`, `notify`, or `bundle`.
+
+- `prana daemon policy status` inspects loaded rules and validation errors.
+- `prana daemon policy dry-run` evaluates rules once without changing hardware.
+- `prana daemon policy history` shows recent policy decisions.
+- `prana daemon policy reload` (or sending `SIGHUP`) reloads the policy file without restarting the daemon.
+
+## Install the agent skill
+
+The [agent skill](../skill/SKILL.md) teaches coding agents how to diagnose hardware step by step, respect preview defaults, and ask for explicit approval before privileged operations. It works alongside MCP or with plain CLI commands.
+
+Preview where `prana` finds the skill and where it will link it, then apply the symlink at `~/.agents/skills/prana`:
+
+```sh
+prana setup --components skill
+prana setup --components skill --apply
+```
+
+If you built from source or prefer a manual install, copy `skill/SKILL.md` into `$HOME/.local/share/prana/skill/SKILL.md` before running `prana setup --components skill --apply`, or symlink `skill/SKILL.md` directly into your agent's skills directory. Installing the skill never enables `--allow-write`.

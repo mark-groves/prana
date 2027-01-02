@@ -1,35 +1,64 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+`prana` separates read-only hardware diagnostics, user-level settings, and privileged system operations so you always know what a command can touch before you run it.
 
-Please report security issues privately using GitHub Security Advisories for `mark-groves/prana`:
-https://github.com/mark-groves/prana/security/advisories/new
+## Report a vulnerability
 
-Do not open public issues for suspected vulnerabilities involving firmware parsing, privilege boundaries, or package verification. Maintainers aim to acknowledge private reports within **72 hours** and coordinate remediation before public disclosure.
+Please [report suspected vulnerabilities privately on GitHub](https://github.com/mark-groves/prana/security/advisories/new). Use private advisories for issues involving firmware parsing, capsule or archive verification, privilege boundaries, or disclosure of private data, and keep sensitive details out of public issues and pull requests.
 
-## Important User Risk Disclaimers
+Include your `prana` version, how you installed it, the affected command, and the smallest reproducer you have. Maintainers aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
 
-- **UEFI / LVFS firmware staging (`prana fw stage --apply`):** Updating system BIOS/UEFI firmware carries inherent hardware risk (including bricking on power loss or defective OEM firmware) even with preflight checks, checksum/signature verification, and dry-run defaults. Always review firmware release notes, keep AC power connected with adequate battery charge, and back up important data before passing `--apply`.
-- **Optional `wheel` udev rules (`90-prana.rules`):** Installing the generated udev rules grants all members of the `wheel` group passwordless write access to the explicitly scoped hardware sysfs knobs (power profile, CPU EPP, backlight, keyboard backlight, battery charge thresholds, and IdeaPad ACPI toggles).
-- **Opt-in MCP write mode (`prana mcp --allow-write`):** Enabling `--allow-write` authorizes connected AI agents to invoke reversible Tier-1 hardware controls (defaulting to `dry_run: true`, strictly refusing Tier-2 / `--force`). Only enable it for trusted local agent sessions.
-- **Local user daemon (`prana daemon`):** The mode-`0600` Unix socket verifies peer UID via `SO_PEERCRED` (`std.sys.Unix.peer`), meaning any process running under your own Linux user account can query telemetry or request Tier-1 leases.
-- **Audio & policy configuration:** `prana audio set` manages symlinks under `~/.config/pipewire/` and `~/.config/wireplumber/`; `prana daemon` reads user-authored declarative policies strictly from `$XDG_CONFIG_HOME/prana/policies.json` (`deny_unknown_fields: true`, Tier-1/read-only actions only).
+## Which commands can change your machine
 
-## Security Boundaries
+Read-only commands (`prana status`, `doctor`, `explain`, `probe-burst`, `security`, `esrt`, `tables`, `gpu clients`, `display status`, `audio health`, `audio sinks`, `audio bt`, `history`, `timeline list`, `diff`, and `trace replay`) inspect hardware without modifying system settings.
 
-- **Userspace only:** `prana` does not ship kernel modules, SPI flashers, or modprobe overrides.
-- **Zero `unsafe` Blood & zero FFI:** All ~142,600 lines — including binary SMBIOS/ACPI/EDID/DisplayID/UEFI parsers, the `std.sys.Tty` interactive cockpit, PipeWire/Wayland JSON parsers, the MCP server, and the multiplexed Unix daemon — are written in pure safe Blood with explicit bounds and overflow checks, compile-time zero-FFI capability pinning (`package.blood`: `[.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]`), strict `blood-lint.json` (`{"lexicon": true}`, zero `@allow`), compile-time `prana.sysfs.Read`/`prana.sysfs.Write` separation, and linear firmware staging permits (`prana.fw.stage.Permit` / `StagedCapsule`).
-- **No unaudited Blood TLS/crypto on firmware paths:** HTTPS fetches, SHA-256 verification, and LVFS Jcat PKCS#7 signature verification delegate to pre-installed host `curl --proto =https --tlsv1.2`, `sha256sum`, and `openssl cms -verify` behind mockable capability services with strict host allowlists (`https://download.lenovo.com/`, `https://cdn.fwupd.org/`). LVFS Jcat verification pins the official LVFS CA root (`LVFS_CA_PEM` in `src/fw/lvfs.blood`). Archive extraction delegates to host `bsdtar` with path-traversal, symlink, and size checks.
-- **No Arch package installs:** `prana` never invokes `pacman`, `yay`, `paru`, `fwupd`, `innoextract`, or `cabextract`.
-- **Fail-closed Tier-1 vs Tier-2 boundaries:**
-  - Diagnostic commands (`status`, `doctor`, `explain`, `security`, `passport`, `tables`, `display status`, `audio health`) are strictly read-only.
-  - `prana setup` defaults to dry-run; `prana setup --apply` installs ONLY user-owned Tier-1 files atomically with canonicalized realpath and parent-symlink guards that refuse writes into `/usr/share/omarchy/`, `/etc/udev/rules.d/`, or `/usr/local/bin/`, and never auto-runs root/udev commands.
-  - `prana fix` defaults to dry-run; `prana fix --apply-safe` executes ONLY `autonomous_safe` Tier-1 remediations in-process via `prana.ctl` with CAS (`--expect-previous`) + `VerifyGuard` rollback, strictly refusing all `human_gated` items, `--force`, firmware, and root operations.
-  - `prana profile` (`profiles.json` parsed with `deny_unknown_fields: true`) composes strictly Tier-1 primitives with LIFO rollback across sysfs, brightness, and display (or atomic auto-reverting daemon leases with `--ttl-ms` for sysfs-only scenes).
-  - `prana fw stage` and `fw unstage` default to dry-run (`--apply` is strictly Tier-2 human-gated).
-  - `prana ctl udev-rules` enforces a strict `[A-Za-z0-9._:-]+` allowlist (rejecting traversal, leading `-`/`.`, and shell/udev metacharacters) and `--` before every path across `platform_profile`, CPU EPP, `*:kbd_backlight`, `/sys/class/backlight/*`, `BAT*/charge_control_{start,end}_threshold`, and `ideapad_acpi`.
-  - Standard Linux knobs (`platform_profile`, `cpu_epp`, `backlight_brightness`, `charge-start-threshold` `0..=99`, `charge-end-threshold` `1..=100` with `start < end` validation, `*:kbd_backlight`, `preset`, `auto-power`) work without `--force`; IdeaPad ACPI toggles and `charge-type` enforce the `LENOVO / 83DN` DMI guard unless `--force` is passed.
-- **Privacy redaction by construction:** `snapshot`, `bundle`, `trace record` (PRNT v2), and `passport` omit/redact DMI/battery/EDID serials, GPU UUIDs, MAC addresses, usernames, and raw certs/PCR digests; `prana passport` and `prana trace audit` self-verify redaction and fail closed if any sensitive token is detected.
-- **Terminal & subprocess safety:** The interactive `prana watch` cockpit sanitizes untrusted dynamic strings (`/proc/<pid>/comm`, DMI, leases) against C0/DEL/C1 control-sequence injection, uses a stateful CSI/SS3 escape parser across stdin chunks so split arrow keys never trigger hotkeys, handles `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`, and guarantees raw-mode/alt-screen restoration via LIFO `defer`. All external commands (`hyprctl`, `kscreen-doctor`, `wlr-randr`, `pw-dump`, `wpctl`, `pw-cli`, `systemctl`, `omarchy-notification-send`, `notify-send --`) execute via strict argv arrays with zero shell interpolation and bounded timeouts/output caps.
-- **Statically isolated MCP 2025-06-18 server (`prana mcp`):** Exposes **20** read-only tools by default (`prana_status`, `prana_doctor`, `prana_explain`, `prana_esrt`, `prana_ctl_status`, `prana_audio_status`, `prana_gpu_clients`, `prana_thermal`, `prana_omarchy`, `prana_edid`, `prana_tables`, `prana_plan_tier2`, `prana_probe_burst`, `prana_daemon_status`, `prana_daemon_ring`, `prana_daemon_leases`, `prana_policy_explain`, `prana_diff`, `prana_security`, `prana_history`), **5** subscribable resources, and **5** prompts with `@derive(std.JsonSchema)` input schemas (and `outputSchema` on 7 core tools), `openWorldHint: false`, strict unknown-field rejection, and `StderrWarnLog` to `stderr`. Opt-in Tier-1 write tools (`prana_ctl_set`, `prana_audio_set`, `prana_lease_extend`, `prana_lease_revert`, `prana_lease_commit`, `prana_bundle`, `prana_reboot_verify` — **27 total**) require `--allow-write`, default to `dry_run: true`, and refuse Tier-2 or `--force` requests.
-- **Authenticated local daemon (`prana daemon`):** Binds a mode-`0600` Unix domain socket with fail-closed `std.sys.Unix.peer` UID verification, WAL-persisted crash-recovery leases, declarative `$XDG_CONFIG_HOME/prana/policies.json` (`deny_unknown_fields: true`), hardened systemd unit directives (`UMask=0077`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `KillSignal=SIGTERM`), and `StderrWarnLog` to `stderr`.
+For continuous read-only monitoring, use `prana watch --plain`. The interactive [live dashboard](docs/cli-reference.md#live-dashboard) (`prana watch` in a TTY) binds hotkeys that act immediately:
+
+- `1`, `2`, and `3` switch power presets (`quiet`, `balanced`, `performance`).
+- `c` toggles battery conservation on supported machines.
+- `a` cycles speaker tuning (refuses unless a restart-free filter unit is installed).
+- `s` saves a redacted diagnostic bundle under `$XDG_STATE_HOME/prana/bundles/`.
+
+| Command | Behavior |
+| --- | --- |
+| `prana setup` | Previews by default. `--apply` writes only user-owned files and never modifies `/etc/udev/rules.d`, `/usr/local/bin`, or `/usr/share/omarchy`. |
+| `prana fix` | Previews by default. `--apply-safe` runs eligible safe fixes immediately (limit with `--id`). |
+| `prana ctl` setters and `prana profile apply` | Apply hardware settings immediately unless `--dry-run` is passed. |
+| `prana display ac-switch`, `prana hook battery-low`, `prana audio bt codec`, `prana notify` | Act on the live session immediately unless `--dry-run` is passed. |
+| `prana audio set` | Applies tuning immediately unless `--dry-run` is passed. Restarts PipeWire services unless a restart-free filter unit is installed or `--no-restart` is set. |
+| `prana fw stage` and `prana fw unstage` | Preview by default. `--apply` updates `EFI/UpdateCapsule` and the `OsIndications` UEFI variable. |
+| `prana reboot-verify` | Always writes a snapshot and `post-reboot.md` into the bundle directory, even with `--dry-run`; `--dry-run` only skips Omarchy `--register`. |
+
+Always check the exit code and post-change readings. Verified writes attempt automatic rollback if a guard trips; if rollback fails, inspect `prana ctl status` before retrying.
+
+## Administrator and udev access
+
+The optional [udev rules](docs/udev-rules.md) (`90-prana.rules`) grant every member of the `wheel` group passwordless write access to selected sysfs controls (`charge_type` is excluded by default). Any process running under a `wheel` account can write those controls directly, so review the generated rules before installing them.
+
+The optional auto-power rule (`91-prana-auto-power.rules`) runs `/usr/local/bin/prana` as root when AC power changes. Keep that binary and its parent directories root-owned and never point a root udev rule or service at an executable inside a user home directory.
+
+`prana` runs entirely in user space and does not install kernel modules or edit `/etc/modprobe.d/`. Five Lenovo-specific controls (`conservation`, `camera`, `fn-lock`, `usb-charging`, and `charge-type`) enforce a `LENOVO / 83DN` model check; `--force` bypasses that check but never grants extra permissions or makes unsupported hardware safe.
+
+## Firmware risks
+
+A failed UEFI firmware update can leave a machine unable to boot. Before running `prana fw stage --apply`, follow your vendor's instructions, back up important data, connect AC power, and review every dry-run preflight gate. See [the firmware architecture guide](docs/firmware-architecture.md) for capsule verification, linear staging permits, rollback, and unstaging.
+
+## MCP server and user daemon trust boundaries
+
+The [MCP server](docs/agent-integration.md#allow-changes-from-a-trusted-client) starts read-only with 20 diagnostic tools and cannot stage firmware or pass `--force`. Enable `--allow-write` only for clients you trust:
+
+- Only `prana_ctl_set` and `prana_audio_set` default to `dry_run: true`.
+- `prana_lease_extend`, `prana_lease_revert`, and `prana_lease_commit` act immediately.
+- `prana_bundle` and `prana_reboot_verify` write local files immediately under `$XDG_STATE_HOME/prana/bundles/<slug>` (`prana_reboot_verify` never registers with Omarchy).
+
+The user daemon binds its Unix socket (`$XDG_RUNTIME_DIR/prana.sock` or `$XDG_STATE_HOME/prana/prana.sock` inside a mode `0700` directory) and lease write-ahead log (`<socket>.leases`) with mode `0600` and verifies peer credentials. Because any process running as your user can query the socket or request temporary leases, review `$XDG_CONFIG_HOME/prana/policies.json` carefully before starting the daemon or reloading policies.
+
+## Sharing diagnostics
+
+`prana` omits common hardware identifiers by default (GPU UUID, battery serial, DMI serials and UUID, and EDID serial), and `prana passport` adds redaction for MAC addresses, usernames, home paths, EFI X.509 certificates, TPM PCR digests, and Thunderbolt unique IDs, failing closed if its self-check fails. Even so, diagnostic captures can still reveal your laptop model, kernel version, running processes, or file paths.
+
+1. Share only what is needed to reproduce an issue (often `prana doctor --only-issues` is enough).
+2. Before sharing a `.prana-trace` file, run `prana trace audit FILE` and verify it exits `0` with zero hits across `serial`, `uuid`, `mac`, `username`, and `secret`.
+3. Manually review any terminal output, `passport --markdown` summary, or non-trace files in a diagnostic bundle before posting them publicly.
+
+See [architecture and Blood](docs/architecture-and-blood.md) for how `prana` separates read and write effects, enforces linear firmware permits, and tests safety boundaries offline.

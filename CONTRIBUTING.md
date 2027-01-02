@@ -1,40 +1,62 @@
-# Contributing
+# Contributing to prana
 
-## Prerequisites
+Contributions of every kind are welcome, and many of the most valuable ones do not require writing any code. Because `prana` records and replays hardware telemetry offline, an audited trace from your laptop lets us support new drivers and hardware quirks without borrowing your machine.
 
-- **[Blood](https://github.com/anomalyco/blood) `v0.0.30`** (pinned in `package.blood` at `version: "0.3.0"` / `toolchain: "0.0.30"` and matched in `.github/workflows/ci.yml` and `.github/workflows/release.yml`)
-- Host `clang`, `lld`, `curl`, `sha256sum`, `bsdtar`, `openssl`, and `jq`
+## Ways to help
 
-Do not add Arch package installation steps or dependencies on `fwupd`, `innoextract`, or `cabextract`. Keep `package.blood` pinned to the compile-time zero-FFI capability sandbox (`caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]`).
+- [Share a hardware quirk trace](docs/troubleshooting.md#report-a-hardware-quirk) if a control is missing or a reading looks wrong on your laptop.
+- [Report a bug](https://github.com/mark-groves/prana/issues/new?template=bug_report.yml) with the exact command, relevant output, exit code, and `prana --version` (scrub personal details first).
+- Improve the documentation by keeping guides task-focused, separating previews from mutating commands, labeling simulated output clearly, checking relative links, and running `git diff --check`.
+- Contribute code for new OEM backends, causal explain chains, CLI ergonomics, or offline tests.
+- [Report security vulnerabilities privately](SECURITY.md) instead of opening a public issue.
 
-## Local Verification
+## Prerequisites and building from source
 
-Run the same gate used in CI before opening a pull request:
+`prana` is written in [Blood](https://github.com/anomalyco/blood) `0.0.30` (pinned in `package.blood`). Building requires `clang` and `lld`. Optional runtime features and release checks also use `curl`, `sha256sum`, `bsdtar`, `openssl`, and `jq`. If you use Nix, `nix develop` provides those host tools while expecting Blood `0.0.30` on your `PATH`.
+
+Build a portable release binary from the repository root:
 
 ```sh
-blood check \
-  && blood lint --offline \
-  && blood lint --dead --offline \
-  && BLOOD_TEST_VM=1 blood test \
-  && blood test --release \
-  && blood test --guard --timeout 180 \
-  && blood test --asan --timeout 180 \
-  && blood test --tsan --timeout 180 \
-  && blood test --fuzz 100 \
-  && blood bench --samples 3 --warmup-ms 20 --min-ms 20 \
-  && BLOOD_CPU=generic blood build --opt z --lto thin -o prana
+BLOOD_CPU=generic blood build --opt z --lto thin -o prana
+./prana --version
 ```
 
-`blood-lint.json` enables strict lexicon checking (`{"lexicon": true}`) with **zero `@allow` suppressions** — both `blood lint --offline` (`0 warnings, 0 advice`) and `blood lint --dead --offline` (`0 dead`) are hard-gating in CI. The automated verification suite runs **762 tests** (744 unit + 18 `std.Tape` property/fuzz targets) across `BLOOD_TEST_VM=1`, `--release`, `--guard`, `--asan`, `--tsan`, and `--fuzz 100`, plus **12 `blood bench` microbenchmarks** in `src/bench.blood`.
+## Testing guidelines
 
-## Testing Guidelines
+All tests must be deterministic and completely offline. They run without `sudo` or live hardware access and must never write to `/sys`, `/boot`, or `/usr/share/omarchy/`.
 
-- Keep hardware, efivars, network, and archive tests deterministic using `std.sys.MemFs`, `std.sim.SimDisk`/`SimFs` (including cut sweeps verifying `std.sys.AtomicFile.commit_durable_staged`), `prana.sysfs.Read.Replay` (O(1) `Map`-indexed), test instrumentation layers (`AccessProbe.Record`/`Replay` and `Read.Audit` in `src/sysfs_tests.blood`), mock `Transport` layers, and mock `ArchiveExtractor` layers.
-- Never require live network access, `sudo`, or writes to `/sys`, `/boot`, or `/usr/share/omarchy/` in unit tests.
-- Add `std.Tape` property tests for parsers touching untrusted binary inputs, and keep the microbenchmark suite in `src/bench.blood` fast and deterministic.
+- Use `std.sys.MemFs` for synthetic sysfs trees, `prana.sysfs.Read.Replay` for recorded traces, and `SimDisk`/`SimFs` to exercise firmware staging failure paths.
+- Mock network and archive operations with `Transport` and `ArchiveExtractor` services instead of shelling out in tests.
+- Add `std.Tape` property tests for any parser handling untrusted binary or text input, and keep microbenchmarks in `src/bench.blood` fast and repeatable.
+- Keep the capabilities declared in `package.blood` unchanged. Avoid `unsafe`, raw FFI bindings, `@allow` lint suppressions, package manager calls, or external dependencies on `fwupd`, `innoextract`, or `cabextract`.
 
-## Pull Request Workflow
+See [architecture and Blood](docs/architecture-and-blood.md) for how effect handlers and linear types structure these tests.
 
-1. Branch from `main`.
-2. Make signed commits with clear conventional prefixes (`feat:`, `fix:`, `chore:`, `docs:`).
-3. Open a pull request against `main`, follow `.github/pull_request_template.md`, resolve review threads, and ensure **Blood CI** passes before merging.
+## Local CI checks
+
+Run the core compiler, lint, and VM test gates first and resolve every warning, lint notice, or dead-code item:
+
+```sh
+blood check
+blood lint --offline
+blood lint --dead --offline
+BLOOD_TEST_VM=1 blood test
+```
+
+Before opening a pull request, run the full release, sanitizer, fuzz, and benchmark suite matching CI:
+
+```sh
+blood test --release
+blood test --guard --timeout 180
+blood test --asan --timeout 180
+blood test --tsan --timeout 180
+blood test --fuzz 100
+blood bench --samples 3 --warmup-ms 20 --min-ms 20
+```
+
+## Pull request workflow
+
+1. Branch from `main` and keep each pull request focused on a single problem.
+2. Sign your commits and use imperative Conventional Commit subjects under 60 characters (for example, `docs: clarify daemon systemd override`).
+3. Target `main` and fill out `.github/pull_request_template.md`, focusing on motivation, concrete user outcomes, tradeoffs, and the exact verification commands and results.
+4. Confirm CI passes and resolve review feedback before merging.
