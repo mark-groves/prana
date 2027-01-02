@@ -1,7 +1,7 @@
 namespace prana.watch
 
 /// Default telemetry ring buffer size in interactive cockpit mode when `req.ring_size == 0`.
-pub const DEFAULT_COCKPIT_RING_SIZE: u64 = 60u64
+priv const DEFAULT_COCKPIT_RING_SIZE: u64 = 60u64
 /// Minimum terminal width used by the cockpit layout engine.
 pub const MIN_COCKPIT_COLS: u64 = 60u64
 /// Minimum terminal height used by the cockpit layout engine.
@@ -460,7 +460,7 @@ pub struct Toast {
 /// Optional modal/drawer panel rendered inside the cockpit body.
 @derive(std.Eq, std.Show)
 pub enum CockpitOverlay {
-    None,
+    Hidden,
     Explain(prana.explain.Report),
     ProbeBurst(prana.explain.ProbeBurstReport),
 }
@@ -518,7 +518,7 @@ priv fn cockpit_state_new(req: Req, palette: CockpitPalette, cols: u64, rows: u6
         rows: norm_rows,
         palette: palette.clone(),
         toast: Option.None,
-        overlay: CockpitOverlay.None,
+        overlay: CockpitOverlay.Hidden,
         daemon_connected: false,
         daemon_socket: Option.None,
         daemon_ticks_since_refresh: 0u64,
@@ -1079,7 +1079,7 @@ priv fn cycle_audio_hotkey(
 
 priv fn toggle_explain_hotkey(mut cockpit: CockpitState) -> KeyOutcome needs { std.sys.Fs, std.sys.Env } {
     if cockpit.overlay is .Explain(_) {
-        cockpit.overlay = CockpitOverlay.None
+        cockpit.overlay = CockpitOverlay.Hidden
         set_toast(mut cockpit, ToastKind.Info, "closed explain drawer")
         return KeyOutcome.Redraw
     }
@@ -1162,8 +1162,8 @@ priv fn apply_cockpit_key_cap(
     match key {
         .Quit => KeyOutcome.Quit,
         .Dismiss => {
-            if !(cockpit.overlay is .None) {
-                cockpit.overlay = CockpitOverlay.None
+            if !(cockpit.overlay is .Hidden) {
+                cockpit.overlay = CockpitOverlay.Hidden
                 set_toast(mut cockpit, ToastKind.Info, "overlay closed")
                 KeyOutcome.Redraw
             } else {
@@ -1187,7 +1187,7 @@ priv fn apply_cockpit_key_cap(
         .ToggleExplain => toggle_explain_hotkey(mut cockpit),
         .ToggleProbeBurst => {
             if cockpit.overlay is .ProbeBurst(_) {
-                cockpit.overlay = CockpitOverlay.None
+                cockpit.overlay = CockpitOverlay.Hidden
                 set_toast(mut cockpit, ToastKind.Info, "closed probe-burst overlay")
                 KeyOutcome.Redraw
             } else {
@@ -1560,7 +1560,7 @@ priv fn render_cockpit_frame(cockpit: CockpitState) -> str {
     let hdr_color = if cockpit.paused { "${pal.bold}${pal.yellow}" } else { "${pal.bold}${pal.accent}" }
     lines.push(style_text(pal, hdr_color, hdr_plain))
 
-    let has_overlay = !(cockpit.overlay is .None)
+    let has_overlay = !(cockpit.overlay is .Hidden)
     let compact_overlay_mode = has_overlay && height < 22u64
 
     if height >= 18u64 && !compact_overlay_mode {
@@ -1731,7 +1731,7 @@ priv fn render_cockpit_frame(cockpit: CockpitState) -> str {
                 }
             }
         }
-        .None => {}
+        .Hidden => {}
     }
 
     // Alerts section (when space remains)
@@ -1824,11 +1824,55 @@ priv fn format_terminal_frame(frame: str) -> str {
 // Pure-std Tty + Poll + Signals + TimerHeap event loop
 // -----------------------------------------------------------------------------
 
-priv fn query_winsize() -> (u64, u64) needs { std.sys.Tty } {
-    let stdout_fd: std.os.Fd = std.os.from_raw(1i32)
-    defer { let _ = std.os.into_raw(move stdout_fd) }
+priv linear struct TtyFd {
+    fd: std.os.Fd,
+    owned_fs: bool,
+}
+
+priv fn open_tty_fd(stdio_num: i32) -> Option<TtyFd> needs { std.sys.Fs, std.sys.Stdio } {
+    let proc_path = if stdio_num == 0i32 { "/proc/self/fd/0" } else { "/proc/self/fd/1" }
+    let proc_res: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(proc_path, std.sys.OpenHow.ReadNonBlock)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if move proc_res is .Some(fd) {
+        return Option.Some(TtyFd { fd: move fd, owned_fs: true })
+    }
+    if std.sys.Stdio.is_tty(stdio_num) {
+        let tty_res: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadNonBlock)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if move tty_res is .Some(fd) {
+            return Option.Some(TtyFd { fd: move fd, owned_fs: true })
+        }
+    }
+    let vid = if stdio_num == 0i32 { 0u32 } else { 1u32 }
+    match std.os.Fd.virtual(vid) {
+        .Some(fd) => Option.Some(TtyFd { fd: move fd, owned_fs: false }),
+        .None => Option.None,
+    }
+}
+
+priv fn close_tty_fd(move handle: TtyFd) needs { std.sys.Fs } {
+    let TtyFd { fd, owned_fs } = move handle
+    if owned_fs {
+        std.sys.Fs.close_quiet(move fd)
+    } else {
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+priv fn query_winsize() -> (u64, u64) needs { std.sys.Tty, std.sys.Fs, std.sys.Stdio } {
+    let stdout_handle = match open_tty_fd(1i32) {
+        .Some(h) => move h,
+        .None => return (80u64, 24u64),
+    }
+    defer close_tty_fd(move stdout_handle)
     let res: Result<std.sys.Winsize, std.sys.IoError> = try {
-        Result.Ok(std.sys.Tty.winsize(stdout_fd)?)
+        Result.Ok(std.sys.Tty.winsize(stdout_handle.fd)?)
     } catch {
         e => Result.Err(e),
     }
@@ -1838,9 +1882,7 @@ priv fn query_winsize() -> (u64, u64) needs { std.sys.Tty } {
     }
 }
 
-priv fn try_enter_raw_mode() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
-    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
-    defer { let _ = std.os.into_raw(move stdin_fd) }
+priv fn try_enter_raw_mode(stdin_fd: std.os.Fd) -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
     try {
         Option.Some(std.sys.Tty.raw_mode(stdin_fd)?)
     } catch {
@@ -1908,17 +1950,21 @@ priv fn run_watch_cockpit_with_audio(
         return prana.envelope.emit_error_line(env, prana.envelope.EXIT_INVALID, req.json)
     }
 
-    let orig_mode = match try_enter_raw_mode() {
+    let stdin_handle = match open_tty_fd(0i32) {
+        .Some(h) => move h,
+        .None => return run_watch_signals(req),
+    }
+    defer close_tty_fd(move stdin_handle)
+
+    let orig_mode = match try_enter_raw_mode(stdin_handle.fd) {
         .Some(m) => m,
         .None => return run_watch_signals(req),
     }
 
-    // Borrow stdin fd 0 without closing it; LIFO defer restores raw_mode before releasing fd 0.
-    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
-    defer { let _ = std.os.into_raw(move stdin_fd) }
+    // LIFO defer restores raw_mode before close_tty_fd releases the duplicated /proc/self/fd/0 descriptor.
     defer {
         let _ = try {
-            std.sys.Tty.restore(stdin_fd, orig_mode)?
+            std.sys.Tty.restore(stdin_handle.fd, orig_mode)?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -1946,9 +1992,9 @@ priv fn run_watch_cockpit_with_audio(
     }
 
     let stdin_registered = try {
-        std.sys.Poll.register_fd(
+        std.sys.Poll.register(
             mut poller,
-            stdin_fd.borrow(),
+            0i32,
             std.sys.Token { raw: COCKPIT_STDIN_TOKEN },
             std.sys.Interest.of(std.sys.InterestFlag.Readable),
         )?

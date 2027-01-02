@@ -16,7 +16,7 @@ description: >
 `prana` is a pure safe Blood hardware companion CLI (`zero unsafe`, zero FFI,
 `libc.so.6`-only, zero Arch package dependencies, never modifies
 `/usr/share/omarchy/`) built for heterogeneous Linux laptops and desktops across
-Intel, AMD, and NVIDIA hardware (16+ OEM platform backends + generic ACPI &
+Intel, AMD, and NVIDIA hardware (15 OEM/EC platform backends + generic ACPI &
 battery-less desktops), with end-to-end verified flagship coverage on the
 **Lenovo Yoga Pro 9 16IMH9 (`83DN`)**. Install this skill via
 `prana setup --apply --components skill` or manually as a user symlink so
@@ -117,5 +117,5 @@ pkexec /usr/local/bin/prana esrt --json
 
 ## MCP 2025-06-18 Server & User Daemon
 
-- **`prana mcp`**: pure-`std` stdio JSON-RPC 2.0 server exposing **20 read-only tools** by default (`prana_status`, `prana_doctor`, `prana_explain`, `prana_esrt`, `prana_ctl_status`, `prana_audio_status`, `prana_gpu_clients`, `prana_thermal`, `prana_omarchy`, `prana_edid`, `prana_tables`, `prana_plan_tier2`, `prana_probe_burst`, `prana_daemon_status`, `prana_daemon_ring`, `prana_daemon_leases`, `prana_policy_explain`, `prana_diff`, `prana_security`, `prana_history`), **5 subscribable resources** (`prana://status`, `prana://explain`, `prana://daemon/ring`, `prana://daemon/leases`, `prana://history/summary`), and **5 prompts** (`diagnose_battery_drain`, `triage_dgpu_wakelock`, `investigate_thermal_clamp`, `safe_bios_update_plan`, `post_reboot_firmware_verify`). Adding `--allow-write` exposes **7 Tier-1 write tools** (`27` total: `prana_ctl_set`, `prana_audio_set`, `prana_lease_extend`, `prana_lease_revert`, `prana_lease_commit`, `prana_bundle`, `prana_reboot_verify`), all defaulting to `dry_run: true` and refusing Tier-2 / `--force`.
+- **`prana mcp`**: pure-`std` stdio JSON-RPC 2.0 server exposing **20 read-only tools** by default (`prana_status`, `prana_doctor`, `prana_explain`, `prana_esrt`, `prana_ctl_status`, `prana_audio_status`, `prana_gpu_clients`, `prana_thermal`, `prana_omarchy`, `prana_edid`, `prana_tables`, `prana_plan_tier2`, `prana_probe_burst`, `prana_daemon_status`, `prana_daemon_ring`, `prana_daemon_leases`, `prana_policy_explain`, `prana_diff`, `prana_security`, `prana_history`), **5 subscribable resources** (`prana://status`, `prana://explain`, `prana://daemon/ring`, `prana://daemon/leases`, `prana://history/summary`), and **5 prompts** (`diagnose_battery_drain`, `triage_dgpu_wakelock`, `investigate_thermal_clamp`, `safe_bios_update_plan`, `post_reboot_firmware_verify`). Adding `--allow-write` exposes **7 Tier-1 write tools** (`27` total: `prana_ctl_set`, `prana_audio_set` [`"music"` or `"dynamic"` only; use CLI `prana audio set` for `"off"` or custom presets], `prana_lease_extend`, `prana_lease_revert`, `prana_lease_commit`, `prana_bundle`, `prana_reboot_verify`), all defaulting to `dry_run: true` and refusing Tier-2 / `--force`.
 - **`prana daemon`**: user-level mode-`0600` Unix socket daemon with fail-closed peer UID checks, WAL-persisted auto-expiring leases, declarative `policies.json` engine, NDJSON event streaming (`daemon events`), and hardened `systemd --user` unit (`daemon unit`).

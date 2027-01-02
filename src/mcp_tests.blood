@@ -3084,7 +3084,7 @@ test "MCP resources/list, resources/read, resources/subscribe, resources/unsubsc
         assert hist_sum.ok
         assert hist_sum.ledger_path == ""
         assert hist_sum.record_count == 0u64
-        assert hist_sum.days == prana.history.DEFAULT_HISTORY_DAYS
+        assert hist_sum.days == prana.history.HISTORY_WINDOW_DAYS
 
         // resources/read for daemon URIs fails -32002 when stopped, succeeds when daemon running
         let ring_err = handle_jsonrpc_line_session(
@@ -3474,17 +3474,17 @@ layer ReconnectProbeCtrlMem: ReconnectProbeCtrl {
     }
 }
 
-fn send_signal_byte(raw_fd: i32, tag: u8) needs { std.sys.Net } {
-    let fd = std.os.from_raw(raw_fd)
+fn send_signal_byte(sig_w: std.sync.Shared<std.sync.Mutex<std.os.Fd>>, tag: u8) needs { std.sys.Net } {
     let b = std.bytes.Bytes.with_capacity(1u64)
     b.push_byte(tag)
-    let _ = try {
-        std.sys.Net.send(fd, b.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let _ = std.os.into_raw(move fd)
+    std.sync.Shared.with_mutex<std.os.Fd, ()>(sig_w, |mut fd: std.os.Fd| {
+        let _ = try {
+            std.sys.Net.send(fd, b.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    })
 }
 
 fn wait_for_signal_bytes(
@@ -3554,30 +3554,30 @@ fn wait_for_signal_bytes(
     got_count
 }
 
-fn note_mcp_stdout_chunk(chunk: str, sig_w_raw: i32) needs { std.sys.Net, ReconnectProbeCtrl } {
+fn note_mcp_stdout_chunk(chunk: str, sig_w: std.sync.Shared<std.sync.Mutex<std.os.Fd>>) needs { std.sys.Net, ReconnectProbeCtrl } {
     if chunk.contains("\"id\":1,") {
-        send_signal_byte(sig_w_raw, 82u8) // 'R': initialize response flushed
+        send_signal_byte(sig_w, 82u8) // 'R': initialize response flushed
     }
     if chunk.contains("notifications/resources/updated") {
         ReconnectProbeCtrl.bump_notif()
-        send_signal_byte(sig_w_raw, 78u8) // 'N': resource notification flushed
+        send_signal_byte(sig_w, 78u8) // 'N': resource notification flushed
     }
 }
 
-/// Reads stdin chunks from `stdin_raw_fd` and signals emitted responses/notifications
-/// over `sig_w_raw` while forwarding stdout/stderr to the outer `Stdio.Capture`.
+/// Reads stdin chunks from `stdin_r` and signals emitted responses/notifications
+/// over `sig_w` while forwarding stdout/stderr to the outer `Stdio.Capture`.
 layer PairBackedStdio(
-    stdin_raw_fd: i32,
-    sig_w_raw: i32,
+    stdin_r: std.sync.Shared<std.sync.Mutex<std.os.Fd>>,
+    sig_w: std.sync.Shared<std.sync.Mutex<std.os.Fd>>,
 ): std.sys.Stdio needs { std.sys.Stdio, std.sys.Net, ReconnectProbeCtrl } {
     fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-        let fd = std.os.from_raw(stdin_raw_fd)
-        let res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(fd, mut into, 4096u64)?)
-        } catch {
-            e => Result.Err(e),
-        }
-        let _ = std.os.into_raw(move fd)
+        let res = std.sync.Shared.with_mutex<std.os.Fd, Result<u64, std.sys.IoError>>(stdin_r, |mut fd: std.os.Fd| {
+            try {
+                Result.Ok(std.sys.Net.recv_upto(fd, mut into, 4096u64)?)
+            } catch {
+                e => Result.Err(e),
+            }
+        })
         match res {
             .Ok(n) => n,
             .Err(e) => fail e,
@@ -3588,13 +3588,13 @@ layer PairBackedStdio(
         if max_bytes == 0u64 {
             return 0u64
         }
-        let fd = std.os.from_raw(stdin_raw_fd)
-        let res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
-        } catch {
-            e => Result.Err(e),
-        }
-        let _ = std.os.into_raw(move fd)
+        let res = std.sync.Shared.with_mutex<std.os.Fd, Result<u64, std.sys.IoError>>(stdin_r, |mut fd: std.os.Fd| {
+            try {
+                Result.Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+            } catch {
+                e => Result.Err(e),
+            }
+        })
         match res {
             .Ok(n) => n,
             .Err(e) => fail e,
@@ -3602,12 +3602,12 @@ layer PairBackedStdio(
     }
 
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
-        note_mcp_stdout_chunk(std.text.from_utf8_lossy(bytes), sig_w_raw)
+        note_mcp_stdout_chunk(std.text.from_utf8_lossy(bytes), sig_w)
         std.sys.Stdio.write_out(bytes)?
     }
 
     fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
-        note_mcp_stdout_chunk(std.text.from_utf8_lossy(bytes), sig_w_raw)
+        note_mcp_stdout_chunk(std.text.from_utf8_lossy(bytes), sig_w)
         std.sys.Stdio.write_out_no_sigpipe(bytes)?
     }
 
@@ -3667,16 +3667,17 @@ test "review regression: run_mcp polls idle stdin fd to reconnect subscriptions 
         defer std.sync.Sink.release(move fd_sink)
 
         let (stdin_r, stdin_w) = std.sys.Unix.pair()?
-        defer std.sys.Net.close_quiet(move stdin_r)
         let stdin_r_raw = stdin_r.borrow().raw_fd()
+        let stdin_r_shared = std.sync.Shared.new_mutex<std.os.Fd>(move stdin_r)
+        defer std.sync.Shared.release_mutex_with<std.os.Fd>(move stdin_r_shared) { move f => std.sys.Net.close_quiet(move f) }
         match fd_sink.send(move stdin_w) {
             .Ok(()) => {}
             .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
         }
 
         let (sig_r, sig_w) = std.sys.Unix.pair()?
-        defer std.sys.Net.close_quiet(move sig_w)
-        let sig_w_raw = sig_w.borrow().raw_fd()
+        let sig_w_shared = std.sync.Shared.new_mutex<std.os.Fd>(move sig_w)
+        defer std.sync.Shared.release_mutex_with<std.os.Fd>(move sig_w_shared) { move f => std.sys.Net.close_quiet(move f) }
         match fd_sink.send(move sig_r) {
             .Ok(()) => {}
             .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
@@ -3726,7 +3727,7 @@ test "review regression: run_mcp polls idle stdin fd to reconnect subscriptions 
 
             let mcp_rc = provide {
                 PairBackedPoll(stdin_r_raw),
-                PairBackedStdio(stdin_r_raw, sig_w_raw),
+                PairBackedStdio(stdin_r_shared, sig_w_shared),
             } {
                 provide {
                     McpMockIdleReconnectUnix(wire1, wire2),
