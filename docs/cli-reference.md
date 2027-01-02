@@ -18,7 +18,7 @@ All diagnostic commands are read-only and never change hardware settings.
 
 | Command | What it reports |
 | --- | --- |
-| `prana status` | Model, BIOS, battery draw and health, thermals, fans, power profile, dGPU, audio, daemon leases, and active issues |
+| `prana status` | Model, BIOS, battery draw and health, thermals, fans, power profile, dGPU and active clients, audio, daemon leases, and active issues |
 | `prana doctor` | Subsystem checks with stable finding IDs (`-i`/`--only-issues` filters to warnings, failures, and `needs_root`; `--fix` appends a dry-run remediation plan) |
 | `prana explain` | Root-cause analysis with evidence, blind spots, and suggested next steps |
 | `prana probe-burst` | Short burst sampling (`-s`/`--seconds N`, default `3`, range `1..=10`) with mean/p95 power, dGPU active duty, CPU idle states, interrupts, and wakeups |
