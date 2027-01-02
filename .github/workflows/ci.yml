@@ -13,217 +13,91 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-env:
-  BLOOD_VERSION: "0.0.30"
-  BLOOD_LINUX_X64_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
-
 jobs:
-  core:
-    name: Check, Lint, VM, Build & Smoke
+  preflight:
+    name: Preflight & Change Detection
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Blood toolchain
-        uses: ./.github/actions/setup-blood
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          blood-version: ${{ env.BLOOD_VERSION }}
-          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
-          need-lld: "true"
-          need-jq: "true"
+          fetch-depth: 2
 
-      - name: Check, lint, VM tests, and portable release build
+      - name: Run static metadata, toolchain, and shell checks
+        run: ./scripts/preflight-check.sh
+
+      - name: Classify changed files (fail-closed)
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          blood check
-          blood lint --offline
-          blood lint --dead --offline
-          BLOOD_TEST_VM=1 blood test
-          BLOOD_CPU=generic blood build --opt z --lto thin -o ./prana
+          code="true"
 
-      - name: Smoke-test compiled binary
-        run: |
-          set -euo pipefail
-          pkg_ver="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
-          bin_ver="$(./prana --version | awk '{print $NF}')"
-          aur_ver="$(sed -n 's/^pkgver=\(.*\)$/\1/p' packaging/aur/PKGBUILD | head -n 1)"
-          nix_ver="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' flake.nix | head -n 1)"
-          man_ver="$(head -n 1 docs/prana.1 | sed -n 's/.*"prana \([^"]*\)".*/\1/p')"
-          test -n "$pkg_ver"
-          test "$bin_ver" = "$pkg_ver"
-          test "$aur_ver" = "$pkg_ver"
-          test "$nix_ver" = "$pkg_ver"
-          test "$man_ver" = "$pkg_ver"
-          ./prana --version
-          ./prana --help >/dev/null
-          ./prana fw --help >/dev/null
-          tmp_root="$(mktemp -d)"
-          trap 'rm -rf "$tmp_root"' EXIT
-          ./prana completions bash > "$tmp_root/prana.bash" && test -s "$tmp_root/prana.bash"
-          ./prana completions zsh > "$tmp_root/_prana" && test -s "$tmp_root/_prana"
-          ./prana completions fish > "$tmp_root/prana.fish" && test -s "$tmp_root/prana.fish"
-          rc=0
-          ./prana doctor --json --sysroot "$tmp_root" > "$tmp_root/doctor.json" || rc=$?
-          test "$rc" -eq 1
-          jq -e '.dmi.status == "missing" and .esrt.status == "missing"' "$tmp_root/doctor.json" >/dev/null
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+              mapfile -d '' -t changed < <(git diff --name-only --no-renames -z HEAD^1 HEAD)
+              if [ "${#changed[@]}" -gt 0 ]; then
+                code="false"
+                for path in "${changed[@]}"; do
+                  case "$path" in
+                    docs/*|packaging/*|flake.nix|hooks/*|skill/*|*.md|LICENSE|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md|.github/CODEOWNERS|.github/dependabot.yml|.github/workflows/release.yml)
+                      ;;
+                    *)
+                      code="true"
+                      break
+                      ;;
+                  esac
+                done
+              fi
+            fi
+          fi
 
-          rc=0
-          ./prana status --json --sysroot "$tmp_root" > "$tmp_root/status.json" || rc=$?
-          test "$rc" -eq 1
-          jq -e '.schema_version == 2 and .ok == false' "$tmp_root/status.json" >/dev/null
+          echo "Classified event=${EVENT_NAME} -> code=${code}"
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
 
-          rc=0
-          ./prana explain --json --sysroot "$tmp_root" > "$tmp_root/explain.json" || rc=$?
-          test "$rc" -eq 1
-          jq -e '.schema_version == 2 and (.chains | type == "array")' "$tmp_root/explain.json" >/dev/null
-
-          ./prana tables --json --sysroot "$tmp_root" > "$tmp_root/tables.json"
-          jq -e '.smbios_status == "missing"' "$tmp_root/tables.json" >/dev/null
-
-          ./prana security --json --sysroot "$tmp_root" > "$tmp_root/security.json"
-          jq -e '.schema_version == 2 and .ok == true and .posture_level == "basic"' "$tmp_root/security.json" >/dev/null
-
-          ./prana passport --json --sysroot "$tmp_root" > "$tmp_root/passport.json"
-          jq -e '.schema_version == 2 and .ok == true and .redaction_verified == true' "$tmp_root/passport.json" >/dev/null
-
-          ./prana passport --markdown --sysroot "$tmp_root" > "$tmp_root/passport.md"
-          grep -q "Hardware Passport" "$tmp_root/passport.md"
-
-          ./prana ctl udev-rules --sysroot "$tmp_root" --json > "$tmp_root/udev.json"
-          jq -e '.schema_version == 2 and (.rules | contains("chgrp wheel -- "))' "$tmp_root/udev.json" >/dev/null
-
-          ./prana ctl auto-power-rules --sysroot "$tmp_root" --json > "$tmp_root/auto-power.json"
-          jq -e '.schema_version == 2 and .ac_preset == "balanced" and .battery_preset == "quiet"' "$tmp_root/auto-power.json" >/dev/null
-
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}\n{"jsonrpc":"2.0","id":4,"method":"prompts/list","params":{}}\n' \
-            | ./prana mcp --sysroot "$tmp_root" > "$tmp_root/mcp.jsonl"
-          test "$(wc -l < "$tmp_root/mcp.jsonl")" -eq 4
-          sed -n '1p' "$tmp_root/mcp.jsonl" | jq -e '.result.serverInfo.name == "prana" and .result.protocolVersion == "2025-06-18" and .result.capabilities.resources.subscribe == true' >/dev/null
-          sed -n '2p' "$tmp_root/mcp.jsonl" | jq -e '(.result.tools | length) == 20 and ([.result.tools[].name] | index("prana_plan_tier2") != null) and ([.result.tools[].name] | index("prana_probe_burst") != null) and ([.result.tools[].name] | index("prana_policy_explain") != null) and ([.result.tools[].name] | index("prana_security") != null) and ([.result.tools[].name] | index("prana_history") != null) and ((.result.tools[] | select(.name == "prana_status") | .outputSchema.type) == "object") and ((.result.tools[] | select(.name == "prana_security") | .outputSchema.type) == "object") and ((.result.tools[] | select(.name == "prana_history") | .outputSchema.type) == "object")' >/dev/null
-          sed -n '3p' "$tmp_root/mcp.jsonl" | jq -e '(.result.resources | length) == 5 and ([.result.resources[].uri] | index("prana://status") != null) and ([.result.resources[].uri] | index("prana://daemon/leases") != null) and ([.result.resources[].uri] | index("prana://history/summary") != null)' >/dev/null
-          sed -n '4p' "$tmp_root/mcp.jsonl" | jq -e '(.result.prompts | length) == 5 and ([.result.prompts[].name] | index("diagnose_battery_drain") != null) and ([.result.prompts[].name] | index("safe_bios_update_plan") != null)' >/dev/null
-
-          ./prana daemon unit > "$tmp_root/prana-daemon.service"
-          grep -q 'UMask=0077' "$tmp_root/prana-daemon.service"
-          grep -q 'KillSignal=SIGTERM' "$tmp_root/prana-daemon.service"
-          grep -q 'NoNewPrivileges=yes' "$tmp_root/prana-daemon.service"
-          grep -q 'PrivateTmp=yes' "$tmp_root/prana-daemon.service"
-
-          ./prana trace record "$tmp_root/smoke.prana-trace" --json --sysroot "$tmp_root" > "$tmp_root/trace-record.json"
-          test -s "$tmp_root/smoke.prana-trace"
-          jq -e '.schema_version == 2 and .ok == true and (.event_count > 0) and (.bytes_written > 0)' "$tmp_root/trace-record.json" >/dev/null
-
-          HOME=/root ./prana trace replay "$tmp_root/smoke.prana-trace" --json --sysroot "$tmp_root" > "$tmp_root/trace-replay.json"
-          jq -e '.schema_version == 2 and .dmi.status == "missing" and .esrt.status == "missing"' "$tmp_root/trace-replay.json" >/dev/null
-
-          ./prana trace inspect "$tmp_root/smoke.prana-trace" --json > "$tmp_root/trace-inspect.json"
-          jq -e '.schema_version == 2 and .ok == true and .format_version == 2 and (.event_count > 0)' "$tmp_root/trace-inspect.json" >/dev/null
-
-          ./prana trace audit "$tmp_root/smoke.prana-trace" --json > "$tmp_root/trace-audit.json"
-          jq -e '.schema_version == 2 and .ok == true and .serial_hits == 0 and .uuid_hits == 0 and .mac_hits == 0 and .username_hits == 0 and .secret_hits == 0' "$tmp_root/trace-audit.json" >/dev/null
-
-          ./prana trace profile-draft "$tmp_root/smoke.prana-trace" --json > "$tmp_root/trace-profile.json"
-          jq -e '.schema_version == 2 and .ok == true' "$tmp_root/trace-profile.json" >/dev/null
-
-          ./prana diff "$tmp_root/smoke.prana-trace" "$tmp_root/smoke.prana-trace" --json > "$tmp_root/trace-diff.json"
-          jq -e '.schema_version == 2 and .ok == true and .kernel_changed == false' "$tmp_root/trace-diff.json" >/dev/null
-
-          ./prana history --ledger "$tmp_root/empty-ledger.jsonl" --json > "$tmp_root/history.json"
-          jq -e '.schema_version == 2 and .ok == true and .record_count == 0' "$tmp_root/history.json" >/dev/null
-
-          ./prana timeline record --dir "$tmp_root/timeline" --sysroot "$tmp_root" --json > "$tmp_root/timeline-record.json"
-          jq -e '.schema_version == 2 and .ok == true and (.bytes_written > 0)' "$tmp_root/timeline-record.json" >/dev/null
-
-          ./prana timeline list --dir "$tmp_root/timeline" --json > "$tmp_root/timeline-list.json"
-          jq -e '.schema_version == 2 and .ok == true and .entry_count == 1' "$tmp_root/timeline-list.json" >/dev/null
-
-          ./prana display status --json --sysroot "$tmp_root" > "$tmp_root/display-status.json"
-          jq -e '.schema_version == 2 and .ok == true and (.compositor | type == "string") and (.backlights | type == "array")' "$tmp_root/display-status.json" >/dev/null
-
-          ./prana setup --json --sysroot "$tmp_root" > "$tmp_root/setup.json"
-          jq -e '.schema_version == 2 and .ok == true and .apply == false and (.components | length == 8)' "$tmp_root/setup.json" >/dev/null
-
-          ./prana fix --json --sysroot "$tmp_root" > "$tmp_root/fix.json"
-          jq -e '.schema_version == 2 and .ok == true and .apply_safe == false' "$tmp_root/fix.json" >/dev/null
-
-          ./prana audio list --json --sysroot "$tmp_root" > "$tmp_root/audio-list.json"
-          jq -e '([.presets[].name] | index("off") != null)' "$tmp_root/audio-list.json" >/dev/null
-
-          ./prana profile list --json > "$tmp_root/profile-list.json"
-          jq -e '.schema_version == 2 and .scene_count >= 4 and ([.scenes[].spec.name] | index("travel") != null)' "$tmp_root/profile-list.json" >/dev/null
-
-          ./prana watch --plain --count 1 --sysroot "$tmp_root" > "$tmp_root/watch-plain.txt"
-          grep -q "prana watch" "$tmp_root/watch-plain.txt"
-
-          ./prana daemon --socket "$tmp_root/prana.sock" --interval-ms 50 --max-ticks 1 --sysroot "$tmp_root"
-
-  release:
-    name: Release Tests & Benchmarks
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Blood toolchain
-        uses: ./.github/actions/setup-blood
-        with:
-          blood-version: ${{ env.BLOOD_VERSION }}
-          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
-
-      - name: Release tests and microbenchmarks
-        run: |
-          set -euo pipefail
-          blood test --release
-          blood bench --samples 3 --warmup-ms 20 --min-ms 20
-
-  sanitizers:
-    name: Sanitizers (Guard, ASan, TSan)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Blood toolchain
-        uses: ./.github/actions/setup-blood
-        with:
-          blood-version: ${{ env.BLOOD_VERSION }}
-          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
-
-      - name: Guard, ASan, and TSan suites
-        run: |
-          set -euo pipefail
-          blood test --guard --timeout 180
-          blood test --asan --timeout 180
-          blood test --tsan --timeout 180
-
-  fuzz:
-    name: Property Fuzzing
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Blood toolchain
-        uses: ./.github/actions/setup-blood
-        with:
-          blood-version: ${{ env.BLOOD_VERSION }}
-          blood-sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
-
-      - name: Fuzz property tests
-        run: |
-          set -euo pipefail
-          blood test --fuzz 100
+  verify:
+    name: Verify
+    needs: [preflight]
+    if: needs.preflight.outputs.code == 'true'
+    uses: ./.github/workflows/_verify.yml
+    with:
+      save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      run-build-smoke: true
 
   ci:
     name: Blood CI
-    needs: [core, release, sanitizers, fuzz]
+    needs: [preflight, verify]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Verify all parallel lanes succeeded
-        run: echo "All Blood CI lanes passed."
+      - name: Evaluate Blood CI gate
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          CODE_CHANGED: ${{ needs.preflight.outputs.code }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          ANY_FAILED: ${{ contains(needs.*.result, 'failure') }}
+          ANY_CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+        run: |
+          set -euo pipefail
+          if [ "$PREFLIGHT_RESULT" != "success" ]; then
+            echo "::error::Preflight gate did not succeed (result=${PREFLIGHT_RESULT})."
+            exit 1
+          fi
+          if [ "$ANY_FAILED" = "true" ] || [ "$ANY_CANCELLED" = "true" ]; then
+            echo "::error::Upstream CI job failed or was cancelled (preflight=${PREFLIGHT_RESULT}, verify=${VERIFY_RESULT})."
+            exit 1
+          fi
+          if [ "$CODE_CHANGED" != "true" ] && [ "$CODE_CHANGED" != "false" ]; then
+            echo "::error::Unexpected preflight code classification (code=${CODE_CHANGED})."
+            exit 1
+          fi
+          if [ "$CODE_CHANGED" != "false" ] && [ "$VERIFY_RESULT" != "success" ]; then
+            echo "::error::Code verification did not succeed (result=${VERIFY_RESULT})."
+            exit 1
+          fi
+          echo "Blood CI passed (code=${CODE_CHANGED}, preflight=${PREFLIGHT_RESULT}, verify=${VERIFY_RESULT})."

@@ -1,55 +1,98 @@
 name: Setup Blood Toolchain
-description: Install host prerequisites (when needed) and restore/verify the cached Blood toolchain.
+description: Verify host prerequisites, restore/install the pinned Blood toolchain, and configure per-lane LLVM object caching.
 
 inputs:
   blood-version:
-    description: Blood compiler version to install
-    required: true
+    description: Blood compiler version to install (single source of truth; must match package.blood)
+    required: false
+    default: "0.0.30"
   blood-sha256:
     description: Expected SHA-256 of the Linux x86_64 Blood release archive
-    required: true
+    required: false
+    default: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
   need-lld:
-    description: Whether ld.lld (lld package) is needed for ThinLTO builds
+    description: Whether ld.lld is needed for ThinLTO builds
     required: false
     default: "false"
   need-jq:
-    description: Whether jq is needed for JSON smoke assertions
+    description: Whether jq is needed for JSON assertions
+    required: false
+    default: "false"
+  cache-lane:
+    description: Optional per-lane name for ~/.cache/blood/objs caching (leave empty to skip object caching)
+    required: false
+    default: ""
+  save-cache:
+    description: Whether to save updated caches (set true only on push to main)
     required: false
     default: "false"
 
 runs:
   using: composite
   steps:
-    - name: Check host prerequisites
+    - name: Verify host prerequisites and toolchain pin
       shell: bash
+      env:
+        INPUT_BLOOD_VERSION: ${{ inputs.blood-version }}
+        INPUT_NEED_LLD: ${{ inputs.need-lld }}
+        INPUT_NEED_JQ: ${{ inputs.need-jq }}
       run: |
         set -euo pipefail
+        if [ -f package.blood ]; then
+          pkg_toolchain="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          if [ -n "$pkg_toolchain" ] && [ "$pkg_toolchain" != "$INPUT_BLOOD_VERSION" ]; then
+            echo "setup-blood blood-version (${INPUT_BLOOD_VERSION}) != package.blood toolchain (${pkg_toolchain})" >&2
+            exit 1
+          fi
+        fi
+
         pkgs=""
         command -v clang >/dev/null 2>&1 || pkgs="$pkgs clang"
-        if [ "${{ inputs.need-lld }}" = "true" ]; then
-          command -v ld.lld >/dev/null 2>&1 || pkgs="$pkgs lld"
+
+        if [ "$INPUT_NEED_LLD" = "true" ] && ! command -v ld.lld >/dev/null 2>&1; then
+          ver_lld="$( (compgen -c ld.lld- || true) | sort -V | tail -n 1 )"
+          if [ -n "$ver_lld" ]; then
+            mkdir -p "$HOME/.local/bin"
+            ln -sf "$(command -v "$ver_lld")" "$HOME/.local/bin/ld.lld"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          else
+            pkgs="$pkgs lld"
+          fi
         fi
-        if [ "${{ inputs.need-jq }}" = "true" ]; then
+
+        if [ "$INPUT_NEED_JQ" = "true" ]; then
           command -v jq >/dev/null 2>&1 || pkgs="$pkgs jq"
         fi
+
         if [ -n "$pkgs" ]; then
           sudo apt-get update
           sudo apt-get install -y $pkgs
         fi
+
         clang --version | head -n 1
-        if [ "${{ inputs.need-lld }}" = "true" ]; then
+        if [ "$INPUT_NEED_LLD" = "true" ]; then
           ld.lld --version | head -n 1
         fi
 
-    - name: Cache Blood toolchain
-      id: blood-cache
-      uses: actions/cache@v6
+    - name: Cache Blood toolchain (read+write on main core)
+      id: blood-cache-rw
+      if: inputs.save-cache == 'true' && inputs.cache-lane == 'core'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.local/blood-v${{ inputs.blood-version }}
-        key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.blood-version }}
+        key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.blood-version }}-${{ inputs.blood-sha256 }}
+
+    - name: Restore Blood toolchain cache (read-only)
+      id: blood-cache-ro
+      if: inputs.save-cache != 'true' || inputs.cache-lane != 'core'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.local/blood-v${{ inputs.blood-version }}
+        key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.blood-version }}-${{ inputs.blood-sha256 }}
 
     - name: Install Blood toolchain
-      if: steps.blood-cache.outputs.cache-hit != 'true'
+      if: steps.blood-cache-rw.outputs.cache-hit != 'true' && steps.blood-cache-ro.outputs.cache-hit != 'true'
       shell: bash
       env:
         BLOOD_VERSION: ${{ inputs.blood-version }}
@@ -79,8 +122,33 @@ runs:
         rm -rf "$dest"
         mv "$tmp/install" "$dest"
 
-    - name: Add Blood to PATH
+    - name: Cache Blood LLVM objects (read+write on main)
+      if: inputs.cache-lane != '' && inputs.save-cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood/objs
+        key: blood-objs-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.blood-version }}-${{ inputs.cache-lane }}-${{ hashFiles('src/**/*.blood', 'package.blood') }}
+        restore-keys: |
+          blood-objs-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.blood-version }}-${{ inputs.cache-lane }}-
+
+    - name: Restore Blood LLVM objects cache (read-only)
+      if: inputs.cache-lane != '' && inputs.save-cache != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood/objs
+        key: blood-objs-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.blood-version }}-${{ inputs.cache-lane }}-${{ hashFiles('src/**/*.blood', 'package.blood') }}
+        restore-keys: |
+          blood-objs-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.blood-version }}-${{ inputs.cache-lane }}-
+
+    - name: Add Blood to PATH and configure cache cap
       shell: bash
+      env:
+        INPUT_BLOOD_VERSION: ${{ inputs.blood-version }}
+        INPUT_CACHE_LANE: ${{ inputs.cache-lane }}
       run: |
-        echo "$HOME/.local/blood-v${{ inputs.blood-version }}" >> "$GITHUB_PATH"
-        "$HOME/.local/blood-v${{ inputs.blood-version }}/blood" --version
+        set -euo pipefail
+        echo "$HOME/.local/blood-v${INPUT_BLOOD_VERSION}" >> "$GITHUB_PATH"
+        if [ -n "$INPUT_CACHE_LANE" ]; then
+          echo "BLOOD_CACHE_MAX_GB=1" >> "$GITHUB_ENV"
+        fi
+        "$HOME/.local/blood-v${INPUT_BLOOD_VERSION}/blood" --version
