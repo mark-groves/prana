@@ -1,71 +1,118 @@
-# Architecture and Why Blood
+# How Prana reads and controls Linux hardware
 
-`prana` is written from scratch in pure safe [Blood](https://github.com/anomalyco/blood) (`v0.0.30`). There are no `unsafe` blocks and no C FFI bindings anywhere in the ~142,600-line codebase, including the binary firmware and hardware table parsers, the interactive terminal dashboard, the MCP server, and the Unix socket daemon.
+When a laptop maker ships a Windows utility, the same settings may already
+be available through a Linux driver. A battery driver might expose a charge
+limit under `/sys/class/power_supply/`, for example. Prana looks for those
+interfaces, checks access and translates the values into settings you can
+read or change. It doesn't install a kernel driver.
 
-This page explains what that means in practice for binary size, speed, and safety.
+## From a model name to a reading
 
-## Measured Footprint and Speed
+Prana combines model information from DMI with the devices, drivers and
+sensors it finds on the running system. A model match can tell Prana to skip
+an unreliable sensor. It can't tell Prana whether your kernel exposes a
+charge limit. That requires checking the actual device.
 
-All numbers below come from the portable Linux `x86_64` release binary (`BLOOD_CPU=generic blood build --opt z --lto thin -o prana`):
+For example, on the Lenovo Yoga Pro 9 16IMH9 (`83DN`), reading the `acpitz`
+thermal zone can hang. Prana skips that read and filters a placeholder
+temperature from the DPTF `SEN4` sensor. Applying those workarounds to every
+laptop could hide good readings.
 
-| Metric | Measured Result | Details |
-| --- | --- | --- |
-| Binary size | 5.1 MiB (`5,351,896` bytes) | Single native binary containing the CLI, dashboard, firmware engine, trace tools, MCP server, and daemon |
-| Runtime dependencies | `libc.so.6` only | Verified with `ldd`. No Python, Node, JVM, `libssl`, `libzstd`, `libncurses`, or `libcurl` libraries |
-| Compile-time sandbox | Zero FFI | `package.blood` pins capabilities to `[.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler, .Tty]` |
-| Peak memory (`blood bench`) | 3.0 to 4.1 MiB RSS | 3.0 MiB for binary parsers, 4.1 MiB for full `doctor` and daemon RPC |
-| EDID / DisplayID parse | ~145 ns (~1.8 GB/s) | Zero heap allocations |
-| SMBIOS table parse | ~210 ns (~1.4 GB/s) | Zero heap allocations |
-| Insyde firmware marker scan | ~1.58 µs (~41.5 GB/s) | SIMD (`std.simd.u8x32`) scan |
-| Daemon JSON-RPC dispatch | ~1.37 µs (~51 MB/s) | Zero-allocation JSON cursor |
-| Trace compression round-trip | ~6.1 µs (~54 MB/s) | Binary packing + pure-std zstd |
-| Code safety and lint | 0 `unsafe`, 0 lint, 0 dead code | Strict lexicon lint with zero `@allow` suppressions |
-| Automated checks | 762 tests + 12 benchmarks | Covers VM, release, guard, ASan, TSan, and 18 fuzz targets (`--fuzz 100`) |
+The discovery code recognizes 15 platform families. They include Lenovo
+IdeaPad/Yoga, ThinkPad and Legion, as well as ASUS, Dell, HP, System76, MSI,
+Acer, LG, Samsung, Framework, Tuxedo/Clevo, ChromeOS EC and Steam Deck. Prana
+also checks standard ACPI interfaces and handles desktops without batteries.
+Intel, AMD and NVIDIA graphics can appear in different combinations on
+machines in the same family.
 
-## How Blood Improves Reliability
+- `src/hw/discovery.blood` builds the inventory. `src/hw/quirks.blood`
+  holds the model-specific exceptions.
+- `src/hw/corpus_tests.blood` simulates a Yoga Pro 9, an AMD ThinkPad,
+  a Framework Laptop 13, an ASUS ROG Zephyrus G14, a Dell XPS 15 and a
+  desktop workstation. These tests cover specific configurations.
+- The [Yoga BIOS update](firmware-architecture.md#live-hardware-verification)
+  documents a test on physical hardware. For another machine, start with
+  [the controls Linux exposes](troubleshooting.md#missing-controls-and-permissions).
 
-### 1. Compiler-enforced read-only isolation
+## Why the probes can run without write access
 
-In [src/sysfs.blood](../src/sysfs.blood), hardware filesystem access is split into separate capability services:
+Prana uses [Blood](https://github.com/anomalyco/blood) 0.0.30. In
+`src/sysfs.blood`, reading a file, checking permissions and changing a
+setting are separate capabilities.
 
-- `prana.sysfs.Read` and `prana.sysfs.AccessProbe` (read-only and shareable across worker threads, allowing `doctor`, `status`, and `gpu clients` to probe hardware in parallel).
-- `prana.sysfs.Write` (backed by real writes, write-proof `DryRun`, or `Journal` for automatic rollback).
+| Capability | What a caller can do |
+| --- | --- |
+| `Read` | Read live files or replay the contents of a trace |
+| `AccessProbe` | Check whether a setting is writable |
+| `Write` | Request a change through the live, dry-run or journal implementation |
 
-Every diagnostic command and all 20 default MCP tools only receive read-only capabilities. If a code change accidentally tried to write to `/sys` inside a diagnostic probe, it would fail to compile.
+A probe that only receives `Read` and `AccessProbe` can't call a function
+that requires `Write`. The compiler checks this boundary. Several probes can
+share read access and run in parallel. The interactive dashboard also has a
+separate path for [shortcuts that change settings](cli-reference.md#live-dashboard).
 
-Even the interactive full-screen dashboard (`prana watch` in [src/watch/cockpit.blood](../src/watch/cockpit.blood)) works without `ncurses` or FFI, using Blood's standard TTY, poll, signal, and timer APIs with guaranteed terminal restoration on exit.
+For a change involving several files, a journal records previous values.
+Prana can then try to restore them if a later step fails. A driver can reject
+a restore or another process can change a value. Check the rollback report
+and read the settings again if restoration was incomplete.
 
-### 2. Linear types for firmware staging
+## Firmware staging
 
-Firmware staging ([src/fw/stage.blood](../src/fw/stage.blood)) uses linear types (`Permit` and `StagedCapsule`). The compiler guarantees that:
+A firmware update spans two systems. Prana prepares a file while Linux is
+running. UEFI reads it on a later boot. The order of operations matters
+because a power cut can happen between writing the file and asking UEFI to
+install it.
 
-- A capsule cannot be staged unless every pre-flight safety check succeeded and constructed a `Permit`.
-- Once staged, a capsule cannot be silently forgotten on an error path without being either committed or rolled back.
+In `src/fw/stage.blood`, the preflight checks produce a `Permit`. Staging
+consumes it and returns a `StagedCapsule`. These linear types require the
+caller to handle the result once, either committing or rolling back the
+operation. Prana checks the file on disk before requesting delivery.
 
-### 3. Power-loss crash simulation in the test suite
+The tests in `src/fw/stage_tests.blood` use `SimDisk` and `SimFs` to simulate
+power loss, short writes, full disks and I/O errors around writes, syncs and
+renames. They check that Prana doesn't arm delivery of an incomplete capsule.
+The vendor's firmware still controls what happens on reboot.
 
-In [src/fw/stage_tests.blood](../src/fw/stage_tests.blood), the real staging code runs against a simulated disk (`SimDisk` and `SimFs`) that injects power cuts, I/O errors, short writes, and disk-full conditions at every write, fsync, and rename boundary. This verifies that a sudden power loss never leaves UEFI armed to flash an incomplete or unverified capsule.
+See the [firmware guide](firmware-architecture.md#how-prana-verifies-an-update)
+for the package checks, host tools and steps to take before restarting.
 
-### 4. Zero-allocation parsers and fuzzing
+## Binary formats and dependencies
 
-Binary parsers for untrusted hardware data (EDID 1.4, CEA-861, DisplayID 1.3/2.0, SMBIOS Types 0/1/4/17, and ACPI tables) are verified at compile time with `@budget(max_heap_allocs: 0)` in [src/hw/edid_tests.blood](../src/hw/edid_tests.blood) and [src/hw/tables_tests.blood](../src/hw/tables_tests.blood).
+The project uses safe Blood without `unsafe` blocks or direct C bindings.
+The package declares which Blood services it can use. These include file,
+network and process access. Prana can run host programs such as `curl`,
+`openssl`, `sha256sum` and `bsdtar` for firmware operations.
 
-18 property and fuzz targets (`blood test --fuzz 100`) test UEFI capsules, Insyde headers, EDID/DisplayID blocks, SMBIOS/ACPI tables, EFI signature lists, trace archives, udev rule generation, and daemon state transitions.
+Tests use `@budget(max_heap_allocs: 0)` to check allocation limits on display
+and firmware table parsers. Fuzz tests feed unexpected input to these
+parsers and to the capsule, signature list and trace readers. Other tests
+cover generated permission rules and daemon state changes.
 
-### 5. Clean multi-vendor hardware discovery
+## Measurements for v0.3.0
 
-A single-pass inventory scanner ([src/hw/discovery.blood](../src/hw/discovery.blood)) paired with a declarative quirk table ([src/hw/quirks.blood](../src/hw/quirks.blood)) and offline hardware test corpus ([src/hw/corpus_tests.blood](../src/hw/corpus_tests.blood)) supports 15 laptop platform drivers (IdeaPad/Yoga, ThinkPad, Legion, ASUS, Dell, HP, System76, MSI, Acer, LG, Samsung, Framework, Tuxedo/Clevo, ChromeOS EC, Steam Deck), generic ACPI systems, and desktops without batteries.
+The published Linux x86-64 executable was 4,989,000 bytes after
+extraction. A local x86-64 Linux build with Blood 0.0.30 produced 5,351,896
+bytes. `ldd` listed `libc.so.6` as the only shared library dependency for
+that build. The optional host programs above are separate executables.
 
-### 6. Pragmatic external boundaries
+```sh
+BLOOD_CPU=generic blood build --opt z --lto thin -o prana
+blood bench --samples 3 --warmup-ms 20 --min-ms 20
+```
 
-`prana` avoids rolling its own cryptography on firmware paths:
+These sample medians came from the separate optimized benchmark build on
+an Intel Core Ultra 9 185H running Linux. The tests use fixed input in
+memory. A real sensor or a slow driver can take much longer to respond.
 
-- HTTPS downloads, SHA-256 verification, LVFS PKCS#7 signature checks, and archive extraction delegate to pre-installed host `curl` (TLS 1.2+), `sha256sum`, `openssl` (pinned to the official LVFS CA root), and `bsdtar` behind mockable service interfaces.
-- `prana` never invokes package managers (`pacman`, `yay`, `paru`) or external firmware tools (`fwupd`, `innoextract`, `cabextract`, `7z`).
-- User setup never writes to `/usr/share/omarchy/` and verifies canonical paths to block symlink escapes.
+| Operation | Median per iteration |
+| --- | ---: |
+| Parse display identification data (EDID) | 143 ns |
+| Parse an SMBIOS table | 206 ns |
+| Scan for an Insyde firmware marker | 1.65 µs |
+| Dispatch a daemon request | 1.39 µs |
+| Pack and unpack a trace | 6.34 µs |
+| Run `doctor` against the in-memory filesystem | 216 µs |
 
-## Related Docs
-
-- [Security Policy](../SECURITY.md) for the threat model and user risks
-- [Firmware Updates](firmware-architecture.md) for the LVFS and Lenovo staging pipelines
-- [Contributing](../CONTRIBUTING.md) for running tests, sanitizers, fuzzers, and benchmarks locally
+See [Contributing](../CONTRIBUTING.md) to run the full suite or
+[report a hardware quirk](troubleshooting.md#report-a-hardware-quirk) to
+help reproduce a problem on another model.

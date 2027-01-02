@@ -1,35 +1,88 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Report a vulnerability
 
-Please report suspected security issues privately through GitHub Security Advisories:
+[Report a suspected vulnerability privately on GitHub](https://github.com/mark-groves/prana/security/advisories/new).
+Use this route for problems with firmware parsing, package verification,
+permissions or disclosure of private data. Keep sensitive details out of
+public issues.
 
-https://github.com/mark-groves/prana/security/advisories/new
+Include the Prana version, how you installed it, the affected command and
+the smallest example that reproduces the problem. Maintainers aim to
+acknowledge reports within 72 hours and coordinate a fix before disclosure.
 
-Do not open public issues for bugs involving firmware parsing, privilege boundaries, or package verification. Maintainers aim to acknowledge private reports within 72 hours and coordinate a fix before public disclosure.
+## Which commands can change my machine?
 
-## Important User Risks
+`prana status`, `doctor`, `explain` and `security` inspect the system without
+changing hardware settings. For continuous monitoring, use `prana watch --plain`.
+The interactive [dashboard](docs/cli-reference.md#live-dashboard) also has
+shortcuts that change power, conservation and audio settings.
 
-Review these boundaries before enabling privileged or mutating features:
+| Command | What to expect |
+| --- | --- |
+| `prana setup` | Preview optional files. `--apply` installs or refreshes user files, leaving administrator steps to you |
+| `prana fix` | Preview recommendations. `--apply-safe` can perform several eligible changes without another prompt |
+| `prana ctl` setters and `prana profile apply` | Change settings immediately unless you specify `--dry-run` |
+| `prana display ac-switch`, `prana hook battery-low` and `prana audio bt codec` | May change the live session. Add `--dry-run` to preview |
+| `prana audio set` | May restart audio services and interrupt a call. Preview first or use `--no-restart` to defer a restart |
+| `prana fw stage` and `prana fw unstage` | Preview by default. `--apply` changes the pending firmware update |
 
-- **UEFI and LVFS firmware updates (`prana fw stage --apply`):** Updating BIOS/UEFI firmware always carries a risk of bricking your machine if power is lost or the vendor firmware is defective, even with checksums, signature checks, and dry-run defaults. Plug in AC power, ensure the battery is charged, back up your data, and read vendor release notes before passing `--apply`.
-- **Optional `wheel` udev rules (`90-prana.rules`):** Installing these rules lets any member of the `wheel` group write to the selected hardware settings (power profile, CPU efficiency, screen/keyboard brightness, battery charge limits, and Lenovo IdeaPad ACPI toggles) without `sudo`. Review `prana ctl udev-rules` before installing.
-- **MCP write mode (`prana mcp --allow-write`):** Allows connected AI agents to run reversible hardware controls. All write tools default to dry-run and refuse firmware or root-level actions, but you should only enable `--allow-write` for trusted local sessions.
-- **Local user daemon (`prana daemon`):** The daemon socket is `0600` and checks the connecting user's UID, meaning any process running under your Linux user account can query telemetry or request temporary setting changes.
-- **Audio and policy files:** `prana audio set` manages symlinks in `~/.config/pipewire/` and `~/.config/wireplumber/`. Use `--no-restart` or the dedicated speaker-tuning service (`prana audio unit`) to avoid interrupting active calls. `prana daemon` only reads policies from `$XDG_CONFIG_HOME/prana/policies.json` and rejects unknown fields.
+Check the result of each change. Some operations attempt to restore previous
+values when verification fails. If restoration fails, read the actual state
+with `prana ctl status` before retrying.
 
-## Security Design
+### Administrator access
 
-- **Userspace only:** `prana` ships no kernel modules, SPI flashers, or modprobe overrides.
-- **Safe Blood, zero FFI:** The entire binary is written in safe Blood with zero `unsafe` code, compile-time FFI restrictions, and compiler-enforced separation between read-only hardware probes and hardware writes. See [Architecture & Blood](docs/architecture-and-blood.md) for details.
-- **System tools for TLS, signatures, and archives:** Firmware downloads and verification never rely on custom cryptography. `prana` delegates HTTPS, SHA-256, PKCS#7 signature checks, and archive extraction to pre-installed `curl` (TLS 1.2+, strict host allowlist), `sha256sum`, `openssl` (pinned to the official LVFS CA root), and `bsdtar` (with path-traversal, symlink, and size checks). See [Firmware Updates](docs/firmware-architecture.md).
-- **No package installs:** `prana` never runs `pacman`, `yay`, `paru`, `fwupd`, `innoextract`, or `cabextract`.
-- **Strict safety tiers:**
-  - Read-only commands (`status`, `doctor`, `explain`, `security`, `passport`, `tables`, `display status`, `audio health`) cannot modify hardware.
-  - `prana setup` and `prana fix` default to dry-run. `setup --apply` only writes user-owned files (and refuses paths outside user directories), and `fix --apply-safe` only applies reversible controls with automatic rollback on failure.
-  - `prana fw stage` and `fw unstage` default to dry-run; `--apply` always requires explicit user action.
-  - `prana ctl udev-rules` strictly validates discovered device names before generating rules so malformed sysfs names cannot inject udev syntax.
-  - Standard Linux controls work on any machine without `--force`. Lenovo IdeaPad-specific toggles check the laptop model first and refuse unless `--force` is passed.
-- **Privacy redaction by default:** Snapshots, incident bundles, `.prana-trace` archives, and hardware passports strip serial numbers, GPU UUIDs, MAC addresses, usernames, and raw certificates. `prana passport` and `prana trace audit` verify redaction and fail closed if sensitive data appears.
-- **Safe terminal and subprocess handling:** The `prana watch` dashboard strips terminal control sequences from untrusted strings (such as process names or DMI fields) and always restores terminal state on exit. External tools (`hyprctl`, `wpctl`, `pw-dump`, `systemctl`, `notify-send`) are invoked directly with argument arrays and timeouts, never through a shell.
-- **Isolated MCP server and user daemon:** `prana mcp` exposes 20 read-only tools by default (27 with `--allow-write`), rejects unknown input fields, and logs warnings to `stderr`. The user daemon binds a mode-`0600` Unix socket, checks peer UIDs, persists timed setting leases to a write-ahead log for crash recovery, and generates a hardened `systemd --user` service. See [Agent Integration & MCP](docs/agent-integration.md).
+The optional [udev rules](docs/udev-rules.md) grant **every member of
+`wheel`** write access to selected hardware controls without `sudo`. Programs
+running under those accounts can also write the controls directly. Review
+the generated file before installing it.
+
+The rules for automatic power switching run a command as root. Keep the
+executable and its parent directories under administrator control. Never
+point a root service or rule at a binary in a user's home directory.
+
+Prana runs in user space. It doesn't install kernel modules or change module
+options. It checks the machine model before writing certain Lenovo settings.
+`--force` bypasses that check. It does not grant permissions or make a
+setting compatible with your hardware.
+
+### Firmware
+
+A failed update can leave a machine unable to boot. Review the vendor's
+instructions, back up your files and connect AC power before staging.
+[The firmware guide](docs/firmware-architecture.md) explains how to check
+a package, preview staging, cancel a pending update and verify the result.
+
+### Agents and background services
+
+The [MCP server](docs/agent-integration.md#allow-changes-from-a-trusted-client)
+starts read-only. Only enable `--allow-write` for a client you trust.
+
+- `prana_ctl_set` and `prana_audio_set` preview changes by default.
+- Extending, reverting or committing a lease takes effect immediately.
+- Bundle and reboot verification tools write files. They can contain
+  information about this machine.
+
+The daemon limits its socket to the owning user (mode `0600`) and checks the
+connecting user ID. **Any process running as that user** can request readings
+and temporary changes. Review automation rules before starting the daemon
+or reloading its policy file.
+
+## Sharing diagnostics
+
+Prana filters common identifiers such as hardware serial numbers when
+capturing diagnostics. A recording can still reveal the model, kernel and
+details of your setup. Regular terminal output may include paths, application
+names or command lines.
+
+1. Share only what is needed to reproduce the issue. A short excerpt from
+   `prana doctor --only-issues` may be enough.
+2. For a trace, run `prana trace audit my-laptop.prana-trace`. Stop if the
+   audit fails or reports any hits. The audit covers only the trace. Review the other
+   files in a diagnostic bundle separately.
+3. Review the text and files you plan to share. Remove personal information
+   and secrets. If uncertain, leave the attachment out of a public report.
+
+See [how Prana separates reads and writes](docs/architecture-and-blood.md)
+for the implementation and tests.

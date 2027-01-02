@@ -1,113 +1,151 @@
 ---
 name: prana
 description: >
-  Hardware diagnostics, interactive dashboard, root-cause analysis, safe
-  reversible fixes, display/backlight/profile controls, PipeWire and Bluetooth
-  audio, platform security auditing, hardware traces, and UEFI/LVFS firmware
-  workflows for Linux laptops and desktops via the `prana` CLI, MCP server, and
-  user daemon. Use when investigating battery drain, discrete GPU wakeups,
-  thermal throttling, power-profile drift, S0ix sleep, SMBIOS/ACPI tables,
-  Secure Boot/TPM/IOMMU posture, audio issues, display refresh/VRR, or firmware
-  updates on Linux.
+  Use Prana to diagnose Linux laptop and desktop hardware issues such as
+  battery drain, graphics cards staying awake, heat, sleep problems, missing
+  controls, display refresh rates and PipeWire or Bluetooth audio. Use it
+  for platform security checks, power profiles, hardware traces, UEFI and
+  LVFS firmware checks, and the Prana MCP server and user daemon.
 ---
 
-# `prana` Linux Hardware Companion
+# Investigate a Linux hardware problem with Prana
 
-`prana` is a single-binary Linux hardware companion written in safe Blood (zero `unsafe`, zero FFI, `libc.so.6` only, no Arch package dependencies, never modifies `/usr/share/omarchy/`). It supports Intel, AMD, and NVIDIA laptops and desktops across 15 platform drivers plus generic ACPI, with end-to-end verification on the Lenovo Yoga Pro 9 16IMH9 (`83DN`).
+Start with the symptom. Check what Linux exposes on this machine before
+suggesting a fix. Tell the user which readings support your explanation,
+what information is missing and how to check whether the change helped.
 
-Install this skill with `prana setup --apply --components skill`, or link it manually so Omarchy updates preserve it:
+## Tier 0. Inspect the machine
 
 ```sh
-ln -sfn /path/to/prana/skill ~/.agents/skills/prana
+prana status --json
+prana explain --json
 ```
 
-## Hard Rules (Always Enforce)
+Check the issues, evidence and `observability_gaps`. Choose the next probe
+based on the symptom. Avoid collecting unrelated data.
 
-- Never modify `/usr/share/omarchy/` and never run `omarchy-update-firmware` (it installs `fwupd`).
-- Never install Arch packages (`pacman`, `yay`, `paru`, `fwupd`, `innoextract`, `cabextract`, `7z`).
-- Never auto-run Tier-2 changes (`prana fw stage --apply`, `prana fw unstage --apply`, `/etc/udev/rules.d/*`, root `/usr/local/bin/prana`, or `--force` model overrides), including during post-reboot resume workflows.
-- Standard Linux controls (`profile`, `epp`, `brightness`, `charge-start-threshold`, `charge-end-threshold`, `kbd`, `preset`, `auto-power`) work without `--force` on any Linux host. Lenovo IdeaPad ACPI toggles (`conservation`, `camera`, `fn-lock`, `usb-charging`) and `charge-type` remain `LENOVO / 83DN` guarded unless `--force` is explicitly approved.
-
-## Read-Only Diagnostic Workflow (Tier 0)
-
-Always collect structured read-only state before suggesting any change:
-
-1. Quick snapshot: `prana status --json`
-2. Issues only or dry-run fix plan: `prana doctor --only-issues --json` / `prana doctor --fix --json`
-3. Root causes and tiered remediations: `prana explain --json` / `prana fix --json`
-4. Active 3-second measurement (power, C-states, `pmc_core`, top CPU/IRQ/wakeup deltas, discrete GPU duty): `prana probe-burst --seconds 3 --json`
-5. Display, audio, security, and firmware tables:
-   ```sh
-   prana display status --json
-   prana audio list --json
-   prana audio health --json
-   prana audio bt --json
-   prana security --json
-   prana passport --markdown
-   prana tables --json
-   prana esrt --json
-   prana gpu clients --json
-   ```
-6. Traces, diffs, and history:
-   ```sh
-   prana trace record laptop.prana-trace --json
-   prana trace replay laptop.prana-trace --json
-   prana trace audit laptop.prana-trace --json
-   prana trace profile-draft laptop.prana-trace --json
-   prana diff base.prana-trace cur.prana-trace --json
-   prana history --days 30 --json
-   prana timeline regress --json
-   ```
-7. Live monitoring: `prana watch --plain -c 3 --interval-ms 250 -j` (for agents) or `prana watch --daemon` (interactive terminal dashboard for humans).
-
-## Exit Codes and JSON Contract
-
-Every command with `--json` (`-j`) emits `schema_version: 2` JSON on `stdout`, including errors:
-
-| Exit code | Meaning |
+| Question | Commands |
 | --- | --- |
-| `0` | Success, `warn`, read-only `needs_root`, `dry_run_ready`, `nothing_staged` |
-| `1` | Diagnostic failure, unhealthy audio, verification rollback, refused fix, blocked gate, or I/O error |
-| `2` | Invalid flag, value, component, preset, audio mode, unknown fix ID, or out-of-range level |
-| `3` | `needs_root` on a write command |
-| `4` | Model guard rejection (`NotTargetModel`) or concurrency conflict (`StateConflict`) |
+| What else needs attention? | `prana doctor --only-issues --json` |
+| Why is the battery draining? | `prana probe-burst --seconds 3 --json`, `prana gpu clients --json` |
+| Which settings are available? | `prana ctl status --json`, `prana profile list` |
+| Which panel or mode is active? | `prana display status --json` |
+| Why is the audio missing or muffled? | `prana audio health --json`, `prana audio sinks --json`, `prana audio bt --json` |
+| What firmware or protections are present? | `prana tables --json`, `prana esrt --json`, `prana security --json` |
+| When did this start? | `prana history --days 30 --json`, `prana timeline regress --json` |
 
-## Safety Tiers
+For a short reading, use `prana watch --plain -c 3 --interval-ms 250 --json`.
+Leave the interactive dashboard to the user. Keys can change power, charging
+and audio settings immediately.
 
-### Tier 0: Observe (Autonomous)
+`non-target` refers to a Lenovo `83DN` check. Standard Linux settings can
+work on other models. `needs_root` means a permission is missing. If the
+control itself is absent, extra permissions won't create it. Never use
+`--force` to work around missing hardware.
 
-Read-only probes (`status`, `doctor`, `explain`, `probe-burst`, `security`, `passport`, `display status`, `audio list|status|sinks|health|bt`, `profile list|show`, `esrt`, `tables`, `gpu clients`, `history`, `timeline list|regress|diff-last-good`, `watch --plain`), dry-runs (`setup`, `fix`, `ctl ... --dry-run`, `profile apply --dry-run`, `display ac-switch --dry-run`, `hook battery-low --dry-run`, `fw stage`/`unstage` without `--apply`), `snapshot`, `diff`, `bundle`, `trace`, `completions`, and `prana_plan_tier2`.
+### Interpret the result
 
-### Tier 1: Reversible Controls (Preview, Guard, Verify)
+`status` and `explain` return `schema_version: 2` in v0.3.0. Reports from
+`gpu clients` and `ctl status` omit this field. `watch --json` writes one
+object per line. Check each command's `--help` before using `--json`.
+Don't pass it to `mcp` or `completions`.
 
-Reversible user-owned or `wheel`-writable actions:
+| Exit | Next step |
+| --- | --- |
+| `0` | Read the report. A check may have skipped a step or found a warning. |
+| `1` | Inspect the failed operation, blocked check or verification result. |
+| `2` | Check arguments, values and IDs. |
+| `3` | Stop. A write needs more access. |
+| `4` | Check the model or read the current value again. Don't retry blindly. |
 
-- `prana ctl preset <quiet|balanced|performance>`, `profile`, `epp`, `kbd`, `brightness <PCT%|RAW|+N%|-N%>`, `charge-start-threshold <0..=99>`, `charge-end-threshold <1..=100>`, IdeaPad toggles on `83DN`
-- `prana fix --apply-safe [--id REM_...]` (runs only `autonomous_safe` items with verification and automatic rollback; refuses `human_gated`)
-- `prana setup --apply` (installs user-owned files only; never touches `/usr/share/omarchy/` or `/etc/udev/rules.d/`)
-- `prana audio set <music|dynamic|off|PRESET>` (restart-free unit) and `prana audio bt codec <CODEC>`
-- `prana display ac-switch [auto|ac|battery]` and `prana hook battery-low <PCT>`
-- `prana profile apply <SCENE> [--ttl-ms MS] [--verify-seconds N]` (rolls back on error; `--ttl-ms` creates auto-reverting daemon leases for sysfs-only scenes and fails closed on display/audio steps)
+### Save evidence only as needed
 
-For every Tier-1 write: preview with `-n -j`, pass `--expect-previous` to avoid races, and pass `--verify-seconds` when verifying against `thermald` or `power-profiles-daemon`.
+Snapshots, bundles and trace recordings create local files. Choose a fresh
+path. Use `prana snapshot --out DIR` or `prana bundle --out DIR`, replacing
+`DIR` with the intended destination. Use `prana diff BASE CURRENT` to compare
+two snapshots or traces. A final `/` selects the running machine.
 
-### Tier 2: Human-Gated (Never Auto-Execute)
-
-Always stop, explain the risk and rollback plan, and get explicit user approval before:
-
-- `prana fw stage <FILE> [--expected-sha256 HEX] --apply` and `prana fw unstage --apply`
-- Installing `/etc/udev/rules.d/90-prana.rules`, `91-prana-auto-power.rules`, or root `/usr/local/bin/prana`
-- Any `/etc/modprobe.d/*`, kernel parameter, `thermald`, or full PipeWire restart
-- Any `--force` model override
-
-## Privileged Prompts (`pkexec` and `omarchy.polkit`)
+For an offline reproduction, record and inspect a trace.
 
 ```sh
-omarchy-shell omarchy.polkit expect /usr/local/bin/prana "Inspect ESRT and GPU clients"
+prana trace record laptop.prana-trace --mode doctor
+prana trace audit laptop.prana-trace
+prana trace replay laptop.prana-trace
+prana trace profile-draft laptop.prana-trace
+```
+
+Keep data local unless the user authorizes sharing it. Require a passing
+audit with zero hits before sharing a trace. Review reports, paths, process
+arguments and any `prana passport --markdown` output for private details.
+
+## Tier 1. Preview and verify a change
+
+Stay within the user's request. Read the original value and preview the
+smallest change that would test the explanation. Explain how to undo it.
+
+- `prana fix --json` and `prana setup` already preview. Neither accepts
+  `--dry-run`. Limit `fix --apply-safe` with `--id` and `setup --apply` with
+  `--components`. Setup writes user files. To preview linking this skill at
+  `~/.agents/skills/prana`, use `prana setup --components skill`.
+- Preview controls with commands such as `prana ctl preset quiet --dry-run`.
+  For supported writes, pass `--expect-previous` with the value you just read.
+  Add `--verify-seconds` to monitor for changes by another power manager.
+  The extra monitoring period defaults to zero.
+- Preview profiles with `prana profile apply travel --dry-run`. Profiles
+  accept `--verify-seconds` but reject `--expect-previous`. Use `--ttl-ms`
+  with a running daemon only for profiles made up of sysfs controls.
+- Use `--dry-run` for `display ac-switch`, `hook battery-low`, `audio set`
+  and `audio bt codec`. Live refresh changes require Hyprland. Check whether
+  an audio change would restart services or interrupt a call.
+
+After applying an authorized change, read the setting again. If verification
+fails, check whether rollback completed. Report any remaining difference
+before trying another change.
+
+## Tier 2. Get explicit approval
+
+Never automate privileged changes. Explain what would change, the risk
+and any recovery limits. Get explicit approval for the specific operation,
+including during a post-reboot session.
+
+- Never stage or cancel firmware automatically. `prana fw stage FILE` and
+  `prana fw unstage` preview by default. Verify model, version, digest, power
+  and the EFI partition. Stop on a blocked check. Leave `--apply` to the
+  person reviewing the update. Cancellation can't undo an installed update.
+- Require approval for root access, system binaries, udev rules, kernel
+  parameters, `/etc/modprobe.d/`, changes to `thermald`, a full PipeWire
+  restart or a model override. Lenovo conservation, camera, Fn lock, USB
+  charging and charge type have a model check.
+- Never edit `/usr/share/omarchy/` or run `omarchy-update-firmware`. Don't
+  install Arch packages or add `fwupd`, `innoextract`, `cabextract` or `7z`.
+
+For an approved privileged ESRT inspection on Omarchy, confirm the executable
+is trusted and root-owned before requesting authentication.
+
+```sh
+omarchy-shell omarchy.polkit expect /usr/local/bin/prana "Inspect ESRT"
 pkexec /usr/local/bin/prana esrt --json
 ```
 
-## MCP Server and User Daemon
+Before a reboot, `prana reboot-verify --bundle DIR` saves a snapshot and
+instructions. Even `--dry-run` writes files. Only add `--register` if the
+user wants Omarchy to resume the session. Afterward, compare the saved
+`pre-reboot-snapshot` with `/` and inspect `prana esrt`.
 
-- **`prana mcp`:** Local stdio JSON-RPC 2.0 MCP server (protocol `2025-06-18`) exposing 20 read-only tools by default (`prana_status`, `prana_doctor`, `prana_explain`, `prana_esrt`, `prana_ctl_status`, `prana_audio_status`, `prana_gpu_clients`, `prana_thermal`, `prana_omarchy`, `prana_edid`, `prana_tables`, `prana_plan_tier2`, `prana_probe_burst`, `prana_daemon_status`, `prana_daemon_ring`, `prana_daemon_leases`, `prana_policy_explain`, `prana_diff`, `prana_security`, `prana_history`), 5 subscribable resources (`prana://status`, `prana://explain`, `prana://daemon/ring`, `prana://daemon/leases`, `prana://history/summary`), and 5 prompts (`diagnose_battery_drain`, `triage_dgpu_wakelock`, `investigate_thermal_clamp`, `safe_bios_update_plan`, `post_reboot_firmware_verify`). Adding `--allow-write` exposes 7 reversible write tools (27 total: `prana_ctl_set`, `prana_audio_set` [`"music"` or `"dynamic"` only; use CLI `prana audio set` for `"off"` or custom presets], `prana_lease_extend`, `prana_lease_revert`, `prana_lease_commit`, `prana_bundle`, `prana_reboot_verify`), all defaulting to `dry_run: true` and refusing Tier-2 or `--force`.
-- **`prana daemon`:** User-level mode-`0600` Unix socket daemon with peer UID checks, crash-recoverable timed leases, declarative `policies.json` rules, NDJSON event streaming (`daemon events`), and hardened `systemd --user` unit generation (`daemon unit`).
+## MCP and the user daemon
+
+`prana mcp` exposes 20 read-only tools by default. Start with `prana_status`
+and `prana_explain`. Use `prana_plan_tier2` to describe privileged steps.
+The server cannot stage firmware or override model checks.
+
+With `--allow-write`, seven additional tools become available.
+
+- Only `prana_ctl_set` and `prana_audio_set` preview by default. The audio
+  tool supports `music` and `dynamic`. Use the CLI for `off` or a custom preset.
+- `prana_lease_extend`, `prana_lease_revert` and `prana_lease_commit` act
+  immediately. Committing keeps the setting and cancels automatic restoration.
+- `prana_bundle` and `prana_reboot_verify` create local files.
+
+Use `prana daemon status` and `prana daemon lease list` to inspect existing
+automation. Review `policies.json` before starting a daemon. Enabled rules
+can change settings. History accumulates while the daemon runs.

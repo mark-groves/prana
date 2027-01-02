@@ -1,95 +1,193 @@
-# Firmware Updates Without `fwupd`
+# Check and stage a firmware update
 
-`prana` can check for, inspect, download, verify, and stage UEFI/BIOS firmware updates directly from **LVFS** (`https://cdn.fwupd.org/`) and **Lenovo's official catalog** (`https://download.lenovo.com/`) without installing `fwupd`, `innoextract`, `cabextract`, `gcab`, or `7z`.
+Prana can look for BIOS and other UEFI updates from Linux without installing
+`fwupd`. It can also inspect some Windows installers without running them.
+Whether you can install an update depends on the package, your exact model
+and the update methods your firmware supports.
+
+**Staging** puts an update on the EFI System Partition for the next boot.
+The machine's firmware performs the update when you restart. A successful
+staging report tells you the package is ready. Check the result after reboot.
 
 > [!WARNING]
-> Updating BIOS/UEFI firmware always carries a risk of bricking your system if power is lost or the vendor firmware is defective. `prana fw stage` and `prana fw unstage` always default to dry-run. Before passing `--apply`, plug into AC power, verify adequate battery charge, back up important data, and read the vendor's release notes.
+> A failed firmware update can leave the machine unable to boot. Back up
+> important files, read the vendor's instructions and release notes, and
+> connect reliable AC power. On a laptop, charge the battery first. Never
+> interrupt an update in progress.
 
-## Typical Workflow
+## Check for an update
 
 ```sh
-# 1. Check for available updates against your system's UEFI firmware table
 prana fw check
-
-# 2. Download and verify the update package (SHA-256 and LVFS signature)
-prana fw download [--component GUID]
-
-# 3. Inspect the downloaded file (read-only)
-prana fw inspect <FILE>
-
-# 4. Preview staging (dry-run by default)
-prana fw stage <FILE>
-
-# 5. Optional: save a pre-reboot snapshot so you can diff after reboot
-prana reboot-verify --register
-
-# 6. Stage the firmware capsule for the next reboot (requires root and explicit --apply)
-sudo prana fw stage <FILE> --apply
 ```
 
-If you change your mind before rebooting, unstage cleanly with:
+Read `Provider`, `Model` and `Current BIOS`. Verify that the model matches
+your machine. Check the proposed version and eligibility for each component.
+If there is no applicable update, stop here.
+
+- **Linux Vendor Firmware Service (LVFS).** On supported systems, including
+  ThinkPads, Prana matches signed catalog data against the entries in the
+  UEFI system resource table (ESRT). Run `prana esrt` to see those entries.
+- **Lenovo.** Prana looks up the Lenovo catalog for the Yoga Pro 9 16IMH9
+  (`83DN`) and selected consumer models. Some models fall back to LVFS.
+- **Local capsule only.** Prana has no download provider for this machine.
+  Only consider a file supplied by the vendor for your exact model.
+
+If the report says `needs_root`, some firmware information is restricted.
+For privileged checks use a trusted, administrator-owned installation of
+Prana. The per-user install in the README is intended for unprivileged use.
+
+## Download and inspect the package
+
+If the check identified one applicable update, download it.
 
 ```sh
-sudo prana fw unstage --apply
+prana fw download
 ```
 
-## Two Supported Sources
+For multiple LVFS choices, add `--component` followed by the component
+identifier in brackets from `fw check`. Use `--out DIR` to choose a download
+directory. The default is `$XDG_CACHE_HOME/prana/fw` or `~/.cache/prana/fw`.
 
-### 1. Direct LVFS (Any UEFI System with ESRT)
+Find the **Path** and **SHA** for the installer or cabinet in the download
+report. A Lenovo download can also include a readme. Read that file, then
+use the installer's path and digest for the next steps.
 
-Works on any Linux laptop or desktop whose UEFI firmware exposes entries under `/sys/firmware/efi/esrt/entries/*` that match LVFS:
+Paste the full package path when prompted, without surrounding quotes.
+Keep this terminal open for the remaining steps.
 
-1. **Metadata and signature check (`prana fw check`):** Downloads `firmware.xml.zst` and its `.jcat` signature from `https://cdn.fwupd.org/downloads/` (cached in `$XDG_CACHE_HOME/prana/`), verifies the PKCS#7 signature against the pinned official LVFS CA root using `openssl`, checks SHA-256, decompresses the catalog, and matches entries against your machine's firmware GUIDs and version rules.
-2. **Download and inspect (`prana fw download`, `prana fw inspect`):** Downloads the `.cab` archive, verifies its checksum, extracts it safely with `bsdtar`, checks the cabinet's `firmware.jcat` and `firmware.metainfo.xml`, and validates the UEFI capsule header.
-3. **Stage (`prana fw stage`):** Runs all safety checks and writes the verified capsule into `<ESP>/EFI/UpdateCapsule/`.
+```sh
+printf 'Package path: ' &&
+  IFS= read -r package &&
+  prana fw inspect "${package:?Enter the package path}"
+```
 
-### 2. Lenovo Official Catalog and Insyde Updates
+Inspection accepts supported Lenovo `.exe` installers, LVFS `.cab` files,
+Insyde `.fd` images and UEFI `.cap` files. For a local package, use the digest
+from a trusted vendor source. A checksum calculated from an unknown file
+alone cannot establish where it came from.
 
-Built for Lenovo laptops whose BIOS updates are hosted on Lenovo's download server (verified end-to-end on the Lenovo Yoga Pro 9 16IMH9, model `83DN`):
+## Preview staging
 
-1. **Catalog lookup (`prana fw check`):** Looks up `https://download.lenovo.com/catalog/<MTM4>_Win11.xml` using your laptop's 4-character Lenovo model prefix and compares available BIOS revisions and checksums.
-2. **Installer inspection (`prana fw inspect`):** Reads 7-Zip SFX `.exe` installers via read-only memory mapping, extracts the payload with `bsdtar`, scans Insyde `isFlashApp` `.fd` images for metadata (`$BVDT`, `$ESRT`, `platform.ini`), and cross-checks firmware GUID and version against your live UEFI ESRT table.
-3. **Capsule wrapping:** Prepends a standard 28-byte UEFI capsule header ahead of the unmodified Authenticode-signed `.fd` image before staging.
+If the package matches your model and the version you expect, run the
+preview in the same terminal. Paste the expected SHA-256 digest when prompted.
 
-## Safety Checks and Crash-Safe Staging
+```sh
+printf 'Expected SHA-256: ' &&
+  IFS= read -r digest &&
+  prana fw stage "${package:?Enter the package path}" \
+    --expected-sha256 "${digest:?Enter the expected SHA-256}"
+```
 
-Both LVFS and Lenovo updates go through the exact same fail-closed staging pipeline:
+The preview checks the file without scheduling an update. Look at the
+reported component, version, target partition and final `Verdict`.
 
-1. **Pre-flight checks (all must pass before any write happens):**
-   - Matching hardware and UEFI firmware GUID, with strict version checks.
-   - Optional `--expected-sha256 HEX` verification on the input file.
-   - UEFI firmware reports capsule-on-disk delivery support (`OsIndicationsSupported` bits `0x04` and `0x08`).
-   - AC power connected and battery above the required minimum charge.
-   - Valid mounted GPT EFI System Partition (ESP) with at least `capsule_size + 64 MiB` of free space.
-2. **Compile-time staging guards:** In Blood, the staging permit and staged capsule are linear types, which means the compiler prevents any code path from staging without passing pre-flight checks or leaving a staged file orphaned on error.
-3. **Crash-safe write order:**
-   - Writes `<ESP>/EFI/UpdateCapsule/prana-<fw_class>.cap` via a temporary file, fsync, atomic rename, and directory sync, then reads the file back from FAT32 and verifies its SHA-256 checksum.
-   - Only arms the UEFI `OsIndications` delivery flag after the capsule is verified on disk, reads the variable back to confirm, and rolls back on any error.
-   - Tested against simulated power loss at every write, sync, and rename step (`SimDisk`/`SimFs` crash sweeps in the test suite).
-4. **Clean unstaging (`prana fw unstage --apply`):** Disarms `OsIndications` first (if no other capsules are staged), deletes `prana-*.cap` and any temporary files, and syncs the directory.
+| Verdict | What to do |
+| --- | --- |
+| `dry_run_ready` | Review the package and all checks before deciding whether to stage |
+| `needs_root` | Repeat the preview with an administrator-owned binary and elevated access |
+| `blocked` | Stop and address the failed check. Do not try to bypass it |
 
-## System Tools Used
+If Prana cannot find the mounted EFI System Partition, supply its verified
+mount point with `--esp DIR`. Use the same partition for preview, staging
+and cancellation.
 
-`prana` does not implement custom TLS or firmware cryptography. It delegates network, signature, archive, and mount checks to pre-installed host tools behind strict allowlists:
+## Save a baseline
 
-| Task | Host Tool | Guardrails |
-| --- | --- | --- |
-| HTTPS downloads | `curl` | TLS 1.2+, timeouts, size caps, and URL allowlist (`cdn.fwupd.org`, `download.lenovo.com`) |
-| Checksums | `sha256sum` | Verified on downloads and again after writing to the FAT32 ESP |
-| LVFS signatures | `openssl cms -verify` | Pinned to the official LVFS CA root certificate |
-| Archive extraction | `bsdtar` | Rejects path traversal, symlinks, hardlinks, device nodes, and oversized files |
-| ESP checks and efivars | `findmnt`, `lsblk`, `df`, `lsattr`, `chattr` | Verifies GPT ESP mount, free space, and immutable efivar flags |
+Before staging, you can save current readings in a new directory so you can
+check what changed after the restart.
 
-## Live Hardware Verification
+```sh
+prana reboot-verify --bundle "$HOME/prana-before-reboot"
+```
 
-End-to-end UEFI Capsule-on-Disk staging was verified on real hardware (Lenovo Yoga Pro 9 16IMH9 `83DN`):
+This creates `pre-reboot-snapshot/` and `post-reboot.md` inside the directory.
+On Omarchy, add `--register` to schedule the instructions with
+`omarchy agent resume`. Even with `--dry-run` Prana writes the files. That flag
+skips registration.
 
-- Before reboot, `prana reboot-verify --register` saved a baseline snapshot and `sudo prana fw stage <FILE> --apply` staged the update.
-- On reboot, UEFI flashed BIOS `NKCN32WW` to `NKCN35WW` and EC `1.29` to `1.30`, recorded `Capsule0000` status `0` (`Success`), removed the capsule file, and cleared `OsIndications`.
-- After reboot, `prana diff` confirmed the new BIOS/ESRT versions and noticed that the EC had reset `BAT0/charge_types` back to `Fast`.
+## Stage for the next boot
 
-## Related Docs
+**This step changes the next boot.** Continue only after a `dry_run_ready`
+preview. Use a trusted root-owned executable and repeat the same arguments,
+including the expected digest. The example assumes the system installation
+is at `/usr/bin/prana` and the partition was detected automatically.
 
-- [CLI Reference](cli-reference.md) for all `prana fw` and `prana reboot-verify` flags
-- [udev Rules](udev-rules.md) for non-root `prana ctl` permissions
-- [Security Policy](../SECURITY.md) for the full threat model
+```sh
+sudo /usr/bin/prana fw stage "${package:?Enter the package path}" \
+  --expected-sha256 "${digest:?Enter the expected SHA-256}" --apply
+```
+
+Check for `staged` and `armed=true`. If Prana reports an error, review the
+reported state before restarting. When ready, restart on AC power and allow
+the vendor update process to finish.
+
+### Cancel before restarting
+
+Run `prana fw unstage` first to inspect pending files. If you decide to cancel
+a staged update, use `sudo /usr/bin/prana fw unstage --apply` with the same
+installation and partition. Confirm the result with `prana fw unstage`.
+Cancellation removes pending Prana capsules. It cannot undo an update the
+firmware has already installed.
+
+## Check the result after restarting
+
+If you saved a baseline, compare it with the running system. Then check the
+firmware's update report and look for any remaining capsules.
+
+```sh
+prana diff "$HOME/prana-before-reboot/pre-reboot-snapshot" /
+prana esrt
+prana fw unstage
+```
+
+Check the new version and last update status. Review any changes to charging
+or power settings. If a capsule remains pending, investigate before trying
+again. The last command is a preview.
+
+### Live hardware verification
+
+On a Lenovo Yoga Pro 9 16IMH9 (`83DN`), the BIOS changed from `NKCN32WW` to
+`NKCN35WW` and the embedded controller from 1.29 to 1.30. UEFI reported
+`Capsule0000` status `0` (success), consumed the file and cleared the delivery
+flag. The comparison also caught a side effect. The controller had reset the
+battery charging mode to `Fast`.
+
+## How Prana verifies an update
+
+Prana uses host tools for the steps below. You only need the tools for the
+operations you use.
+
+| Task | Tools |
+| --- | --- |
+| Download metadata and packages over HTTPS | `curl` |
+| Verify file digests | `sha256sum` |
+| Verify LVFS metadata signatures | `openssl` |
+| Extract supported archives | `bsdtar` |
+| Check the partition, free space and EFI variables | `findmnt`, `lsblk`, `df`, `lsattr`, `chattr` |
+
+### Where the package comes from
+
+For LVFS, Prana verifies the catalog's PKCS#7 signature against a pinned
+certificate. It matches the firmware identifiers in the catalog against the
+ones your machine reports, then checks the cabinet's SHA-256 digest.
+During inspection, it checks the package requirements in `firmware.metainfo.xml`
+and looks for a matching payload entry in `firmware.jcat`.
+
+For Lenovo, Prana uses the model prefix to look up the vendor's catalog and
+checks the installer against the advertised hash. It can extract a supported
+Insyde image from a Windows installer and check its embedded model and
+version information. When the payload needs a UEFI capsule header, Prana
+adds one and leaves the original image intact.
+
+### What gets written
+
+Before writing, Prana checks the component identifier and version, capsule
+delivery support, power, battery charge where applicable, and the mounted
+EFI System Partition. It requires space for the capsule plus 64 MiB.
+
+Prana writes a temporary file under `EFI/UpdateCapsule/`, syncs it and
+renames it to `prana-<fw_class>.cap`. It reads back the file and checks the
+digest before setting the UEFI `OsIndications` delivery flag. When
+canceling, it checks for other pending capsules before clearing that flag.
+See [how staging is tested](architecture-and-blood.md#firmware-staging).

@@ -1,57 +1,76 @@
-# Omarchy Integration
+# Save power when Omarchy reports a low battery
 
-All [Omarchy](https://omarchy.org) integrations are optional, live strictly in your home directory (`~/.config/omarchy/` or `~/.agents/`), and never modify `/usr/share/omarchy/`. On GNOME, KDE, wlroots, or headless Linux systems, Omarchy-specific steps are skipped automatically.
+If you often turn down the refresh rate and switch power modes when the
+battery runs low, you can have [Omarchy](https://omarchy.org) do both for
+you. Prana works without the hook and on other Linux desktops.
 
-To preview and install all user-owned components at once:
-
-```sh
-prana setup          # preview what applies to your machine
-prana setup --apply  # install user-owned files only
-```
-
-## Low-Battery Hook
-
-`prana hook battery-low <PCT>` handles low-battery power saving directly inside `prana` without shell scripts, `jq`, or `awk`. When triggered, it:
-
-1. Applies `power-saver` via `powerprofilesctl` if active (without overwriting your saved Omarchy preference) and runs `prana ctl preset quiet`.
-2. Drops the built-in display to 60Hz with VRR disabled via `prana display ac-switch`, preserving your saved monitor position, scale, and rotation from `$XDG_STATE_HOME/omarchy/monitors/settings` (read-only).
-3. Saves a redacted incident bundle under `$XDG_STATE_HOME/prana/bundles/battery-low-<timestamp>`.
-4. Sends a desktop notification using `omarchy-notification-send` (or `notify-send` on non-Omarchy desktops).
-
-Test or install the hook:
+## Preview a low-battery event
 
 ```sh
 prana hook battery-low 10 --dry-run
+```
+
+The `10` simulates a report of 10% charge. Omarchy decides when to send
+the event. This command doesn't change the warning threshold.
+
+When the hook runs for real, Prana tries to do the following.
+
+1. Select `power-saver` if `powerprofilesctl` is active and apply the `quiet`
+   preset to supported controls. Your saved Omarchy power preference stays intact.
+2. On Hyprland, switch the internal panel to 60 Hz and turn off variable
+   refresh rate (VRR). Prana reads the saved monitor position, scale and
+   rotation without editing Omarchy's monitor settings.
+3. Save a diagnostic bundle under
+   `$XDG_STATE_HOME/prana/bundles/battery-low-<timestamp>`. The default state
+   directory is `~/.local/state`. Review the files before sharing them.
+4. Send a desktop notification through `omarchy-notification-send` or `notify-send`.
+
+Check `prana ctl status` if a setting is unavailable. See the
+[permissions guide](udev-rules.md) if you see `needs_root`.
+
+## Install or remove the hook
+
+Run the preview and check the destination. If setup skips this component,
+read the reason before continuing.
+
+```sh
+prana setup --components omarchy-hooks
+```
+
+Install just the hook for your account.
+
+```sh
 prana setup --apply --components omarchy-hooks
 ```
 
-`hooks/battery-low-prana.sh` is kept as a thin wrapper around `prana hook battery-low` if you prefer installing it manually:
+Omarchy runs `battery-low.d/prana.sh` on the next low-battery event.
+Make sure your desktop session can find `prana` on `PATH`, or set `PRANA_BIN`
+to its full path in the session environment.
+
+To stop future runs, remove the hook. Changes already applied stay in effect.
 
 ```sh
-install -m 0755 hooks/battery-low-prana.sh ~/.config/omarchy/hooks/battery-low.d/prana.sh
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/hooks/battery-low.d/prana.sh"
 ```
 
-Environment overrides for the wrapper script:
+### Choose a different panel or bundle directory
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `PRANA_BIN` | `prana` | Path or name of the `prana` binary |
-| `PRANA_DISPLAY_OUTPUT` | `auto` | Target display (`auto` picks the internal laptop panel) |
-| `PRANA_BUNDLE_ROOT` | `$XDG_STATE_HOME/prana/bundles` | Directory for the saved low-battery bundle |
-
-To remove the hook:
+The release also includes a wrapper that accepts `PRANA_DISPLAY_OUTPUT`
+(default `auto`) and `PRANA_BUNDLE_ROOT`. To use it in place of the generated
+hook, run this from the extracted release or repository root. It replaces
+the hook at the same path.
 
 ```sh
-rm -f ~/.config/omarchy/hooks/battery-low.d/prana.sh
+install -Dm755 hooks/battery-low-prana.sh \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/hooks/battery-low.d/prana.sh"
 ```
 
-## Display Refresh Rate and VRR Switching
+## Change the refresh rate once
 
-`prana display status` combines panel capabilities (EDID/DisplayID), backlight level, and live compositor state (Hyprland, KDE Plasma, wlroots, or headless fallback).
-
-`prana display ac-switch [auto|ac|battery]` adjusts refresh rate and VRR based on whether your charger is plugged in, while reading Omarchy's monitor settings file read-only. When `--ac-hz auto` is used, it selects your panel's highest native refresh rate on AC power.
-
-Preview without changing your display:
+Use `prana display status` to check your panel and active mode. Prana can
+read modes on Hyprland, KDE Plasma and supported wlroots sessions. **Live
+switching in v0.3.0 requires Hyprland.** Look for a skipped action in the
+report even if the command succeeds.
 
 ```sh
 prana display status
@@ -60,36 +79,28 @@ prana display ac-switch ac --dry-run
 prana display ac-switch auto --dry-run
 ```
 
-`hooks/prana-display-ac.sh` is a thin wrapper forwarding these environment variables to `prana display ac-switch`:
+Remove `--dry-run` from the command you want to apply. The `auto` option
+checks the charger once. It doesn't watch for future changes. To restore
+the highest native refresh rate after plugging in, use `prana display ac-switch ac`
+and check `prana display status` again.
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `PRANA_BIN` | `prana` | Path or name of the `prana` binary |
-| `PRANA_DISPLAY_OUTPUT` | `auto` | Target display (`auto` picks the internal laptop panel) |
-| `PRANA_BATTERY_HZ` | `60` | Refresh rate on battery |
-| `PRANA_AC_HZ` | `auto` | Refresh rate on AC (`auto` picks highest native Hz, or pass a number) |
+The included `hooks/prana-display-ac.sh` wrapper accepts `PRANA_BIN`,
+`PRANA_DISPLAY_OUTPUT`, `PRANA_BATTERY_HZ` (default `60`) and `PRANA_AC_HZ`
+(default `auto`). To switch **power presets** whenever the charger changes,
+see [automatic power rules](udev-rules.md#switch-presets-when-you-plug-in).
 
-## Theme Colors in `prana watch`
+## Show readings on the desktop
 
-When you run `prana watch` in an interactive terminal, it automatically reads `$XDG_STATE_HOME/omarchy/current/theme/colors.toml` to match your current Omarchy theme. On other desktops it falls back to standard terminal colors, and it always respects `NO_COLOR`, `TERM=dumb`, and `--color never`.
+The interactive `prana watch` dashboard reads colors from
+`$XDG_STATE_HOME/omarchy/current/theme/colors.toml` when available. Use
+`--color never`, `NO_COLOR` or `TERM=dumb` to disable color. Use
+`prana watch --plain` to monitor without the interactive control shortcuts.
 
-## Auto-Power Rules
-
-- `prana ctl udev-rules` generates device-scoped `90-prana.rules` for passwordless hardware controls.
-- `prana ctl auto-power-rules --ac balanced --battery quiet` generates `91-prana-auto-power.rules` to switch power presets automatically when you plug or unplug AC power (requires a root-owned binary at `/usr/local/bin/prana`).
-
-See [udev Rules](udev-rules.md) for install and removal steps.
-
-## Companion Bar Widget
-
-The `omarchy-prana` bar plugin reads `prana status --json` and displays package temperature, `thermald` power limits, battery charge mode, and power-profile drift badges:
+The optional [bar plugin](https://github.com/mark-groves/omarchy-prana)
+uses `prana status --json` to show temperature, power limits, charging mode
+and changes to the power profile. These commands install and enable it.
 
 ```sh
 omarchy plugin add https://github.com/mark-groves/omarchy-prana --enable
 omarchy bar put markgroves.prana --before omarchy.power
 ```
-
-## Related Docs
-
-- [CLI Reference](cli-reference.md) for full `display`, `hook`, and `setup` options
-- [Agent Integration & MCP](agent-integration.md) for installing the Omarchy agent skill

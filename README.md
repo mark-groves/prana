@@ -1,117 +1,134 @@
-# prana
+# Prana
 
-[![CI](https://github.com/mark-groves/prana/actions/workflows/ci.yml/badge.svg)](https://github.com/mark-groves/prana/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/mark-groves/prana)](https://github.com/mark-groves/prana/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+Prana helps you find out why your Linux laptop runs hot or drains its battery.
+If the manufacturer's control panel only runs on Windows, Prana shows which
+settings Linux exposes and lets you change them from the terminal.
 
-A fast, single-binary hardware companion for Linux laptops and desktops.
+[Install Prana](#try-it-on-your-machine) · [Troubleshoot a problem](docs/troubleshooting.md) · [Look up a command](docs/cli-reference.md)
 
-`prana` helps you understand what your hardware is doing, diagnose battery drain or thermal throttling, control everyday settings (power modes, brightness, battery charge limits, displays, audio), and stage UEFI firmware updates without `fwupd`. It also gives AI agents safe, structured access to your system over JSON and MCP.
+## Why is my graphics card still awake?
 
-It works across Intel, AMD, and NVIDIA Linux systems (including desktops without batteries), supports 15 laptop platform drivers out of the box, and includes optional [Omarchy](https://omarchy.org) integration.
-
-## What It Does
-
-- **Hardware diagnostics and live monitor:** Run `prana status` for a quick system summary, `prana explain` to find out why your battery is draining or fans are spinning, or `prana watch` for an interactive terminal dashboard.
-- **Everyday hardware controls:** Switch power presets (`quiet`, `balanced`, `performance`), adjust screen and keyboard brightness, set battery charge thresholds, manage display refresh rates and VRR, tune PipeWire speaker presets and Bluetooth codecs, or apply multi-setting profiles (`travel`, `docked`, `studio`, `gaming`).
-- **Guided setup and safe fixes:** Run `prana setup` to see what user services, shell completions, and optional udev rules apply to your machine. Run `prana fix` to review recommended fixes and optionally apply safe, reversible ones.
-- **Firmware updates without `fwupd`:** Check, verify, download, and stage BIOS/UEFI updates directly from LVFS or Lenovo's official catalog with dry-run defaults and safety checks.
-- **Security audit and hardware history:** Check Secure Boot, TPM 2.0, IOMMU, and kernel protections (`prana security`), record redacted hardware traces for debugging (`prana trace`), track battery health over time (`prana history`), and generate a shareable hardware summary (`prana passport --markdown`).
-- **Built for scripts and AI agents:** Every command supports `--json`, and `prana mcp` runs a local MCP server (read-only by default) backed by an optional user daemon.
-
-## Quick Look
+Suppose your battery drains faster when you plug in a monitor, even with
+all your games closed. On a simulated laptop with two graphics cards,
+`prana status` shows this line.
 
 ```text
-$ prana status
-Model  : ThinkPad T14 Gen 4 (AMD) | BIOS: R23ET78W
-Power  : Battery | BAT0 74% (Discharging, 7.82 W, health=96.4%) | thresholds=40..80%
-Thermal: pkg=44C | eff_pl1=25.00 W (nominal) | fans=1800 RPM
-Profile: preset=balanced (profile=balanced, epp=balance_performance) | ppd=balanced
-dGPU   : none (integrated AMD RDNA3)
-Audio  : PipeWire ready (48kHz / 1024) | BT: WH-1000XM5 (ldac)
-Summary: 19 ok, 0 warn, 0 fail, 3 needs_root
+dGPU   : active (control=auto) | clients=0 (unreadable=0)
 ```
 
-## Getting Started
+The dedicated graphics card is awake, but Prana found no apps using it.
+Run `prana explain` to find out what else might be keeping it busy. In this
+example, it reports `GPU_DISPLAY_WIRED_WAKE`. The monitor port connects
+directly to the card, so it has to stay awake to drive the display.
 
-### Option 1: Prebuilt Linux binary (recommended)
+On this laptop, Prana lists two ports that use the integrated graphics.
+Try one of them, let the laptop settle, then run `prana status` again. Look
+for `suspended` on the `dGPU` line.
 
-Prebuilt `x86_64` Linux binaries have no runtime dependencies beyond `glibc`.
+## Try it on your machine
+
+The [Linux release](https://github.com/mark-groves/prana/releases/tag/v0.3.0)
+runs on x86-64 laptops and desktops with glibc. You can run the first checks
+without `sudo` or a background service.
+
+This Bash script checks the download against the release checksum, then
+installs Prana in `~/.local/bin` for your account. It replaces any existing
+copy there.
+
+```bash
+(
+  set -e
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work" || exit 1
+  url=https://github.com/mark-groves/prana/releases/download/v0.3.0
+  curl -fsSLO "$url/prana-linux-x86_64.tar.gz"
+  curl -fsSLO "$url/SHA256SUMS.txt"
+  sha256sum -c SHA256SUMS.txt
+  tar -xzf prana-linux-x86_64.tar.gz
+  install -Dm755 prana "$HOME/.local/bin/prana"
+)
+```
+
+Once installation succeeds, run these checks in the same terminal.
 
 ```sh
-VER="v0.3.0"
-curl -fsSLO "https://github.com/mark-groves/prana/releases/download/${VER}/prana-linux-x86_64.tar.gz"
-curl -fsSLO "https://github.com/mark-groves/prana/releases/download/${VER}/SHA256SUMS.txt"
-sha256sum -c SHA256SUMS.txt
-
-mkdir -p prana-release && tar -xzf prana-linux-x86_64.tar.gz -C prana-release
-install -Dm755 prana-release/prana ~/.local/bin/prana
-install -Dm644 prana-release/skill/SKILL.md ~/.local/share/prana/skill/SKILL.md
+export PATH="$HOME/.local/bin:$PATH"
+prana status
+prana explain
 ```
 
-Then preview and install optional user-level components (background daemon unit, shell completions, and agent skill):
+`status` shows what the machine is doing now. `explain` suggests likely causes
+and shows the readings behind each one. Neither command changes your settings.
+If you see `needs_root`, Prana couldn't read part of the system with your
+current permissions. The rest of the report is still useful.
+
+The `export` command sets the search path for this session. If a new terminal
+can't find Prana or shows an older version, add the same line to your shell's
+startup file. Run `prana --version` and `prana --help` to check.
+
+Run `prana fix` to review suggestions without applying them. For optional
+extras such as shell completions, `prana setup` shows what it would install.
+
+<details>
+<summary>Arch Linux, Nix, and source builds</summary>
+
+- On Arch, the [prana-bin package recipe](https://github.com/mark-groves/prana/blob/main/packaging/aur/PKGBUILD) installs the
+  binary, shell completions, and manual page.
+- With Nix, try `nix run github:mark-groves/prana -- status`.
+- To build from a checkout, install the [build tools](CONTRIBUTING.md) and run
+  `BLOOD_CPU=generic blood build --opt z --lto thin -o prana`, then `./prana status`.
+
+</details>
+
+## What can I change?
+
+Prana uses the drivers you already have. Run `prana ctl status` and look under
+`Access`. You can change settings marked `writable`. For `needs_root`, see
+the [permissions guide](docs/udev-rules.md). If the control is missing,
+check whether your [model and driver expose it](docs/troubleshooting.md#missing-controls-and-permissions).
+
+If the model line says `non-target`, you can still use standard Linux controls.
+That label refers to a check for one Lenovo model.
+
+For example, if your laptop supports a charge limit, preview stopping at 80%.
 
 ```sh
-prana setup          # preview only
-prana setup --apply  # installs user-owned files; prints root udev commands if needed
+prana ctl charge-end-threshold 80 --dry-run
 ```
 
-### Option 2: Arch Linux (AUR) or Nix
+Check `Before` and `Target`. The [charge limit example](docs/troubleshooting.md#stop-charging-at-80)
+shows how to apply the change and restore your original setting.
 
-- **AUR:** See [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) (`prana-bin`).
-- **Nix:** Run directly with `nix run github:mark-groves/prana -- status`, or open a dev shell with `nix develop github:mark-groves/prana`.
+## What are you trying to do?
 
-### Option 3: Build from source
-
-Requires [Blood](https://github.com/anomalyco/blood) `v0.0.30` and standard build tools (`clang`, `lld`). See [CONTRIBUTING.md](CONTRIBUTING.md) for the full test suite.
-
-```sh
-BLOOD_CPU=generic blood build --opt z --lto thin -o prana
-install -Dm755 prana ~/.local/bin/prana
-prana setup
-```
-
-## Common Commands
-
-| Task | Command |
+| Task | First command |
 | --- | --- |
-| Quick hardware summary | `prana status` |
-| Interactive terminal dashboard | `prana watch` |
-| Check for hardware issues | `prana doctor --only-issues` |
-| Diagnose root causes and suggested fixes | `prana explain` / `prana fix` |
-| Switch power preset or screen brightness | `prana ctl preset quiet` / `prana ctl brightness -10%` |
-| Apply a multi-setting profile | `prana profile apply travel --dry-run` |
-| Check display and audio health | `prana display status` / `prana audio health` |
-| Audit platform security | `prana security` |
-| Check for BIOS/UEFI updates | `prana fw check` |
-| Start the read-only MCP server | `prana mcp` |
+| [Find a sudden power drain](docs/troubleshooting.md#battery-drain) | `prana explain` |
+| See which apps have the graphics card open | `prana gpu clients` |
+| [Check for overheating](docs/troubleshooting.md#heat-and-slowdowns) | `prana doctor --only-issues` |
+| [Check muffled headphones](docs/troubleshooting.md#bluetooth-audio) | `prana audio bt` |
+| Preview a quieter power mode | `prana ctl preset quiet --dry-run` |
+| [Preview the travel profile](docs/cli-reference.md#profiles) | `prana profile apply travel --dry-run` |
+| Watch power use without changing settings | `prana watch --plain` |
 
-Every command accepts `--json` (`-j`). See the [CLI Reference](docs/cli-reference.md) for every subcommand, flag, and exit code.
+In the interactive dashboard (`prana watch`), `1`, `2` and `3` switch power modes.
+On supported machines, `c` changes battery conservation and `a` changes audio
+mode. These shortcuts take effect immediately.
 
-## Safety Model
+Before your next update, [save a snapshot for comparison](docs/troubleshooting.md#compare-settings-across-an-update).
+If Prana misses a feature on your laptop, [report a hardware quirk](docs/troubleshooting.md#report-a-hardware-quirk).
 
-`prana` separates actions into three clear levels:
+## More ways to use Prana
 
-- **Read-only by default:** Diagnostic commands (`status`, `doctor`, `explain`, `security`, `watch`) and `prana mcp` cannot modify hardware settings.
-- **Reversible controls:** Settings like power presets, brightness, charge thresholds, audio presets, and profiles support `--dry-run`, verify that changes take effect, and roll back on failure. Passwordless access requires opt-in [udev rules](docs/udev-rules.md).
-- **Human-gated changes:** Firmware staging (`prana fw stage --apply`) and system udev rules never run automatically. Always review release notes, plug into AC power, and back up important data before flashing firmware.
+- See the [command reference](docs/cli-reference.md) for the dashboard,
+  power profiles, display controls and audio.
+- [Check for firmware updates](docs/firmware-architecture.md) from the Linux
+  Vendor Firmware Service or Lenovo. Staging an update requires extra tools
+  and an explicit `--apply`.
+- [Set up a low-battery hook on Omarchy](docs/omarchy-hooks.md).
+- [Use Prana from scripts and AI agents](docs/agent-integration.md).
+  The local MCP server starts in read-only mode. The [agent skill](docs/agent-integration.md#install-the-agent-skill)
+  is optional.
 
-See [SECURITY.md](SECURITY.md) for the full risk model and security boundaries.
-
-## Documentation
-
-| Guide | Description |
-| --- | --- |
-| [CLI Reference](docs/cli-reference.md) | Every command, flag, dashboard shortcut, and exit code |
-| [udev Rules](docs/udev-rules.md) | Passwordless hardware controls and automatic AC/battery switching |
-| [Firmware Updates](docs/firmware-architecture.md) | How `prana` checks, verifies, and stages LVFS and Lenovo UEFI updates |
-| [Omarchy Integration](docs/omarchy-hooks.md) | Low-battery hook, display switching, theme sync, and bar widget |
-| [Agent Integration & MCP](docs/agent-integration.md) | JSON output format, safety tiers, MCP server, and background daemon |
-| [Architecture & Blood](docs/architecture-and-blood.md) | Why `prana` is written in Blood, benchmarks, and safety design |
-| [Security Policy](SECURITY.md) | Threat model, user risk notes, and reporting vulnerabilities |
-| [Contributing](CONTRIBUTING.md) | Building from source, running checks, and submitting PRs |
-| [Changelog](CHANGELOG.md) | Release history |
-
-## License
-
-[MIT](LICENSE), Copyright (c) 2026 Mark Groves.
+[How it works](docs/architecture-and-blood.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Release notes](CHANGELOG.md) · [Build status](https://github.com/mark-groves/prana/actions/workflows/ci.yml) · [MIT license](LICENSE)

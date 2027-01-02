@@ -1,202 +1,355 @@
-# CLI Reference
+# Prana command reference
 
-This guide covers every `prana` subcommand, its main flags, and exit codes.
+Start with `prana status` for a quick reading or `prana explain` for likely
+causes. If you're working through a particular problem, see
+[Troubleshooting](troubleshooting.md).
 
-## Global Options
+[Diagnostics](#diagnostics) · [Dashboard](#live-dashboard) · [Setup and fixes](#setup-and-fixes) ·
+[Controls](#hardware-controls) · [Profiles](#profiles) · [Displays](#displays) ·
+[Audio](#audio) · [History](#history-and-comparisons) · [Traces](#traces-and-bundles) ·
+[Firmware](#firmware) · [Automation](#automation) · [Exit codes](#exit-codes)
 
-Every command assumes `prana` is on your `PATH` (for example `~/.local/bin/prana` or `/usr/local/bin/prana`) and supports:
+## How to use this reference
 
-- `-j`, `--json`: Output structured JSON (`schema_version: 2`) on stdout, including on errors.
-- `--color <auto|always|never>`: Control terminal colors (defaults to `auto`, honoring `NO_COLOR` and `TERM=dumb`).
-- `--sysroot DIR`: Read hardware state from a saved snapshot directory instead of the live system (supported on hardware commands).
-- `-h`, `--help` and `-V`, `--version`: Show usage or version information.
+The tables show command syntax. Replace uppercase words such as `FILE` and
+`NAME` with your own values. The shell examples use real values. Before
+changing a setting, check whether the command needs `--dry-run` to preview it.
 
-## Diagnostics and Live Monitoring (Read-Only)
+Run `prana --version` to check your installation. Add `--help` to a command
+to list its options. For example, try `prana ctl brightness --help`.
 
-These commands never modify hardware settings.
+- `--color auto` follows the terminal, `NO_COLOR` and `TERM=dumb`. You can
+  override it with `--color always` or `--color never`.
+- Add `--json` (`-j`) to a command that supports it, as in `prana status -j`.
+  [JSON output](agent-integration.md#json-output) varies by command.
+- For diagnostics that accept `--sysroot DIR`, point it at a saved snapshot
+  to read that directory instead of the running system. This option alone
+  does not prevent writes or isolate desktop services.
 
-| Command | What it does |
+## Diagnostics
+
+These commands leave hardware settings alone.
+
+| Command | What to look for |
 | --- | --- |
-| `prana status` | Quick summary of power, battery health, temperatures, fans, power profile, discrete GPU state, audio, controls, daemon status, and active issues. Accepts `--assets-dir`, `--config-dir`, `--sysroot`, `--json`. |
-| `prana doctor` | Full hardware health check with stable issue IDs. Use `--only-issues` (`-i`) to hide passing checks, or `--fix` to print a dry-run remediation plan. |
-| `prana explain` | Correlates sensor readings and history into likely root causes (battery drain, throttling, discrete GPU wakeups, audio issues, kernel/BIOS regressions) with suggested fixes. |
-| `prana probe-burst` | Runs a short active measurement (`--seconds 1..10`, default `3`) tracking battery and CPU power draw, GPU activity, CPU sleep states, top CPU processes, interrupts, and wakeup sources. |
-| `prana watch` | Interactive terminal dashboard with live sparklines and keyboard shortcuts. Falls back to plain text or NDJSON with `--plain`, `--json`, `--no-clear`, `--count N`, or non-TTY output. Also supports `--interval-ms`, `--ring N`, `--daemon`, and `--socket PATH`. |
-| `prana security` | Audits Secure Boot keys and revocation lists, TPM 2.0, IOMMU and Thunderbolt DMA protection, kernel lockdown and CPU mitigations, security ACPI tables, and camera/radio switches. |
-| `prana passport` | Generates a shareable, privacy-redacted hardware report card (`--markdown` or `--json`, plus optional `--trend` and `--ledger PATH`). Fails if any sensitive identifier is detected. |
-| `prana gpu clients` | Lists processes currently holding open handles on a discrete GPU. |
-| `prana esrt` | Inspects UEFI firmware table entries (run with `sudo` to see full GUIDs and versions). |
-| `prana tables` | Parses SMBIOS hardware info (serial numbers stripped) and ACPI firmware tables (`FACP`, `BGRT`, `WSMT`, `DMAR`, `IVRS`, `TPM2`). |
+| `prana status` | Battery draw, temperatures, fan speeds, power mode and active issues |
+| `prana doctor` | Detailed checks by subsystem, with stable finding IDs |
+| `prana doctor --only-issues` | Warnings, failures and checks that need more access. Short form `-i` |
+| `prana explain` | Likely causes, evidence, gaps in the readings and suggested next steps |
+| `prana probe-burst` | Mean and 95th percentile power draw, GPU activity, CPU idle time and wakeups |
+| `prana gpu clients` | Processes with an open connection to the dedicated GPU |
+| `prana security` | Secure Boot, TPM, kernel protections, device isolation and privacy switches |
+| `prana tables` | Hardware and firmware details from the SMBIOS and ACPI tables |
+| `prana esrt` | Firmware components, current versions and update results reported by UEFI |
+| `prana passport --markdown` | A hardware summary to review before sharing |
 
-### Dashboard Shortcuts (`prana watch`)
+`probe-burst` samples for three seconds by default. Use `--seconds N` (`-s`)
+for a window of 1 to 10 seconds. The `p95` reading is the 95th percentile,
+so a single spike may be higher.
 
-When running in an interactive terminal, `prana watch` supports these keys:
+`passport` also accepts `--json`. Add `--trend` to include history and
+`--ledger PATH` to select a different history file.
 
-- `1` / `2` / `3`: Switch power preset (`quiet` / `balanced` / `performance`)
-- `c`: Toggle battery conservation mode (on supported Lenovo laptops)
-- `a`: Cycle restart-free audio mode
-- `e`: Open the `explain` summary overlay
-- `b`: Run a 3-second `probe-burst` overlay
-- `s`: Save a redacted incident bundle
-- `Space`: Pause or resume updates
-- `q` or `Ctrl+C`: Quit
+## Live dashboard
 
-## Traces, Diffs, History, and Incident Bundles
-
-Record hardware state for offline debugging, compare changes across reboots, or track battery wear over time.
-
-| Command | What it does |
-| --- | --- |
-| `prana trace record <FILE>` | Save a redacted, compressed `.prana-trace` archive (`--mode doctor\|status\|explain\|probe-burst\|watch`, `--seconds N`, `--count N`). |
-| `prana trace replay <FILE>` | Replay a `.prana-trace` archive offline without touching live hardware (`--view doctor\|status\|explain\|probe-burst\|tables\|edid\|security`). |
-| `prana trace inspect <FILE>` | Show trace format version, hardware model, kernel version, event count, and redaction metadata. |
-| `prana trace audit <FILE>` | Scan a `.prana-trace` file to confirm zero serial numbers, UUIDs, MAC addresses, usernames, or secrets remain. |
-| `prana trace profile-draft <FILE>` | Generate a starter hardware quirk profile and `90-prana.rules` preview from a trace. |
-| `prana diff <BASE> <CUR>` | Compare any pair of snapshots, sysroots (`/`), or `.prana-trace` files across BIOS, kernel, thermals, GPU, sleep, security, audio, and issues. |
-| `prana history` | Summarize battery wear, boots, sleep cycles, and version regressions from the local ledger (`--days 30`, `--ledger PATH`). |
-| `prana timeline <SUB>` | Manage a rolling ring of traces and locate regressions: `list`, `record`, `regress`, or `diff-last-good` (`--dir DIR`, `--sysroot DIR` for `record` and `diff-last-good`). |
-| `prana snapshot` | Save a redacted sysroot-shaped snapshot directory (`--out DIR`). |
-| `prana bundle` | Save a complete redacted incident bundle including status, issues, explain output, snapshot, trace, and daemon context (`--out DIR`). |
-| `prana notify` | Send a desktop notification (`--bundle DIR`, `--dry-run`), preferring `omarchy-notification-send` and falling back to `notify-send`. |
-| `prana reboot-verify` | Save a pre-reboot snapshot and generate a read-only post-reboot check file (`--bundle DIR`, `--register`, `--dry-run`). |
-
-## Guided Setup and Safe Fixes
-
-Both commands default to dry-run so you can review every action first.
+This command shows five readings without enabling keyboard controls.
 
 ```sh
-# Audit user services, completions, skill symlink, hooks, and udev rules
-prana setup [--components LIST] [--shell bash|zsh|fish]
-
-# Install user-owned files only; prints copy-paste commands for root udev rules
-prana setup --apply [--components LIST] [--shell bash|zsh|fish]
-
-# Review grouped safe fixes vs. manual fixes from `prana explain`
-prana fix [--id REM_ID[,REM_ID...]]
-
-# Apply only safe, reversible fixes (verifies each change and rolls back on failure)
-prana fix --apply-safe [--id REM_ID[,REM_ID...]] [-y|--yes]
+prana watch --plain --count 5 --interval-ms 1000
 ```
 
-## Hardware Controls (`prana ctl`)
+Run `prana watch` in an interactive terminal to open the dashboard. **Some
+keys change settings immediately** if the controls are available and writable.
 
-Standard Linux controls (`preset`, `auto-power`, `brightness`, `profile`, `epp`, `kbd`, `charge-start-threshold`, `charge-end-threshold`) work on any Linux laptop without `--force`. Lenovo IdeaPad ACPI toggles (`conservation`, `camera`, `fn-lock`, `usb-charging`) and `charge-type` check for a matching Lenovo model unless `--force` is passed.
+| Key | Action |
+| --- | --- |
+| `1`, `2`, `3` | Switch to quiet, balanced or performance mode |
+| `c` | Toggle battery conservation on supported hardware |
+| `a` | Cycle speaker presets when restart-free switching is available |
+| `e` | Show explanations |
+| `b` | Sample activity for three seconds |
+| `s` | Save a diagnostic bundle to disk |
+| Space | Pause or resume |
+| `q` or Ctrl+C | Quit |
 
-All write commands share these safety flags:
+`--count N` (`-c`), `--no-clear`, `--plain` and `--json` disable the interactive
+controls. JSON mode writes one object per sample. Use `--ring N` (`-r`) to
+set the number of samples to keep. With a [running daemon](agent-integration.md#run-the-daemon),
+`--daemon` adds recent readings and time remaining on temporary changes.
+Use `--socket PATH` for a custom socket.
 
-- `-n`, `--dry-run`: Preview the change without writing anything.
-- `--expect-previous <VAL>`: Abort if the current value does not match what you expect.
-- `--verify-seconds <N>`: Re-check the setting after `N` seconds and roll back if another daemon overwrote it.
-- `--force`: Override the Lenovo model guard on IdeaPad-specific toggles.
+## Setup and fixes
+
+`prana setup` previews optional files and integrations. `prana fix` lists
+suggestions for the problems found by `explain`. Both preview by default.
+Neither accepts a separate `--dry-run` flag.
+
+### Choose what to install
+
+Preview a single component first.
 
 ```sh
-prana ctl status
-prana ctl preset <quiet|balanced|performance>
-prana ctl auto-power [--ac PRESET] [--battery PRESET]
-prana ctl brightness <PCT%|RAW|+N%|-N%>          # e.g. 60%, 500, +10%, -10%
-prana ctl profile <VALUE>                        # ACPI platform_profile
-prana ctl epp <VALUE>                            # CPU energy_performance_preference (all CPUs)
-prana ctl kbd <LEVEL>                            # Keyboard backlight brightness
-prana ctl charge-start-threshold <0..=99>        # Must be lower than end threshold
-prana ctl charge-end-threshold <1..=100>         # Must be higher than start threshold
-prana ctl conservation|camera|fn-lock|usb-charging <on|off>
-prana ctl charge-type <Fast|Standard|Long_Life>
-prana ctl udev-rules                             # Print scoped 90-prana.rules for this host
-prana ctl auto-power-rules [--ac balanced] [--battery quiet]
+prana setup --components completions --shell bash
 ```
 
-See [udev Rules](udev-rules.md) to allow non-root users in the `wheel` group to run these controls without `sudo`.
+To install those completions for your account, run
+`prana setup --components completions --shell bash --apply`. The other shell
+choices are `zsh` and `fish`. To print a script without installing it, use
+`prana completions bash`, substituting your shell.
 
-## Displays and Low-Battery Hook
+`--components` takes a comma-separated list. Without it, `setup --apply`
+installs or refreshes all applicable user components.
+
+| Component | Purpose |
+| --- | --- |
+| `completions` | Shell completion script |
+| `daemon-unit` | User service file. [Check its executable path](agent-integration.md#run-the-daemon) before starting it |
+| `skill` | Link to the installed agent instructions |
+| `omarchy-hooks` | [Low-battery hook](omarchy-hooks.md) on Omarchy |
+| `audio-unit` | Separate service for compatible speaker tuning |
+| `mcp-config` | Show a client configuration to copy |
+| `udev-rules`, `auto-power-rules` | Show manual [administrator steps](udev-rules.md) |
+
+Setup leaves system rules and MCP client configuration for you to install.
+
+### Review a suggested fix
 
 ```sh
-# Show EDID/DisplayID capabilities, backlight level, and live compositor modes
-# (supports Hyprland, KDE Plasma, wlroots, and headless systems)
+prana doctor --fix
+prana fix
+```
+
+The first command adds a plan to the human-readable report. The second shows
+the plan alone. To narrow it down, pass `--id` with one or more comma-separated
+IDs from your plan. For example, if you see `REM_PRESET_QUIET_ON_BATTERY`,
+preview it with `prana fix --id REM_PRESET_QUIET_ON_BATTERY`.
+
+**Adding `--apply-safe` runs eligible changes immediately.** Without `--id`,
+it considers every eligible change. It checks each change separately and can
+try to undo one that fails verification. Read the results for each item.
+Neither `--apply-safe` nor `--yes` (`-y`) authorizes firmware or system changes.
+
+## Hardware controls
+
+Run `prana ctl status` first. Check the choices listed for your machine and
+the [access labels](troubleshooting.md#missing-controls-and-permissions).
+Controls depend on the drivers, firmware and permissions on this system.
+
+A **preset** changes the platform power mode and the CPU's energy preference
+together. A **profile** in `prana profile` can also adjust the display,
+keyboard, audio and charging. The lower-level `prana ctl profile` sets only
+the platform mode.
+
+```sh
+prana ctl preset quiet --dry-run
+prana ctl brightness -10% --dry-run
+```
+
+| Command | Value |
+| --- | --- |
+| `prana ctl preset NAME` | `quiet`, `balanced` or `performance` |
+| `prana ctl auto-power` | Pick a preset now. Defaults to `--ac balanced --battery quiet` |
+| `prana ctl profile VALUE` | One of the platform's listed power modes |
+| `prana ctl epp VALUE` | CPU energy preference for all applicable processors |
+| `prana ctl brightness VALUE` | Percentage (`60%`), relative change (`+10%` or `-10%`), or raw level |
+| `prana ctl kbd LEVEL` | Keyboard backlight level up to the reported maximum |
+| `prana ctl charge-start-threshold PCT` | 0 to 99, below the stop threshold |
+| `prana ctl charge-end-threshold PCT` | 1 to 100, above the start threshold |
+
+For a worked example, see [Set a charge limit](troubleshooting.md#stop-charging-at-80).
+Two commands print rules for an administrator to review. Neither installs them.
+
+- `prana ctl udev-rules` prints [permissions for detected controls](udev-rules.md).
+- `prana ctl auto-power-rules --ac balanced --battery quiet` prints a rule to
+  [switch presets on charger events](udev-rules.md#switch-presets-when-you-plug-in).
+
+### Lenovo controls
+
+Prana checks for Lenovo model `83DN` before these writes. The `--force` flag
+bypasses that check. It cannot add support for an absent control.
+
+| Command | Choices |
+| --- | --- |
+| `prana ctl conservation STATE` | `on` or `off` |
+| `prana ctl camera STATE` | `on` or `off` |
+| `prana ctl fn-lock STATE` | `on` or `off` |
+| `prana ctl usb-charging STATE` | `on` or `off` |
+| `prana ctl charge-type TYPE` | `Fast`, `Standard` or `Long_Life` if listed |
+
+### Check a change
+
+Save the current value before making a change. Prana reads back the result
+of a write. You can also ask it to watch for a later change.
+
+- `--dry-run` (`-n`) checks the proposed value without writing it.
+- `--expect-previous VALUE` stops if the setting has changed since you read it.
+  Read the current value again before deciding whether to retry.
+- `--verify-seconds N` watches for problems such as a power increase or
+  another service overriding the change. By default the extra monitoring
+  window is off. Set it to 1 to 300 seconds to request verification.
+
+If verification fails, check whether Prana restored the previous value.
+If rollback was incomplete, run `prana ctl status` and compare it with your
+original readings before making another change.
+
+## Profiles
+
+```sh
+prana profile list
+prana profile show travel
+prana profile apply travel --dry-run
+```
+
+The built-in profiles are `travel`, `docked`, `studio` and `gaming`. The travel
+profile requests quiet mode, 60 Hz, variable refresh off, 40% brightness and
+the keyboard light off. A laptop without a keyboard light may reject that
+step. You can still preview the quiet preset on its own.
+
+To define a smaller profile, save this example as `desk.json` in the current
+directory. If your laptop lacks a display backlight, omit `brightness_pct`.
+
+```json
+{
+  "version": 1,
+  "scenes": [
+    { "name": "reading", "preset": "quiet", "brightness_pct": 40 }
+  ]
+}
+```
+
+```sh
+prana profile show reading --config desk.json
+prana profile apply reading --config desk.json --dry-run
+```
+
+All three profile commands accept `--config FILE`. The default file is
+`$XDG_CONFIG_HOME/prana/profiles.json`, usually `~/.config/prana/profiles.json`.
+Other settings are `display_hz`, `vrr`, `kbd_level`, `audio_mode`,
+`conservation`, `charge_start_threshold` and `charge_end_threshold`.
+
+Omitting `--dry-run` applies the profile. Prana tries to undo earlier steps if
+a later step fails. Check the rollback result. Add `--verify-seconds N` for a
+post-change check. To request a temporary change, use `--ttl-ms MS` with a
+running daemon. Only profiles made up of Linux sysfs controls can use this
+option. Profiles with audio or display mode changes are rejected. Use
+`--socket PATH` to select a daemon.
+
+## Displays
+
+```sh
 prana display status
-
-# Switch refresh rate and VRR based on AC or battery power
-prana display ac-switch [auto|ac|battery] \
-  [--output AUTO|eDP-1] [--ac-hz AUTO|N] [--battery-hz 60] \
-  [--vrr-ac 2] [--vrr-battery 0] [--dry-run]
-
-# Low-battery automation: quiet preset, 60Hz + VRR off, redacted bundle, notification
-prana hook battery-low [PCT|unknown] [--output AUTO|eDP-1] [--bundle-root DIR] [--dry-run]
+prana display ac-switch battery --dry-run
 ```
 
-See [Omarchy Integration](omarchy-hooks.md) for hook setup and monitor setting preservation.
+`status` reads monitor capabilities and brightness. It can also read live
+modes from Hyprland, KDE Plasma and supported wlroots sessions. **Switching
+requires Hyprland.** Check `Skipped` if the command succeeds without a change.
 
-## Audio and Bluetooth Codecs
+`prana display ac-switch` uses the current power source once. Pass `ac` or
+`battery` to choose explicitly. Its defaults are `--output auto`, `--ac-hz auto`,
+`--battery-hz 60`, `--vrr-ac 2` and `--vrr-battery 0`. VRR means variable
+refresh rate. [Omarchy hooks](omarchy-hooks.md) can run the switch for you.
 
-```sh
-prana audio status [--assets-dir DIR] [--config-dir DIR]
-prana audio list [--assets-dir DIR] [--config-dir DIR]
-prana audio set <music|dynamic|off|NAME> [--assets-dir DIR] [--config-dir DIR] [--dry-run] [--no-restart]
-prana audio unit                                 # Print restart-free PipeWire speaker-tuning unit
-prana audio sinks                                # Live PipeWire sinks, sources, sample rate, xruns
-prana audio health                               # Check for Dummy Output, xruns, clock issues, stuck BT HFP
-prana audio bt [status]                          # Connected Bluetooth devices, profiles, and codecs
-prana audio bt codec <ldac|aptx|aptx-hd|aac|sbc|sbc-xq|lc3|a2dp> [--device ID] [--dry-run]
-```
+`prana hook battery-low 10 --dry-run` previews a low-battery event. The
+percentage can also be `unknown`. Use `--output NAME` for a specific panel
+and `--bundle-root DIR` for the parent directory of saved diagnostics.
 
-Custom user EQ presets live in `$XDG_DATA_HOME/prana/audio/presets/*.conf`.
+## Audio
 
-## Multi-Setting Profiles (`prana profile`)
+| Command | Purpose |
+| --- | --- |
+| `prana audio health` | Check for a missing output, audio underruns and headset mode |
+| `prana audio sinks` | List PipeWire inputs, outputs, sample rates and error counters |
+| `prana audio bt` | Show connected Bluetooth audio devices, profiles and codecs |
+| `prana audio status` | Inspect speaker tuning and see whether switching requires a restart |
+| `prana audio list` | List presets available on this machine |
+| `prana audio unit` | Print the user service for a separate speaker filter |
 
-Profiles let you switch multiple reversible settings (power preset, display refresh rate, VRR, screen/keyboard brightness, audio mode, battery limits) in one command. Built-in profiles are `travel`, `docked`, `studio`, and `gaming`, and you can customize them in `$XDG_CONFIG_HOME/prana/profiles.json`.
+Preview a speaker change with `prana audio set off --dry-run`. Replace `off`
+with a preset from `audio list`, such as `music` or `dynamic`. Applying a preset
+can restart PipeWire and WirePlumber and interrupt a call. `--no-restart`
+updates the configuration without restarting services.
 
-```sh
-prana profile list [--config FILE]
-prana profile show <NAME> [--config FILE]
-prana profile apply <NAME> [--config FILE] [--dry-run] [--ttl-ms MS] [--verify-seconds N] [--socket PATH]
-```
+User presets live in `$XDG_DATA_HOME/prana/audio/presets/*.conf`, usually under
+`~/.local/share`. The `status`, `list` and `set` audio commands accept
+`--assets-dir DIR` and `--config-dir DIR`. The main `status`, `watch`, `bundle`
+and `mcp` commands also accept these paths.
 
-If any step fails during `profile apply`, previous steps roll back automatically. Passing `--ttl-ms` creates an auto-reverting daemon lease (supported for sysfs-only profiles; profiles with display or audio steps fail closed rather than partially leasing).
+For [muffled Bluetooth audio](troubleshooting.md#bluetooth-audio), preview
+`prana audio bt codec a2dp --dry-run`. Use `--device ID` to select a headset.
+Otherwise Prana uses the first device. Other choices are `ldac`, `aptx`,
+`aptx-hd`, `aac`, `sbc`, `sbc-xq` and `lc3`, depending on the device.
 
-## Firmware Updates (`prana fw`)
+## History and comparisons
 
-> [!WARNING]
-> Updating BIOS/UEFI firmware can brick your system if power is lost or the vendor firmware is defective. `fw stage` and `fw unstage` default to dry-run. Check AC power, battery level, backups, and release notes before passing `--apply`.
+| Command | Purpose |
+| --- | --- |
+| `prana snapshot --out DIR` | Save a directory of readings for later comparison |
+| `prana diff BASE CURRENT` | Compare snapshots, traces or the running system (`/`) |
+| `prana history` | Summarize the last 30 days of records from the daemon |
+| `prana timeline record` | Save a trace in the local timeline |
+| `prana timeline list` | List saved traces |
+| `prana timeline regress` | Look for the transition from a good reading to a bad one |
+| `prana timeline diff-last-good` | Compare the current machine with the last good entry |
 
-```sh
-prana fw check                                   # Check Lenovo catalog and LVFS against UEFI ESRT
-prana fw inspect <FILE>                          # Read-only inspect .exe (7z-SFX), .cab, .fd, or .cap
-prana fw download [--component GUID] [--out DIR] # Download and verify SHA-256 / Jcat signature
-prana fw stage <FILE> [--expected-sha256 HEX] [--esp DIR] [--dry-run | --apply]
-prana fw unstage [--esp DIR] [--dry-run | --apply]
-```
+The `snapshot` command requires `--out DIR`. Use `--days N` and `--ledger PATH`
+with `history`. An empty report is expected until the daemon has collected
+data. Timeline commands take `--dir DIR`. The `record` and `diff-last-good`
+commands also accept `--sysroot DIR`.
 
-See [Firmware Updates](firmware-architecture.md) for how verification and staging work.
+## Traces and bundles
 
-## MCP Server, User Daemon, and Shell Completions
+A trace is a compressed recording that Prana can replay offline. A bundle
+is a directory containing reports, a snapshot, a trace and any available
+daemon context. Both write local files. [Check the contents before sharing](../SECURITY.md#sharing-diagnostics).
 
-```sh
-# Local stdio MCP server (20 read-only tools by default; +7 reversible tools with --allow-write)
-prana mcp [--allow-write] [--socket PATH] [--assets-dir DIR] [--config-dir DIR]
+| Command | Purpose |
+| --- | --- |
+| `prana trace record FILE` | Record a diagnostic session |
+| `prana trace inspect FILE` | Show the model, kernel, file format and event count |
+| `prana trace replay FILE` | Rerun checks on the recorded data |
+| `prana trace audit FILE` | Scan for identifiers and possible secrets |
+| `prana trace profile-draft FILE` | Suggest device-specific handling and preview permission rules |
+| `prana bundle --out DIR` | Create a diagnostic bundle |
+| `prana notify --bundle DIR` | Send a desktop notification about a bundle. Add `--dry-run` to preview |
+| `prana reboot-verify --bundle DIR` | Save a baseline and instructions for [after a reboot](firmware-architecture.md#save-a-baseline) |
 
-# User daemon (mode-0600 Unix socket, timed setting leases, policies, event stream)
-prana daemon [--socket PATH] [--interval-ms 2000] [--ring 120] [--notify-alerts] [--policy-file FILE] [--max-ticks N]
-prana daemon unit
-prana daemon ping | status | shutdown [--socket PATH]
-prana daemon ring [--limit N] [--socket PATH]
-prana daemon events [--filter TYPES] [--count N] [--socket PATH]
-prana daemon lease list [--socket PATH]
-prana daemon lease create <KNOB> <VALUE> [--ttl-ms 30000] [--expect-previous VAL] [--socket PATH]
-prana daemon lease extend <ID> [--ttl-ms 30000] [--socket PATH]
-prana daemon lease revert | commit <ID> [--socket PATH]
-prana daemon policy status | dry-run | history | reload [--socket PATH]
+The `bundle` command requires `--out DIR`. Both `notify` and `reboot-verify`
+require `--bundle DIR`. Point `notify` at an existing bundle. Choose a new
+directory for each recording.
 
-# Shell completions
-prana completions <bash|zsh|fish>
-```
+For `trace record`, choose `--mode doctor`, `status`, `explain`, `probe-burst`
+or `watch`. Use `--seconds N` for a burst or `--count N` for watch samples.
+For `trace replay`, choose `--view doctor`, `status`, `explain`, `probe-burst`,
+`tables`, `edid` or `security`. A view can only use data in the recording.
 
-See [Agent Integration & MCP](agent-integration.md) for the JSON contract, MCP tools/resources/prompts, and daemon policies.
+## Firmware
 
-## Exit Codes
+Read the [firmware guide](firmware-architecture.md) before staging anything.
+
+| Command | Effect |
+| --- | --- |
+| `prana fw check` | Check the provider selected for this system |
+| `prana fw download` | Fetch and verify a package. Use `--component GUID` or `--out DIR` as needed |
+| `prana fw inspect FILE` | Inspect a local installer, cabinet or capsule |
+| `prana fw stage FILE` | Preview staging. Use `--expected-sha256 HEX` to check the input digest |
+| `prana fw unstage` | Preview cancellation of a pending update |
+
+Both staging commands accept `--esp DIR` to select the EFI System Partition.
+They preview by default. **`--apply` changes the pending update.**
+
+## Automation
+
+`prana mcp` starts a local read-only server. `prana daemon` runs the optional
+service in the current terminal. See [scripts, MCP and the daemon](agent-integration.md)
+for configuration, temporary changes, policies and service commands.
+
+## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success (including `warn`, read-only `needs_root`, `dry_run_ready`, `staged`, `unstaged`, `nothing_staged`) |
-| `1` | Diagnostic failure, unhealthy audio, verification rollback, refused fix, blocked firmware gate, or I/O error |
-| `2` | Invalid flag, argument, value, preset, audio mode, unknown fix ID, or out-of-range level |
-| `3` | `needs_root` on a write command |
-| `4` | Hardware model guard rejection (`NotTargetModel`) or concurrency conflict (`StateConflict` via `--expect-previous`) |
+| `0` | Completed. A report can still contain warnings, skipped steps or restricted readings |
+| `1` | Failed check or operation, including a blocked update or failed verification |
+| `2` | Invalid arguments, values or requested fix ID |
+| `3` | A write requires elevated permissions |
+| `4` | Model check failed or the previous value no longer matches |
