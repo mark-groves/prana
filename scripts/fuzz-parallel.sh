@@ -76,7 +76,7 @@ for i in "${!pids[@]}"; do
       cat "$w_err" >&2
     fi
     if [[ -s "$w_out" ]]; then
-      jq 'del(.choices) + {failed_choices: [.choices[]? | select(.observation?.outcome? != null and .observation.outcome != "Passed")]}' "$w_out" >&2 || cat "$w_out" >&2
+      jq 'del(.choices, .exclusions) + {failed_choices: [.choices[]? | select((.observation?.stop? != null and .observation.stop != "Complete") or (.refusal? != null and .refusal != ""))]}' "$w_out" >&2 || cat "$w_out" >&2
     fi
     failed=1
     continue
@@ -90,6 +90,7 @@ for i in "${!pids[@]}"; do
 
   if [[ "$ok_val" != "true" || "$fail_val" != "0" ]]; then
     echo "::error::Fuzz worker reported failure: ${label} (${summary})" >&2
+    jq 'del(.choices, .exclusions) + {failed_choices: [.choices[]? | select((.observation?.stop? != null and .observation.stop != "Complete") or (.refusal? != null and .refusal != ""))]}' "$w_out" >&2 || cat "$w_out" >&2
     failed=1
     continue
   fi

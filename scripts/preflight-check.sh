@@ -11,7 +11,11 @@ expected_tag=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tag)
-      expected_tag="${2:-}"
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Usage: $0 [--tag vX.Y.Z]" >&2
+        exit 2
+      fi
+      expected_tag="$2"
       shift 2
       ;;
     *)

@@ -15,7 +15,11 @@ dist_dir=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dist)
-      dist_dir="${2:-}"
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Usage: $0 <binary-path> [--dist <staged-dist-dir>]" >&2
+        exit 2
+      fi
+      dist_dir="$2"
       shift 2
       ;;
     *)
