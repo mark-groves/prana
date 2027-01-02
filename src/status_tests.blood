@@ -789,6 +789,13 @@ test "status on USB-C-only host sets ac_online from system-scoped USB_PD and val
     assert schema_json.contains("\"usb_pd_negotiated_max_uw\"")
     assert schema_json.contains("\"usb_pd_underpowered\"")
     assert schema_json.contains("\"dgpu_clients\"")
+    assert schema_json.contains("\"pid\"")
+    assert schema_json.contains("\"comm\"")
+    assert schema_json.contains("\"device_paths\"")
+    let client_schema_json = std.json.encode<std.json.Value>(std.JsonSchema.json_schema<DgpuClient>())
+    assert client_schema_json.contains("\"pid\"")
+    assert client_schema_json.contains("\"comm\"")
+    assert client_schema_json.contains("\"device_paths\"")
 
     let legacy_json = "{\"schema_version\":2,\"ok\":true,\"root\":\"/\",\"model\":\"Framework Laptop 16\",\"bios_version\":\"03.05\",\"ac_online\":true,\"battery_pct\":82,\"battery_status\":\"Charging\",\"battery_power_uw\":null,\"battery_health_pct_x10\":null,\"charge_type\":null,\"conservation_mode\":null,\"pkg_temp_mc\":null,\"effective_pl1_uw\":null,\"thermald_clamp\":false,\"fan1_rpm\":null,\"fan2_rpm\":null,\"platform_profile\":null,\"cpu_epp\":null,\"active_preset\":null,\"ppd_profile\":null,\"ppd_drift\":false,\"dgpu_status\":null,\"dgpu_power_control\":null,\"dgpu_client_count\":0,\"dgpu_unreadable_pids\":0,\"audio_mode\":null,\"audio_available_modes\":[],\"audio_quad_amp_ready\":false,\"audio_restart_free\":false,\"audio_ready\":false,\"ctl_writable\":{\"conservation\":false,\"camera\":false,\"fn_lock\":false,\"usb_charging\":false,\"profile\":false,\"epp\":false,\"kbd\":false,\"charge_type\":false},\"ctl_values\":{\"camera\":null,\"fn_lock\":null,\"usb_charging\":null,\"kbd_level\":null,\"kbd_max\":null},\"summary\":{\"ok\":1,\"warn\":0,\"fail\":0,\"needs_root\":0},\"issues\":[]}"
     let decoded = std.json.decode<Report>(legacy_json)?
@@ -1080,5 +1087,60 @@ test "status caps dgpu_clients at MAX_DGPU_CLIENTS while preserving full dgpu_cl
                 assert probe_with_options_parallel_ro(opts) == seq
             }
         }
+    }
+}
+
+test "format_status_text sanitizes TTY escapes and control-only comm while preserving raw JSON comm" {
+    provide { std.sys.MemFs } {
+        let root = "/st_dgpu_tty_sanitize"
+        seed_classified_hybrid_gpu(root, "active")?
+
+        // PID 101: CSI + OSC + BEL + CR/LF line-spoofing in /proc/<pid>/comm.
+        let spoof_comm = "evil\x1b[31m\x1b]0;pwn\x07\r\nFAKE"
+        std.sys.Fs.make_dir_all("$root/proc/101/fd")?
+        write_mem("$root/proc/101/comm", "$spoof_comm\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "$root/proc/101/fd/3")?
+
+        // PID 102: C1 CSI (0xc2 0x9b) escape sequence.
+        let c1_comm = "app\u{009b}2J"
+        std.sys.Fs.make_dir_all("$root/proc/102/fd")?
+        write_mem("$root/proc/102/comm", "$c1_comm\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "$root/proc/102/fd/3")?
+
+        // PID 103: control-only comm (C0 + DEL + C1) must trim to empty and fall back to "?".
+        let ctrl_only_comm = "\x1b\x07\r\n\x7f\u{009b}"
+        std.sys.Fs.make_dir_all("$root/proc/103/fd")?
+        write_mem("$root/proc/103/comm", "$ctrl_only_comm\n")?
+        std.sys.Fs.symlink("/dev/nvidia0", "$root/proc/103/fd/3")?
+
+        let r = probe_with_options(ProbeOptions { root })
+        assert r.dgpu_client_count == 3u64
+        assert r.dgpu_clients.len() == 3u64
+
+        // Structured JSON retains raw /proc/<pid>/comm values (JSON-escaped on the wire).
+        assert r.dgpu_clients[0u64].comm == spoof_comm
+        assert r.dgpu_clients[1u64].comm == c1_comm
+        let encoded = std.json.encode<Report>(r)
+        assert std.json.decode<Report>(encoded)? == r
+
+        // Human-readable output neutralizes all C0/DEL/C1 control sequences and falls back to "?".
+        let txt = format_status_text(r)
+        assert !txt.contains("\x1b")
+        assert !txt.contains("\x07")
+        assert !txt.contains("\r")
+        assert !txt.contains("\x7f")
+        assert !txt.contains("\u{009b}")
+
+        let dgpu_line = ""
+        for line in txt.lines() {
+            if line.starts_with("dGPU   :") {
+                dgpu_line = line.clone()
+                break
+            }
+        }
+        assert dgpu_line.contains("evil [31m ]0;pwn   FAKE(101)")
+        assert dgpu_line.contains("app 2J(102)")
+        assert dgpu_line.contains("?(103)")
+        assert !dgpu_line.contains("  (103)")
     }
 }
